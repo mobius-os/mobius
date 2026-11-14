@@ -858,6 +858,7 @@ async def test_service_serialization_hides_lineage_without_mutating_the_actor():
   actor = {
     "scope": "owner", "delegated": True, "access": "read",
     "delegation_id": "original-delegation", "delegation_chat": "original-child",
+    "via_agent_chat": "original-child",
   }
   envelope = {"actor": actor, "body": {"delegation_id": "app-data"}}
   serialized = json.loads(await app_services._serialize_request(envelope, 4096))
@@ -868,6 +869,7 @@ async def test_service_serialization_hides_lineage_without_mutating_the_actor():
   assert envelope["actor"] is actor
   assert actor["delegation_id"] == "original-delegation"
   assert actor["delegation_chat"] == "original-child"
+  assert actor["via_agent_chat"] == "original-child"
 
 
 @pytest.mark.parametrize("scope", ["owner", "app"])
@@ -895,7 +897,7 @@ def test_service_refuses_incomplete_lineage_before_token_mint(
 
 SERVICE_TOKEN = b'''import json, os, sys
 request = json.load(sys.stdin)
-assert not {"delegation_id", "delegation_chat"}.intersection(request.get("actor", {}))
+assert not {"delegation_id", "delegation_chat", "via_agent_chat"}.intersection(request.get("actor", {}))
 print(json.dumps({"status": 200, "body": {"token": os.environ["APP_TOKEN"]}}))
 '''
 
@@ -1008,6 +1010,74 @@ def test_service_hop_cannot_launder_a_helpers_owner_control_restrictions(
     assert client.post(
       "/api/auth/app-job-token", headers=service_headers, json={"app_id": target.id},
     ).status_code == 403
+
+
+@pytest.mark.parametrize("route", ["numeric", "named", "frame", "tool"])
+@pytest.mark.parametrize("caller", ["agent", "guest_agent", "owner"])
+def test_an_agents_service_token_is_still_refused_where_the_owner_must_tap(
+  client, auth, db, route, caller,
+):
+  """An agent reaching an app through its service or tool cannot launder its
+  bearer into a clean app credential: the invocation's APP_TOKEN keeps the
+  agent's chat (never shown on stdin), so an owner-tap route still refuses it.
+  The owner's own browser call stays a clean app credential."""
+  from app.browser_access import BrowserLineage
+  from app.deps import get_principal
+  from app.routes.contribution_reviews import _require_owner_hands
+  from tests.browser_access_fixtures import link_grant
+
+  if route == "tool" and caller == "owner":
+    pytest.skip("App tools are called only by an agent run.")
+  target = _service_app(db, service_bytes=SERVICE_TOKEN)
+  if caller == "owner":
+    headers = auth
+  else:
+    browser = None
+    if caller == "guest_agent":
+      grant, _ = link_grant(db, db.query(models.Owner).one(), "Guest")
+      browser = BrowserLineage(grant.id)
+    headers = {"Authorization": f"Bearer {_service_agent_token(db, delegated=False, browser=browser)}"}
+  path = f"/api/apps/{target.id}/service/token"
+  if route == "named":
+    path = f"/api/services/{target.slug}/token"
+  elif route == "frame":
+    frame = client.post("/api/auth/app-token", headers=headers, json={"app_id": target.id})
+    assert frame.status_code == 200, frame.text
+    headers = {"Authorization": f"Bearer {frame.json()['token']}"}
+  elif route == "tool":
+    target.capability_contract = {
+      **target.capability_contract,
+      "agent": {"tools": [{
+        "name": "token", "description": "Return the invocation token for this test.",
+        "input_schema": {"type": "object"},
+      }]},
+    }
+    db.commit()
+    path = "/api/agent/app-tools/call"
+  # A body field cannot clear the agent's provenance, nor taint the owner's call.
+  body = {"actor": {"via_agent_chat": None if caller != "owner" else "forged"}}
+  if route == "tool":
+    body = {"name": "service_test_token", "arguments": body}
+  response = client.post(path, headers=headers, json=body)
+  assert response.status_code == 200, response.text
+  token = (response.json()["result"] if route == "tool" else response.json())["token"]
+  expected = None if caller == "owner" else "service-agent"
+  assert auth_tokens.decode_access_token(token).get("via_agent_chat") == expected
+  for _hop in range(2):
+    # The provenance survives the service calling its own service again.
+    principal = get_principal(token, db)
+    assert principal.app_id == target.id and principal.chat_id is None
+    assert principal.via_agent_chat == expected
+    if caller == "owner":
+      _require_owner_hands(principal, "refused")
+    else:
+      with pytest.raises(HTTPException) as refused:
+        _require_owner_hands(principal, "An agent cannot press Merge.")
+      assert refused.value.status_code == 403
+    nested = client.get(f"/api/apps/{target.id}/service/token",
+                        headers={"Authorization": f"Bearer {token}"})
+    assert nested.status_code == 200, nested.text
+    token = nested.json()["token"]
 
 
 @pytest.mark.parametrize("delegated", [False, True])

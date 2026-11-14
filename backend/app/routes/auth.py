@@ -8,6 +8,8 @@ and carries the same delegation lineage, so it stays a delegated credential. A
 top-level agent's app token carries the agent's chat (``via_agent_chat``): it still
 works wherever an app token does, but a route that wants the owner's own tap
 refuses it, so an agent cannot turn its bearer into a clean app credential there.
+An app service or tool invocation an agent starts carries the same chat into its
+APP_TOKEN (app_services.request_actor), so that hop cannot launder it either.
 """
 
 import asyncio
