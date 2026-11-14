@@ -2883,7 +2883,7 @@ def _confirm_existing_pr_update(
 
 
 def _reviewed_existing_pr_metadata(record: dict) -> tuple[str, str]:
-  """Return the exact public text witnessed by one reviewed PR update."""
+  """Return the exact old public text witnessed by one reviewed PR update."""
   plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
   title, body = _exact_reviewed_pr_text(record)
   metadata = plan.get("pr_metadata")
@@ -2891,15 +2891,15 @@ def _reviewed_existing_pr_metadata(record: dict) -> tuple[str, str]:
     plan.get("action") != "pr_update"
     or plan.get("title") != title
     or not isinstance(metadata, dict)
-    or metadata.get("old_title") != title
-    or metadata.get("old_body") != body
+    or not isinstance(metadata.get("old_title"), str)
+    or not isinstance(metadata.get("old_body"), str)
   ):
     raise ContributionSubmitError(
       "This pull request update is missing its exact reviewed public title/body "
       "witness. Nothing was pushed. Ask the agent to refresh the review.",
       code="review_refresh_needed",
     )
-  return title, body
+  return metadata["old_title"], metadata["old_body"]
 
 
 def observe_publication_effect(record: dict, attempt: dict) -> dict:
@@ -2953,7 +2953,7 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
       "push_pending": {"push", "advance_successor_branch"},
       "push_ambiguous": {"push", "advance_successor_branch"},
       "branch_published": {"push", "advance_successor_branch"},
-      "pr_ambiguous": {"retarget_successor_pr", "reconcile_pr", "advance_successor"},
+      "pr_ambiguous": {"retarget_successor_pr", "reconcile_pr", "advance_successor", "update_pr"},
       "complete": {"reconcile_pr", "retarget_successor_pr", "advance_successor", "update_pr"},
     },
   }
@@ -2993,7 +2993,7 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
       journal = _merged_parent_successor_plan(candidate)
     except ContributionSubmitError:
       return changed("The reviewed successor witness is incomplete.")
-    if (effect not in {"advance_successor_branch", "retarget_successor_pr", "advance_successor"}
+    if (effect not in {"advance_successor_branch", "retarget_successor_pr", "advance_successor", "update_pr"}
         or request.get("target_base_branch") not in (None, journal["target_base_branch"])
         or request.get("previous_head_sha") not in (None, journal["old_head_sha"])):
       return changed("The signed successor effect differs from its reviewed target.")
@@ -3029,6 +3029,13 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
   body = _published_pr_body(plan, body, patch, branch)
   if body is None:
     return unavailable("The signed screenshot publication witness is incomplete.")
+  if action == "pr_update" and effect == "update_pr" and (
+    (title, body) != _reviewed_existing_pr_metadata(candidate)
+  ) and (
+    request.get("title") != title
+    or request.get("body") != body
+  ):
+    return changed("The signed edit differs from the reviewed PR text.")
   if action == "pr" and effect == "create_pr" and (
       request.get("title") != title or request.get("body") != body):
     return changed("The create request differs from the reviewed PR text.")
@@ -3105,10 +3112,20 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
   url = f"https://github.com/{repo_name}/pull/{raw_number}"
   if (live.get("number") != raw_number or live.get("html_url") != url
       or remote_repo.get("full_name") != head_repo or head.get("ref") != branch
-      or head.get("sha") != head_sha or base_repo.get("full_name") != repo_name
-      or live.get("title") != title
-      or live.get("body") != body):
+      or head.get("sha") != head_sha or base_repo.get("full_name") != repo_name):
     return changed("The public PR identity or text differs from the signed review.")
+  if live.get("title") != title or live.get("body") != body:
+    if action == "pr_update" and effect in {
+      "push", "advance_successor_branch", "retarget_successor_pr",
+      "advance_successor", "update_pr",
+    }:
+      old = _reviewed_existing_pr_metadata(candidate)
+      if (live.get("title"), live.get("body")) == old:
+        return pending(
+          "The reviewed branch is public, but the exact description edit "
+          "is not confirmed. Checking never replays it."
+        )
+    return changed("The public PR text differs from the signed review.")
   if remote_base.get("ref") != base:
     # Only a successor's signed retarget can still be on its way; any other
     # base is a positive conflict with the reviewed target.
@@ -3222,26 +3239,94 @@ def _published_pr_body(plan: dict, body: str, patch: dict, branch: str) -> str |
 def _assert_reviewed_existing_pr_metadata(
   record: dict, *, live_title: object, live_body: object,
 ) -> str:
-  """Require exact reviewed text before mutating an existing PR branch.
+  """Require the staged old-text witness before any existing PR mutation.
 
-  GitHub does not expose a conditional title/body update. Reading old text and
-  then editing would therefore race maintainers, so Contribute never edits an
-  existing PR's metadata. The reviewed old-text witness and desired text must
-  be byte-identical and already public.
+  GitHub has no conditional metadata write. A later explicit PATCH still has
+  a residual read/write race; this check must never be mistaken for a lease.
   """
-  desired = _reviewed_existing_pr_metadata(record)
+  old = _reviewed_existing_pr_metadata(record)
   live = (
     live_title if isinstance(live_title, str) else None,
     live_body if isinstance(live_body, str) else None,
   )
-  if live == desired:
-    return "desired"
+  if live == old:
+    return "old"
   raise ContributionSubmitError(
     "This pull request's title or body does not match the reviewed update. "
     "Nothing was pushed. Ask the agent to refresh and review the current PR text.",
     code="review_refresh_needed",
     detail="The live pull request text differs from the exact reviewed desired text.",
   )
+
+
+def _publish_reviewed_existing_pr_text(
+  record: dict, repo: Path, *, upstream_repo: str, number: int,
+  head_repository: str, head_sha: str, branch: str, base_branch: str,
+  base_sha: str | None, url: str, desired_body: str, record_patch: dict,
+  attempt_event: Callable[[str, dict, dict | None], None] | None,
+) -> None:
+  """Send one signed, nonconditional metadata edit after exact old-text reads.
+
+  The caller owns branch/base settlement. An ambiguous request is never
+  replayed; observation of its signed receipt is the only recovery path.
+  """
+  old = _reviewed_existing_pr_metadata(record)
+  title, _draft = _exact_reviewed_pr_text(record)
+  if (title, desired_body) == old:
+    return
+  confirmed_old = _confirm_existing_pr_update(
+    repo, upstream_repo, number,
+    expected_head_repository=head_repository, expected_head_sha=head_sha,
+    branch=branch, base_branch=base_branch, expected_base_sha=base_sha,
+    expected_title=old[0], expected_body=old[1],
+  )
+  if confirmed_old is None:
+    raise ContributionSubmitError(
+      "The PR changed after its branch was published. Its description was "
+      "not edited; refresh and review it again.",
+      code="review_refresh_needed", record_patch=record_patch,
+    )
+  request = {
+    "action": "update_pr", "repo": upstream_repo, "number": number,
+    "url": url, "head_repository": head_repository, "branch": branch,
+    "head_sha": head_sha, "base_branch": base_branch,
+    "title": title, "body": desired_body,
+  }
+  if attempt_event is not None:
+    attempt_event("pr_ambiguous", request, record_patch)
+  try:
+    edited = _git_ops._gh(
+      repo, "api", "--method", "PATCH",
+      f"repos/{upstream_repo}/pulls/{number}",
+      "-f", f"title={title}", "-f", f"body={desired_body}", check=False,
+    )
+  except (subprocess.TimeoutExpired, OSError):
+    edited = None
+  if edited is None or edited.returncode != 0:
+    raise ContributionSubmitError(
+      "The branch was published, but GitHub did not confirm the exact PR "
+      "description edit. Observe the signed attempt; nothing is replayed.",
+      status_code=503, code="update_unconfirmed", record_patch=record_patch,
+    )
+  try:
+    confirmed = _confirm_existing_pr_update(
+      repo, upstream_repo, number,
+      expected_head_repository=head_repository, expected_head_sha=head_sha,
+      branch=branch, base_branch=base_branch, expected_base_sha=base_sha,
+      expected_title=title, expected_body=desired_body,
+    )
+  except (ContributionSubmitError, subprocess.TimeoutExpired, OSError) as exc:
+    raise ContributionSubmitError(
+      "The PR text edit may have reached GitHub, but its exact result is not "
+      "confirmed. Observe the signed attempt.",
+      status_code=503, code="update_unconfirmed", record_patch=record_patch,
+    ) from exc
+  if confirmed is None:
+    raise ContributionSubmitError(
+      "GitHub accepted the PR text edit, but its exact result is not "
+      "confirmed. Observe the signed attempt.",
+      status_code=503, code="update_unconfirmed", record_patch=record_patch,
+    )
 
 
 def _personal_ready_target(record: dict) -> PersonalReadyTarget:
@@ -3981,12 +4066,6 @@ def assert_publishable_review_text(
   screenshots = contribution_screenshots.plan_entries(plan)
   if not screenshots:
     return
-  if is_update:
-    raise ContributionSubmitError(
-      "An open pull request's description is edited on GitHub, so its "
-      "screenshots cannot be sent from here.",
-      code="screenshot_update_unsupported",
-    )
   contribution_screenshots.check_references(screenshots, body)
   contribution_screenshots.verify(diff_path.with_suffix(".json"), screenshots)
   if login:
@@ -4012,10 +4091,9 @@ def _publish_reviewed_screenshots(
   login: str,
   branch: str,
   author: tuple[str, str],
-  is_update: bool,
   record_patch: dict,
 ) -> tuple[str, dict, str]:
-  """Upload a new PR's approved screenshots and pin its description to them.
+  """Upload a PR's approved screenshots and pin its description to them.
 
   Runs before the branch push, so a failed upload leaves nothing public but
   the images. The images go to the owner's own repository: the target when
@@ -4023,12 +4101,6 @@ def _publish_reviewed_screenshots(
   the owner can merely push to. Returns the pinned body, the record patch and
   the repository that hosts the images.
   """
-  if is_update:
-    raise ContributionSubmitError(
-      "An open pull request's description is edited on GitHub, so its "
-      "screenshots cannot be sent from here. Nothing was sent.",
-      code="screenshot_update_unsupported", record_patch=record_patch,
-    )
   try:
     # The entries come from the app-writable record: check their shape and
     # bytes before anything reads them.
@@ -4310,7 +4382,11 @@ def _submit_prepared_pr(
       expected_pr_number=expected_existing_pr_number,
       expected_head_repository=existing_head_repository,
     )
-    if recovery is not None and recovery.pr_url is not None:
+    changes_public_text = (
+      expected_existing_pr_number is not None
+      and reviewed_existing_metadata != (title, body)
+    )
+    if recovery is not None and recovery.pr_url is not None and not changes_public_text:
       pushed_head = str(plan.get("head_sha") or "").lower()
       pushed_patch = _git_ops._record_patch_with(record_patch, {
         "head_repository": recovery.head_repository,
@@ -4360,6 +4436,18 @@ def _submit_prepared_pr(
         completed_patch,
       )
     public_branch_recovery = recovery is not None
+    if (
+      expected_existing_pr_number is not None
+      and prior_attempt_phase == "pr_ambiguous"
+      and isinstance(prior_attempt_receipt, dict)
+      and (prior_attempt_receipt.get("effective_request") or {}).get("action")
+      == "update_pr"
+    ):
+      raise ContributionSubmitError(
+        "The PR description edit may have reached GitHub. Observe the signed "
+        "attempt; it will not be sent a second time.", status_code=503,
+        code="update_unconfirmed", record_patch=record_patch,
+      )
     if prior_attempt_phase in {"branch_published", "pr_ambiguous", "complete"} and (
       recovery is None
     ):
@@ -4543,7 +4631,6 @@ def _submit_prepared_pr(
         record, diff_path, repo, screenshots, body,
         upstream_repo=upstream_repo, login=login, branch=branch,
         author=(author_name, author_email),
-        is_update=expected_existing_pr_number is not None,
         record_patch=record_patch,
       )
 
@@ -4832,6 +4919,14 @@ def _submit_prepared_pr(
           record_patch=pushed_patch,
         )
       existing_url, existing_stage = existing
+      _publish_reviewed_existing_pr_text(
+        record, repo, upstream_repo=upstream_repo,
+        number=expected_existing_pr_number,
+        head_repository=published_repo, head_sha=pushed_sha,
+        branch=branch, base_branch=submit_base, base_sha=existing_base_sha,
+        url=existing_url, desired_body=body, record_patch=pushed_patch,
+        attempt_event=attempt_event,
+      )
       completed_patch = _git_ops._record_patch_with(
         pushed_patch, {"publication_stage": existing_stage},
       )
@@ -4845,6 +4940,8 @@ def _submit_prepared_pr(
           "branch": branch,
           "head_sha": pushed_sha,
           "base_branch": submit_base,
+          "title": title,
+          "body": body,
         }, completed_patch)
       return (
         existing_url,
@@ -5188,7 +5285,7 @@ def _preflight_prepared_stack(
         upstream_repo=upstream_repo, login=login,
         branch=_git_ops._validate_branch(plan.get("branch") or record.get("branch")),
         author=(author_name, author_email),
-        is_update=plan.get("action") == "pr_update", record_patch={},
+        record_patch={},
       )
 
 
@@ -5477,7 +5574,7 @@ def _successor_record_patch(
   }
 
 
-def _advance_merged_parent_successor(
+def _advance_merged_parent_successor_branch_and_base(
   record: dict,
   diff_path: Path,
   *,
@@ -5892,6 +5989,47 @@ def _advance_merged_parent_successor(
       record_patch=witness,
     )
   return complete_successor(confirmed, target_base_sha)
+
+
+def _advance_merged_parent_successor(
+  record: dict, diff_path: Path, *, expected_number: int,
+  expected_head_repository: str, live_head_sha: str,
+  live_base_branch: str,
+  attempt_event: Callable[[str, dict, dict | None], None] | None = None,
+) -> tuple[str, int, dict]:
+  """Settle the successor's branch/base, then publish its reviewed PR text."""
+  url, number, patch = _advance_merged_parent_successor_branch_and_base(
+    record, diff_path, expected_number=expected_number,
+    expected_head_repository=expected_head_repository,
+    live_head_sha=live_head_sha, live_base_branch=live_base_branch,
+    attempt_event=attempt_event,
+  )
+  plan = record.get("plan") or {}
+  title, body = _exact_reviewed_pr_text(record)
+  repo = _safe_repo_path(plan.get("repo_path"))
+  upstream_repo = _git_ops._validate_repo_slug(plan.get("repo") or record.get("repo"))
+  branch = _git_ops._validate_branch(plan.get("branch") or record.get("branch"))
+  target_base = _git_ops._validate_branch(plan["successor"]["base_branch"])
+  state = github_auth.read_state() or {}
+  login = str(state.get("login") or "")
+  screenshots = contribution_screenshots.plan_entries(plan)
+  if screenshots:
+    author = _git_ops._connected_git_identity(state, login)
+    body, patch, _assets_repo = _publish_reviewed_screenshots(
+      record, diff_path, repo, screenshots, body,
+      upstream_repo=upstream_repo, login=login, branch=branch,
+      author=author, record_patch=patch,
+    )
+  _publish_reviewed_existing_pr_text(
+    record, repo, upstream_repo=upstream_repo, number=number,
+    head_repository=_git_ops._validate_repo_slug(expected_head_repository),
+    head_sha=str(plan.get("head_sha") or ""), branch=branch,
+    base_branch=target_base,
+    base_sha=str(plan.get("base_sha") or ""),
+    url=url, desired_body=body, record_patch=patch,
+    attempt_event=attempt_event,
+  )
+  return url, number, patch
 
 
 def _land_reviewed_stack(rows: list[dict]) -> tuple[str, str]:
