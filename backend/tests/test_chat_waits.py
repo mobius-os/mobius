@@ -1774,14 +1774,16 @@ def test_wait_result_data_cannot_terminate_its_carrier_and_latches_once(
     return done
 
   monkeypatch.setattr(asyncio, "create_task", accept_create)
-  assert chat_mod._schedule_continuation(
-    chat_id=chat_id,
-    messages=promoted["history"],
-    session_id=promoted["session_id"],
-    provider_id="claude",
-    next_user=promoted["promoted"],
-    run_token="discarded-wait-carrier-token",
-  ) is True
+  async def schedule():
+    return chat_mod._schedule_continuation(
+      chat_id=chat_id,
+      messages=promoted["history"],
+      session_id=promoted["session_id"],
+      provider_id="claude",
+      next_user=promoted["promoted"],
+      run_token="discarded-wait-carrier-token",
+    )
+  assert asyncio.run(schedule()) is True
   db.expire_all()
   assert scheduled == [f"wait-resume-{row.id}"]
   assert db.get(models.ChatWait, row.id).resume_delivered_at is None
