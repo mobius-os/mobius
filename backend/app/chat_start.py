@@ -32,6 +32,7 @@ from app.chat_writer import (
   await_ack,
   get_writer,
 )
+from app.chat_turn_tasks import spawn_chat_turn
 from app.chat_visibility import coerce_agent_settings
 from app.database import SessionLocal
 
@@ -136,7 +137,7 @@ async def start_programmatic_chat_turn(
         run_gen=start_gen,
         run_token=run_token,
       )
-      asyncio.create_task(run_coro)
+      spawn_chat_turn(run_coro, chat_id=chat_id)
     except BaseException:
       if run_coro is not None:
         run_coro.close()

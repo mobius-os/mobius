@@ -1568,7 +1568,9 @@ def test_queued_wait_promotion_recovers_schedule_failure_on_boot_and_wedge(
   def accept_create(coro):
     scheduled.append(resume_run_id)
     coro.close()
-    return object()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    return done
 
   monkeypatch.setattr(asyncio, "create_task", accept_create)
   assert asyncio.run(chat_waits_mod._deliver_resume(row.id)) is True
@@ -1653,7 +1655,9 @@ def test_legacy_wait_without_source_recovers_promoted_schedule_crash_once(
   def accept_create(coro):
     scheduled.append(resume_run_id)
     coro.close()
-    return object()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    return done
 
   monkeypatch.setattr(asyncio, "create_task", accept_create)
   assert asyncio.run(chat_waits_mod._deliver_resume(row.id)) is True
@@ -1765,7 +1769,9 @@ def test_wait_result_data_cannot_terminate_its_carrier_and_latches_once(
   def accept_create(coro):
     scheduled.append(promoted["promoted"]["_run_token"])
     coro.close()
-    return object()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    return done
 
   monkeypatch.setattr(asyncio, "create_task", accept_create)
   assert chat_mod._schedule_continuation(

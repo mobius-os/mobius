@@ -49,6 +49,7 @@ from app.broadcast import (
   has_running_chat_broadcast,
   set_active_broadcast,
 )
+from app.chat_turn_tasks import spawn_chat_turn
 from app.agent_admission import (
   AgentTurnDeferred,
   TurnStartHold,
@@ -3762,7 +3763,7 @@ def _schedule_continuation(
       viewport=next_user.get("viewport"),
       run_token=run_token,
     )
-    asyncio.create_task(coro)
+    spawn_chat_turn(coro, chat_id=chat_id)
     # Task owns the coroutine now — don't close it in the except.
     coro = None
     try:

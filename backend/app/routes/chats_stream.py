@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, object_session
 from app import transcript_rows
 from app import activity, chat_archive, models, questions, schemas
 from app.broadcast import create_broadcast, get_broadcast, get_system_broadcast
+from app.chat_turn_tasks import spawn_chat_turn
 from app.chat_event_sink import active_sink_stream_snapshot
 from app.chat import (
   _future_auto_resuming_limit_park_for_chat,
@@ -2215,14 +2216,17 @@ async def _send_message_locked(
         "type": "chat_run_started",
         "chatId": chat_id,
       })
-      asyncio.create_task(
-        run_chat(
-          msgs, chat_id=chat_id, session_id=session_id,
-          provider_id=provider, run_gen=start_gen,
-          attachments=body.attachments, timezone=body.timezone,
-          viewport=body.viewport, run_token=run_token,
-        )
+      run_coro = run_chat(
+        msgs, chat_id=chat_id, session_id=session_id,
+        provider_id=provider, run_gen=start_gen,
+        attachments=body.attachments, timezone=body.timezone,
+        viewport=body.viewport, run_token=run_token,
       )
+      try:
+        spawn_chat_turn(run_coro, chat_id=chat_id)
+      except BaseException:
+        run_coro.close()
+        raise
     else:
       # A Stop raced during the StartTurn commit: it bumped the generation,
       # cleared the marker, and released _starting. The user message is
