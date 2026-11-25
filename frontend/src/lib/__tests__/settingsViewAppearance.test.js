@@ -55,8 +55,8 @@ test('version details distinguish served Möbius from its container identity', (
   assert.match(updates, /platformVersionIdentity\(versionPlatform, version\)/)
   assert.match(updates, /containerVersionIdentity\(version\)/)
   assert.match(updates, /contained_upstream_committed_at/)
-  assert.match(updates, /<dt>Code<\/dt>/)
-  assert.match(updates, /<dt>Container<\/dt>/)
+  assert.match(updates, /settings-item__sub[^"]*">Code \{/)
+  assert.match(updates, /settings-item__sub[^"]*">Container \{/)
   assert.match(updates, /mobiusVersion\.primarySha/)
   assert.match(updates, /containerVersion\.sha/)
   assert.doesNotMatch(updates, /Current with upstream|Last checked|upstream_checked_at/)
@@ -269,16 +269,22 @@ test('Settings keeps spacious grouped lists and full model summaries', () => {
   assert.match(providerPage, /<ModelSheet[\s\S]*onEffortChange=\{onEffortChange\}/)
 })
 
-test('compact Updates pairs its status with actions without redundant success copy', () => {
+test('Updates is a grouped list: the update row and the restart row, each with its action', () => {
   assert.match(updates, /platform-updates__heading[\s\S]*role="status"/)
   assert.doesNotMatch(updates, /No action needed\./)
   assert.match(updates, /Confirm restart/)
   assert.match(updates, /className={`settings__btn settings__btn--sm/)
-  // Dedicated restart is vertically centered to the right of both versions.
-  assert.match(updates, /platform-updates__version-row">[\s\S]*<dl className="platform-updates__versions">[\s\S]*<\/dl>[\s\S]*: 'Restart'/)
-  assert.match(updateCss, /\.platform-updates__version-row\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto;[^}]*align-items:\s*center;/s)
-  assert.match(updateCss, /\.platform-updates > \.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
-  assert.doesNotMatch(updateCss, /\.platform-updates > \.platform-updates__actions\s*\{[^}]*flex-direction:\s*column;/s)
+  // The same list and row classes as the other Settings sections, two rows.
+  assert.match(updates, /className="settings-list platform-updates"/)
+  assert.equal((updates.match(/className="settings-item platform-updates__row"/g) || []).length, 2)
+  // The update row shows the code version under its status; the restart row is
+  // titled Restart with the container version and its own outline Restart button.
+  assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code /)
+  assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Container [\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
+  // Row notes collapse when there is nothing to say.
+  assert.match(updateCss, /\.platform-updates__notes:empty\s*\{\s*display:\s*none;/)
+  assert.match(updateCss, /\.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
+  assert.doesNotMatch(updateCss, /\.platform-updates__actions\s*\{[^}]*flex-direction:\s*column;/s)
   assert.doesNotMatch(updateCss, /platform-updates__maintenance/)
 })
 
@@ -304,8 +310,8 @@ test('provider actions keep their full labels on one line without a width cap', 
 test('simple Updates keeps versions and dedicated restart visible outside optional details', () => {
   const visible = updates.slice(0, updates.indexOf('{review && ('))
   assert.match(visible, />Updates<\/h2>/)
-  assert.match(visible, /<dt>Code<\/dt>/)
-  assert.match(visible, /<dt>Container<\/dt>/)
+  assert.match(visible, /settings-item__sub[^"]*">Code \{/)
+  assert.match(visible, /settings-item__sub[^"]*">Container \{/)
   assert.match(visible, /pressRestart\('dedicated'\)/)
 })
 
