@@ -52,7 +52,9 @@ import {
   buildDrawerSections,
   filterInstalledApps,
   findDrawerMenuItem,
+  recentAt,
 } from './drawerInformationArchitecture.js'
+import { useGroupRecentsByDate, withRecentsDateHeadings } from './recentsByDate.js'
 import ShareAppSheet from './ShareAppSheet.jsx'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
@@ -228,7 +230,13 @@ export default function Drawer({
     projectedDrawerItems.chats,
     projectedDrawerItems.apps,
   ), [projectedDrawerItems])
-  const listItems = showingArchived ? archivedItems : allRecents
+  // Recents may be grouped by date (a Settings choice, on by default). The
+  // headings are list entries of one row height, so windowing stays exact.
+  const groupRecentsByDate = useGroupRecentsByDate()
+  const groupedRecents = useMemo(() => (
+    groupRecentsByDate ? withRecentsDateHeadings(allRecents, recentAt) : allRecents
+  ), [allRecents, groupRecentsByDate])
+  const listItems = showingArchived ? archivedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (
     pinnedOrderHandoff
@@ -1316,7 +1324,11 @@ export default function Drawer({
                       aria-hidden="true"
                     />
                   )}
-                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => (
+                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => kind === 'heading' ? (
+                    <h3 key={`heading:${item.id}`} className="drawer__label drawer__label--section drawer__date-label">
+                      <span>{item.label}</span>
+                    </h3>
+                  ) : (
                     <DrawerRow
                       key={`${kind}:${item.id}`}
                       kind={kind}

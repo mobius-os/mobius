@@ -252,6 +252,16 @@
   font-size: 13px;
   color: var(--muted);
 }
+/* A Recents date heading (Today, Yesterday, ...) is one windowed list entry,
+   exactly one row tall (DRAWER_ROW_HEIGHT), with its text near the rows below. */
+.drawer__label.drawer__date-label {
+  box-sizing: border-box;
+  height: 40px;
+  margin: 0;
+  padding-top: 0;
+  padding-bottom: 4px;
+  align-items: flex-end;
+}
 
 .drawer__label .drawer__label-count {
   margin-left: auto;
