@@ -150,14 +150,21 @@ test('the handoff stack respects measured keyboard room and owns the only helper
   assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
 })
 
-test('the composer is see-through only while idle and empty', () => {
-  const rule = css.match(/\.chat__pill:focus-within,\n\.chat__pill:not\(:has\(\.cm-placeholder\)\),[\s\S]*?\{([^}]*)\}/)
-  assert.ok(rule, 'a focused, filled or attaching composer must get its own backing')
-  assert.match(rule[0], /\.chat__plus/, 'the paired Brain button follows the pill')
-  assert.match(rule[1], /background: color-mix\(in srgb, var\(--surface\) 92%, transparent\)/)
+test('the composer is glass: nearly clear while idle, denser while typing, the Brain button a step clearer', () => {
   const pill = css.match(/\n\.chat__pill \{[\s\S]*?\n\}/)?.[0] || ''
-  assert.match(pill, /background: color-mix\(in srgb, var\(--surface\) 3%, transparent\)/, 'idle stays see-through')
-  assert.match(pill, /backdrop-filter: blur\(0\.5px\)/)
+  assert.match(pill, /background: color-mix\(in srgb, var\(--surface\) 8%, transparent\)/, 'idle field is nearly clear glass')
+  assert.match(pill, /\n  backdrop-filter: blur\(6px\) saturate\(140%\);/, 'text behind the idle field is visibly blurred')
+  const plus = css.match(/\n\.chat__plus \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(plus, /background: color-mix\(in srgb, var\(--surface\) 6%, transparent\)/, 'the idle Brain button is a step clearer')
+  assert.match(plus, /\n  backdrop-filter: blur\(6px\) saturate\(140%\);/)
+  const typing = css.match(/\.chat__pill:focus-within,\n\.chat__pill:not\(:has\(\.cm-placeholder\)\),\n\.chat__pill--with-attach \{([^}]*)\}/)
+  assert.ok(typing, 'a focused, filled or attaching field gets its own glass')
+  assert.match(typing[1], /background: color-mix\(in srgb, var\(--surface\) 45%, transparent\)/)
+  assert.match(typing[1], /\n  backdrop-filter: blur\(16px\) saturate\(140%\);/, 'a strong blur keeps the draft readable')
+  const typingPlus = css.match(/\.chat__input-row:has\(\.chat__pill:focus-within, \.chat__pill--with-attach\) \.chat__plus:not\(:hover\):not\(\.chat__plus--active\),\n\.chat__input-row:not\(:has\(\.cm-placeholder\)\) \.chat__plus:not\(:hover\):not\(\.chat__plus--active\) \{([^}]*)\}/)
+  assert.ok(typingPlus, 'the paired Brain button follows the field')
+  assert.match(typingPlus[1], /background: color-mix\(in srgb, var\(--surface\) 35%, transparent\)/, 'never a solid disc')
+  assert.match(typingPlus[1], /\n  backdrop-filter: blur\(16px\) saturate\(140%\);/)
 })
 
 test('every error card keeps its icon on the title line', () => {
