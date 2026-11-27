@@ -2553,6 +2553,11 @@
 @media (hover: hover) and (pointer: fine) {
   .chat__foot { padding-bottom: 20px; }
 }
+/* The fade below the field starts at the field's bottom edge, so it follows
+   that taller desktop gutter; touch keeps the shared block padding. */
+@media (hover: hover) and (pointer: fine) {
+  .chat__foot { --chat-foot-fade-room: 20px; }
+}
 
 /* Bottom fade + gesture-strip fill. A STATIC gradient scrim tuned to the owner's
    spec: text stays crisp around the composer, then dissolves toward the very
@@ -2584,7 +2589,7 @@
   bottom: calc(0px - var(--chat-foot-safe-bottom));
   background: linear-gradient(
     to bottom,
-    transparent calc(100% - var(--chat-foot-safe-bottom) - var(--chat-foot-pad-block)),
+    transparent calc(100% - var(--chat-foot-safe-bottom) - var(--chat-foot-fade-room, var(--chat-foot-pad-block))),
     color-mix(in srgb, var(--bg) 70%, transparent) calc(100% - var(--chat-foot-safe-bottom)),
     var(--bg) 100%
   );

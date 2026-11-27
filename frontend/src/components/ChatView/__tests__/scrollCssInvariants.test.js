@@ -178,3 +178,10 @@ test('a plain error icon box matches its 24px head row', () => {
   const copy = css.match(/\n\.chat__msg-copy,\n\.chat__msg-branch \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(copy, /min-height: 24px;/, 'the icon height follows the copy button that sets the head row')
 })
+
+test('the fade below the composer starts at the field on desktop too', () => {
+  assert.match(css, /transparent calc\(100% - var\(--chat-foot-safe-bottom\) - var\(--chat-foot-fade-room, var\(--chat-foot-pad-block\)\)\)/)
+  assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ padding-bottom: 20px; \}\s*\}/,
+    'the desktop gutter it follows')
+  assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ --chat-foot-fade-room: 20px; \}\s*\}/)
+})
