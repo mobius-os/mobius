@@ -244,6 +244,13 @@
   border-radius: 9px;
   background: var(--surface-2);
 }
+/* Möbius shows its own colour logo here, as Claude Code shows its own colour
+   mark; elsewhere the mark stays the one-colour silhouette. */
+.settings-provider-summary__icon .csp__mobius-logo {
+  background: url('/moebius.png') center / contain no-repeat;
+  -webkit-mask: none;
+  mask: none;
+}
 
 .settings-provider-summary__copy {
   display: grid;
