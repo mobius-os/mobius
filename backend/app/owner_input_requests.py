@@ -423,6 +423,30 @@ def require_can_add(db: Session, chat_id: str, spec: dict[str, Any]) -> None:
 CREATED, REVISED, UNCHANGED = "created", "revised", "unchanged"
 
 
+def _goal_naming_tasks(db: Session, chat_id: str, tasks: list[str]) -> str | None:
+  """The one unfinished Goal of this chat whose plan has every named task.
+
+  A turn with no Goal attached (a stopped Goal's chat) names the Goal its
+  request fences through ``blocks.tasks``, so the request belongs to that
+  Goal from the start. Task ids two such Goals share are refused rather than
+  guessed; ids no Goal has fence nothing.
+  """
+  named = set(tasks)
+  matches = [
+    goal_id for (goal_id,) in db.query(models.ChatGoal.id).filter(
+      models.ChatGoal.chat_id == chat_id,
+      models.ChatGoal.status.in_(("open", "stopped")),
+    )
+    if named <= (goal_task_ids(db, goal_id) or set())
+  ]
+  if len(matches) > 1:
+    raise RequestError(
+      f"blocks.tasks names {', '.join(sorted(named))}, tasks of more than one "
+      "of this chat's Goals; resume the Goal it belongs to and ask there"
+    )
+  return matches[0] if matches else None
+
+
 def record_request(
   db: Session, *, chat_id: str, run_id: str | None, goal_id: str | None,
   key: str, spec: dict[str, Any], blocks: Any = None,
@@ -448,6 +472,8 @@ def record_request(
     return revise()
   normalized = normalize_spec(spec)
   normalized_blocks = normalize_blocks(blocks, task_ids=goal_task_ids(db, goal_id))
+  if goal_id is None and normalized_blocks.get("tasks"):
+    goal_id = _goal_naming_tasks(db, chat_id, normalized_blocks["tasks"])
   require_can_add(db, chat_id, normalized)
   row = models.OwnerInputRequest(
     id=str(uuid.uuid4()), chat_id=chat_id, goal_id=goal_id,
@@ -1074,40 +1100,20 @@ def goal_waits_on_request_card(
   ).first() is not None
 
 
-def stage_adopt_goal_less_requests(
-  db: Session, chat_id: str, goal_id: str, *, run_id: str | None = None,
-) -> None:
-  """Give a Goal the open requests of this chat that were its own before it
-  was attached, in the admitting transaction.
+def stage_adopt_goal_less_requests(db: Session, chat_id: str, goal_id: str, run_id: str) -> None:
+  """Give a Goal the open requests a turn promoted to it recorded before
+  promotion, in the promoting transaction, exactly as its claims are adopted.
 
-  With ``run_id`` (a turn promoted to the Goal) that is what the attempt
-  recorded before promotion, exactly as its claims are adopted. Without it
-  (a stopped Goal resumed) it is a Goal-less request that names one of the
-  Goal's tasks in ``blocks.tasks`` and none of another stopped Goal's, so a
-  task id two Goals share never hands one the other's request. Any other
-  Goal-less request stays unowned and fences nothing. Neither its revision
-  nor its update time changes: adoption is not an edit the owner sees.
+  Neither revision nor update time changes: adoption is not an edit the
+  owner sees. A request naming a Goal's tasks belongs to that Goal from the
+  start (`_goal_naming_tasks`); any other Goal-less request fences nothing.
   """
-  query = db.query(models.OwnerInputRequest).filter(
+  db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.chat_id == chat_id,
     models.OwnerInputRequest.status == "open",
     models.OwnerInputRequest.goal_id.is_(None),
-  )
-  if run_id is not None:
-    rows = query.filter(models.OwnerInputRequest.created_by_run_id == run_id).all()
-  else:
-    task_ids = goal_task_ids(db, goal_id) or set()
-    others: set[str] = set()
-    for (other_id,) in db.query(models.ChatGoal.id).filter(
-      models.ChatGoal.chat_id == chat_id, models.ChatGoal.status == "stopped",
-      models.ChatGoal.id != goal_id,
-    ):
-      others |= goal_task_ids(db, other_id) or set()
-    rows = [row for row in query.all()
-            if (named := set((row.blocks_json or {}).get("tasks") or []))
-            & task_ids and not named & others]
-  for row in rows:
-    row.goal_id = goal_id
+    models.OwnerInputRequest.created_by_run_id == run_id,
+  ).update({models.OwnerInputRequest.goal_id: goal_id}, synchronize_session=False)
 
 
 def shown_request_cards(db: Session, chat_ids: list[str]) -> dict[str, str]:

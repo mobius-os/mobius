@@ -115,9 +115,6 @@ def admit_goal(db, chat_id, goal_id, objective, message=None):
       goal.status = "open"
       goal.hold_json = None
       goal.revision += 1
-      # What was asked for this Goal while it was stopped fences it again.
-      from app.owner_input_requests import stage_adopt_goal_less_requests
-      stage_adopt_goal_less_requests(db, chat_id, goal_id)
 
 
 def scoped_goal_context(db, goal, task_id=None, *, role="coordinator", brief=False):

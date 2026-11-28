@@ -201,11 +201,11 @@ A Goal task named in `blocks.tasks` cannot be completed while the request is
 open, and a Goal cannot complete while one of its requests names one of its
 tasks there. A Goal's requests are exactly those with its `goal_id`. A turn
 promoted to a Goal hands it the requests that attempt recorded, as it hands
-over its claims; a stopped Goal that resumes adopts the Goal-less requests
-naming one of its tasks and no other stopped Goal's. Any other Goal-less
-request fences nothing. `blocks.work` is a description only. Everything else
-("do not act on what a request blocks") is agent policy; Möbius does not police
-tool use.
+over its claims; a request recorded with no Goal attached that names a Goal's
+tasks belongs to that Goal from the start (refused when the ids are tasks of
+more than one unfinished Goal). Any other Goal-less request fences nothing.
+`blocks.work` is a description only. Everything else ("do not act on what a
+request blocks") is agent policy; Möbius does not police tool use.
 
 ### Sensitive kinds
 
