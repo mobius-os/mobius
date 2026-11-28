@@ -1947,9 +1947,10 @@ async def _send_message_locked(
         # new turn's start says too: the agent settles what the message
         # answers, by key. The running context holds the requests it asked,
         # so the keys are enough. Read now, so they are the ones this message
-        # lands beside; only the provider's copy is framed. The message is written instead
-        # of answering only when the writer found a card showing an open
-        # request as it accepted the message (`_past_request_card`); one
+        # lands beside; only the provider's copy is framed. The message is
+        # written instead of answering only when the writer found a card
+        # showing an open request as it accepted the message
+        # (`_past_request_card`); one
         # recorded earlier in this turn has not been shown yet. A helper chat
         # records no requests, so it never gets this list.
         from app.owner_input_requests import build_open_requests_context

@@ -3146,9 +3146,10 @@ async def _publish_open_owner_requests(chat_id: str, sink, run_gen: int | None =
   Every open request, of every kind, is an entry of one request-list card,
   oldest first; the card never bars a turn (`Chat.open_request_card_id`) and
   each entry is settled on its own. A restart request that can no longer be
-  shown (no restart-loadable boot) is withdrawn with its reason first. A restart entry is derived now,
-  for this run and the boot current now, and the card commit links its
-  activation wait. The card supersedes the previous list card even when
+  shown (no restart-loadable boot) is withdrawn with its reason first. A
+  restart entry is derived now, for this run and the boot current now, and
+  the card commit links its activation wait. The card supersedes the
+  previous list card even when
   nothing changed, so the open list is always the last item of the latest
   turn; only a card showing a revision the owner has not seen pushes a
   notification. A barring card saved by an earlier release, still open, is
