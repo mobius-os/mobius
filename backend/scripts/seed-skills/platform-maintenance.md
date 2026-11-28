@@ -179,15 +179,8 @@ carrying `answers` or `selected_options` and the card's `question_id`; a
 **Restart now** press is such a message carrying only that entry's
 `selected_options`; a secret entry's values go only to its secure-input submit
 endpoint. Only a barring card saved by an earlier release (an old chat's
-approval, Restart, secure-input or question card) still holds the chat: posting a chat
-message then returns 409 `pending_question_open`, the designed gate. Each such
-card has its own way through: an approval or question card is answered at
-`POST /api/chats/<id>/question-answers` with its `question_id`, which records
-the answer but does **not** resume the paused turn, followed by a chat message
-to start the next turn; a Restart card takes its **Restart now** action or a
-written reply as a chat message carrying the card's `question_id`; a
-secure-input card is settled only through its secure-input submit or cancel
-endpoint, never with a plain answer.
+approval, Restart, secure-input or question card) still holds the chat (409
+`pending_question_open`); settle it the way the card itself offers.
 
 ---
 
