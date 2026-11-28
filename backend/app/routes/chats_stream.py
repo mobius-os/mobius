@@ -1968,14 +1968,14 @@ async def _send_message_locked(
         # new turn's start says too: the agent settles what the message
         # answers. Read now, so it is the list this message lands beside;
         # only the provider's copy is framed. The message is written instead
-        # of answering only when a card already shows an open request; one
+        # of answering only when the writer found a card showing an open
+        # request as it accepted the message (`_past_request_card`); one
         # recorded earlier in this turn has not been shown yet. A helper chat
         # records no requests, so it never gets this list.
-        from app.owner_input_requests import (
-          build_open_requests_context, open_card_shows_request,
-        )
+        from app.owner_input_requests import build_open_requests_context
         requests_text = build_open_requests_context(
-          db, chat_id, owner_wrote_instead=open_card_shows_request(db, chat_id),
+          db, chat_id,
+          owner_wrote_instead=any(row.get("_past_request_card") for row in user_msgs),
         )
         if requests_text:
           steer_content = f"{requests_text}\n\n{steer_content}"

@@ -4194,6 +4194,7 @@ class ChatWriterActor:
     # collision with the last transcript row must bump, never collide
     # (identity is the cid and is untouched by the bump).
     if not resuming:
+      _stamp_past_request_card(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
       existing.append(cmd.user_msg)
     if not resuming:
@@ -5239,6 +5240,7 @@ class ChatWriterActor:
       new_msg["_browser_grant_id"] = cmd.browser_grant_id
     new_msg.pop("_owner_input_at", None)
     new_msg.pop("_agent_input", None)
+    _stamp_past_request_card(db, cmd.chat_id, new_msg, cmd.owner_input)
     if cmd.owner_input:
       new_msg["_owner_input_at"] = datetime.now(UTC).isoformat()
     elif (cmd.initiated_by_app_id is None and cmd.browser_grant_id is None
@@ -5407,6 +5409,8 @@ class ChatWriterActor:
       new_msg.pop("_owner_authored", None)
       new_msg.pop("_owner_input_at", None)
       new_msg.pop("_agent_input", None)
+      # Framed when it was steered; a later turn did not start with it.
+      new_msg.pop("_past_request_card", None)
       new_msg.pop("held", None)
       # This provenance is part of the durable transcript contract, not a UI
       # hint.  A normal Q1/A1/Q2/A2 exchange is indistinguishable from a
@@ -5953,6 +5957,7 @@ class ChatWriterActor:
     owner_input_at = datetime.fromisoformat(max(owner_inputs)) if owner_inputs else None
     agent_pending.pop("_owner_input_at", None)
     agent_pending.pop("_agent_input", None)
+    agent_pending.pop("_past_request_card", None)
     durable_run_token = (
       product_result_run_token(cmd.chat_id, agent_pending) or cmd.run_token
     )
@@ -7618,6 +7623,25 @@ def _pending_messages_for_transcript(
     stored.append(msg)
   _stamp_provider_batch(stored)
   return stored
+
+
+def _stamp_past_request_card(db, chat_id: str, msg: dict, owner_input: bool) -> None:
+  """Record on an owner message, as it is accepted, that the chat's request
+  card showed an open request: the owner wrote instead of answering it.
+
+  Decided here because the writer orders this append against the card
+  commit; a message queued before the card existed never chose not to
+  answer it. A card answer is a hidden continuation, never stamped. The
+  transcript row keeps the stamp (promotion stores it), so the turn it
+  starts and a steer of it read the same fact
+  (`owner_input_requests.owner_wrote_past_open_card`).
+  """
+  msg.pop("_past_request_card", None)
+  if not owner_input or msg.get("hidden"):
+    return
+  from app.owner_input_requests import open_card_shows_request
+  if open_card_shows_request(db, chat_id):
+    msg["_past_request_card"] = True
 
 
 def _stamp_provider_batch(messages: list[dict]) -> None:

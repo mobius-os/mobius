@@ -1025,43 +1025,25 @@ def open_card_shows_request(db: Session, chat_id: str) -> bool:
 
 def owner_wrote_past_open_card(db: Session, chat_id: str, run_id: str) -> bool:
   """Whether this turn began with the owner's own message written while a
-  request card was open, rather than with an answer, a platform continuation
-  or a message the owner wrote before the card existed.
+  request card showed an open request, rather than with an answer, a
+  platform continuation or a message written before the card existed.
 
-  The run records when owner input was accepted (`ChatRun.owner_input_at`);
-  a message queued while the previous turn ran was written before that
-  turn's end published the card, so it never chose not to answer it. A card
-  answer is owner input too, but arrives as a hidden continuation row, so the
-  turn's newest user row must also be visible. The card is still open at
-  this point because it is only superseded when this turn ends.
+  The writer stamped that fact on the message when it accepted it
+  (`chat_writer._stamp_past_request_card`); the turn's messages are the
+  transcript's trailing user rows.
   """
   from app import transcript_rows
-  from app.chat_message_identity import assistant_message_run_id
 
   run = db.get(models.ChatRun, run_id) if run_id else None
   chat = db.get(models.Chat, chat_id)
-  if (run is None or run.chat_id != chat_id or run.owner_input_at is None
-      or chat is None or not open_card_shows_request(db, chat_id)):
+  if run is None or run.chat_id != chat_id or run.owner_input_at is None or chat is None:
     return False
-  card_id = chat.open_request_card_id
-  turn_message = card_message = None
   for _seq, message in transcript_rows.reverse_iter(db, chat):
-    if not isinstance(message, dict):
-      continue
-    if turn_message is None and message.get("role") == "user":
-      turn_message = message
-    if message.get("role") == "assistant" and any(
-      isinstance(block, dict) and block.get("question_id") == card_id
-      for block in message.get("blocks") or []
-    ):
-      card_message = message
-      break
-  if not turn_message or turn_message.get("hidden"):
-    return False
-  publishing_run = db.get(models.ChatRun, assistant_message_run_id(
-    card_message.get("id")) or "") if card_message else None
-  published_at = _naive_utc(publishing_run.ended_at) if publishing_run else None
-  return published_at is None or _naive_utc(run.owner_input_at) >= published_at
+    if not isinstance(message, dict) or message.get("role") != "user":
+      return False
+    if message.get("_past_request_card"):
+      return True
+  return False
 
 
 def goal_waits_on_request_card(
