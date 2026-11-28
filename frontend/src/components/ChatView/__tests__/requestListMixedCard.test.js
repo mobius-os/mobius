@@ -8,9 +8,7 @@ import {
   applyRequestEntryState,
   applyRequestEntryStateToMessages,
   cardMarkersAfterLiveCard,
-  entryVerdictFromDetail,
-  reconcileUnknownPress,
-  restartPressFailureOutcome,
+  pressRestartOnce,
   shownEntries,
 } from '../requestEntries.js'
 import { upsertQuestionItem } from '../streamReducers.js'
@@ -356,104 +354,57 @@ const SENTINEL = 'SENTINEL-not-a-secret-999'
 const refusal = (status, extra = {}) => Object.assign(new Error(`HTTP ${status} ${SENTINEL}`), { status, detail: `${SENTINEL} detail`, ...extra })
 const restartProps = extra => ({ entry: restart, state: null, interactive: true, chosen: true, onState: () => {}, ...extra })
 
-test('a refused or failed Restart now says what the server recorded, never server text', async () => {
-  // Every failure reaches the entry already reconciled (ChatView's press reads
-  // the server's record first, restartPressFailureOutcome).
-  const open = (failure, extra = {}) => Object.assign(failure, { reconciled: 'open', ...extra })
+test('a failed Restart now press is sent once, then the chat is read once and the entry says what it shows', async () => {
+  const landed = {
+    status: 'restart_requested', selected: ['opt-restart'],
+    platform_action: { ...restart.platform_action, status: 'restart_requested' },
+  }
+  const block = extra => ({ type: 'question', question_id: 'card-1', input_requests: true, questions: mixed, ...extra })
+  const detail = (extra, openCard = 'card-1') => ({
+    open_request_card_id: openCard, messages: [{ role: 'assistant', blocks: [block(extra)] }],
+  })
+  const unreadable = () => { throw new Error('offline') }
+  const offered = /^Möbius didn’t confirm that press\. Press Continue again if you still want the restart\.$/
+  const gone = /^This restart is no longer offered on this card\./
   const cases = [
-    [open(refusal(409)), /didn’t accept that press, and the restart is still offered\. Press Continue again/, false],
-    [open(refusal(400)), /didn’t accept that press, and the restart is still offered/, false],
-    [open(refusal(409, { code: 'restart_action_conflict' })), /no longer active, so that press didn’t count/, false],
-    [open(new TypeError('Failed to fetch')), /That press didn’t reach Möbius\. The restart is still offered/, false],
-    [open(new TypeError('Failed to fetch'), { outcomeUnknown: true }), /didn’t confirm that press, and the restart is still offered, so it wasn’t recorded/, false],
-    [Object.assign(refusal(410, { code: 'question_state_changed' }), { reconciled: 'gone' }), /no longer offered on this card/, true],
-    [Object.assign(refusal(409), { reconciled: 'unknown' }), /couldn’t confirm what happened to that press/, true],
-    [Object.assign(new TypeError('Failed to fetch'), { outcomeUnknown: true, reconciled: 'unknown' }), /may already be under way/, true],
+    ['recorded by this or an earlier press', refusal(502), () => detail({ request_states: { 'req-restart': landed } }), null],
+    ['still offered after a refusal', refusal(409, { code: 'restart_action_conflict' }), () => detail({}), offered],
+    ['still offered after a dropped connection', new TypeError('Failed to fetch'), () => detail({}), offered],
+    ['unknown because the chat could not be read', new TypeError('Failed to fetch'), unreadable, offered],
+    ['gone to a newer card', refusal(410, { code: 'question_state_changed' }), () => detail({}, 'card-2'), gone],
+    ['gone because the restart was answered with a reply', refusal(410), () => detail({ answers: { [restart.question]: 'Not yet' } }), gone],
   ]
-  for (const [failure, copy, inert] of cases) {
-    const card = renderHook(RestartEntry, restartProps({ onPress: () => Promise.reject(failure) }))
+  for (const [name, failure, readDetail, message] of cases) {
+    const sends = []
+    let reads = 0
+    const states = []
+    const card = renderHook(RestartEntry, restartProps({
+      onState: (...args) => states.push(args),
+      onPress: () => pressRestartOnce({
+        send: async (...args) => { sends.push(args); throw failure },
+        readDetail: async () => { reads++; return readDetail() },
+        questionId: 'card-1', requestId: 'req-restart', selectedOptions: { 'req-restart': ['opt-restart'] },
+      }),
+    }))
     try {
       click(byClass(card.result.current, 'qcard__restart')[0])
       await tick()
-      const shown = byClass(card.result.current, 'qcard__submit-error')[0].props.children
-      assert.match(shown, copy)
-      assert.doesNotMatch(shown, /Nothing restarted/, 'never claimed without the server showing it')
+      await tick()
+      assert.equal(sends.length, 1, `${name}: never resent`)
+      assert.equal(reads, 1, `${name}: the chat is read once`)
+      const shown = byClass(card.result.current, 'qcard__submit-error')[0]?.props.children
+      if (message) {
+        assert.match(shown, message, name)
+        assert.deepEqual(states, [], name)
+        // Pressing again is safe: the server never dispatches a second press.
+        assert.equal(byClass(card.result.current, 'qcard__restart')[0].props.disabled, false, name)
+      } else {
+        assert.equal(shown, undefined, `${name}: no error`)
+        assert.deepEqual(states, [['req-restart', landed]], `${name}: shown as recorded`)
+      }
       assert.doesNotMatch(text(card.result.current), new RegExp(SENTINEL))
-      assert.equal(byClass(card.result.current, 'qcard__restart')[0].props.disabled, inert,
-        inert ? 'pressed again only once the server shows it still offered' : 'still offered: may be pressed again')
     } finally { card.unmount() }
   }
-  const html = renderToStaticMarkup(createElement(StaticQuestionCard, props({ onAnswer: () => true })))
-  assert.doesNotMatch(html, new RegExp(SENTINEL))
-})
-
-test('a press refused before activation is reconciled from the server record', async () => {
-  // A local 409 is indistinguishable from a server 4xx, so every failure is
-  // reconciled before anything is shown.
-  const { answerBeforeActivationError } = await import('../chatRuntimeState.js')
-  const local = answerBeforeActivationError()
-  assert.equal(local.status, 409)
-  assert.equal(local.code, undefined, 'indistinguishable from a server 4xx by status')
-  const landed = { status: 'restart_requested' }
-  assert.deepEqual(await restartPressFailureOutcome(local, async () => ({ kind: 'settled', state: landed })),
-    { state: landed }, 'a press that did land shows as requested, with no error')
-  assert.equal((await restartPressFailureOutcome(local, async () => ({ kind: 'open' }))).error.reconciled, 'open')
-  assert.equal((await restartPressFailureOutcome(new TypeError('x'), async () => ({ kind: 'unknown' }))).error.reconciled, 'unknown')
-  assert.equal((await restartPressFailureOutcome(new TypeError('x'), async () => ({ kind: 'settled' }))).error.reconciled,
-    'unknown', 'a verdict without a state is not a recorded press')
-})
-
-test('an unconfirmed press says the outcome is unknown and is offered again only once the entry is known to be open', async () => {
-  const unknown = verdict => Object.assign(new TypeError('Failed to fetch'), { outcomeUnknown: true, reconciled: verdict })
-  const stillOpen = renderHook(RestartEntry, restartProps({ onPress: () => Promise.reject(unknown('open')) }))
-  try {
-    click(byClass(stillOpen.result.current, 'qcard__restart')[0])
-    await tick()
-    assert.match(byClass(stillOpen.result.current, 'qcard__submit-error')[0].props.children,
-      /didn’t confirm that press, and the restart is still offered, so it wasn’t recorded/)
-    assert.equal(byClass(stillOpen.result.current, 'qcard__restart')[0].props.disabled, false)
-  } finally { stillOpen.unmount() }
-
-  const cannotTell = renderHook(RestartEntry, restartProps({ onPress: () => Promise.reject(unknown('unknown')) }))
-  try {
-    click(byClass(cannotTell.result.current, 'qcard__restart')[0])
-    await tick()
-    const shown = byClass(cannotTell.result.current, 'qcard__submit-error')[0].props.children
-    assert.match(shown, /may already be under way/)
-    assert.doesNotMatch(shown, /Nothing restarted/)
-    assert.equal(byClass(cannotTell.result.current, 'qcard__restart')[0].props.disabled, true, 'never invited to press twice blind')
-  } finally { cannotTell.unmount() }
-
-  // The press landed though its response was lost: the server's state is shown.
-  const landed = { status: 'restart_requested', selected: ['opt-restart'], platform_action: { ...restart.platform_action, status: 'restart_requested' } }
-  const states = []
-  const reconciled = renderHook(RestartEntry, restartProps({
-    onPress: () => Promise.resolve({ status: 'restart_requested', state: landed, reconciled: true }),
-    onState: (...args) => states.push(args),
-  }))
-  try {
-    click(byClass(reconciled.result.current, 'qcard__restart')[0])
-    await tick()
-    assert.deepEqual(states, [['req-restart', landed]])
-    assert.equal(byClass(reconciled.result.current, 'qcard__submit-error').length, 0)
-  } finally { reconciled.unmount() }
-})
-
-test('a lost Restart now response is reconciled from what the server recorded', async () => {
-  const card = listCardBlock => ({ open_request_card_id: 'card-1', messages: [{ role: 'assistant', blocks: [listCardBlock] }] })
-  const block = { type: 'question', question_id: 'card-1', input_requests: true, questions: mixed }
-  const landed = { status: 'restart_requested', selected: ['opt-restart'] }
-  const read = detail => reconcileUnknownPress({ questionId: 'card-1', requestId: 'req-restart', readDetail: async () => detail })
-  assert.deepEqual(await read(card({ ...block, request_states: { 'req-restart': landed } })), { kind: 'settled', state: landed })
-  assert.deepEqual(await read(card(block)), { kind: 'open' })
-  assert.deepEqual(await read({ ...card(block), open_request_card_id: 'card-2' }), { kind: 'gone' })
-  assert.deepEqual(await read({ open_request_card_id: 'card-1', messages: [] }), { kind: 'unknown' })
-  assert.deepEqual(await reconcileUnknownPress({
-    questionId: 'card-1', requestId: 'req-restart', readDetail: async () => { throw new Error('offline') },
-  }), { kind: 'unknown' })
-  // A card answered in part stays open for the restart its answer left.
-  assert.equal(entryVerdictFromDetail(card({ ...block, answers: { 'How formal?': 'Casual' } }), 'card-1', 'req-restart').kind, 'open')
-  assert.equal(entryVerdictFromDetail(card({ ...block, answers: { [restart.question]: 'Not yet' } }), 'card-1', 'req-restart').kind, 'unknown')
 })
 
 test('two presses in the same tick send one request', async () => {

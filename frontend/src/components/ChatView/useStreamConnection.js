@@ -1744,7 +1744,6 @@ export default function useStreamConnection(chatId, {
     let outboxCid = null
     let outboxRetained = false
     let releaseDispatchHold = () => {}
-    let entryDispatched = false
     try {
       const body = { content: text }
       if (hidden) body.hidden = true
@@ -1886,10 +1885,8 @@ export default function useStreamConnection(chatId, {
         }
       }
       // A Restart now press is sent at most once: no ambiguity retry, no
-      // outbox replay. Once dispatched, any outcome other than an HTTP
-      // refusal is unknown, and the caller reconciles from the server
-      // before another deliberate press is offered.
-      if (entryPress) entryDispatched = true
+      // outbox replay. After a failure the caller reads what the server
+      // recorded before another deliberate press.
       res = entryPress ? await sendOnce() : await sendWithAmbiguityRecovery({
         send: sendOnce,
         verifyReachability: verifyConnectivity,
@@ -1912,10 +1909,7 @@ export default function useStreamConnection(chatId, {
             outboxRetained,
           })
         }
-        const refusal = await chatHttpError(res)
-        // A gateway or server fault may still have committed the press.
-        if (entryPress && res.status >= 500) refusal.outcomeUnknown = true
-        throw refusal
+        throw await chatHttpError(res)
       }
       const data = await res.json()
       responseData = data
@@ -2029,10 +2023,6 @@ export default function useStreamConnection(chatId, {
         setConnectionError(null)
       }
     } catch (err) {
-      if (entryDispatched && err && typeof err === 'object' && !Number(err.status)) {
-        // Timed out, dropped, or unreadable after it left: it may have landed.
-        err.outcomeUnknown = true
-      }
       // A failed or ambiguous POST leaves the record for the shell drain; release
       // ownership before markIntentLocallyQueued asks that drain to take it.
       releaseDispatchHold()

@@ -4,8 +4,7 @@ import { RequestEntryActionsContext } from './requestEntryActionsContext.js'
 import {
   applyRequestEntryStateToMessages,
   cardMarkersAfterLiveCard,
-  reconcileUnknownPress,
-  restartPressFailureOutcome,
+  pressRestartOnce,
 } from './requestEntries.js'
 import {
   chatCompactingKind,
@@ -4241,33 +4240,24 @@ export default function ChatView({
   // stays open, and the press is never queued on this device for later.
   const pressRestartEntry = useCallback(async ({ questionId, requestId, selectedOptions }) => {
     // The server checks the press against the current card; nothing is
-    // refused locally.
-    try {
-      const response = await streamSend('Restart now', undefined, {
-        hidden: true,
-        question_id: questionId,
-        selected_options: selectedOptions,
-        entryPress: true,
-      })
-      onOwnerActivityRef.current?.()
-      return response
-    } catch (err) {
-      // Whatever went wrong, the entry says what the server recorded, read
-      // once; nothing resends the press. An earlier press that did land shows
-      // as requested, with no error.
-      const outcome = await restartPressFailureOutcome(err, () => reconcileUnknownPress({
-        questionId,
-        requestId,
-        readDetail: async () => {
-          const res = await apiFetch(`${chatPath(chatId)}?limit=20&compact=1`, { timeoutMs: CHAT_FETCH_TIMEOUT_MS })
-          if (!res.ok) throw new Error(`CHAT_FETCH_FAILED_${res.status}`)
-          return res.json()
-        },
-      }))
-      if (outcome.state) return { status: outcome.state.status, state: outcome.state, reconciled: true }
-      if (outcome.error.reconciled === 'gone') await fetchMessages({ force: true, authoritative: true })
-      throw outcome.error
-    }
+    // refused locally. A failed press is never resent: the entry says what
+    // the chat, read once, now shows.
+    const response = await pressRestartOnce({
+      send: streamSend,
+      questionId,
+      requestId,
+      selectedOptions,
+      readDetail: async () => {
+        const res = await apiFetch(`${chatPath(chatId)}?limit=20&compact=1`, { timeoutMs: CHAT_FETCH_TIMEOUT_MS })
+        if (!res.ok) throw new Error(`CHAT_FETCH_FAILED_${res.status}`)
+        return res.json()
+      },
+    }).catch(async (err) => {
+      if (err?.restartPress === 'gone') await fetchMessages({ force: true, authoritative: true })
+      throw err
+    })
+    onOwnerActivityRef.current?.()
+    return response
   }, [chatId, streamSend, fetchMessages])
 
   // The entry hears its new state from the press (or its sealed submit) and

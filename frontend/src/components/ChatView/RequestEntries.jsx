@@ -17,35 +17,8 @@ import { optionRow } from './optionRow.jsx'
 
 const OFFLINE = 'You’re offline. Try again when you’re back online.'
 const RESTART_GONE = 'This restart is no longer offered on this card. If it’s still needed, it comes back on the next card.'
+const RESTART_PRESS_AGAIN = 'Möbius didn’t confirm that press. Press Continue again if you still want the restart.'
 const SECRET_GONE = 'This secure input is no longer offered on this card. If it’s still needed, it comes back on the next card.'
-
-
-/**
- * Owner-facing copy for a Restart now press that did not go through. It is
- * chosen only after the server's record was read (`reconciled`: open, gone or
- * unknown; a press found recorded shows as requested instead, with no
- * error). It never says nothing restarted unless the server shows the
- * restart still offered and unpressed. Fixed copy only: server text never
- * reaches the card.
- */
-export function restartPressError(error) {
-  const status = Number(error?.status)
-  const offline = !getOnlineSnapshot()
-  if (error?.reconciled === 'gone') return RESTART_GONE
-  if (error?.reconciled === 'open') {
-    const again = offline ? 'Press Continue again when you’re back online.' : 'Press Continue again if you still want it.'
-    if (status === 409 && error?.code === 'restart_action_conflict') {
-      return 'This restart request is no longer active, so that press didn’t count. Ask the agent to check it again.'
-    }
-    if (error?.outcomeUnknown) return `Möbius didn’t confirm that press, and the restart is still offered, so it wasn’t recorded. ${again}`
-    if (status >= 400 && status < 500) return `Möbius didn’t accept that press, and the restart is still offered. ${again}`
-    if (offline) return `You’re offline, so that press didn’t reach Möbius. The restart is still offered. ${again}`
-    return `That press didn’t reach Möbius. The restart is still offered. ${again}`
-  }
-  return offline
-    ? 'You’re offline, so Möbius couldn’t confirm what happened to that press. Reopen this chat when you’re back online before pressing again.'
-    : 'Möbius couldn’t confirm what happened to that press, and the restart may already be under way. Reopen this chat to check before pressing again.'
-}
 
 
 /** Fixed copy for a sealed entry's failed submit or cancel; never server text. */
@@ -206,16 +179,13 @@ export function RestartEntry({
   const [pressing, setPressing] = useState(false)
   const [error, setError] = useState('')
   // Set synchronously so two presses in one tick send one request; released
-  // only once the press, and any reconciliation after it, has settled.
+  // only once the press, and the read of the chat after a failure, settled.
   const pressingRef = useRef(false)
   const pointerSelectionRef = useRef(null)
-  // After an unconfirmed press whose outcome could not be checked, the button
-  // stays inert: another press might restart Möbius twice.
-  const [unconfirmed, setUnconfirmed] = useState(false)
   const action = restartAction(entry, state)
   const label = state ? restartCardStatusLabel(action) : ''
   const detail = state ? restartCardStatusDetail(action) : ''
-  const pressable = interactive && !state && Boolean(option) && Boolean(onPress) && !unconfirmed
+  const pressable = interactive && !state && Boolean(option) && Boolean(onPress)
   const busy = pressing || replySubmitting
   const canPress = pressable && chosen
   const canReply = !chosen && interactive && !state && Boolean(onSubmitReply) && replyReady
@@ -231,10 +201,9 @@ export function RestartEntry({
       const response = await onPress()
       if (response?.state) onState(entry.id, response.state)
     } catch (failure) {
-      // Only a restart the server still shows offered may be pressed again;
-      // anything else might restart Möbius twice.
-      if (failure?.reconciled !== 'open') setUnconfirmed(true)
-      setError(restartPressError(failure))
+      // Fixed copy only: server text never reaches the card. Pressing again
+      // is safe, as the server never dispatches a second press.
+      setError(failure?.restartPress === 'gone' ? RESTART_GONE : RESTART_PRESS_AGAIN)
     } finally {
       pressingRef.current = false
       setPressing(false)

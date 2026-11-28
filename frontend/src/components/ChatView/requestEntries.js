@@ -140,50 +140,54 @@ export function cardMarkersAfterLiveCard(questionId, { inputRequests = false } =
 }
 
 
+/** What one Restart now press sends: its fixed text and its one selection. */
+export function restartPressMessage({ questionId, selectedOptions }) {
+  return ['Restart now', undefined, {
+    hidden: true,
+    question_id: questionId,
+    selected_options: selectedOptions,
+    entryPress: true,
+  }]
+}
+
+
 /**
- * What the server's transcript says about one entry after a press whose
- * outcome is unknown: settled (with the state it recorded), still offered on
- * the open card, gone from it, or unknown when the card is not in view.
+ * What the chat detail says of one restart entry after a press that failed:
+ * `recorded` (with the state the server saved), still `offered` on the open
+ * card, or `gone` from it. An unreadable detail (null) counts as offered:
+ * the server never dispatches a second press of the same restart, so another
+ * deliberate press is safe.
  */
-export function entryVerdictFromDetail(detail, questionId, requestId) {
-  const block = (detail?.messages || [])
+export function restartEntryOutcome(detail, questionId, requestId) {
+  if (!detail) return { kind: 'offered' }
+  const block = (detail.messages || [])
     .flatMap(message => (message?.role === 'assistant' ? message.blocks || [] : []))
     .find(candidate => candidate?.type === 'question' && candidate.question_id === questionId)
   const state = block?.request_states?.[requestId]
-  if (state && typeof state === 'object' && state.status) return { kind: 'settled', state }
-  if (detail?.open_request_card_id !== questionId) return { kind: 'gone' }
-  // A card answered in part stays open for the entries its answer left.
+  if (state && typeof state === 'object' && state.status) return { kind: 'recorded', state }
   const entry = (block?.questions || []).find(candidate => candidate?.id === requestId)
-  if (entry && !answerGiven(block.answers?.[entry.question])) return { kind: 'open' }
-  return { kind: 'unknown' }
-}
-
-
-/**
- * After a press with no verdict: read the chat once (`readDetail` resolves to
- * the chat detail) and say what the server recorded. Never resends anything.
- */
-export async function reconcileUnknownPress({ readDetail, questionId, requestId }) {
-  try {
-    return entryVerdictFromDetail(await readDetail(), questionId, requestId)
-  } catch {
-    return { kind: 'unknown' }
+  if (detail.open_request_card_id !== questionId || (entry && answerGiven(block.answers?.[entry.question]))) {
+    return { kind: 'gone' }
   }
+  return { kind: 'offered' }
 }
 
 
 /**
- * What a Restart now press that failed or was refused amounts to, from the
- * server's own record (`readVerdict` resolves to reconcileUnknownPress's
- * verdict and never throws). `{ state }` when the restart was recorded after
- * all (this press or an earlier one): the entry shows it, with no error.
- * Otherwise `{ error }`, the original failure marked with the verdict
- * (`reconciled`: open, gone or unknown) that its copy is chosen from.
+ * Send one Restart now press, once: nothing resends it. On any failure read
+ * the chat detail once and resolve to the state the server recorded, or
+ * throw the failure marked with `restartPress` (`offered` or `gone`), which
+ * picks the entry's message.
  */
-export async function restartPressFailureOutcome(error, readVerdict) {
-  const failure = error instanceof Error ? error : Object.assign(new Error('Restart press failed'), error || {})
-  const verdict = await readVerdict()
-  if (verdict?.kind === 'settled' && verdict.state) return { state: verdict.state }
-  failure.reconciled = ['open', 'gone'].includes(verdict?.kind) ? verdict.kind : 'unknown'
-  return { error: failure }
+export async function pressRestartOnce({ send, readDetail, questionId, requestId, selectedOptions }) {
+  try {
+    return await send(...restartPressMessage({ questionId, selectedOptions }))
+  } catch (error) {
+    const detail = await Promise.resolve().then(readDetail).catch(() => null)
+    const outcome = restartEntryOutcome(detail, questionId, requestId)
+    if (outcome.kind === 'recorded') return { status: outcome.state.status, state: outcome.state }
+    const failure = error instanceof Error ? error : new Error('Restart press failed')
+    failure.restartPress = outcome.kind
+    throw failure
+  }
 }

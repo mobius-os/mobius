@@ -393,7 +393,7 @@ const pressOptions = {
   hidden: true, question_id: 'list-card', selected_options: { 'req-restart': ['opt-restart'] }, entryPress: true,
 }
 
-test('a Restart now press whose response is lost is never sent again and reports an unknown outcome', async () => {
+test('a Restart now press whose response is lost or refused is never sent again', async () => {
   await setup()
   let posts = 0
   globalThis.fetch = async (_url, options) => {
@@ -404,24 +404,11 @@ test('a Restart now press whose response is lost is never sent again and reports
     }
     return Response.json({ ready: true, boot_id: 'quiet-fixture' })
   }
-  await assert.rejects(hook.result.current.sendMessage('Restart now', undefined, pressOptions),
-    error => error.outcomeUnknown === true && !error.status)
+  await assert.rejects(hook.result.current.sendMessage('Restart now', undefined, pressOptions))
   assert.equal(posts, 1, 'no ambiguity retry, no replay')
+  globalThis.fetch = async () => { posts++; return Response.json({ detail: 'gateway' }, { status: 502 }) }
+  await assert.rejects(hook.result.current.sendMessage('Restart now', undefined, pressOptions), error => error.status === 502)
+  assert.equal(posts, 2)
   assert.deepEqual(await listIntents(outboxPrincipalKey(token)), [])
   assert.equal(hook.result.current.streamItems[0].content, 'Existing answer')
-})
-
-test('a server fault on a Restart now press is an unknown outcome, a refusal is not', async () => {
-  await setup()
-  let posts = 0
-  globalThis.fetch = async () => { posts++; return Response.json({ detail: 'gateway' }, { status: 502 }) }
-  await assert.rejects(hook.result.current.sendMessage('Restart now', undefined, pressOptions),
-    error => error.status === 502 && error.outcomeUnknown === true)
-  globalThis.fetch = async () => {
-    posts++
-    return Response.json({ detail: { code: 'restart_action_conflict', message: 'x' } }, { status: 409 })
-  }
-  await assert.rejects(hook.result.current.sendMessage('Restart now', undefined, pressOptions),
-    error => error.status === 409 && !error.outcomeUnknown)
-  assert.equal(posts, 2)
 })
