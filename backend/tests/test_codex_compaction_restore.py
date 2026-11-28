@@ -22,7 +22,7 @@ from tests.test_codex_sdk_runner import (
 
 def _add(chat_id, key, prompt):
   with SessionLocal() as session:
-    requests.add_request(session, chat_id=chat_id, run_id=None, goal_id=None,
+    requests.record_request(session, chat_id=chat_id, run_id=None, goal_id=None,
                          key=key, spec={"prompt": prompt})
 
 

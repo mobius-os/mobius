@@ -690,7 +690,7 @@ async def test_pretooluse_matcher_of_exact_mcp_names_reaches_only_those_tools(
     PermissionResultAllow, ResultMessage, ToolResultBlock, UserMessage,
   )
 
-  from app.claude_sdk_runner import _ANSWER_CHECK_CARD_MATCHER
+  from app.claude_sdk_runner import _ANSWER_CHECK_KEY_TOOL
 
   ran: list[str] = []
   hooked: list[str] = []
@@ -725,7 +725,7 @@ async def test_pretooluse_matcher_of_exact_mcp_names_reaches_only_those_tools(
     permission_mode="default", can_use_tool=allow_all,
     disallowed_tools=["Workflow"], cli_path=str(CLI),
     hooks={"PreToolUse": [
-      HookMatcher(matcher=_ANSWER_CHECK_CARD_MATCHER, hooks=[before_card]),
+      HookMatcher(matcher=_ANSWER_CHECK_KEY_TOOL, hooks=[before_card]),
     ]},
     extra_args={"settings": json.dumps({"disableWorkflows": True})},
   )
