@@ -1083,9 +1083,10 @@ def stage_adopt_goal_less_requests(
   With ``run_id`` (a turn promoted to the Goal) that is what the attempt
   recorded before promotion, exactly as its claims are adopted. Without it
   (a stopped Goal resumed) it is a Goal-less request that names one of the
-  Goal's tasks in ``blocks.tasks``. Any other Goal-less request stays
-  unowned and fences nothing. Neither its revision nor its update time
-  changes: adoption is not an edit the owner sees.
+  Goal's tasks in ``blocks.tasks`` and none of another stopped Goal's, so a
+  task id two Goals share never hands one the other's request. Any other
+  Goal-less request stays unowned and fences nothing. Neither its revision
+  nor its update time changes: adoption is not an edit the owner sees.
   """
   query = db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.chat_id == chat_id,
@@ -1096,8 +1097,15 @@ def stage_adopt_goal_less_requests(
     rows = query.filter(models.OwnerInputRequest.created_by_run_id == run_id).all()
   else:
     task_ids = goal_task_ids(db, goal_id) or set()
+    others: set[str] = set()
+    for (other_id,) in db.query(models.ChatGoal.id).filter(
+      models.ChatGoal.chat_id == chat_id, models.ChatGoal.status == "stopped",
+      models.ChatGoal.id != goal_id,
+    ):
+      others |= goal_task_ids(db, other_id) or set()
     rows = [row for row in query.all()
-            if task_ids & set((row.blocks_json or {}).get("tasks") or [])]
+            if (named := set((row.blocks_json or {}).get("tasks") or []))
+            & task_ids and not named & others]
   for row in rows:
     row.goal_id = goal_id
 

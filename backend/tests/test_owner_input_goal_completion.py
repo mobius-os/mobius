@@ -241,3 +241,19 @@ def test_a_request_recorded_before_mid_turn_promotion_belongs_to_the_promoted_go
     session.commit()
     with pytest.raises(requests.RequestError, match="release-target"):
       requests.require_tasks_not_waiting_on_owner(session, goal, [], completing=True)
+
+
+def test_a_task_id_two_stopped_goals_share_hands_neither_the_request(chat, db):
+  for goal_id, tasks in (("goal-a", ["build", "deploy"]), ("goal-b", ["deploy"])):
+    db.add(models.ChatGoal(id=goal_id, chat_id=chat.id, objective=goal_id, status="stopped",
+                           plan_json={"tasks": [{"id": task, "title": task} for task in tasks]}))
+  db.commit()
+  for key, tasks in (("shared", ["deploy"]), ("own", ["build"])):
+    requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+                            key=key, spec={"prompt": f"About {key}?"}, blocks={"tasks": tasks})
+
+  requests.stage_adopt_goal_less_requests(db, chat.id, "goal-a")
+  db.commit()
+
+  assert inputs.request_row("own").goal_id == "goal-a"
+  assert inputs.request_row("shared").goal_id is None

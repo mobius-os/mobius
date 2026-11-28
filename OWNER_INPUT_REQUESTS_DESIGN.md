@@ -202,9 +202,10 @@ open, and a Goal cannot complete while one of its requests names one of its
 tasks there. A Goal's requests are exactly those with its `goal_id`. A turn
 promoted to a Goal hands it the requests that attempt recorded, as it hands
 over its claims; a stopped Goal that resumes adopts the Goal-less requests
-naming one of its tasks. Any other Goal-less request fences nothing. `blocks.work` is a description only. Everything else
-("do not act on what a request blocks") is agent policy; Möbius does not
-police tool use.
+naming one of its tasks and no other stopped Goal's. Any other Goal-less
+request fences nothing. `blocks.work` is a description only. Everything else
+("do not act on what a request blocks") is agent policy; Möbius does not police
+tool use.
 
 ### Sensitive kinds
 
