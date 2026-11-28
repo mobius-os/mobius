@@ -1,0 +1,16 @@
+{
+  "content": "Restart now",
+  "hidden": true,
+  "question_id": "<QUESTION_ID>",
+  "selected_options": {
+    "<REQUEST_ID>": [
+      "<RESTART_OPTION_ID>"
+    ]
+  },
+  "timezone": "Etc/UTC",
+  "viewport": {
+    "width": 390,
+    "height": 844,
+    "pixelRatio": 3
+  }
+}
