@@ -5,7 +5,6 @@ turn start, a compaction restore and the tool's list hand that back as data
 until a turn that saw it completes.
 """
 import json
-from datetime import timedelta
 
 import pytest
 
@@ -83,7 +82,7 @@ async def test_a_platform_withdrawal_is_reported_with_its_reason(
     finish_work(session, owner_id=owner.id, chat_id=chat.id,
                 work_key=inputs.APPROVAL["work_key"], outcome="Not needed.", release=True)
 
-  # The turn end cannot show an approval whose claim is gone; it withdraws it.
+  # Releasing the claim withdrew the approval; the next turn hears why.
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
   inputs.start_turn(chat.id, "next-turn", owner_input=False)
 
@@ -92,7 +91,7 @@ async def test_a_platform_withdrawal_is_reported_with_its_reason(
   [report] = _settled_block(context)
   assert report["key"] == "publish" and report["status"] == "withdrawn"
   assert report["settled_by"] == "platform" and report["option_chosen"] is False
-  assert "no longer holds the work claim" in report["reason"]
+  assert "released: Not needed." in report["reason"]
 
 
 def test_an_agents_own_resolve_and_withdrawal_are_attributed_to_it(client, chat, run_auth):
@@ -131,18 +130,34 @@ def test_the_settled_rows_stay_within_their_share_of_the_block(chat, db):
     assert len(requests.settled_since_last_turn(session, chat.id)) == requests.SETTLED_SHOWN
 
 
-@pytest.mark.asyncio
-async def test_a_message_written_before_the_card_existed_is_not_framed_as_writing_past_it(
-  chat, db, run_auth, monkeypatch,
+@pytest.mark.parametrize("card_first", [
+  pytest.param(False, id="queued-before-the-card"),
+  pytest.param(True, id="queued-after-the-card-commit-before-the-run-ended"),
+])
+def test_a_queued_message_is_framed_as_written_past_the_card_only_once_the_card_showed(
+  chat, db, run_auth, monkeypatch, card_first,
 ):
+  import asyncio
+
+  from app.broadcast import create_broadcast, remove_broadcast
+  from app.chat_event_sink import ChatEventSink
+  from app.chat_writer import AppendPending
+
   requests.add_request(db, chat_id=chat.id, run_id=None, goal_id=None,
                        key="tone", spec=QUESTION)
-  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat), db=db)
-  inputs.start_turn(chat.id, "owner-turn", "Use staging")
+  asking = inputs.asking_run_id(chat)
+  if card_first:
+    sink = ChatEventSink(create_broadcast(chat.id), chat.id, run_token=asking)
+    inputs.publish_now(sink)
+    remove_broadcast(chat.id)
+  get_writer().submit(AppendPending(chat_id=chat.id, owner_input=True, user_msg={
+    "role": "user", "content": "Use staging", "ts": 5})).result(timeout=5)
+
+  # The turn end promotes the queued message into the next turn.
+  asyncio.run(inputs.complete_turn(chat.id, monkeypatch, asking))
+
   with SessionLocal() as session:
-    published = session.get(models.ChatRun, inputs.asking_run_id(chat)).ended_at
-    assert requests.owner_wrote_past_open_card(session, chat.id, "owner-turn") is True
-    # The same message, accepted while the asking turn still ran (queued).
-    session.get(models.ChatRun, "owner-turn").owner_input_at = published - timedelta(seconds=1)
-    session.commit()
-    assert requests.owner_wrote_past_open_card(session, chat.id, "owner-turn") is False
+    turn = session.query(models.ChatRun).filter(
+      models.ChatRun.chat_id == chat.id, models.ChatRun.id != asking).one()
+    assert turn.owner_input_at is not None
+    assert requests.owner_wrote_past_open_card(session, chat.id, turn.id) is card_first
