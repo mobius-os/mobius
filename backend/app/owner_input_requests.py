@@ -1179,9 +1179,6 @@ def compose_card(
 
   shown: list[Any] = sorted((row.id, row.revision) for row in rows)
   if any(request_kind(row) == RESTART for row in rows):
-    if not boot_id:
-      raise owner_input_cards.CardUnavailable(
-        "Möbius is not running a restart-loadable platform boot.")
     shown.append(["boot", boot_id])
   question_id = str(uuid.uuid5(
     uuid.NAMESPACE_URL, json.dumps(["owner-input-requests", chat_id, run_id, shown]),
