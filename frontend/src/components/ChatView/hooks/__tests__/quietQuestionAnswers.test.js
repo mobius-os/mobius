@@ -9,6 +9,8 @@ import { restartCardSelectedOptions } from '../../restartCard.js'
 import { shouldRepairRuntimeStream } from '../../chatRuntimeState.js'
 import { clearOutboxForTests, listIntents, outboxPrincipalKey, retireIntent, subscribeOutboxChanges } from '../../chatOutbox.js'
 import { writeStoredStreamSnapshot } from '../../streamSnapshotCache.js'
+import { pressRestartOnce } from '../../requestEntries.js'
+import { readFileSync } from 'node:fs'
 
 const original = Object.fromEntries(
   ['window', 'document', 'sessionStorage', 'fetch', 'localStorage', 'indexedDB'].map(key => [key, globalThis[key]]),
@@ -375,6 +377,34 @@ test('Restart now on a card entry posts only its selection and leaves the stream
   assert.deepEqual(hook.result.current.streamItems, [{ type: 'text', content: 'Existing answer' }])
   assert.equal(hook.result.current.isStreaming, false)
   assert.deepEqual(await listIntents(outboxPrincipalKey(token)), [], 'a restart press is never queued for later')
+})
+
+// The press every Restart now button sends (requestListMixedCard.test.js
+// checks each button path produces exactly this), sent the way ChatView
+// sends it. The backend route test posts the same fixture.
+const RESTART_PRESS = {
+  questionId: 'card-1', requestId: 'req-restart', selectedOptions: { 'req-restart': ['opt-restart'] },
+}
+
+test('the Restart now body the interface sends is the fixture the backend route accepts', async () => {
+  await setup()
+  Object.assign(globalThis.window, { innerWidth: 390, innerHeight: 844, devicePixelRatio: 3 })
+  const realIntl = globalThis.Intl
+  globalThis.Intl = { ...realIntl, DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: 'Etc/UTC' }) }) }
+  const bodies = []
+  globalThis.fetch = async (_url, options) => {
+    bodies.push(JSON.parse(options.body))
+    return Response.json({ status: 'restart_requested', answer_turn: 'none', state: { status: 'restart_requested' } }, { status: 202 })
+  }
+  try {
+    await pressRestartOnce({ ...RESTART_PRESS, send: hook.result.current.sendMessage, readDetail: async () => null })
+  } finally { globalThis.Intl = realIntl }
+  const fixture = readFileSync(new URL('../../../../../../backend/tests/fixtures/restart_entry_press_body.json', import.meta.url), 'utf8')
+  const expected = JSON.parse(fixture
+    .replaceAll('<QUESTION_ID>', RESTART_PRESS.questionId)
+    .replaceAll('<REQUEST_ID>', RESTART_PRESS.requestId)
+    .replaceAll('<RESTART_OPTION_ID>', RESTART_PRESS.selectedOptions[RESTART_PRESS.requestId][0]))
+  assert.deepEqual(bodies, [expected])
 })
 
 test('a refused Restart now press keeps the stream and leaves nothing to replay', async () => {

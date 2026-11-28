@@ -318,6 +318,62 @@ test('Restart now sends only its own selection and stops being pressable once re
   assert.match(activated, />Möbius restarted</)
 })
 
+// The one press every Restart now button sends. The hook test
+// (quietQuestionAnswers.test.js) sends exactly this and checks the body
+// against the fixture the backend route test posts.
+const RESTART_PRESS = {
+  questionId: 'card-1', requestId: 'req-restart', selectedOptions: { 'req-restart': ['opt-restart'] },
+}
+
+test('every way to press Restart now sends the same one press', async () => {
+  // Each card that offers the restart: with other entries, alone, and left
+  // offered after its other answers were sent.
+  const cards = [
+    props(),
+    props({ questions: [restart] }),
+    props({ questions: [tone, restart], answeredMap: { 'How formal?': 'Casual' }, submittedOptions: {}, entriesOffered: true }),
+  ]
+  for (const cardProps of cards) {
+    const presses = []
+    const card = renderHook(QuestionCard, {
+      ...cardProps, onAnswer: () => true, onRestartEntry: press => { presses.push(press); return Promise.resolve({}) },
+    })
+    try {
+      const offered = entry(card.result.current, 'restart')
+      assert.equal(offered.props.interactive, true)
+      assert.equal(offered.props.chosen, false)
+      offered.props.onChoose()
+      const chosen = entry(card.result.current, 'restart')
+      assert.equal(chosen.props.chosen, true)
+      await chosen.props.onPress()
+      assert.deepEqual(presses, [RESTART_PRESS])
+    } finally { card.unmount() }
+  }
+  // Inside the entry: the option, its explanation and the keyboard choose
+  // it; Continue then presses, with nothing of its own added.
+  const ways = [
+    row => elements(row).find(node => node.props?.role === 'radio').props.onClick({ detail: 0, currentTarget: {} }),
+    row => elements(row).find(node => node.props?.role === 'radio').props.onKeyDown({ key: 'Enter', preventDefault() {} }),
+    row => elements(row).find(node => node.props?.role === 'radio').props.onKeyDown({ key: ' ', preventDefault() {} }),
+    row => row.props.onClick({ detail: 0, target: { closest: () => null }, currentTarget: { contains: () => true } }),
+  ]
+  for (const way of ways) {
+    let chosen = 0
+    const pick = renderHook(RestartEntry, restartProps({ chosen: false, onChoose: () => { chosen++ }, onPress: () => Promise.resolve({}) }))
+    try {
+      way(byClass(pick.result.current, 'qcard__opt')[0])
+      assert.equal(chosen, 1)
+    } finally { pick.unmount() }
+  }
+  const pressArgs = []
+  const press = renderHook(RestartEntry, restartProps({ onPress: (...args) => { pressArgs.push(args); return Promise.resolve({}) } }))
+  try {
+    click(byClass(press.result.current, 'qcard__restart')[0])
+    await tick()
+    assert.deepEqual(pressArgs, [[]])
+  } finally { press.unmount() }
+})
+
 test('a tap that ends a text selection on the restart option does not choose it', () => {
   const chosen = []
   const card = renderHook(RestartEntry, {
