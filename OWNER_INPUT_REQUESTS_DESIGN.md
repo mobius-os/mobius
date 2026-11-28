@@ -215,8 +215,9 @@ its `work_key` is claimed; losing the claim to a peer, or finding the action
 completed, records nothing and returns the follower result. The claim layer
 owns "an open approval exists only while this chat holds its claim":
 releasing, completing or transferring a claim withdraws its approval in the
-same transaction (a platform withdrawal), and completion is refused while the
-approval is open or was answered without an option. A completing Goal detaches
+same transaction (a platform withdrawal), and completion (`finish_agent_work`
+or `finished_claims`) is refused while the approval is open or was closed
+without the owner choosing an option. A completing Goal detaches
 an open approval's claim, held for the answer unless in `finished_claims`.
 
 **Restart entry.** Its action is derived at publication for the publishing run
