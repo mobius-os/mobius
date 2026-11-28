@@ -8304,22 +8304,26 @@ def _apply_platform_restart_feedback(
   return copy.deepcopy(action)
 
 
+def _valid_restart_action(action: object, versions: tuple[int, ...]) -> bool:
+  """Whether a server-issued restart action is whole: its version, type,
+  requirement, and the action and wait ids that bind them."""
+  return (
+    isinstance(action, dict)
+    and action.get("version") in versions
+    and action.get("type") == "restart"
+    and isinstance(action.get("requirement"), dict)
+    and isinstance(action.get("action_id"), str) and bool(action["action_id"])
+    and isinstance(action.get("wait_id"), str) and bool(action["wait_id"])
+    and action["requirement"].get("action_id") == action["action_id"]
+  )
+
+
 def _platform_restart_card_envelope(
   block: dict | None, error_prefix: str,
 ) -> tuple[dict, dict, dict[str, str]]:
   """Validate the complete server-issued Restart card authority envelope."""
   action = block.get("platform_action") if isinstance(block, dict) else None
-  if (
-    not isinstance(action, dict)
-    or action.get("version") not in (1, 2)
-    or action.get("type") != "restart"
-    or not isinstance(action.get("requirement"), dict)
-    or not isinstance(action.get("action_id"), str)
-    or not action["action_id"]
-    or not isinstance(action.get("wait_id"), str)
-    or not action["wait_id"]
-    or action["requirement"].get("action_id") != action["action_id"]
-  ):
+  if not _valid_restart_action(action, (1, 2)):
     raise _PersistFailed(f"{error_prefix}: exact typed card was not found")
 
   questions = block.get("questions")
@@ -8400,12 +8404,7 @@ def _restart_entry_envelope(entry: dict) -> tuple[dict, dict[str, str]]:
   """Validate the server-issued authority of one restart entry."""
   action = entry.get("platform_action")
   if (
-    not isinstance(action, dict) or action.get("version") != 2
-    or action.get("type") != "restart"
-    or not isinstance(action.get("requirement"), dict)
-    or not isinstance(action.get("action_id"), str) or not action["action_id"]
-    or not isinstance(action.get("wait_id"), str) or not action["wait_id"]
-    or action["requirement"].get("action_id") != action["action_id"]
+    not _valid_restart_action(action, (2,))
     or not isinstance(entry.get("question"), str) or not entry["question"]
   ):
     raise RestartCardActionConflict(
