@@ -1,0 +1,77 @@
+/* One choice of an owner card: its row, the control that holds its label, and its explanation. */
+
+import { InlineMarkdown, StandardMarkdown } from './markdown/BlockRenderer.jsx'
+import { INTERACTIVE_TARGET } from '../../lib/interactiveTarget.js'
+import {
+  pointerSelectionChangedWithin,
+  textSelectionSnapshot,
+} from '../../lib/selectableTextControl.js'
+
+
+/**
+ * The row of one option, shared by questions, approvals and a restart entry.
+ * A plain render function rather than a component, so the card's own tree
+ * holds the control. `selectionRef` is the card's ref for the text selection
+ * a pointer began with: a tap that ends a text selection never picks.
+ */
+export function optionRow({
+  rowKey, label, description, descriptionId, role = 'radio', active = false,
+  dimmed = false, inactive = false, selectionRef, onPick, onInternalNav,
+}) {
+  const pick = (event) => {
+    const selectionBeforePointer = selectionRef.current
+    selectionRef.current = null
+    if (
+      event.detail !== 0
+      && pointerSelectionChangedWithin(selectionBeforePointer, event.currentTarget)
+    ) return
+    onPick()
+  }
+  return (
+    <div
+      key={rowKey}
+      className={`qcard__opt${active ? ' qcard__opt--on' : ''}${dimmed ? ' qcard__opt--dim' : ''}${inactive ? ' qcard__opt--static' : ''}`}
+      onPointerDown={inactive ? undefined : () => {
+        selectionRef.current = textSelectionSnapshot()
+      }}
+      // A tap on the explanation text picks the choice too. Its links, image
+      // previews (including the portaled lightbox) and copy buttons, and the
+      // choice itself, keep their own clicks.
+      onClick={inactive ? undefined : (event) => {
+        if (!event.currentTarget.contains(event.target)) return
+        if (event.target.closest(INTERACTIVE_TARGET)) return
+        pick(event)
+      }}
+    >
+      {/* The control holds only the formatted label, so it never nests links
+          or buttons. The explanation stays visible on touch as its own
+          content, described to assistive technology through
+          aria-describedby. */}
+      <div
+        className="qcard__opt-choice"
+        tabIndex={inactive ? undefined : 0}
+        role={role}
+        aria-checked={active}
+        aria-disabled={inactive || undefined}
+        aria-describedby={description ? descriptionId : undefined}
+        onClick={inactive ? undefined : pick}
+        onKeyDown={inactive ? undefined : (event) => {
+          if (event.repeat || (event.key !== 'Enter' && event.key !== ' ')) return
+          event.preventDefault()
+          onPick()
+        }}
+      >
+        <span
+          className={`qcard__mark qcard__mark--${role === 'checkbox' ? 'box' : 'radio'}`}
+          aria-hidden="true"
+        />
+        <span className="qcard__opt-label"><InlineMarkdown text={label} /></span>
+      </div>
+      {description && (
+        <div className="qcard__opt-desc" id={descriptionId}>
+          <StandardMarkdown text={description} literalTags onInternalNav={onInternalNav} />
+        </div>
+      )}
+    </div>
+  )
+}

@@ -8,6 +8,7 @@ import { LocalAnswersContext } from '../localAnswersContext.js'
 import { questionDraftKey, writeQuestionDraft } from '../questionDraft.js'
 
 const component = readFileSync(new URL('../QuestionCard.jsx', import.meta.url), 'utf8')
+const optionRowSource = readFileSync(new URL('../optionRow.jsx', import.meta.url), 'utf8')
 const chatView = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
 const css = readFileSync(new URL('../QuestionCard.css', import.meta.url), 'utf8')
 
@@ -173,13 +174,14 @@ test('question option explanations remain selectable without choosing them', () 
   assert.match(optionRule, /user-select:\s*text/)
   assert.match(optionRule, /-webkit-user-select:\s*text/)
   assert.match(optionRule, /-webkit-touch-callout:\s*default/)
-  assert.match(component, /tabIndex=\{inactive \? undefined : 0\}/,
+  assert.match(optionRowSource, /tabIndex=\{inactive \? undefined : 0\}/,
     'answered or disabled options stay selectable but leave the tab order')
-  assert.match(component, /onClick=\{inactive \? undefined/,
+  assert.match(optionRowSource, /onClick=\{inactive \? undefined/,
     'answered or disabled options cannot change the answer')
+  assert.match(component, /inactive,\s*selectionRef: pointerSelectionRef,\s*onPick: \(\) => selectOption/)
   assert.match(
-    component,
-    /event\.detail !== 0[\s\S]*pointerSelectionChangedWithin\([\s\S]*event\.currentTarget[\s\S]*\) return[\s\S]*selectOption/,
+    optionRowSource,
+    /event\.detail !== 0[\s\S]*pointerSelectionChangedWithin\([\s\S]*event\.currentTarget[\s\S]*\) return[\s\S]*onPick\(\)/,
     'a pointer selection should not also choose the live option',
   )
 })
@@ -201,7 +203,8 @@ test('unanswered question cards do not have a stale gray state', () => {
     'selection hints should stay in place after submission only when there are choices')
   assert.doesNotMatch(component, /qcard__opt--other/,
     'a custom answer should be a direct writing surface, not an Other option')
-  assert.match(component, /const writtenAnswer = writtenRestartResponse \|\| !hasOptions[\s\S]*?unmatchedAnswers\.join\(', '\)[\s\S]*?<CustomAnswerArea[\s\S]*?answered=\{selectionLocked\}[\s\S]*?value=\{selectionLocked[\s\S]*?writtenAnswer/,
+  assert.match(component, /<CustomAnswerArea\s*answered=\{selectionLocked\}[\s\S]*?value=\{selectionLocked \? value/)
+  assert.match(component, /const writtenAnswer = writtenRestartResponse \|\| !hasOptions[\s\S]*?unmatchedAnswers\.join\(', '\)[\s\S]*?replyRow\(q, \{[\s\S]*?value: writtenAnswer/,
     'the custom answer should stay mounted and retain submitted custom text, including a written Restart response that matches an option label')
   assert.match(component, /writtenRestartAction[\s\S]*\? 'Or tell me what you’d like to do instead…'/,
     'a version-2 Restart card should replace Not now with a written response')

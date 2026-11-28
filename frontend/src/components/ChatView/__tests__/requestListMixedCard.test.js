@@ -320,6 +320,38 @@ test('Restart now sends only its own selection and stops being pressable once re
   assert.match(activated, />Möbius restarted</)
 })
 
+test('a tap that ends a text selection on the restart option does not choose it', () => {
+  const chosen = []
+  const card = renderHook(RestartEntry, {
+    entry: restart, state: null, interactive: true, chosen: false,
+    onChoose: () => chosen.push('restart'), onPress: () => Promise.resolve({}), onState: () => {},
+  })
+  const getSelection = Object.getOwnPropertyDescriptor(globalThis, 'getSelection')
+  const selection = { isCollapsed: true, rangeCount: 0 }
+  globalThis.getSelection = () => selection
+  try {
+    const row = byClass(card.result.current, 'qcard__opt')[0]
+    const choice = elements(row).find(node => node.props?.role === 'radio')
+    // The owner drags across the option's label to select it.
+    row.props.onPointerDown()
+    Object.assign(selection, {
+      isCollapsed: false, rangeCount: 1, anchorNode: 'label', anchorOffset: 0, focusNode: 'label', focusOffset: 7,
+      getRangeAt: () => ({ intersectsNode: () => true }),
+    })
+    choice.props.onClick({ detail: 1, currentTarget: {} })
+    assert.deepEqual(chosen, [], 'selecting text never picks Restart now')
+    // An ordinary tap still does.
+    Object.assign(selection, { isCollapsed: true, rangeCount: 0 })
+    row.props.onPointerDown()
+    choice.props.onClick({ detail: 1, currentTarget: {} })
+    assert.deepEqual(chosen, ['restart'])
+  } finally {
+    if (getSelection) Object.defineProperty(globalThis, 'getSelection', getSelection)
+    else delete globalThis.getSelection
+    card.unmount()
+  }
+})
+
 const SENTINEL = 'SENTINEL-not-a-secret-999'
 const refusal = (status, extra = {}) => Object.assign(new Error(`HTTP ${status} ${SENTINEL}`), { status, detail: `${SENTINEL} detail`, ...extra })
 const restartProps = extra => ({ entry: restart, state: null, interactive: true, chosen: true, onState: () => {}, ...extra })

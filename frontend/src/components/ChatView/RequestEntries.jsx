@@ -12,7 +12,7 @@ import {
 } from './SecureInputCard.jsx'
 import { restartCardStatusDetail, restartCardStatusLabel } from './restartCard.js'
 import { restartEntryOption } from './requestEntries.js'
-import { INTERACTIVE_TARGET } from '../../lib/interactiveTarget.js'
+import { optionRow } from './optionRow.jsx'
 
 
 const OFFLINE = 'You’re offline. Try again when you’re back online.'
@@ -208,6 +208,7 @@ export function RestartEntry({
   // Set synchronously so two presses in one tick send one request; released
   // only once the press, and any reconciliation after it, has settled.
   const pressingRef = useRef(false)
+  const pointerSelectionRef = useRef(null)
   // After an unconfirmed press whose outcome could not be checked, the button
   // stays inert: another press might restart Möbius twice.
   const [unconfirmed, setUnconfirmed] = useState(false)
@@ -266,35 +267,16 @@ export function RestartEntry({
             {action.observation?.observed_at ? 'Restart again' : 'Restart now'}{reply ? ', or reply below' : ''}
           </div>
           <div className="qcard__opts" role="radiogroup" aria-labelledby={textId}>
-            <div
-              className={`qcard__opt${chosen ? ' qcard__opt--on' : ''}${busy ? ' qcard__opt--static' : ''}`}
-              onClick={busy ? undefined : (event) => {
-                if (event.target?.closest?.(INTERACTIVE_TARGET)) return
-                choose()
-              }}
-            >
-              <div className="qcard__opt-choice"
-                tabIndex={busy ? undefined : 0}
-                role="radio"
-                aria-checked={chosen}
-                aria-disabled={busy || undefined}
-                aria-describedby={option.description ? optionDescriptionId : undefined}
-                onClick={busy ? undefined : choose}
-                onKeyDown={busy ? undefined : event => {
-                  if (event.target !== event.currentTarget || event.repeat) return
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault()
-                    choose()
-                  }
-                }}
-              >
-                <span className="qcard__mark qcard__mark--radio" aria-hidden="true" />
-                <span className="qcard__opt-label">{option.label || 'Restart now'}</span>
-              </div>
-              {option.description && <div className="qcard__opt-desc" id={optionDescriptionId}>
-                <StandardMarkdown text={option.description} literalTags onInternalNav={onInternalNav} />
-              </div>}
-            </div>
+            {optionRow({
+              label: option.label || 'Restart now',
+              description: option.description,
+              descriptionId: optionDescriptionId,
+              active: chosen,
+              inactive: busy,
+              selectionRef: pointerSelectionRef,
+              onPick: choose,
+              onInternalNav,
+            })}
           </div>
           {reply}
           <button

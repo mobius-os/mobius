@@ -1,6 +1,5 @@
 import DependencyBacklinks from './DependencyBacklinks.jsx'
 import { InlineMarkdown, StandardMarkdown } from './markdown/BlockRenderer.jsx'
-import { INTERACTIVE_TARGET } from '../../lib/interactiveTarget.js'
 import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { RequestEntryActionsContext } from './requestEntryActionsContext.js'
@@ -24,10 +23,6 @@ import {
   queueClipboardTextUndoably,
 } from './markdownClipboard.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
-import {
-  pointerSelectionChangedWithin,
-  textSelectionSnapshot,
-} from '../../lib/selectableTextControl.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
 import useFileUpload from './useFileUpload.js'
 import FileChips from './FileChips.jsx'
@@ -59,6 +54,7 @@ import {
   shownEntries,
 } from './requestEntries.js'
 import { RestartEntry, SecretEntry } from './RequestEntries.jsx'
+import { optionRow } from './optionRow.jsx'
 
 
 const CUSTOM_ANSWER_MAX_HEIGHT = 180
@@ -655,6 +651,28 @@ export default function QuestionCard({
     ? answered
     : (sharedQuestions.length > 0 && !onlyRestartReplies) || locallyQueued)
 
+  // One reply box: what the owner writes on an entry, in place of or beside
+  // its options. Enter stays a newline until every request is answered, so a
+  // list card never sends a partial answer by a keystroke.
+  const replyRow = (q, { active, value, attach = null, files = null, ...area }) => (
+    <div className="qcard__answer-row">
+      {attach}
+      <div className={`qcard__composer${active ? ' qcard__composer--active' : ''}`}>
+        {files}
+        <CustomAnswerArea
+          answered={selectionLocked}
+          canSubmit={canSubmit && allAnswered}
+          onChange={text => setOtherText(q.question, text)}
+          onSubmitShortcut={(questionCard) => {
+            if (canSubmit) handleSubmit(questionCard, null)
+          }}
+          value={selectionLocked ? value : (otherTexts[q.question] || '')}
+          {...area}
+        />
+      </div>
+    </div>
+  )
+
   return (
     <div
       className={`qcard${shownGrouped ? ' qcard--grouped' : ''}${answered ? ' qcard--answered' : ''}`}
@@ -729,24 +747,13 @@ export default function QuestionCard({
                 replySubmitting={submitting}
                 replyError={onlyRestartReplies && !answered && !locallyQueued ? submitError : ''}
                 // The shared answers were already sent: only Restart now is left.
-                reply={stillOffered && !answeredText ? null : (
-                  <div className="qcard__answer-row">
-                    <div className={`qcard__composer${otherTexts[q.question] || answeredText ? ' qcard__composer--active' : ''}`}>
-                      <CustomAnswerArea
-                        answered={selectionLocked}
-                        canSubmit={canSubmit && allAnswered}
-                        disabled={selectionLocked || disabled || submitting}
-                        label={`Reply instead of restarting: ${q.question}`}
-                        placeholder="Or tell me what you’d like to do instead…"
-                        onChange={text => setOtherText(q.question, text)}
-                        onSubmitShortcut={(questionCard) => {
-                          if (canSubmit) handleSubmit(questionCard, null)
-                        }}
-                        value={selectionLocked ? answeredText : (otherTexts[q.question] || '')}
-                      />
-                    </div>
-                  </div>
-                )}
+                reply={stillOffered && !answeredText ? null : replyRow(q, {
+                  active: Boolean(otherTexts[q.question] || answeredText),
+                  value: answeredText,
+                  disabled: selectionLocked || disabled || submitting,
+                  label: `Reply instead of restarting: ${q.question}`,
+                  placeholder: 'Or tell me what you’d like to do instead…',
+                })}
               />
             </div>
           )
@@ -870,65 +877,19 @@ export default function QuestionCard({
                 const isActive = selectionLocked
                   ? isChosen
                   : (isMulti ? selectedArr.includes(opt.label) : selected === opt.label)
-                const dimmed = answered && !isChosen
-                const descriptionId = opt.description ? `${questionTextId}-opt${oi}` : undefined
-                const pick = (event) => {
-                  const selectionBeforePointer = pointerSelectionRef.current
-                  pointerSelectionRef.current = null
-                  if (
-                    event.detail !== 0
-                    && pointerSelectionChangedWithin(selectionBeforePointer, event.currentTarget)
-                  ) return
-                  selectOption(q.question, opt.label)
-                }
-                return (
-                  <div
-                    key={oi}
-                    className={`qcard__opt${isActive ? ' qcard__opt--on' : ''}${dimmed ? ' qcard__opt--dim' : ''}${inactive ? ' qcard__opt--static' : ''}`}
-                    onPointerDown={inactive ? undefined : () => {
-                      pointerSelectionRef.current = textSelectionSnapshot()
-                    }}
-                    // A tap on the explanation text picks the choice too.
-                    // Its links, image previews (including the portaled
-                    // lightbox) and copy buttons, and the choice itself, keep
-                    // their own clicks.
-                    onClick={inactive ? undefined : (event) => {
-                      if (!event.currentTarget.contains(event.target)) return
-                      if (event.target.closest(INTERACTIVE_TARGET)) return
-                      pick(event)
-                    }}
-                  >
-                    {/* The control holds only the formatted label, so it never
-                        nests links or buttons. The explanation stays visible
-                        on touch as its own content, described to assistive
-                        technology through aria-describedby. */}
-                    <div
-                      className="qcard__opt-choice"
-                      tabIndex={inactive ? undefined : 0}
-                      role={isMulti ? 'checkbox' : 'radio'}
-                      aria-checked={isActive}
-                      aria-disabled={inactive || undefined}
-                      aria-describedby={descriptionId}
-                      onClick={inactive ? undefined : pick}
-                      onKeyDown={inactive ? undefined : (event) => {
-                        if (event.repeat || (event.key !== 'Enter' && event.key !== ' ')) return
-                        event.preventDefault()
-                        selectOption(q.question, opt.label)
-                      }}
-                    >
-                      <span
-                        className={`qcard__mark qcard__mark--${isMulti ? 'box' : 'radio'}`}
-                        aria-hidden="true"
-                      />
-                      <span className="qcard__opt-label"><InlineMarkdown text={opt.label} /></span>
-                    </div>
-                    {opt.description && (
-                      <div className="qcard__opt-desc" id={descriptionId}>
-                        <StandardMarkdown text={opt.description} literalTags onInternalNav={onInternalNav} />
-                      </div>
-                    )}
-                  </div>
-                )
+                return optionRow({
+                  rowKey: oi,
+                  label: opt.label,
+                  description: opt.description,
+                  descriptionId: `${questionTextId}-opt${oi}`,
+                  role: isMulti ? 'checkbox' : 'radio',
+                  active: isActive,
+                  dimmed: answered && !isChosen,
+                  inactive,
+                  selectionRef: pointerSelectionRef,
+                  onPick: () => selectOption(q.question, opt.label),
+                  onInternalNav,
+                })
               })}
             </div>}
             {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW && (
@@ -939,32 +900,26 @@ export default function QuestionCard({
                 declines and leaves the approval open; its accessible name
                 says so. */}
             {isApproval && ((!selectionLocked && showsAnswerControls) || (selectionLocked && answeredWithOther)) && (
-              <div className="qcard__answer-row">
-                <div className={`qcard__composer${isOtherSelected || answeredWithOther ? ' qcard__composer--active' : ''}`}>
-                  <CustomAnswerArea
-                    answered={selectionLocked}
-                    canSubmit={canSubmit && allAnswered}
-                    disabled={inactive}
-                    label={`Reply instead of deciding: ${q.question}`}
-                    placeholder="Or type a reply…"
-                    onChange={text => setOtherText(q.question, text)}
-                    onSubmitShortcut={(questionCard) => {
-                      if (canSubmit) handleSubmit(questionCard, null)
-                    }}
-                    value={selectionLocked ? writtenAnswer : (otherTexts[q.question] || '')}
-                  />
-                </div>
-              </div>
+              replyRow(q, {
+                active: isOtherSelected || answeredWithOther,
+                value: writtenAnswer,
+                disabled: inactive,
+                label: `Reply instead of deciding: ${q.question}`,
+                placeholder: 'Or type a reply…',
+              })
             )}
             {!isApproval && (!completedAction || respondedRestartAction)
               && !keyCard
               && (!restartAction || writtenRestartAction) && (
-              <div className="qcard__answer-row">
-                {/* Each answer has its own paperclip on the left of its box.
-                    It stays while the action row does, so Submit, queueing
-                    and the Submitted state never move the card; once the
-                    answer is locked it only stops taking files. */}
-                {!choicesOnly && showsAnswerControls && (
+              replyRow(q, {
+                active: isOtherSelected || answeredWithOther,
+                value: writtenAnswer,
+                disabled: inactive,
+                // Each answer has its own paperclip on the left of its box.
+                // It stays while the action row does, so Submit, queueing and
+                // the Submitted state never move the card; once the answer is
+                // locked it only stops taking files.
+                attach: !choicesOnly && showsAnswerControls && (
                   <button type="button" className="qcard__attach"
                     id={attachId}
                     aria-label={grouped ? 'Attach a photo or file to your answer to:' : 'Attach a photo or file'}
@@ -975,30 +930,14 @@ export default function QuestionCard({
                     }}>
                     <Paperclip width={18} height={18} aria-hidden="true" />
                   </button>
-                )}
-                <div className={`qcard__composer${isOtherSelected || answeredWithOther ? ' qcard__composer--active' : ''}`}>
-                  {fileTray(tag => fileBelongsToQuestion(tag, q.question, questions.length), 'Files for this answer')}
-                  <CustomAnswerArea
-                    answered={selectionLocked}
-                    // Enter stays a newline until every request is answered,
-                    // so a list card never sends a partial answer by a keystroke.
-                    canSubmit={canSubmit && allAnswered}
-                    disabled={inactive}
-                    placeholder={writtenRestartAction
-                      ? 'Or tell me what you’d like to do instead…'
-                      : hasOptions ? undefined : 'Type your answer…'}
-                    onChange={text => setOtherText(q.question, text)}
-                    onPasteFiles={platformAction || inactive ? undefined : pasted => addAnswerFiles(pasted, q.question)}
-                    onSubmitShortcut={(questionCard) => {
-                      if (canSubmit) handleSubmit(questionCard, null)
-                    }}
-                    questionTextId={questionTextId}
-                    value={selectionLocked
-                      ? writtenAnswer
-                      : (otherTexts[q.question] || '')}
-                  />
-                </div>
-              </div>
+                ),
+                files: fileTray(tag => fileBelongsToQuestion(tag, q.question, questions.length), 'Files for this answer'),
+                placeholder: writtenRestartAction
+                  ? 'Or tell me what you’d like to do instead…'
+                  : hasOptions ? undefined : 'Type your answer…',
+                onPasteFiles: platformAction || inactive ? undefined : pasted => addAnswerFiles(pasted, q.question),
+                questionTextId,
+              })
             )}
           </div>
         )
