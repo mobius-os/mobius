@@ -631,7 +631,7 @@ def stage_approvals_withdrawn(
       row.updated_at = now
 
 
-def require_approval_granted(db: Session, chat_id: str, work_key: str) -> None:
+def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
   """Completing an action this chat asked its owner to approve needs the
   owner's chosen option.
 

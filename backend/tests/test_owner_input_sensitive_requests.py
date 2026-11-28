@@ -308,7 +308,7 @@ def test_an_action_whose_approval_was_withdrawn_unanswered_cannot_complete(
               reason="Asked too early.")
   with SessionLocal() as session:
     with pytest.raises(requests.RequestError, match="withdrawn without the owner"):
-      requests.require_approval_granted(session, chat.id, APPROVAL["work_key"])
+      requests.require_approval_answered(session, chat.id, APPROVAL["work_key"])
 
 
 # ---- Every kind on one card, oldest first ----------------------------------

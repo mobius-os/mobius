@@ -764,8 +764,8 @@ def finish_work(
   if row.owner_chat_id != chat_id:
     raise ValueError("Only the current claim owner can finish or release it.")
   if not release and row.completed_at is None and row.released_at is None:
-    from app.owner_input_requests import require_approval_granted
-    require_approval_granted(db, chat_id, key)
+    from app.owner_input_requests import require_approval_answered
+    require_approval_answered(db, chat_id, key)
   if (
     row.completed_at is None and row.released_at is None
     and _stage_settle(
