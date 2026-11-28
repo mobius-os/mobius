@@ -1228,6 +1228,27 @@ def entry_kind(entry: dict[str, Any]) -> str:
   return entry.get("kind") or QUESTION
 
 
+# Not checked: `entry_is_current` without a card or a revision.
+ANY = object()
+
+
+def entry_is_current(
+  row: models.OwnerInputRequest | None, chat_id: str, *,
+  card_id: Any = ANY, revision: Any = ANY,
+) -> bool:
+  """Whether a request is still open in this chat and, as asked, shown on
+  card ``card_id`` and at ``revision`` (the one the owner was shown).
+
+  The one check every path that settles an entry makes before it acts; a
+  card id that is empty never matches.
+  """
+  return (
+    row is not None and row.chat_id == chat_id and row.status == "open"
+    and (card_id is ANY or (bool(card_id) and row.published_question_id == card_id))
+    and (revision is ANY or row.revision == revision)
+  )
+
+
 def stage_sealed_entries(db: Session, chat_id: str, card: dict[str, Any]) -> None:
   """Give each secret entry its one private, one-use consumer receipt.
 
@@ -1361,8 +1382,7 @@ def require_card_answers_current(
     if answer in (None, "", []):
       continue
     row = db.get(models.OwnerInputRequest, request_id) if request_id else None
-    if (row is None or row.chat_id != chat_id or row.status != "open"
-        or row.revision != question.get("request_revision")):
+    if not entry_is_current(row, chat_id, revision=question.get("request_revision")):
       raise CardOutOfDate(
         "A question on this card changed while you were answering. "
         "The updated card appears when the agent finishes this step."
@@ -1375,8 +1395,7 @@ def stage_card_shown(db: Session, chat_id: str, card: dict[str, Any]) -> None:
            for question in card.get("questions") or []]
   for request_id, revision in shown:
     row = db.get(models.OwnerInputRequest, request_id) if request_id else None
-    if (row is None or row.chat_id != chat_id or row.status != "open"
-        or row.revision != revision):
+    if not entry_is_current(row, chat_id, revision=revision):
       continue
     row.published_revision = row.revision
     row.published_question_id = card["question_id"]
@@ -1465,7 +1484,7 @@ def stage_card_answers(db: Session, chat_id: str, card: dict[str, Any]) -> None:
     kind = entry_kind(question)
     answer = answers.get(question.get("question"), answers.get(request_id))
     row = db.get(models.OwnerInputRequest, request_id) if request_id else None
-    if row is None or row.chat_id != chat_id or row.status != "open":
+    if not entry_is_current(row, chat_id):
       continue
     answered = (
       answer not in (None, "", [])
@@ -1506,7 +1525,7 @@ def stage_card_answers(db: Session, chat_id: str, card: dict[str, Any]) -> None:
 
 def stage_entry_answered(
   db: Session, chat_id: str, request_id: str, answer: dict[str, Any],
-  *, revision: int | None = None,
+  *, revision: Any = ANY,
 ) -> bool:
   """Answer one request settled on its own entry, in the caller's transaction.
 
@@ -1516,8 +1535,7 @@ def stage_entry_answered(
   reached the immutable consumer and the request must never be offered again.
   """
   row = db.get(models.OwnerInputRequest, request_id)
-  if (row is None or row.chat_id != chat_id or row.status != "open"
-      or (revision is not None and row.revision != revision)):
+  if not entry_is_current(row, chat_id, revision=revision):
     return False
   row.status = "answered"
   row.answer_json = answer

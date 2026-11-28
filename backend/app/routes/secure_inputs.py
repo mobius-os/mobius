@@ -49,7 +49,7 @@ def _sealed_entry(db: Session, chat: models.Chat, request_id: str):
   if row is None or row.chat_id != chat.id:
     return None, None, None
   card_id = chat.open_request_card_id
-  if row.status != "open" or not card_id or row.published_question_id != card_id:
+  if not requests.entry_is_current(row, chat.id, card_id=card_id):
     return row, None, None
   entry = requests.card_entry(saved_question(chat, card_id), request_id)
   if entry is None or requests.entry_kind(entry) != requests.SECRET:

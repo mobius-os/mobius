@@ -3023,10 +3023,11 @@ class ChatWriterActor:
         "request_id": cmd.request_id, "state": copy.deepcopy(prior),
         "answer_turn": "none", "platform_action": copy.deepcopy(prior.get("platform_action")),
       }
-    request = db.get(models.OwnerInputRequest, cmd.request_id)
-    if (request is None or request.chat_id != chat.id or request.status != "open"
-        or request.revision != entry.get("request_revision")
-        or request.published_question_id != cmd.question_id):
+    from app.owner_input_requests import entry_is_current
+    if not entry_is_current(
+      db.get(models.OwnerInputRequest, cmd.request_id), chat.id,
+      card_id=cmd.question_id, revision=entry.get("request_revision"),
+    ):
       raise RestartCardStateChanged("Restart entry: no longer offered on this card")
     if (wait.resume_delivered_at is not None
         or wait.result_disposition == "retired_by_goal_outcome"
@@ -5141,7 +5142,7 @@ class ChatWriterActor:
     transition on the request's single receipt is the at-most-once fence: a
     duplicate submission, a republished card or a retry finds it consuming.
     """
-    from app.owner_input_requests import stage_entry_state
+    from app.owner_input_requests import entry_is_current, stage_entry_state
 
     if (chat is None or row is None or row.chat_id != cmd.chat_id
         or request.chat_id != cmd.chat_id):
@@ -5149,9 +5150,7 @@ class ChatWriterActor:
     if row.status != "pending":
       return {"status": row.status}
     card_id = chat.open_request_card_id
-    if (request.status != "open" or not card_id
-        or request.published_question_id != card_id
-        or cmd.revision != request.revision):
+    if not entry_is_current(request, cmd.chat_id, card_id=card_id, revision=cmd.revision):
       return {"status": "closed"}
     row.status = "consuming"
     # Shown in progress on its card; republication shows it so too.
@@ -5169,7 +5168,9 @@ class ChatWriterActor:
     again. The other entries of the card stay open, and the hidden
     continuation is queued exactly like an ordinary partial answer.
     """
-    from app.owner_input_requests import stage_entry_answered, stage_entry_state
+    from app.owner_input_requests import (
+      entry_is_current, stage_entry_answered, stage_entry_state,
+    )
     from app.saved_secure_inputs import SAFE_OUTCOMES
 
     if request.chat_id != cmd.chat_id:
@@ -5181,10 +5182,9 @@ class ChatWriterActor:
     if cmd.status != "cancelled" and row.status != "consuming":
       return {"status": "pending"}
     if cmd.status == "cancelled" and (
-      chat is None or request.status != "open" or not chat.open_request_card_id
-      or request.published_question_id != chat.open_request_card_id
-      or cmd.question_id != chat.open_request_card_id
-      or cmd.revision != request.revision
+      chat is None or cmd.question_id != chat.open_request_card_id
+      or not entry_is_current(request, cmd.chat_id, card_id=chat.open_request_card_id,
+                              revision=cmd.revision)
     ):
       # Cancel is the owner's choice on the card that shows the entry now, at
       # the revision they were shown: a stale tab cancels nothing.
