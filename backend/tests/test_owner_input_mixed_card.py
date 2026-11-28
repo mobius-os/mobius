@@ -991,3 +991,87 @@ def test_typing_an_options_label_is_framed_as_text_never_as_the_choice(kind, typ
   # A legacy card keeps accepting a label from clients that predate option ids.
   legacy = {key: value for key, value in card.items() if key != "input_requests"}
   assert questions.typed_replies(legacy) == []
+
+
+REGIONS = {
+  "prompt": "Which regions?", "multiple": True,
+  "options": [{"label": "EU", "description": "Europe."}, {"label": "US", "description": "America."},
+              {"label": "Asia", "description": "Asia."}],
+}
+
+
+@pytest.mark.asyncio
+async def test_text_typed_beside_picks_is_saved_apart_from_them(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  """The saved card keeps a multi-select's picks and typed text apart, so the
+  owner's card shows the typed text in its box and the agent hears only that
+  text as their message, even when it reads like a label."""
+  from app import questions
+
+  inputs.edit(client, chat.id, run_auth, op="add", key="regions", **REGIONS)
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  card = inputs.cards(chat.id)[-1]
+  regions, approval = inputs.entry(card, "regions"), inputs.entry(card, "publish-notes")
+  eu = next(o["id"] for o in regions["options"] if o["label"] == "EU")
+  publish = next(o["id"] for o in approval["options"] if o["label"] == "Publish")
+
+  # Typed text beside an approval's or a single choice's pick is never a pick.
+  assert _post(client, auth, chat.id, card, answers={APPROVAL["prompt"]: "Publish, US"},
+               selected={approval["id"]: [publish]}).status_code == 409
+  assert _post(client, auth, chat.id, card, answers={"Which regions?": "EU, "},
+               selected={regions["id"]: [eu]}).status_code == 409
+  assert inputs.request_row("publish-notes").status == "open" and inputs.request_row("regions").status == "open"
+
+  from types import SimpleNamespace
+  from app.routes import chats_stream
+  events = []
+  monkeypatch.setattr(chats_stream, "get_broadcast", lambda _: SimpleNamespace(publish=events.append))
+  response = _post(client, auth, chat.id, card, answers={"Which regions?": "EU, US"},
+                   selected={regions["id"]: [eu]})
+  assert response.status_code == 202, response.text
+  # Every open tab hears the picks with the answers, so its live card keeps
+  # the typed text in its box exactly as the saved card does.
+  applied = next(event for event in events if event["type"] == "answers_applied")
+  assert applied["selected_options"] == {regions["id"]: [eu]}
+  saved = inputs.cards(chat.id)[-1]
+  assert saved["question_id"] == card["question_id"]
+  assert saved["answers"] == {"Which regions?": "EU, US"}
+  assert saved["selected_options"] == {regions["id"]: [eu]}
+  assert questions.typed_replies(saved) == [("Which regions?", "US")]
+  row = inputs.request_row("regions")
+  assert row.status == "answered"
+  assert row.answer_json == {"text": "EU, US", "selected": [eu]}
+  assert requests._settled_answer(row, "question") == {
+    "selected": [{"id": eu, "label": "EU"}], "text": "US"}
+  assert inputs.request_row("publish-notes").status == "open"
+
+
+def test_typed_text_beside_picks_is_only_a_list_cards_multi_select_question():
+  from app import questions
+
+  def card(**extra):
+    return {
+      "input_requests": True, "questions": [{
+        "id": "req-1", "question": "Which?", "multiSelect": True,
+        "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}], **extra,
+      }],
+    }
+  answers, selected = {"Which?": "A, and B later"}, {"req-1": ["a"]}
+  questions.validate_saved_answer(card(), answers, selected)
+  assert questions.typed_replies({**card(), "answers": answers, "selected_options": selected}) == [
+    ("Which?", "and B later")]
+  assert questions.typed_replies({**card(), "answers": {"Which?": "A"}, "selected_options": selected}) == []
+  for refused in (
+    {k: v for k, v in card().items() if k != "input_requests"},
+    card(kind="approval"), card(kind="restart"), card(multiSelect=False),
+  ):
+    with pytest.raises(AnswerConflict):
+      questions.validate_saved_answer(refused, answers, selected)
+  # Typed text always gets a reply, even beside picks that would close the card.
+  closing = card(options=[{"id": "a", "label": "A", "on_answer": "close"},
+                          {"id": "b", "label": "B", "on_answer": "close"}])
+  closing["response_mode"] = "continuation"
+  assert questions.closes_without_reply(closing, {"Which?": "A"}, selected) is True
+  assert questions.closes_without_reply(closing, answers, selected) is False

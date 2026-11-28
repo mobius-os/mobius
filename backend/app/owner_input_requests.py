@@ -770,9 +770,13 @@ def _settled_answer(row: models.OwnerInputRequest, kind: str) -> dict[str, Any]:
     for option_id in answer.get("selected") or [] if option_id in labels
   ]
   text = answer.get("text")
-  # A picked option's answer text is its label; only typed text is news.
-  if text in (None, "", []) or text == ", ".join(item["label"] for item in selected):
+  # A picked option's answer text is its label; only typed text is news, and
+  # text typed beside picks follows their labels and ", ".
+  chosen = ", ".join(item["label"] for item in selected)
+  if text in (None, "", []) or text == chosen:
     text = None
+  elif selected and isinstance(text, str) and text.startswith(f"{chosen}, "):
+    text = text[len(chosen) + 2:]
   return {**({"selected": selected} if selected else {}),
           **({"text": text} if text is not None else {})}
 

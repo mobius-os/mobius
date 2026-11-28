@@ -4117,6 +4117,14 @@ export default function ChatView({
       const recoveredRows = keepsCurrentTurn
         ? []
         : (startedMessagesFromResponse(response) || [])
+      // The card's picks by option id travel with its answers, exactly as
+      // sent and saved, so the answered card tells a typed reply from a pick
+      // the way the saved card does after a reload.
+      const answerDisposition = {
+        ...(questionSubmissionContext?.selected_options ? { selected_options: questionSubmissionContext.selected_options } : {}),
+        ...response,
+        attachments: questionSubmissionContext?.attachments,
+      }
       if (resolvedAnswers) {
         commitMessages(prev => {
           const updated = [...prev]
@@ -4126,7 +4134,7 @@ export default function ChatView({
             msg.blocks = (msg.blocks || []).map(b => {
               if (b.type !== 'question') return b
               if (questionId && b.question_id !== questionId) return b
-              return { ...b, ...questionAnswerPatch(response.answers || resolvedAnswers, { ...response, attachments: questionSubmissionContext?.attachments }) }
+              return { ...b, ...questionAnswerPatch(response.answers || resolvedAnswers, answerDisposition) }
             })
             updated[lastIdx] = msg
           }
@@ -4137,7 +4145,7 @@ export default function ChatView({
         })
         // A mid-turn question may still live in streamItems rather than the
         // durable message list. Keep both render sources in agreement.
-        patchQuestionAnswers(questionId, response.answers || resolvedAnswers, { ...response, attachments: questionSubmissionContext?.attachments })
+        patchQuestionAnswers(questionId, response.answers || resolvedAnswers, answerDisposition)
       }
       // Acceptance and visible response activity are deliberately separate.
       // Keep the card fixed through this answer-only commit; the stream hook

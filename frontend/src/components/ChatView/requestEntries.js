@@ -66,6 +66,19 @@ export function sharedAnswerValues(questions, answers) {
 }
 
 
+/**
+ * One entry's submitted answer. The owner's card keys answers by prompt; an
+ * agent or app answering the card may key them by request id, and the server
+ * reads either (owner_input_requests.stage_card_answers).
+ */
+export function entryAnswer(answers, entry) {
+  if (!answers || typeof answers !== 'object' || !entry) return undefined
+  const byPrompt = answers[entry.question]
+  if (byPrompt !== undefined && byPrompt !== null && byPrompt !== '') return byPrompt
+  return entry.id ? (answers[entry.id] ?? byPrompt) : byPrompt
+}
+
+
 function answerGiven(value) {
   return Array.isArray(value) ? value.length > 0 : Boolean(value)
 }
@@ -74,7 +87,7 @@ function answerGiven(value) {
 /** Whether an entry acts on its own (a secret, a restart) and is still unsettled. */
 export function selfSettlingOpen(entry, { answers = {}, states = {} } = {}) {
   return [SECRET, RESTART].includes(entryKind(entry))
-    && !entryState(states, entry) && !answerGiven(answers[entry.question])
+    && !entryState(states, entry) && !answerGiven(entryAnswer(answers, entry))
 }
 
 
@@ -88,7 +101,7 @@ export function selfSettlingOpen(entry, { answers = {}, states = {} } = {}) {
 export function shownEntries(questions, { answers = {}, states = {}, closed = false, offered = false } = {}) {
   if (!closed) return questions
   return questions.filter(entry => (
-    entryState(states, entry) || answerGiven(answers[entry.question])
+    entryState(states, entry) || answerGiven(entryAnswer(answers, entry))
     || (offered && selfSettlingOpen(entry, { answers, states }))
   ))
 }
@@ -182,7 +195,7 @@ export function restartEntryOutcome(detail, questionId, requestId) {
   const state = block?.request_states?.[requestId]
   if (state && typeof state === 'object' && state.status) return { kind: 'recorded', state }
   const entry = (block?.questions || []).find(candidate => candidate?.id === requestId)
-  if (detail.open_request_card_id !== questionId || (entry && answerGiven(block.answers?.[entry.question]))) {
+  if (detail.open_request_card_id !== questionId || (entry && answerGiven(entryAnswer(block.answers, entry)))) {
     return { kind: 'gone' }
   }
   return { kind: 'offered' }

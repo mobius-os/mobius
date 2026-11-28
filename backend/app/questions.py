@@ -156,6 +156,26 @@ class AnswerConflict(ValueError):
   """A saved answer needs an owner-visible correction, not an automatic retry."""
 
 
+def typed_after_picks(card: dict, question: dict, answer, picked: str) -> str | None:
+  """The text typed beside picks on a request-list card's multi-select question.
+
+  Such an answer records the picked options' ids, and its text is their labels
+  ("EU, US"), then ", ", then what the owner typed. The record is what keeps
+  the typed part apart from the picks: a typed "Asia" stays typed text, never
+  a pick of Asia. Only a question takes this form; an approval or restart is
+  decided by exactly one option, so typed text there is never a selection.
+  Returns the typed text, or None when the answer is not of this form.
+  """
+  if (not card.get("input_requests") or not question.get("multiSelect")
+      or (question.get("kind") or "question") != "question"
+      or not isinstance(answer, str) or not picked):
+    return None
+  prefix = f"{picked}, "
+  if not answer.startswith(prefix) or not answer[len(prefix):].strip():
+    return None
+  return answer[len(prefix):]
+
+
 def validate_saved_answer(
   card: dict, answers: dict, selections: dict | None,
 ) -> None:
@@ -217,7 +237,8 @@ def validate_saved_answer(
         or any(identity not in options for identity in selected)):
       raise AnswerConflict("The selected option is no longer available.")
     expected = ", ".join(options[identity]["label"] for identity in selected)
-    if matched[key] != expected:
+    if (matched[key] != expected
+        and typed_after_picks(card, spec, matched[key], expected) is None):
       raise AnswerConflict("Your answer does not match the selected options.")
 
 
@@ -236,6 +257,9 @@ def closes_without_reply(card: dict, answers: dict, selections: dict | None) -> 
     spec = specs[key]
     options = {option.get("id"): option for option in spec.get("options", [])}
     quiet = quiet and all(options[identity].get("on_answer") == "close" for identity in selected)
+    # Text typed beside the picks is a message, so it always gets a reply.
+    answer = answers.get(spec.get("question"), answers.get(key))
+    quiet = quiet and answer == ", ".join(options[identity]["label"] for identity in selected)
   return quiet
 
 
@@ -251,7 +275,8 @@ def typed_replies(card: dict) -> list[tuple[str, str]]:
   A request-list card has no such clients: every pick names its option, so
   text without a selection is typed even when it equals a label. Typing
   "Approve" or "Restart now" grants and restarts nothing, and the agent must
-  not read it as the choice.
+  not read it as the choice. Text typed beside picks on a multi-select
+  question (`typed_after_picks`) is a reply too: only that text, not the picks.
   """
   answers = card.get("answers") or {}
   picked = card.get("selected_options") or {}
@@ -260,6 +285,13 @@ def typed_replies(card: dict) -> list[tuple[str, str]]:
     options = question.get("options") or []
     prompt = question.get("question")
     answer = answers.get(prompt, answers.get(question.get("id")))
+    if options and isinstance(picked.get(question.get("id")), list):
+      labels_by_id = {option.get("id"): option.get("label") for option in options}
+      chosen = ", ".join(str(labels_by_id.get(identity)) for identity in picked[question["id"]])
+      typed = typed_after_picks(card, question, answer, chosen)
+      if typed is not None:
+        replies.append((prompt, typed))
+      continue
     if (not options or question.get("id") in picked
         or not isinstance(answer, str) or not answer.strip()):
       continue

@@ -876,6 +876,16 @@ def _confine_agent_card_answer(
   )
 
 
+def _answer_selections(body: schemas.SendMessage) -> dict:
+  """The option picks an `answers_applied` event carries, as the card saved them.
+
+  A live card reads its picks from this record, not from label text, so text
+  the owner typed (even text equal to a label) shows as typed in every tab.
+  """
+  return ({"selected_options": body.selected_options}
+          if body.selected_options is not None else {})
+
+
 def _is_exact_agent_card_retry(
   body: schemas.SendMessage, card: dict,
 ) -> bool:
@@ -1464,7 +1474,7 @@ async def _send_message_impl(
         schedule_claim_settlement(chat_id)
         from app.chat_event_sink import get_active_sink
         event = {"type": "answers_applied", "question_id": body.question_id,
-                 "answers": body.answers, "answer_turn": "none"}
+                 "answers": body.answers, "answer_turn": "none", **_answer_selections(body)}
         sink = get_active_sink(chat_id)
         bc = get_broadcast(chat_id)
         if sink is not None:
@@ -1508,7 +1518,7 @@ async def _send_message_impl(
 
         event = {
           "type": "answers_applied", "question_id": body.question_id,
-          "answers": body.answers,
+          "answers": body.answers, **_answer_selections(body),
           "attachments": body.attachments or [],
         }
         sink = get_active_sink(chat_id)
@@ -1593,7 +1603,7 @@ async def _send_message_impl(
         event = {
           "type": "answers_applied",
           "question_id": body.question_id or pending.question_id,
-          "answers": body.answers,
+          "answers": body.answers, **_answer_selections(body),
         }
         sink = get_active_sink(chat_id)
         bc = get_broadcast(chat_id)
@@ -1654,7 +1664,7 @@ async def _send_message_impl(
           bc.publish({
             "type": "answers_applied",
             "question_id": body.question_id,
-            "answers": body.answers,
+            "answers": body.answers, **_answer_selections(body),
             "attachments": body.attachments or [],
           })
       except chat_queue.PendingAdmissionBlocksPromotion as exc:

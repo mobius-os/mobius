@@ -29,7 +29,7 @@ import FileChips from './FileChips.jsx'
 import Attachments from './Attachments.jsx'
 import { pastedFiles, filePasteNeedsDefaultPrevented } from './pasteUpload.js'
 import { Paperclip } from '@openai/apps-sdk-ui/components/Icon'
-import { ORPHANED_FILE_GROUP, fileBelongsToQuestion, fileQuestionTag, restoredQuestionFiles, resolveQuestionAnswer, questionOptionSubmission, unansweredQuestions } from './questionSubmission.js'
+import { ORPHANED_FILE_GROUP, answeredParts, fileBelongsToQuestion, fileQuestionTag, restoredQuestionFiles, resolveQuestionAnswer, questionOptionSubmission, typedLastAnswer, unansweredQuestions } from './questionSubmission.js'
 import {
   isRestartCardAction,
   restartCardSelectedOptions,
@@ -46,6 +46,7 @@ import {
   QUESTION,
   RESTART,
   SECRET,
+  entryAnswer,
   entryKind,
   entryState,
   mergedEntryStates,
@@ -308,6 +309,12 @@ export default function QuestionCard({
   const showsAnswerControls = answered || shownAnswerableRef.current
   const attachLocked = selectionLocked || submitting || disabled
   const displayAnswers = answeredMap || localAnswer?.body?.answers || submitted?.answers || {}
+  // The picks the answer recorded by option id, from the same source as the
+  // answers. On a list card this record, not label text, says what was picked.
+  const answerRecord = answeredMap
+    ? (submittedOptions ?? submitted?.selectedOptions)
+    : (localAnswer?.body?.selected_options ?? submitted?.selectedOptions)
+  const answerRecorded = Boolean(answerRecord) && typeof answerRecord === 'object'
   const grouped = questions.length > 1
   const restartAction = isRestartCardAction(platformAction)
   const writtenRestartAction = restartAction && platformAction?.version === 2
@@ -380,7 +387,7 @@ export default function QuestionCard({
   // left open keep theirs for the card that republishes them. A list card
   // writes only while it is the answerable one.
   const answeredRequestIds = inputRequests && answered
-    ? questions.filter(q => q.id && displayAnswers[q.question]).map(q => q.id).join('\n')
+    ? questions.filter(q => q.id && entryAnswer(displayAnswers, q)).map(q => q.id).join('\n')
     : ''
   useEffect(() => {
     if (!inputRequests) return
@@ -406,6 +413,11 @@ export default function QuestionCard({
 
   // What the shared Submit carries: choosing Restart now is not an answer.
   const sharedAnswers = inputRequests ? sharedAnswerValues(questions, answers) : answers
+  // A list card sends a multi-select answer's typed text after its picks,
+  // with the picks recorded by id, so the saved card keeps the two apart.
+  const sentAnswers = inputRequests
+    ? Object.fromEntries(Object.entries(sharedAnswers).map(([prompt, value]) => [prompt, typedLastAnswer(value)]))
+    : sharedAnswers
   const unanswered = unansweredQuestions(sharedQuestions, sharedAnswers, otherTexts, readyFiles)
   const answeredCount = sharedQuestions.length - unanswered.length
   // On a list card "all answered" means nothing open is left behind, so an
@@ -543,12 +555,12 @@ export default function QuestionCard({
     const submittedQuestions = inputRequests
       ? sharedQuestions.filter(q => !unanswered.includes(q))
       : questions
-    const optionSubmission = questionOptionSubmission(submittedQuestions, sharedAnswers)
+    const optionSubmission = questionOptionSubmission(submittedQuestions, sentAnswers, { typedBesidePicks: inputRequests })
     // `on_answer: "close"` must not end the conversation while requests stay open.
     if (inputRequests && !allAnswered) optionSubmission.closeOnlySelection = false
     const lines = submittedQuestions.map(q => {
       const own = readyFiles.filter(file => fileBelongsToQuestion(file.group, q.question, questions.length))
-      const val = resolveQuestionAnswer(sharedAnswers[q.question], otherTexts[q.question])
+      const val = resolveQuestionAnswer(sentAnswers[q.question], otherTexts[q.question])
         || (own.length ? `Attached ${own.length} file${own.length === 1 ? '' : 's'}` : '')
       resolved[q.question] = val
       const filesLine = own.length ? `\n  Files: ${own.map(file => file.name).join(', ')}` : ''
@@ -571,7 +583,7 @@ export default function QuestionCard({
       if (accepted === false || accepted?.status === 'locally_queued' || accepted?.status === 'locally_settled') {
         if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
       } else {
-        setSubmitted({ answers: resolved, attachments: answerAttachments })
+        setSubmitted({ answers: resolved, attachments: answerAttachments, selectedOptions: optionSubmission.selected_options })
         clearFiles()
       }
     } catch (error) {
@@ -722,7 +734,7 @@ export default function QuestionCard({
         }
         if (kind === RESTART) {
           const selection = restartPressSelection(q)
-          const answeredText = displayAnswers[q.question] || ''
+          const answeredText = entryAnswer(displayAnswers, q) || ''
           const restartOption = (q.options || []).find(opt => selection?.[q.id]?.[0] === opt.id)
           const restartTextId = `${cardId}-q${qi}`
           return (
@@ -778,25 +790,18 @@ export default function QuestionCard({
           : selected === '__other__'
         const inactive = selectionLocked || disabled || submitting
 
-        const answeredValue = displayAnswers[q.question]
+        const answeredValue = entryAnswer(displayAnswers, q)
           || (submitted ? resolveQuestionAnswer(answers[q.question], otherTexts[q.question]) : '')
         // A list card records which option ids were picked, so a label that
-        // itself contains ", " still highlights correctly.
-        const submittedIds = inputRequests && Array.isArray(submittedOptions?.[q.id])
-          ? submittedOptions[q.id]
-          : null
-        const answeredArr = selectionLocked && isMulti
-          ? (submittedIds
-              ? options.filter(o => submittedIds.includes(o.id)).map(o => o.label)
-              : (answeredValue ? answeredValue.split(', ').map(s => s.trim()) : []))
-          : []
-        const unmatchedAnswers = selectionLocked
-          ? (isMulti
-              ? (submittedIds ? [] : answeredArr.filter(v => !options.some(o => o.label === v)))
-              : (answeredValue && !options.some(o => o.label === answeredValue)
-                  ? [answeredValue]
-                  : []))
-          : []
+        // itself contains ", " still highlights correctly, and text the owner
+        // typed stays in their reply box even when it reads like a label.
+        const answeredChoice = selectionLocked
+          ? answeredParts(q, answeredValue, inputRequests
+              ? { recorded: answerRecorded, ids: Array.isArray(answerRecord?.[q.id]) ? answerRecord[q.id] : null }
+              : {})
+          : { chosen: [], typed: '' }
+        const answeredArr = answeredChoice.chosen
+        const unmatchedAnswers = answeredChoice.typed ? [answeredChoice.typed] : []
         const writtenRestartResponse = Boolean(
           respondedRestartAction
           && submittedOptions
@@ -807,7 +812,7 @@ export default function QuestionCard({
           : unmatchedAnswers.join(', ')
         const answeredWithOther = writtenAnswer.length > 0
         const selectionCount = selectionLocked
-          ? (isMulti ? answeredArr.length : (answeredValue ? 1 : 0))
+          ? (isMulti ? answeredArr.length + (answeredChoice.typed ? 1 : 0) : (answeredValue ? 1 : 0))
           : selectedArr.length
         // Screen-reader names point at the rendered question, not its Markdown.
         const questionTextId = `${cardId}-q${qi}`
@@ -872,7 +877,7 @@ export default function QuestionCard({
                   parsed above so each chosen option highlights correctly. */}
               {visibleOptions.map((opt, oi) => {
                 const isChosen = selectionLocked
-                  ? (isMulti ? answeredArr.includes(opt.label) : answeredValue === opt.label)
+                  ? answeredArr.includes(opt.label)
                   : false
                 const isActive = selectionLocked
                   ? isChosen

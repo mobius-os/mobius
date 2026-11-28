@@ -264,7 +264,9 @@ export function RestartEntry({
           {(error || replyError) && <div className="qcard__submit-error" role="status">{error || replyError}</div>}
         </>
       )}
-      {!open && answeredText && !state && reply}
+      {/* A written reply stays where it was typed, whatever the entry settles
+          on later. */}
+      {!open && answeredText && reply}
     </>
   )
 }
