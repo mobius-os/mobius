@@ -511,12 +511,14 @@ async def test_a_superseded_cards_restart_cannot_be_pressed_and_one_wait_stands(
 # ---- Secret entries ---------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code, outcome", [(0, "completed"), (3, "failed")])
 async def test_a_secret_value_reaches_only_its_consumer_not_broadcasts_or_results(
-  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer, caplog,
+  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer, caplog, code, outcome,
 ):
   from app.broadcast import create_broadcast, remove_broadcast
 
   monkeypatch.setattr("app.routes.chats_stream._schedule_continuation", lambda **kw: None)
+  consumer["code"] = code
   inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
   entry = inputs.entry(inputs.cards(chat.id)[-1], "mail-key")
@@ -527,9 +529,9 @@ async def test_a_secret_value_reaches_only_its_consumer_not_broadcasts_or_result
   try:
     response = inputs.submit_secret(client, auth, chat.id, entry["id"])
     assert response.status_code == 200 and response.json() == {"status": "consuming"}, response.text
-    assert inputs.wait_for_secret(entry["id"]) == "completed"
+    assert inputs.wait_for_secret(entry["id"]) == outcome
     again = inputs.submit_secret(client, auth, chat.id, entry["id"])
-    assert again.status_code == 200 and again.json() == {"status": "completed"}, again.text
+    assert again.status_code == 200 and again.json() == {"status": outcome}, again.text
   finally:
     remove_broadcast(chat.id)
 
