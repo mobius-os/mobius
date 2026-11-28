@@ -607,6 +607,12 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
         "Not an open work claim of this Goal: " + named_ids(sorted(unknown))
         + ". " + held_claims_hint(held)
       )
+    from app.owner_input_requests import RequestError, require_approval_granted
+    try:
+      for work_key in sorted(set(finished_claims)):
+        require_approval_granted(db, goal.chat_id, work_key)
+    except RequestError as exc:
+      raise GoalPlanError(str(exc)) from exc
     values.update(status=status, result=outcome_text, next_action=None,
                   completed_at=datetime.now(UTC), completion_run_id=run.id)
   else:

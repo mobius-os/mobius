@@ -3145,9 +3145,8 @@ async def _publish_open_owner_requests(chat_id: str, sink, run_gen: int | None =
 
   Every open request, of every kind, is an entry of one request-list card,
   oldest first; the card never bars a turn (`Chat.open_request_card_id`) and
-  each entry is settled on its own. A request that can no longer be shown as
-  asked (an approval whose claim is gone, a restart with no restart-loadable
-  boot) is withdrawn with its reason first. A restart entry is derived now,
+  each entry is settled on its own. A restart request that can no longer be
+  shown (no restart-loadable boot) is withdrawn with its reason first. A restart entry is derived now,
   for this run and the boot current now, and the card commit links its
   activation wait. The card supersedes the previous list card even when
   nothing changed, so the open list is always the last item of the latest
@@ -3206,7 +3205,7 @@ async def _publish_open_owner_requests_once(
     ).filter(models.Chat.id == chat_id).one()
     if rows and pending is None:
       for row in rows:
-        reason = owner_input_cards.unshowable_reason(read_db, chat_id, row)
+        reason = owner_input_cards.unshowable_reason(row)
         if reason is not None:
           # Withdrawn with its reason, never silently dropped; the agent's
           # next turn start reports it as settled by the platform.

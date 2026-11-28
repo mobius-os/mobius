@@ -655,6 +655,33 @@ def stage_approvals_withdrawn(
       row.updated_at = now
 
 
+def require_approval_granted(db: Session, chat_id: str, work_key: str) -> None:
+  """Completing an action this chat asked its owner to approve needs the
+  owner's chosen option.
+
+  Refused while its newest approval request is open, or when that request
+  closed without an option chosen (withdrawn): reporting the action done
+  would mean the agent acted without its owner. An action never put to the
+  owner is not fenced; a declined approval is still a choice, which the
+  agent reads from the option it names.
+  """
+  row = next((
+    row for row in db.query(models.OwnerInputRequest).filter(
+      models.OwnerInputRequest.chat_id == chat_id,
+    ).order_by(models.OwnerInputRequest.created_at.desc(),
+               models.OwnerInputRequest.id.desc())
+    if request_kind(row) == APPROVAL and row.spec_json.get("work_key") == work_key
+  ), None)
+  if row is None or _settled_report(row).get("option_chosen"):
+    return
+  state = ("is still open" if row.status == "open"
+           else f"was {row.status} without the owner choosing an option")
+  raise RequestError(
+    f"the approval request {row.key!r} for this action {state}; complete it "
+    "only after the owner chooses on the card, or release the claim"
+  )
+
+
 RESOLVE_SOURCES = ("owner_message", "found")
 
 

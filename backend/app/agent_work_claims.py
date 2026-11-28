@@ -418,6 +418,9 @@ def claim_work(
   db.refresh(row)
   previous_follow_status = _stage_goal_owner_change(db, row, previous=previous,
     previous_run_id=previous_run_id, previous_goal_id=previous_goal_id)
+  _stage_approvals_withdrawn(
+    db, previous, key, "the work claim on its action was transferred to another chat",
+  )
   stage_retire_obsolete_transfer_notices(db, claim_id=row.id)
   db.add(models.AgentWorkClaimRevocation(
     claim_id=row.id, revision=previous_revision + 1,
@@ -445,6 +448,24 @@ def claim_work(
   # Only this request's newly-created obligation may be delivered inline.
   result["_created_transfer_notice_revision"] = previous_revision + 1
   return result
+
+
+def _stage_approvals_withdrawn(
+  db: Session, chat_id: str | None, work_key: str, reason: str,
+) -> None:
+  """An approval is open only while its chat holds the claim on its action.
+
+  Every transition that ends this chat's hold (release, completion, a
+  peer's transfer) withdraws, in its own transaction, the chat's open
+  approvals for the action, reported as the platform's withdrawal: the owner
+  is never offered an action this chat no longer holds. Withdrawing an
+  approval releases its claim the other way (`owner_input_requests.withdraw`),
+  after the row is already closed, so neither direction recurses.
+  """
+  if chat_id is None:
+    return
+  from app.owner_input_requests import stage_approvals_withdrawn
+  stage_approvals_withdrawn(db, chat_id, {work_key}, reason=reason)
 
 
 @dataclass(frozen=True)
@@ -494,6 +515,11 @@ def _stage_settle(
     db, row, ("completed" if complete else
               "owner_deleted" if outcome == _DELETED_OWNER_OUTCOME else "released"),
     outcome,
+  )
+  _stage_approvals_withdrawn(
+    db, owner_chat_id, work_key,
+    f"the work claim on its action was {'completed' if complete else 'released'}: "
+    + claim_text(outcome, work_key, "outcome"),
   )
   db.expire(row)
   return ReleasedClaim(
@@ -580,8 +606,8 @@ def stage_settle_goal_claims(
   the claims it names in ``finished_keys`` and detaches (keeps open, without
   a Goal) the claim of an approval request the chat still asks; every other
   open claim, and every claim of a stopped or dismissed Goal, is released so
-  followers may reclaim it, and an open approval for a released claim is
-  withdrawn with it. A detached claim has no Goal left to settle it, so the
+  followers may reclaim it (which withdraws an open approval for it,
+  `_stage_settle`). A detached claim has no Goal left to settle it, so the
   repair below never releases it; withdrawing the approval does. The caller
   may nudge exact-Goal result delivery after commit; immutable subscribed
   outcomes do not depend on that nudge.
@@ -623,11 +649,6 @@ def stage_settle_goal_claims(
     item = _stage_settle(db, row, complete=complete, outcome=outcome)
     if item is not None:
       settled.append(item)
-  from app.owner_input_requests import stage_approvals_withdrawn
-  stage_approvals_withdrawn(
-    db, chat_id, {item.work_key for item in settled if item.state == "released"},
-    reason=f"its Goal was {status}, which released the claim on its action",
-  )
   db.flush()
   return settled
 
@@ -742,6 +763,9 @@ def finish_work(
     )
   if row.owner_chat_id != chat_id:
     raise ValueError("Only the current claim owner can finish or release it.")
+  if not release and row.completed_at is None and row.released_at is None:
+    from app.owner_input_requests import require_approval_granted
+    require_approval_granted(db, chat_id, key)
   if (
     row.completed_at is None and row.released_at is None
     and _stage_settle(

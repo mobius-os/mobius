@@ -170,9 +170,17 @@ def test_an_approval_named_as_finished_completes_with_its_goal(client, owner_tok
   agent = _agent_run_auth(db, chat_id, "goal-root")
   inputs.add(client, chat_id, agent, "publish", **inputs.APPROVAL)
   _finish_tasks(client, db, chat_id)
+  finish = {"complete": True, "finished_claims": [inputs.APPROVAL["work_key"]]}
 
-  completed = _update(client, db, chat_id, {
-    "complete": True, "finished_claims": [inputs.APPROVAL["work_key"]]})
+  # Not done while the owner has not chosen.
+  refused = _update(client, db, chat_id, finish)
+  assert refused.status_code == 422 and "still open" in refused.text, refused.text
+  with SessionLocal() as session:
+    row = requests.open_request_by_key(session, chat_id, "publish")
+    row.status, row.answered_by, row.answer_json = "answered", "card", {
+      "text": "Publish", "selected": ["0"]}
+    session.commit()
+  completed = _update(client, db, chat_id, finish)
 
   assert completed.status_code == 200, completed.text
   with SessionLocal() as session:

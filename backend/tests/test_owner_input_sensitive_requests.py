@@ -226,22 +226,89 @@ async def test_declining_an_approval_answers_the_request_but_keeps_the_claim(
     assert requests.open_snapshot(session, chat.id)["open"] == []
 
 
-@pytest.mark.asyncio
-async def test_an_approval_whose_claim_was_released_is_withdrawn_not_shown(
-  client, chat, db, run_auth, monkeypatch,
-):
+def _finish_claim(db, chat_id, *, release, outcome="Done."):
+  """Settle the approval's claim as finish_agent_work does."""
   from app.agent_work_claims import finish_work
 
-  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
   owner = db.query(models.Owner).first()
-  finish_work(db, owner_id=owner.id, chat_id=chat.id, work_key=APPROVAL["work_key"],
-              outcome="Not needed after all.", release=True)
+  return finish_work(db, owner_id=owner.id, chat_id=chat_id, work_key=APPROVAL["work_key"],
+                     outcome=outcome, release=release)
+
+
+@pytest.mark.asyncio
+async def test_releasing_an_approvals_claim_withdraws_it_at_once(
+  client, chat, db, run_auth, monkeypatch,
+):
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+
+  _finish_claim(db, chat.id, release=True, outcome="Not needed after all.")
+
+  # Withdrawn with the release, not at the next turn end.
+  row = inputs.request_row("publish-notes")
+  assert row.status == "withdrawn" and row.outcome_json["by"] == "platform"
+  assert "released" in row.outcome_json["reason"]
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  assert inputs.cards(chat.id) == []
+
+
+@pytest.mark.asyncio
+async def test_a_peer_transfer_withdraws_the_approval_and_refuses_its_answer(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  from app.agent_work_claims import claim_work
+
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  card = inputs.cards(chat.id)[0]
+  entry = inputs.entry(card, "publish-notes")
+  peer_id, _peer_auth = _other_chat(client, auth, db)
+
+  claim_work(db, owner_id=db.query(models.Owner).first().id, chat_id=peer_id,
+             run_id=f"peer-{peer_id}", work_key=APPROVAL["work_key"], summary="Publish",
+             takeover_reason="The release moved to the peer chat.",
+             expected_owner_chat_id=chat.id)
+
+  row = inputs.request_row("publish-notes")
+  assert row.status == "withdrawn" and row.outcome_json["by"] == "platform"
+  assert "transferred" in row.outcome_json["reason"]
+  response = client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={
+    "content": f"- {APPROVAL['prompt']}: Publish", "hidden": True,
+    "answers": {APPROVAL["prompt"]: "Publish"}, "question_id": card["question_id"],
+    "selected_options": {entry["id"]: ["0"]},
+  })
+  assert response.json()["detail"]["code"] == "card_out_of_date", response.text
+  assert inputs.request_row("publish-notes").status == "withdrawn"
+
+
+@pytest.mark.asyncio
+async def test_an_approved_action_completes_only_after_the_owner_chose(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+
+  with pytest.raises(requests.RequestError, match="still open"):
+    _finish_claim(db, chat.id, release=False)
 
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  card = inputs.cards(chat.id)[0]
+  chosen = client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={
+    "content": f"- {APPROVAL['prompt']}: Publish", "hidden": True,
+    "answers": {APPROVAL["prompt"]: "Publish"}, "question_id": card["question_id"],
+    "selected_options": {inputs.entry(card, "publish-notes")["id"]: ["0"]},
+  })
+  assert chosen.status_code == 202, chosen.text
+  assert _finish_claim(db, chat.id, release=False)["state"] == "completed"
 
-  assert inputs.cards(chat.id) == []
-  row = inputs.request_row("publish-notes")
-  assert row.status == "withdrawn" and "work claim" in row.outcome_json["reason"]
+
+def test_an_action_whose_approval_was_withdrawn_unanswered_cannot_complete(
+  client, chat, db, run_auth,
+):
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+  inputs.edit(client, chat.id, run_auth, op="withdraw", key="publish-notes",
+              reason="Asked too early.")
+  with SessionLocal() as session:
+    with pytest.raises(requests.RequestError, match="withdrawn without the owner"):
+      requests.require_approval_granted(session, chat.id, APPROVAL["work_key"])
 
 
 # ---- Every kind on one card, oldest first ----------------------------------

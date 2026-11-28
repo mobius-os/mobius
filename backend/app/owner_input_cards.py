@@ -4,7 +4,7 @@ Every open request is an entry of the one request-list card
 (`owner_input_requests.compose_card`); this module supplies the parts only
 the platform may derive: a restart entry's exact action, bound to the boot
 that is current when it is shown, and the activation wait its card commit
-links, plus why an open request can no longer be shown as asked.
+links, plus why an open restart request can no longer be shown.
 
 Building an entry never grants anything: a restart entry's action is derived
 here, never supplied by the agent.
@@ -39,29 +39,17 @@ def activation_wait_for(question_id: str, run: models.ChatRun, requirement: dict
   }
 
 
-def unshowable_reason(db, chat_id: str, row: models.OwnerInputRequest) -> str | None:
+def unshowable_reason(row: models.OwnerInputRequest) -> str | None:
   """Why this open request can no longer be shown as asked, or None.
 
-  An approval whose claim this chat no longer holds (released by the agent or
-  its Goal's end, completed, or transferred) could authorise an action this
-  chat no longer owns. A restart needs a restart-loadable boot to bind to.
-  Such a request is withdrawn with this reason, never silently dropped.
+  A restart needs a restart-loadable boot to bind to; such a request is
+  withdrawn with this reason, never silently dropped. (An approval whose
+  claim this chat no longer holds was already withdrawn when the claim
+  changed, `agent_work_claims._stage_settle`.)
   """
   from app import owner_input_requests as requests, restart_ledger
 
-  spec = row.spec_json or {}
-  kind = requests.request_kind(spec)
-  if kind == requests.APPROVAL:
-    claim = db.query(models.AgentWorkClaim).filter(
-      models.AgentWorkClaim.work_key == spec["work_key"],
-    ).first()
-    if (claim is None or claim.owner_chat_id != chat_id
-        or claim.released_at is not None or claim.completed_at is not None):
-      return (
-        "this chat no longer holds the work claim for its action; add a new "
-        "approval request if the action is still needed"
-      )
-  if kind == requests.RESTART and not restart_ledger.current_boot_id():
+  if requests.request_kind(row) == requests.RESTART and not restart_ledger.current_boot_id():
     return "Möbius is not running a restart-loadable platform boot"
   return None
 
