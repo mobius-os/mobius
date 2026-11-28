@@ -187,3 +187,49 @@ def test_an_approval_named_as_finished_completes_with_its_goal(client, owner_tok
     claim = session.query(models.AgentWorkClaim).filter_by(
       work_key=inputs.APPROVAL["work_key"]).one()
     assert claim.completed_at is not None
+
+
+def test_a_request_recorded_while_the_goal_was_stopped_fences_it_once_resumed(
+  client, owner_token, db,
+):
+  chat_id = _planned_goal(client, owner_token, db)
+  _finish_tasks(client, db, chat_id)
+  with SessionLocal() as session:
+    session.get(models.ChatGoal, "goal-1").status = "stopped"
+    session.commit()
+  # Recorded by a turn with no Goal attached.
+  requests.add_request(db, chat_id=chat_id, run_id=None, goal_id=None,
+                       key="release-target", spec={"prompt": "Staging or production?"},
+                       blocks={"tasks": ["deploy"]})
+
+  assert inputs.start_turn(chat_id, "resume-run", "continue")
+  refused = _update(client, db, chat_id, {"complete": True}, run_id="resume-run")
+
+  assert refused.status_code == 422 and "release-target" in refused.text, refused.text
+  assert inputs.request_row("release-target").goal_id == "goal-1"
+  with SessionLocal() as session:
+    requests.withdraw(session, chat_id=chat_id, ref="release-target", reason="Moot.")
+  completed = _update(client, db, chat_id, {"complete": True}, run_id="resume-run")
+  assert completed.status_code == 200, completed.text
+
+
+def test_a_request_recorded_before_mid_turn_promotion_belongs_to_the_promoted_goal(chat, db):
+  from app.chat_writer import PromoteRunToGoal, get_writer
+
+  run = models.ChatRun(id="ordinary", root_run_id="ordinary", chat_id=chat.id, status="running")
+  db.add(run)
+  db.commit()
+  requests.add_request(db, chat_id=chat.id, run_id=run.id, goal_id=None,
+                       key="release-target", spec={"prompt": "Staging or production?"},
+                       blocks={"tasks": ["deploy"]})
+
+  promoted = get_writer()._promote_run_to_goal(db, PromoteRunToGoal(
+    chat_id=chat.id, run_token=run.id, objective="Ship the release"))
+
+  assert inputs.request_row("release-target").goal_id == promoted["goal_id"]
+  with SessionLocal() as session:
+    goal = session.get(models.ChatGoal, promoted["goal_id"])
+    goal.plan_json = {"tasks": TASKS}
+    session.commit()
+    with pytest.raises(requests.RequestError, match="release-target"):
+      requests.require_tasks_not_waiting_on_owner(session, goal, [], completing=True)

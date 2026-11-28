@@ -1053,26 +1053,33 @@ def goal_waits_on_request_card(
 
   Such a Goal has handed its next step to the owner, exactly as with a saved
   question card, even though the card does not bar other turns. A request
-  belongs to the Goal that recorded it; one recorded while no Goal was
-  attached (the Goal was stopped at that moment and resumed later) belongs to
-  the Goal whose tasks it says it blocks.
+  belongs to the Goal it names (`stage_adopt_goal_less_requests`).
   """
   if not card_id:
     return False
-  rows = db.query(models.OwnerInputRequest).filter(
+  return db.query(models.OwnerInputRequest.id).filter(
     models.OwnerInputRequest.chat_id == chat_id,
     models.OwnerInputRequest.status == "open",
     models.OwnerInputRequest.published_question_id == card_id,
-  ).all()
-  if any(row.goal_id == goal_id for row in rows):
-    return True
-  unowned = [row for row in rows if row.goal_id is None]
-  if not unowned:
-    return False
-  task_ids = goal_task_ids(db, goal_id) or set()
-  return any(
-    task_ids.intersection((row.blocks_json or {}).get("tasks") or []) for row in unowned
-  )
+    models.OwnerInputRequest.goal_id == goal_id,
+  ).first() is not None
+
+
+def stage_adopt_goal_less_requests(db: Session, chat_id: str, goal_id: str) -> None:
+  """Give an open Goal that a run attaches this chat's open requests that
+  belong to no Goal, in the admitting transaction.
+
+  They were recorded while no Goal was attached: earlier in a turn promoted
+  to this Goal, or while the Goal was stopped. Promotion adopts that
+  attempt's claims the same way, so a request's Goal is simply the one it
+  names. Neither its revision nor its update time changes: adoption is not
+  an edit the owner sees, and an agent's concurrent edit still applies.
+  """
+  db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.chat_id == chat_id,
+    models.OwnerInputRequest.status == "open",
+    models.OwnerInputRequest.goal_id.is_(None),
+  ).update({models.OwnerInputRequest.goal_id: goal_id}, synchronize_session=False)
 
 
 def shown_request_cards(db: Session, chat_ids: list[str]) -> dict[str, str]:
@@ -1114,15 +1121,13 @@ def require_tasks_not_waiting_on_owner(
   Recording a request is not an answer. This is the one place the list is
   enforced rather than advised: finishing the blocked work would mean the
   agent proceeded without its owner. Only this Goal's requests fence its
-  tasks (and one recorded while no Goal was attached, which names its task
-  ids); another Goal's request never holds a task that shares an id. A
+  tasks; another Goal's request never holds a task that shares an id. A
   completing Goal is refused only by its own open requests that fence a task
   of its plan; an offer the agent leaves open for the owner (no blocks,
   blocked work described only, or another Goal's) does not hold a finished
   outcome open.
   """
-  rows = [row for row in open_requests(db, goal.chat_id)
-          if row.goal_id in (goal.id, None)]
+  rows = [row for row in open_requests(db, goal.chat_id) if row.goal_id == goal.id]
   waiting = {
     task: row.key for row in rows for task in (row.blocks_json or {}).get("tasks", [])
   }
@@ -1138,8 +1143,7 @@ def require_tasks_not_waiting_on_owner(
   task_ids = goal_task_ids(db, goal.id) or set()
   fencing = [
     row.key for row in rows
-    if row.goal_id == goal.id
-    and task_ids.intersection((row.blocks_json or {}).get("tasks") or [])
+    if task_ids.intersection((row.blocks_json or {}).get("tasks") or [])
   ]
   if fencing:
     raise RequestError(
