@@ -356,12 +356,12 @@ def open_requests(db: Session, chat_id: str) -> list[models.OwnerInputRequest]:
 
 
 def find_open(db: Session, chat_id: str, ref: str) -> models.OwnerInputRequest:
-  """Resolve an id or key to this chat's open request, never another chat's.
+  """Resolve a key to this chat's open request, never another chat's.
 
-  Agents name a request by key; the platform's own edits (a withdrawal at
-  publication) use the id. A request that is no longer open is named with
-  what closed it, so an edit that lost a race with an answer says so."""
-  matches = (models.OwnerInputRequest.id == ref) | (models.OwnerInputRequest.key == ref)
+  Keys are unique among a chat's open requests. A request that is no longer
+  open is named with what closed it, so an edit that lost a race with an
+  answer says so."""
+  matches = models.OwnerInputRequest.key == ref
   row = (
     db.query(models.OwnerInputRequest)
     .filter(models.OwnerInputRequest.chat_id == chat_id,
@@ -1347,13 +1347,14 @@ def require_card_answers_current(
   """
   if not card.get("input_requests"):
     return
-  require_answerable_entries(card, answers, selections)
   if selections:
     # The route validated these too; the writer re-binds every selection to
-    # the exact saved options, so an approval is settled only by its own
-    # option ids, whatever a caller sends.
+    # the exact saved options (and what the card may settle), so an approval
+    # is settled only by its own option ids, whatever a caller sends.
     from app.questions import validate_saved_answer
     validate_saved_answer(card, answers, selections)
+  else:
+    require_answerable_entries(card, answers, selections)
   for question in card.get("questions") or []:
     request_id = question.get("id")
     answer = answers.get(question.get("question"), answers.get(request_id))
