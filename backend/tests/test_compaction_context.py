@@ -129,6 +129,8 @@ def test_every_top_level_turn_arms_a_restore_that_carries_open_requests(
   pytest.param("codex", None, True, False, True, id="codex-new-thread"),
   pytest.param("codex", "s-1", True, False, False, id="codex-resumed"),
   pytest.param("codex", "s-1", True, True, True, id="codex-resumed-after-compaction"),
+  # resumable False here: the runner finds the thread gone and reseeds it.
+  pytest.param("codex", "s-1", False, False, True, id="codex-reseeded"),
 ])
 def test_only_a_new_or_compacted_provider_context_gets_the_whole_open_list_at_turn_start(
   client, auth, db, monkeypatch, provider, session_id, resumable, compacted, whole,
@@ -156,7 +158,11 @@ def test_only_a_new_or_compacted_provider_context_gets_the_whole_open_list_at_tu
   prompts = []
 
   async def runner(**kwargs):
-    prompts.append(kwargs["user_message"])
+    prompt = kwargs["user_message"]
+    if provider == "codex" and not resumable:
+      from app.chat_branches import with_resumed_context
+      prompt = with_resumed_context(prompt, kwargs["resumed_context"])
+    prompts.append(prompt)
     return {"session_id": "s-1", "cost_usd": 0.0, "error": None}
 
   monkeypatch.setattr(f"app.{provider}_sdk_runner.run_{provider}_sdk_turn", runner)

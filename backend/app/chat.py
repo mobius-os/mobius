@@ -3308,6 +3308,21 @@ def _open_requests_context(db, chat_id: str, run_token: str, *, fresh_context: b
   )
 
 
+def _reseed_context(chat_id: str, resumed_context: str | None,
+                    *, resumed: bool) -> str | None:
+  """The history a resumed Codex thread is reseeded with if the runner finds
+  it gone, and then the whole open request list too: the prompt carries only
+  the open keys, chosen for a session that turned out not to exist."""
+  if not resumed:
+    return resumed_context
+  from app.database import SessionLocal
+  from app.owner_input_requests import build_open_requests_context
+  # The prompt's own copy carries any "the owner wrote" framing.
+  with SessionLocal() as read_db:
+    requests_text = build_open_requests_context(read_db, chat_id)
+  return "\n\n".join(part for part in (resumed_context, requests_text) if part) or None
+
+
 async def _admit_with_selected_results(
   db, chat_id: str, run_token: str, run_gen: int | None,
   *, raw_message: str, user_message: str, context_marker: str | None,
@@ -7057,7 +7072,10 @@ async def _run_chat_impl_with_db(
         db=db,
         agent_settings=runner_agent_settings,
         system_prompt=system_prompt,
-        resumed_context=resumed_context_fallback,
+        resumed_context=_reseed_context(
+          chat_id, resumed_context_fallback,
+          resumed=codex_session_id is not None and result_context_marker is not None,
+        ),
         fork_from=branch_fork,
         should_abort=lambda: _run_generation_superseded(chat_id, run_gen),
         retire_native_goal=historical_goal_mode,
