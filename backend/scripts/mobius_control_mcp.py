@@ -1723,31 +1723,18 @@ _TOOL_DEFINITIONS = {
   OWNER_INPUT_TOOL: {
     "name": OWNER_INPUT_TOOL,
     "description": (
-      "Record, revise or withdraw something you need from the owner, without "
-      "ending your turn. Use it the moment a decision is missing, then keep "
-      "doing all work that does not depend on it. Whatever is open when your "
-      "turn ends is shown on one card that never holds the chat. op add "
-      "records a request under a short stable key (adding an existing open "
-      "key revises it, so a retry never duplicates); update changes the "
-      "fields you pass; resolve records an answer you now have without the "
-      "card; withdraw closes one that no longer matters, with a reason, and "
-      "releases an approval's claim (no finish_agent_work needed); list reads "
-      "the state. When the owner writes instead of answering, resolve what "
-      "their message answers with their words as evidence, withdraw what no "
-      "longer matters and update what changed. Never resolve a request by "
-      "guessing, and tell the owner in your reply what you resolved or "
-      "withdrew. Every result, like the <open_owner_requests> block at the "
-      "start of each turn, is the complete open list: trust it over your "
-      "memory and never ask again what is already open. That block and list "
-      "also report what was settled since your last turn. A refused call "
-      "records nothing. Recording a request is never an answer or permission: "
-      "do not act on what it blocks. blocks.tasks is enforced (a named Goal "
-      "task cannot be completed while the request is open); blocks.work is "
-      "only a note. Approval, restart and secret requests are settled only by "
-      "the owner on the card, never by you. For an approval, do not call "
-      "claim_agent_work first: add claims its work_key; if another chat owns "
-      "or completed it, nothing is recorded and the result is held_by_peer or "
-      "completed: do not duplicate."
+      "Record, revise or withdraw something you need from the owner without "
+      "ending your turn; whatever is open when your turn ends is shown on one "
+      "card that never holds the chat. add records a request under a short "
+      "stable key (adding an open key revises it, so a retry never "
+      "duplicates); update changes only the fields you pass; resolve records "
+      "an answer you have without the card; withdraw closes one with a "
+      "reason; list reads the open and settled requests. A refused call "
+      "records nothing. Only the owner settles approval, restart and secret "
+      "requests, on the card. An approval's add claims its work_key (do not "
+      "call claim_agent_work first) and withdrawing it releases the claim; if "
+      "another chat owns the action or it already completed, nothing is "
+      "recorded and the result (held_by_peer or completed) says what to do."
     ),
     "inputSchema": {
       "type": "object",
@@ -1755,9 +1742,9 @@ _TOOL_DEFINITIONS = {
         "op": {
           "type": "string", "enum": ["add", "update", "withdraw", "resolve", "list"],
           "description": (
-            "Each result names what happened: add is created, revised or "
-            "unchanged; withdrawing an approval also says whether its claim "
-            "was released. list returns the open and the settled requests."
+            "Each edit returns what happened (created, revised, unchanged, "
+            "resolved or withdrawn, with released for an approval's claim) "
+            "and the open list."
           ),
         },
         "kind": {
@@ -1780,7 +1767,6 @@ _TOOL_DEFINITIONS = {
             "but list names the request by it."
           ),
         },
-        "header": {"type": "string", "maxLength": 80},
         "prompt": {
           "type": "string", "maxLength": 300,
           "description": (
@@ -2562,6 +2548,8 @@ _PEER_TOOLS_ABSENT_MESSAGE = (
 
 # A session started before these tools were retired still carries instructions
 # that name them. Its call is not run; the refusal says what replaced them.
+# Transitional: remove this map and its branch below in the release after the
+# one that retired these tools, once no live session can still name them.
 _RETIRED_CARD_TOOLS = {
   "request_question": "question",
   "request_approval": "approval",

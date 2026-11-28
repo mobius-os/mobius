@@ -684,7 +684,7 @@ def test_peer_tool_descriptions_cut_coordination_calls():
   assert "never paste" in send["inputSchema"]["properties"]["body"]["description"]
   approval = tools[control.OWNER_INPUT_TOOL]["description"]
   assert "do not call claim_agent_work first" in approval
-  assert "nothing is recorded and the result is held_by_peer" in approval
+  assert "nothing is recorded and the result (held_by_peer or completed)" in approval
   assert "needs no owner approval" in tools[control.CLAIM_AGENT_WORK_TOOL]["description"]
   finish = tools[control.FINISH_AGENT_WORK_TOOL]["description"]
   assert "Usually unnecessary" in finish and "finished_claims" in finish
@@ -1667,41 +1667,29 @@ def test_a_settled_goal_does_not_offer_its_old_next_action(monkeypatch):
     assert ("Next action: Run the probe" in control._call_update_goal({})) is shown
 
 
-def test_owner_input_description_owns_the_open_list_and_closing_procedure():
-  """How to read the open list and close what an owner message settled is
-  the tool's procedure; core.md keeps only the invariants."""
-  control = _control_module()
-  tool = " ".join(control._TOOL_DEFINITIONS[control.OWNER_INPUT_TOOL]["description"].split())
-  assert "the <open_owner_requests> block at the start of each turn" in tool
-  assert "trust it over your memory and never ask again what is already open" in tool
-  assert "adding an existing open key revises it, so a retry never duplicates" in tool
-  assert "A refused call records nothing" in tool
-  assert ("When the owner writes instead of answering, resolve what their message answers "
-          "with their words as evidence, withdraw what no longer matters and update what "
-          "changed") in tool
-  assert "Never resolve a request by guessing" in tool
-  assert "tell the owner in your reply what you resolved or withdrew" in tool
-  assert "Approval, restart and secret requests are settled only by the owner on the card" in tool
-  assert "also report what was settled since your last turn" in tool
-
-
-def test_owner_input_description_stays_short_and_keeps_its_fences():
-  """Kind-specific detail lives in the field descriptions and the skills; the
-  description keeps only what every call needs, fences first."""
+def test_owner_input_description_holds_mechanics_and_leaves_policy_to_core():
+  """The description says what each op does, returns and enforces; when to
+  ask and how to treat an open request is core.md's policy, said once."""
   control = _control_module()
   definition = control._TOOL_DEFINITIONS[control.OWNER_INPUT_TOOL]
   tool = " ".join(definition["description"].split())
-  assert len(tool.split()) <= 300
-  assert "Recording a request is never an answer or permission" in tool
-  assert "blocks.tasks is enforced" in tool and "blocks.work is only a note" in tool
-  assert "releases an approval's claim (no finish_agent_work needed)" in tool
+  assert len(tool.split()) <= 160
+  assert "adding an open key revises it, so a retry never duplicates" in tool
+  assert "A refused call records nothing" in tool
+  assert "Only the owner settles approval, restart and secret requests, on the card" in tool
+  assert "withdrawing it releases the claim" in tool
+  for policy in ("never ask again", "writes instead", "do not act on", "next_action"):
+    assert policy not in tool, policy
   properties = definition["inputSchema"]["properties"]
+  # Edits return what happened and the open list, nothing more.
+  assert "created, revised, unchanged, resolved or withdrawn" in properties["op"]["description"]
+  assert "and the open list" in properties["op"]["description"]
   # The request is named by key only; id stays in results for sealed submits.
-  assert "id" not in properties
+  assert "id" not in properties and "header" not in properties
   assert properties["options"]["items"]["required"] == ["label"]
   assert "platform-maintenance" in properties["kind"]["description"]
   assert "secure-input" in properties["kind"]["description"]
-  assert "created, revised or unchanged" in properties["op"]["description"]
+  assert "none can be completed" in properties["blocks"]["properties"]["tasks"]["description"]
   assert "a note, not enforced" in properties["blocks"]["properties"]["work"]["description"]
 
 
