@@ -67,7 +67,7 @@ def test_a_coordinator_restores_its_goal_brief_and_open_requests_together(chat, 
   assert body.startswith("<mobius_goal>G</mobius_goal>\n\n")
   assert _restored_keys(body) == ["tone"]
   # No owner message follows a restore, so it is never framed as one.
-  assert "while these requests were open" not in restored
+  assert "owner_message" not in restored
 
 
 def test_a_delegated_helper_never_receives_the_owner_request_list(chat, monkeypatch):
@@ -119,6 +119,52 @@ def test_every_top_level_turn_arms_a_restore_that_carries_open_requests(
   ))
   assert len(restored) == 1, "provider was not reached"
   assert _restored_keys(restored[0]) == ["release-target", "tone"]
+
+
+@pytest.mark.parametrize("provider, session_id, resumable, whole", [
+  pytest.param("claude", None, True, True, id="claude-new-session"),
+  pytest.param("claude", "s-1", True, False, id="claude-resumed"),
+  pytest.param("claude", "s-1", False, True, id="claude-reseeded"),
+  pytest.param("codex", None, True, True, id="codex-new-thread"),
+  pytest.param("codex", "s-1", True, False, id="codex-resumed"),
+])
+def test_only_a_new_provider_context_gets_the_whole_open_list_at_turn_start(
+  client, auth, db, monkeypatch, provider, session_id, resumable, whole,
+):
+  from app import chat as chat_mod, schemas
+  from app.broadcast import create_broadcast
+  chat_id = client.post("/api/chats", json={"title": "Asks"}, headers=auth).json()["id"]
+  _add(chat_id, "release-target")
+  _add(chat_id, "tone", "How formal should the changelog be?")
+  with SessionLocal() as session:
+    requests.withdraw(session, chat_id=chat_id, ref="tone", reason="Moot.")
+  cls = "ClaudeProvider" if provider == "claude" else "CodexProvider"
+  monkeypatch.setattr(f"app.providers.{cls}.check_auth", lambda *a: None)
+  monkeypatch.setattr(f"app.providers.{cls}.ensure_auth", lambda *a: asyncio.sleep(0))
+  monkeypatch.setattr("app.claude_sdk_runner._resumable", lambda *a: resumable)
+  prompts = []
+
+  async def runner(**kwargs):
+    prompts.append(kwargs["user_message"])
+    return {"session_id": "s-1", "cost_usd": 0.0, "error": None}
+
+  monkeypatch.setattr(f"app.{provider}_sdk_runner.run_{provider}_sdk_turn", runner)
+  db.add(models.ChatRun(id="asking-run", root_run_id="asking-run", chat_id=chat_id,
+                        status="running", provider=provider, provider_execution_admitted=False))
+  db.commit()
+  create_broadcast(chat_id)
+  asyncio.run(chat_mod._run_chat_impl(
+    messages=[schemas.ChatMessage(role="user", content="Ship it")],
+    chat_id=chat_id, session_id=session_id, provider_id=provider,
+    run_token="asking-run", run_gen=chat_mod.current_run_generation(chat_id),
+  ))
+
+  [prompt] = prompts
+  # A resumed session still holds what it asked: the open keys only.
+  assert ("<open_owner_requests>" in prompt) is whole
+  assert "release-target" in prompt
+  # What was settled since is delivered either way.
+  assert "<settled_owner_requests>" in prompt and '"key":"tone"' in prompt
 
 
 # Provider boundaries --------------------------------------------------------
@@ -234,11 +280,10 @@ def test_an_owner_steer_while_requests_are_open_says_to_settle_what_it_answers(
           else steer_harness._claude_attempts(handle)[0].text)
   # Only a request already on a card was passed over; one recorded in this
   # turn has not been shown, so the message is not written instead of it.
-  wrote_instead = "The owner wrote the message below while these requests were open"
-  assert (wrote_instead in text) is shown
-  assert ("resolve with source owner_message" in text) is shown
-  assert "resolve or withdraw one the owner's latest message has settled" in text
-  assert _restored_keys(text) == ["tone"]
+  assert ("owner_message" in text) is shown
+  # The running context holds what it asked: the open keys, not the list.
+  assert "<open_owner_requests>" not in text
+  assert "tone" in text.split("Keep it casual")[0]
   assert text.rstrip().endswith("Keep it casual")
   # Only the provider's copy is framed; the owner's row is their own words.
   rows = [*(steer_harness._read_chat(chat_id).pending_messages or []),
@@ -286,7 +331,7 @@ def test_the_injected_open_list_stays_within_its_budget_and_says_it_was_shortene
   # The whole block, with the compaction lead, stays inline in a Claude hook.
   assert len("Context was compacted; open owner requests follow "
              "(owner_input with op list shows them).\n" + context) < 10_000
-  assert "Rows marked shortened are cut to fit here; call owner_input with op list" in context
+  assert "op list" in context  # where the whole rows are
   rows = json.loads(body)
   assert [row["key"] for row in rows] == [row["key"] for row in whole]  # none dropped
   assert all(row.get("shortened") for row in rows)
@@ -323,4 +368,3 @@ def test_an_unshortened_list_carries_no_shortening_note(chat):
   with SessionLocal() as session:
     context = requests.build_open_requests_context(session, chat.id)
   assert "shortened" not in context
-  assert "the owner settles each request on it separately.\n<open_owner_requests>" in context

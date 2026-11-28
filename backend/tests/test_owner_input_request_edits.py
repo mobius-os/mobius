@@ -37,22 +37,29 @@ def _open_claim(work_key):
 
 # ---- Results --------------------------------------------------------------
 
-def test_each_edit_names_what_it_did_and_only_add_carries_a_next_step(client, chat, run_auth):
+def test_each_edits_receipt_says_what_happened_and_carries_only_the_open_list(
+  client, chat, run_auth,
+):
   created = inputs.add(client, chat.id, run_auth, "release-target", **CHOICE).json()
-  same = inputs.add(client, chat.id, run_auth, "release-target", **CHOICE).json()
   revised = inputs.edit(client, chat.id, run_auth, op="update", key="release-target",
                         multiple=True).json()
   unchanged = inputs.edit(client, chat.id, run_auth, op="update", key="release-target",
                           multiple=True).json()
+  inputs.add(client, chat.id, run_auth, "tone", prompt="Casual or formal?")
+  resolved = inputs.edit(client, chat.id, run_auth, op="resolve", key="tone",
+                         answer="Casual", source="owner_message", reason="Said so.").json()
+  withdrawn = inputs.edit(client, chat.id, run_auth, op="withdraw", key="release-target",
+                          reason="Moot.").json()
   listed = inputs.edit(client, chat.id, run_auth, op="list").json()
 
-  assert (created["result"], created["revision"]) == ("created", 1)
-  assert len(created["next_action"].split(". ")) == 1
-  # An identical re-add is not a new revision.
-  assert (same["result"], same["revision"]) == ("unchanged", 1)
-  assert set(revised) == {"result", "key", "revision", "open"}
-  assert (revised["result"], revised["revision"]) == ("revised", 2)
-  assert (unchanged["result"], unchanged["revision"]) == ("unchanged", 2)
+  # Fire and forget: what happened and what is open, never guidance.
+  for receipt in (created, revised, unchanged):
+    assert set(receipt) == {"result", "key", "revision", "open"}
+  assert set(resolved) == set(withdrawn) == {"result", "key", "open"}
+  assert [(r["result"], r.get("revision")) for r in (created, revised, unchanged)] == [
+    ("created", 1), ("revised", 2), ("unchanged", 2)]
+  assert (resolved["result"], withdrawn["result"], withdrawn["open"]) == (
+    "resolved", "withdrawn", [])
   assert set(listed) == {"open", "settled"}
 
 

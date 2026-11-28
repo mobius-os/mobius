@@ -1935,15 +1935,16 @@ async def _send_message_locked(
       if is_owner_input_principal(principal) and not body.hidden:
         # The owner wrote into a running turn while requests are open, as a
         # new turn's start says too: the agent settles what the message
-        # answers. Read now, so it is the list this message lands beside;
-        # only the provider's copy is framed. The message is written instead
+        # answers, by key. The running context holds the requests it asked,
+        # so the keys are enough. Read now, so they are the ones this message
+        # lands beside; only the provider's copy is framed. The message is written instead
         # of answering only when the writer found a card showing an open
         # request as it accepted the message (`_past_request_card`); one
         # recorded earlier in this turn has not been shown yet. A helper chat
         # records no requests, so it never gets this list.
         from app.owner_input_requests import build_open_requests_context
         requests_text = build_open_requests_context(
-          db, chat_id,
+          db, chat_id, full=False,
           owner_wrote_instead=any(row.get("_past_request_card") for row in user_msgs),
         )
         if requests_text:

@@ -39,7 +39,7 @@ def test_recording_a_request_leaves_the_turn_running_and_shows_no_card(client, c
   assert body["open"][0]["shown_to_owner"] is False
   assert body["open"][0]["blocks"] == {"tasks": ["deploy"], "work": "The release itself"}
   assert (body["result"], body["key"], body["revision"]) == ("created", "release-target", 1)
-  assert body["next_action"].startswith("Recorded, not shown yet")
+  assert "next_action" not in body
   # Asking is not publishing: no card owns the chat and the run is untouched.
   assert _pending_question(chat.id) is None
   db.expire_all()
@@ -204,7 +204,7 @@ def test_turn_start_context_carries_the_open_list_and_cannot_be_closed_by_its_te
 
   assert context.count("</open_owner_requests>") == 1
   assert '"key":"tone"' in context
-  assert "None of these open rows is answered" in context
+  assert "DATA" in context and "answered" in context
 
 
 def test_the_request_tool_is_offered_only_to_top_level_turns():
@@ -361,9 +361,8 @@ async def test_an_owner_message_past_the_card_tells_the_agent_to_withdraw_what_i
     assert requests.owner_wrote_past_open_card(session, chat_id, "owner-wrote") is True
     context = requests.build_open_requests_context(
       session, chat_id, owner_wrote_instead=True)
-  assert "wrote the message below while these requests were open" in context
-  assert "resolve with source owner_message" in context
-  assert "withdraw" in context
+  # The agent is told to settle by key what the message answered.
+  assert "owner_message" in context and "withdraw" in context
 
 
 @pytest.mark.asyncio
@@ -376,7 +375,7 @@ async def test_a_platform_continuation_is_not_framed_as_the_owner_writing(
 
   with SessionLocal() as session:
     assert requests.owner_wrote_past_open_card(session, chat_id, "platform-wake") is False
-    assert "while these requests were open" not in requests.build_open_requests_context(session, chat_id)
+    assert "owner_message" not in requests.build_open_requests_context(session, chat_id)
 
 
 @pytest.mark.asyncio

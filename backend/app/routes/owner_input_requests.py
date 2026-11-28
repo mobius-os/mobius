@@ -2,8 +2,8 @@
 
 Editing the list never ends the turn and never shows the owner anything by
 itself: publication belongs to the turn's end. Every response names what the
-edit did and carries the complete open list, so the agent never relies on
-remembering what it asked.
+edit did and carries the complete open list; it adds no guidance, except the
+follower result of an approval another chat owns.
 """
 
 from __future__ import annotations
@@ -100,12 +100,6 @@ def edit_input_requests(
     raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-_NEXT_ACTION = (
-  "Recorded, not shown yet: keep doing work that does not depend on it; open "
-  "requests are shown together on one card when your turn ends."
-)
-
-
 def _result(db: Session, chat_id: str, result: str, row: models.OwnerInputRequest,
             *, revision: bool = False) -> dict:
   """What one edit did, and the complete open list it left."""
@@ -186,7 +180,7 @@ def _add(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princip
     if acquired is not None:
       _release_unrecorded_claim(db, chat.id, run.id, acquired)
     raise
-  return {**_result(db, chat.id, result, row, revision=True), "next_action": _NEXT_ACTION}
+  return _result(db, chat.id, result, row, revision=True)
 
 
 def _release_unrecorded_claim(db: Session, chat_id: str, run_id: str, work_key: str) -> None:

@@ -672,6 +672,11 @@ def test_losing_approval_request_follows_the_owner_without_a_request(
   assert _row(other.id)[0] is None
 
   from app.agent_work_claims import finish_work
+  # The owner chose an option, so the action may complete.
+  asked = db.query(models.OwnerInputRequest).filter_by(chat_id=chat.id, status="open").one()
+  asked.status, asked.answered_by, asked.answer_json = "answered", "card", {
+    "text": "Approve", "selected": ["0"]}
+  db.commit()
   finish_work(db, owner_id=db.query(models.Owner).first().id, chat_id=chat.id,
               work_key=SHARED_KEY, outcome="Merged as 0b44dc9d", release=False)
   done_chat, _done_sink, done_headers = _second_approval_chat(db, "third-approval-chat")
@@ -839,7 +844,7 @@ def test_control_tool_records_an_approval_that_is_not_permission(
   body = json.loads(result["content"][0]["text"])
   assert [row["kind"] for row in body["open"]] == ["approval"]
   assert body["result"] == "created"
-  assert body["next_action"].startswith("Recorded, not shown yet")
+  assert "next_action" not in body
   assert not any("answer" in row for row in body["open"])
   assert _row(chat.id)[0] is None
 

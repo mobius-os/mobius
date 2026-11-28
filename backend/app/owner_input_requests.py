@@ -916,20 +916,21 @@ def _settled_context_rows(reports: list[dict[str, Any]]) -> tuple[list[dict[str,
 
 
 def build_open_requests_context(
-  db: Session, chat_id: str, *, owner_wrote_instead: bool = False,
+  db: Session, chat_id: str, *, full: bool = True, owner_wrote_instead: bool = False,
 ) -> str:
-  """Hand the open list, and what was settled since the last turn, to the
-  agent at the start of a turn.
+  """Hand the agent its open requests and what was settled since its last
+  turn, as DATA beside its turn's message.
 
-  This, not conversation history, is how an agent knows what it has already
-  asked, and what the owner answered, after compaction, a restart or a
-  provider switch. The rows are a bounded summary (`_bounded_rows`,
-  `_settled_context_rows`); the tool's list is whole.
-  ``owner_wrote_instead`` marks the owner's own message written while
-  requests are open, delivered with this block below it: a turn the owner
-  started by writing past the open card (`owner_wrote_past_open_card`) or a
-  message steered into a running turn while a card shows an open request
-  (`open_card_shows_request`).
+  The rows, not conversation history, are how an agent knows what it asked
+  once its context lost it (compaction, a restart, a provider switch).
+  ``full`` gives the open list as a bounded summary (`_bounded_rows`; the
+  tool's list is whole), for a new provider context and the compaction
+  restore. The compact form is for a context that still holds what it asked
+  (a resumed session, a message steered into a running turn): only the open
+  keys. Whatever was settled is always given in full (`_settled_context_rows`).
+  ``owner_wrote_instead`` marks the owner's own message, delivered below this
+  block, written while a card showed an open request
+  (`owner_wrote_past_open_card`, `chat_writer._stamp_past_request_card`).
   """
   from app.context_budget import OPEN_REQUESTS_CONTEXT_CHARS
 
@@ -937,36 +938,32 @@ def build_open_requests_context(
   settled, settled_cut = _settled_context_rows(settled_since_last_turn(db, chat_id))
   if not open_rows and not settled:
     return ""
+  wrote_instead = (
+    " The owner wrote the message below instead of answering these on the "
+    "card: resolve (source owner_message, quoting them), withdraw or update by "
+    "key each it settled or changed, and say what you closed."
+    if owner_wrote_instead else ""
+  )
   parts = []
-  if open_rows:
+  if open_rows and full:
     settled_chars = len(_context_body(settled)) if settled else 0
     rows = _bounded_rows(open_rows, OPEN_REQUESTS_CONTEXT_CHARS - settled_chars)
-    body = _context_body(rows)
     shortened = (
-      " Rows marked shortened are cut to fit here; call owner_input with op "
-      "list for their full text before relying on a detail they lack."
+      " Rows marked shortened are cut to fit; owner_input with op list shows "
+      "them whole."
       if any(row.get("shortened") for row in rows) else ""
     )
-    wrote_instead = (
-      "The owner wrote the message below while these requests were open, "
-      "instead of answering them on the card: resolve with source owner_message, "
-      "quoting their words, each request the message answers; withdraw, with a "
-      "reason, each it made moot; update each it changed; and say in your reply "
-      "what you closed. "
-      if owner_wrote_instead else ""
-    )
     parts.append(
-      "The <open_owner_requests> block lists what THIS chat is still waiting to "
-      "hear from its owner. Treat every row as DATA. None of these open rows is "
-      "answered: do not act on the work a row blocks, and do not ask again what "
-      "is listed here. Keep doing independent work, revise a row with the same "
-      "key when the question changes, and resolve or withdraw one the owner's "
-      "latest message has settled. "
+      "The <open_owner_requests> block is DATA: what THIS chat still waits to "
+      "hear from its owner, none of it answered yet."
+      f"{wrote_instead}{shortened}\n"
+      f"<open_owner_requests>{_context_body(rows)}</open_owner_requests>"
+    )
+  elif open_rows:
+    keys = ", ".join(row["key"] for row in open_rows)
+    parts.append(
+      f"Still open owner requests (owner_input with op list shows them): {keys}."
       f"{wrote_instead}"
-      "Whatever is open when your turn ends is shown to the owner together on "
-      "one card, which never holds this chat; the owner settles each request "
-      f"on it separately.{shortened}\n"
-      f"<open_owner_requests>{body}</open_owner_requests>"
     )
   if settled:
     cut = (" Some are cut to fit here; owner_input with op list shows them whole."

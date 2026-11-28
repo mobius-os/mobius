@@ -3283,16 +3283,26 @@ def _selected_result_context(db, chat_id: str, run_token: str, raw_message: str)
     db, chat_id, raw_message, run_id=run_token,
   )
   active_text = build_active_waits_context(db, chat_id, run_token)
+  return "\n\n".join(
+    part for part in (active_text, wait_text, dependency_text) if part
+  ), wait_ids, dependency_ids
+
+
+def _open_requests_context(db, chat_id: str, run_token: str, *, fresh_context: bool) -> str:
+  """The chat's owner requests as this turn's provider context needs them.
+
+  A new provider context (no session, a retired one, one reseeded because it
+  cannot be resumed, a branch's first turn) has lost the list and gets it
+  whole. A resumed session still holds what it asked, so it gets only what
+  was settled since and the open keys.
+  """
   from app.owner_input_requests import (
     build_open_requests_context, owner_wrote_past_open_card,
   )
-  requests_text = build_open_requests_context(
-    db, chat_id,
+  return build_open_requests_context(
+    db, chat_id, full=fresh_context,
     owner_wrote_instead=owner_wrote_past_open_card(db, chat_id, run_token),
   )
-  return "\n\n".join(
-    part for part in (active_text, requests_text, wait_text, dependency_text) if part
-  ), wait_ids, dependency_ids
 
 
 async def _admit_with_selected_results(
@@ -3300,9 +3310,14 @@ async def _admit_with_selected_results(
   *, raw_message: str, user_message: str, context_marker: str | None,
   selected_context: str, wait_results: tuple[str, ...],
   dependency_results: tuple[str, ...], has_peer_context_delivery: bool,
-  activity_results: tuple[tuple[str, str], ...],
+  activity_results: tuple[tuple[str, str], ...], fresh_context: bool = True,
 ):
-  """Retry stale selections, never a stale direct continuation or Stop."""
+  """Retry stale selections, never a stale direct continuation or Stop.
+
+  ``fresh_context``: the provider starts a new context for this turn
+  rather than resuming its session (`_open_requests_context`); a caller
+  that cannot say gets the whole list.
+  """
   for attempt in range(3):
     try:
       admitted = await _admit_provider_execution(
@@ -3313,9 +3328,13 @@ async def _admit_with_selected_results(
       )
       if not admitted:
         return False, user_message, (), ()
-      rendered = user_message.replace(
-        context_marker, f"{selected_context}\n\n" if selected_context else "", 1,
-      ) if context_marker else user_message
+      if not context_marker:
+        return True, user_message, wait_results, dependency_results
+      context = "\n\n".join(part for part in (
+        _open_requests_context(db, chat_id, run_token, fresh_context=fresh_context),
+        selected_context,
+      ) if part)
+      rendered = user_message.replace(context_marker, f"{context}\n\n" if context else "", 1)
       return True, rendered, wait_results, dependency_results
     except _SelectedResultUnavailable:
       if context_marker is None or attempt == 2 or _run_generation_superseded(chat_id, run_gen):
@@ -6998,6 +7017,7 @@ async def _run_chat_impl_with_db(
     try:
       from app.codex_sdk_runner import run_codex_sdk_turn
 
+      codex_session_id = None if session_retired else session_id
       admitted, user_message, wait_results, dependency_results = await _admit_with_selected_results(
         db, chat_id, run_token or "", run_gen,
         raw_message=raw_user_message, user_message=user_message,
@@ -7006,19 +7026,18 @@ async def _run_chat_impl_with_db(
         wait_results=wait_results, dependency_results=dependency_results,
         has_peer_context_delivery=coordination_message_through is not None,
         activity_results=activity_results,
+        fresh_context=codex_session_id is None,
       )
       if not admitted:
         return await _complete_turn(
           bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,
           provider_id=provider_id, cost_usd=0, close_browser=False,
         )
-      codex_session_id = session_id
       if session_retired:
         log.warning(
           "codex session %s for chat %s is retired; "
           "starting fresh and reseeding from DB transcript", session_id, chat_id,
         )
-        codex_session_id = None
         user_message = with_resumed_context(user_message, resumed_context_fallback)
       runner_result = await run_codex_sdk_turn(
         user_message=user_message,
@@ -7210,6 +7229,7 @@ async def _run_chat_impl_with_db(
         wait_results=wait_results, dependency_results=dependency_results,
         has_peer_context_delivery=coordination_message_through is not None,
         activity_results=activity_results,
+        fresh_context=claude_session_id is None,
       )
       if not admitted:
         return await _complete_turn(
