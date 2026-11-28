@@ -244,7 +244,7 @@ def test_a_request_recorded_before_mid_turn_promotion_belongs_to_the_promoted_go
 
 
 def test_a_goal_less_turn_naming_a_goals_tasks_asks_for_that_goal(chat, db):
-  for goal_id, tasks in (("goal-a", ["build", "deploy"]), ("goal-b", ["deploy"])):
+  for goal_id, tasks in (("goal-a", ["build", "deploy"]), ("goal-b", ["deploy", "ship"])):
     db.add(models.ChatGoal(id=goal_id, chat_id=chat.id, objective=goal_id, status="stopped",
                            plan_json={"tasks": [{"id": task, "title": task} for task in tasks]}))
   db.commit()
@@ -252,10 +252,24 @@ def test_a_goal_less_turn_naming_a_goals_tasks_asks_for_that_goal(chat, db):
   requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
                           key="own", spec={"prompt": "About the build?"}, blocks={"tasks": ["build"]})
   # A task id two Goals share would be a guess: refused, nothing recorded.
-  with pytest.raises(requests.RequestError, match="more than one"):
-    requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
-                            key="shared", spec={"prompt": "About the deploy?"},
-                            blocks={"tasks": ["deploy"]})
-
+  # Ids two Goals share, or ids spread across Goals, would be a guess:
+  # refused, nothing recorded.
+  for key, tasks in (("shared", ["deploy"]), ("spread", ["build", "ship"])):
+    with pytest.raises(requests.RequestError, match="exactly one"):
+      requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+                              key=key, spec={"prompt": f"About {key}?"},
+                              blocks={"tasks": tasks})
+    assert requests.open_request_by_key(db, chat.id, key) is None
   assert inputs.request_row("own").goal_id == "goal-a"
-  assert requests.open_request_by_key(db, chat.id, "shared") is None
+
+  # An update that first names a Goal's task hands the request to that Goal
+  # the same way, and is refused for an ambiguous id.
+  requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+                          key="later", spec={"prompt": "About the later step?"})
+  with pytest.raises(requests.RequestError, match="exactly one"):
+    requests.revise_request(db, chat_id=chat.id, ref="later", spec=None,
+                            blocks={"tasks": ["deploy"]}, goal_id=None)
+  assert inputs.request_row("later").goal_id is None
+  requests.revise_request(db, chat_id=chat.id, ref="later", spec=None,
+                          blocks={"tasks": ["ship"]}, goal_id=None)
+  assert inputs.request_row("later").goal_id == "goal-b"

@@ -428,23 +428,27 @@ def _goal_naming_tasks(db: Session, chat_id: str, tasks: list[str]) -> str | Non
 
   A turn with no Goal attached (a stopped Goal's chat) names the Goal its
   request fences through ``blocks.tasks``, so the request belongs to that
-  Goal from the start. Task ids two such Goals share are refused rather than
-  guessed; ids no Goal has fence nothing.
+  Goal. Ids that are not all tasks of one such Goal (shared by two, or
+  spread across them) are refused rather than guessed; ids no Goal has
+  fence nothing.
   """
   named = set(tasks)
-  matches = [
-    goal_id for (goal_id,) in db.query(models.ChatGoal.id).filter(
+  plans = {
+    goal_id: goal_task_ids(db, goal_id) or set()
+    for (goal_id,) in db.query(models.ChatGoal.id).filter(
       models.ChatGoal.chat_id == chat_id,
       models.ChatGoal.status.in_(("open", "stopped")),
     )
-    if named <= (goal_task_ids(db, goal_id) or set())
-  ]
-  if len(matches) > 1:
+  }
+  matches = [goal_id for goal_id, task_ids in plans.items() if named <= task_ids]
+  if len(matches) == 1:
+    return matches[0]
+  if matches or any(named & task_ids for task_ids in plans.values()):
     raise RequestError(
-      f"blocks.tasks names {', '.join(sorted(named))}, tasks of more than one "
-      "of this chat's Goals; resume the Goal it belongs to and ask there"
+      f"blocks.tasks names {', '.join(sorted(named))}, which are not the tasks "
+      "of exactly one of this chat's Goals; resume the Goal it belongs to and ask there"
     )
-  return matches[0] if matches else None
+  return None
 
 
 def record_request(
@@ -522,6 +526,10 @@ def revise_request(
       normalized_blocks = normalize_blocks(blocks, task_ids=task_ids)
       if normalized_blocks != (row.blocks_json or {}):
         values["blocks_json"] = normalized_blocks
+      if goal_id is None and row.goal_id is None and normalized_blocks.get("tasks"):
+        owner = _goal_naming_tasks(db, row.chat_id, normalized_blocks["tasks"])
+        if owner is not None:
+          values["goal_id"] = owner
     return values or None
 
   row, changed, _ = _edit_open(db, chat_id, ref, change)
