@@ -272,10 +272,9 @@ _CLAUDE_TURN_END_TOOLS = (
 # often answers at once without a card, and the turn goes on, so a hold before
 # it is forgotten once the request returns and the end-of-turn check still
 # sees what the hold covered. It is also kept out of the after-step note.
-_ANSWER_CHECK_KEY_TOOL = f"mcp__{CONTROL_SERVER_NAME}__{KEY_TOOL_NAME}"
 # The CLI reads a hook matcher of only letters, digits, `_` and `|` as a list
 # of exact tool names, so only this call pays the PreToolUse round trip.
-_ANSWER_CHECK_CARD_MATCHER = _ANSWER_CHECK_KEY_TOOL
+_ANSWER_CHECK_KEY_TOOL = f"mcp__{CONTROL_SERVER_NAME}__{KEY_TOOL_NAME}"
 
 
 def _system_prompt_with_register(skill_text: str) -> str:
@@ -1496,8 +1495,7 @@ async def run_claude_sdk_turn(
     answer_check_reminders = held_reminders
 
   def _answer_check_since_last_reminder(
-    *, before_card: bool, last_assistant_message: object = None,
-    key_request: bool = False,
+    *, key_request: bool = False, last_assistant_message: object = None,
   ) -> str | None:
     nonlocal answer_check_reminders, answer_check_before_key_hold
     if (
@@ -1510,10 +1508,9 @@ async def run_claude_sdk_turn(
       _answer_check_evidence(),
       chat_id=chat_id,
       media_dir=answer_check_media_dir,
-      before_card=before_card,
+      key_request=key_request,
       reminded=answer_check_reminders > 0,
       last_assistant_message=last_assistant_message,
-      key_request=key_request,
     )
     if reason is None:
       return None
@@ -1525,8 +1522,8 @@ async def run_claude_sdk_turn(
     answer_check_reminders += 1
     _answer_check_spoke(reminder=True)
     log.info(
-      "Claude visible-answer check spoke chat_id=%s before_card=%s reminder=%d",
-      chat_id, before_card, answer_check_reminders,
+      "Claude visible-answer check spoke chat_id=%s key_request=%s reminder=%d",
+      chat_id, key_request, answer_check_reminders,
     )
     return reason
 
@@ -1537,20 +1534,19 @@ async def run_claude_sdk_turn(
   ) -> dict[str, Any]:
     del tool_use_id, context
     reason = _answer_check_since_last_reminder(
-      before_card=False,
       last_assistant_message=hook_input.get("last_assistant_message"),
     )
     if reason is None:
       return {"continue_": True}
     return {"decision": "block", "reason": reason}
 
-  async def visible_answer_before_card_hook(
+  async def visible_answer_before_key_request_hook(
     hook_input: dict[str, Any],
     tool_use_id: str | None,
     context: dict[str, Any],
   ) -> dict[str, Any]:
     del tool_use_id, context
-    # Registered for _ANSWER_CHECK_CARD_MATCHER only. A delegated child's card
+    # Registered for _ANSWER_CHECK_KEY_TOOL only. A delegated child's card
     # goes to its parent agent, not the owner.
     if hook_input.get("agent_id"):
       return {"continue_": True}
@@ -1559,7 +1555,7 @@ async def run_claude_sdk_turn(
     tool_input = hook_input.get("tool_input")
     message = tool_input.get("message") if isinstance(tool_input, dict) else None
     reason = _answer_check_since_last_reminder(
-      before_card=True, last_assistant_message=message, key_request=True,
+      key_request=True, last_assistant_message=message,
     )
     if reason is None:
       return {"continue_": True}
@@ -1687,8 +1683,8 @@ async def run_claude_sdk_turn(
         )],
         "PreToolUse": [
           HookMatcher(
-            matcher=_ANSWER_CHECK_CARD_MATCHER,
-            hooks=[visible_answer_before_card_hook],
+            matcher=_ANSWER_CHECK_KEY_TOOL,
+            hooks=[visible_answer_before_key_request_hook],
           ),
         ],
         "PostToolUse": [

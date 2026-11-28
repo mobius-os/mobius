@@ -78,11 +78,6 @@ _END_OF_TURN = (
   "Möbius end-of-turn check. The owner sees only your visible reply; your "
   "thinking and tool activity are hidden from them."
 )
-_BEFORE_CARD = (
-  "Möbius check before your card is saved. The card was NOT saved. The owner "
-  "sees only your visible reply; your thinking and tool activity are hidden "
-  "from them."
-)
 # A key request often answers at once without any card, so a held one is told
 # about the request, not a card.
 _BEFORE_KEY_REQUEST = (
@@ -118,12 +113,6 @@ _END_OF_TURN_NEXT = (
   "Do not mention this check. If nothing is missing, end your turn without "
   "writing anything more."
 )
-# For a caller checking before some other card is saved; the runners check
-# before a card only for a key request.
-_BEFORE_CARD_NEXT = (
-  "Do not mention this check. Then call the same card tool again with the "
-  "same arguments; this check speaks again only about something new."
-)
 _BEFORE_KEY_REQUEST_NEXT = (
   "Do not mention this check. Then make the same key request again with the "
   "same arguments; this check speaks again only about something new."
@@ -145,26 +134,26 @@ def reason(
   *,
   chat_id: str,
   media_dir: str,
-  before_card: bool,
+  key_request: bool = False,
   reminded: bool = False,
   last_assistant_message: object = None,
-  key_request: bool = False,
 ) -> str | None:
   """What the owner may be missing from this reply, phrased for the agent.
 
-  ``last_assistant_message`` is pending visible text: the CLI's final text at
-  Stop, or a key request's optional message before its save. Before a key
-  request, thinking is not read: the request may answer at once without a card.
-  Once a reminder has spoken this turn (``reminded``), the length rule stays
-  quiet unless there is new evidence. ``key_request`` words a hold before a
-  key request as a request not made.
+  Checked at the end of a turn, or (``key_request``) before a key request,
+  the one owner card saved mid-turn; a hold then is worded as a request not
+  made. ``last_assistant_message`` is pending visible text: the CLI's final
+  text at Stop, or a key request's optional message before its save. Before
+  a key request, thinking is not read: the request may answer at once
+  without a card. Once a reminder has spoken this turn (``reminded``), the
+  length rule stays quiet unless there is new evidence.
   """
   if not isinstance(blocks, list):
     return None
   dispatched = _dispatched_text(blocks)
   visible = _with_undispatched_tail(dispatched, last_assistant_message)
   parts: list[str] = []
-  if not before_card and (
+  if not key_request and (
     # Final text the stream reader has not dispatched yet comes after every
     # thinking block here, so nothing in thinking closes the reply.
     (visible == dispatched and _has_unsaid_draft(
@@ -187,10 +176,8 @@ def reason(
     parts.append(_LINKS.format(hosts=", ".join(link_hosts)))
   if not parts:
     return None
-  if before_card and key_request:
+  if key_request:
     return " ".join([_BEFORE_KEY_REQUEST, *parts, _BEFORE_KEY_REQUEST_NEXT])
-  if before_card:
-    return " ".join([_BEFORE_CARD, *parts, _BEFORE_CARD_NEXT])
   return " ".join([_END_OF_TURN, *parts, _END_OF_TURN_NEXT])
 
 

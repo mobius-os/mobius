@@ -4147,12 +4147,12 @@ async def test_owner_input_open_requests_leave_unshown_content_for_stop(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_answer_check_before_a_card_is_registered_only_for_owner_card_tools(monkeypatch):
+async def test_answer_check_before_a_key_request_is_registered_only_for_its_tool(monkeypatch):
   clients = _install_fake_client(monkeypatch)
   await _run_turn("answer-check-matcher-chat", bc=_ChatBus())
 
   (matcher,) = clients[0].options.hooks["PreToolUse"]
-  assert [hook.__name__ for hook in matcher.hooks] == ["visible_answer_before_card_hook"]
+  assert [hook.__name__ for hook in matcher.hooks] == ["visible_answer_before_key_request_hook"]
   # The CLI reads a matcher of only letters, digits, `_` and `|` as a list of
   # exact tool names, so no other tool call pays a hook round trip
   # (proved against the bundled CLI in test_claude_subagent_hook_stop_e2e).
