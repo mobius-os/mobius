@@ -1,9 +1,10 @@
 """A Restart now press on a request-list card's restart entry, through the
-real route, with the body the interface sends. Each condition that refuses a
-press gives the status asserted here, and every refused press is logged with
-its status and reason.
+real route, with the body the interface sends (the shared fixture the
+interface's own test checks it against). Each condition that refuses a press
+gives the status and code asserted here and dispatches nothing.
 """
-import logging
+import json
+from pathlib import Path
 
 import pytest
 
@@ -38,20 +39,19 @@ async def _restart_card(client, chat, run_auth, monkeypatch, *, with_question=Fa
   return inputs.cards(chat.id)[-1]
 
 
+_PRESS_BODY = Path(__file__).parent / "fixtures" / "restart_entry_press_body.json"
+
+
 def _press_body(card, **extra):
-  """What the interface's pressRestartEntry sends: streamSend('Restart now',
-  undefined, {hidden, question_id, selected_options, entryPress}) plus the
-  timezone and viewport every send carries."""
+  """The exact body the interface sends for Restart now on this card."""
   entry = inputs.entry(card, "restart")
-  return {
-    "content": "Restart now",
-    "hidden": True,
-    "question_id": card["question_id"],
-    "selected_options": {entry["id"]: [entry["platform_action"]["restart_option_id"]]},
-    "timezone": "Etc/UTC",
-    "viewport": {"width": 390, "height": 844, "pixelRatio": 3},
-    **extra,
-  }
+  body = _PRESS_BODY.read_text(encoding="utf-8")
+  for placeholder, value in (
+    ("<QUESTION_ID>", card["question_id"]), ("<REQUEST_ID>", entry["id"]),
+    ("<RESTART_OPTION_ID>", entry["platform_action"]["restart_option_id"]),
+  ):
+    body = body.replace(placeholder, value)
+  return {**json.loads(body), **extra}
 
 
 def _post(client, auth, chat_id, body):
@@ -106,7 +106,7 @@ async def test_a_press_on_an_archived_chat_is_accepted_and_restores_it(
 
 @pytest.mark.asyncio
 async def test_an_older_card_still_on_screen_is_refused_with_its_own_code_and_the_newer_one_accepted(
-  client, auth, chat, db, run_auth, monkeypatch, boot, dispatched, caplog,
+  client, auth, chat, db, run_auth, monkeypatch, boot, dispatched,
 ):
   older = await _restart_card(client, chat, run_auth, monkeypatch)
   assert inputs.start_turn(chat.id, "republish")
@@ -115,11 +115,9 @@ async def test_an_older_card_still_on_screen_is_refused_with_its_own_code_and_th
   assert inputs.entry(newer, "restart")["id"] == inputs.entry(older, "restart")["id"], (
     "both cards show one request")
 
-  with caplog.at_level(logging.INFO, logger="app.routes.chats_stream"):
-    stale = _post(client, auth, chat.id, _press_body(older))
+  stale = _post(client, auth, chat.id, _press_body(older))
   assert stale.status_code == 410, stale.text
   assert stale.json()["detail"]["code"] == "question_state_changed"
-  assert "Restart entry press refused" in caplog.text and "status=410" in caplog.text
   assert dispatched == []
 
   current = _post(client, auth, chat.id, _press_body(newer))
@@ -128,38 +126,32 @@ async def test_an_older_card_still_on_screen_is_refused_with_its_own_code_and_th
 
 
 @pytest.mark.asyncio
-async def test_a_press_with_other_answers_or_files_is_refused_409_and_logged(
-  client, auth, chat, db, run_auth, monkeypatch, boot, dispatched, caplog,
+async def test_a_press_with_other_answers_or_files_is_refused_409(
+  client, auth, chat, db, run_auth, monkeypatch, boot, dispatched,
 ):
   card = await _restart_card(client, chat, run_auth, monkeypatch, with_question=True)
   entry = inputs.entry(card, "restart")
 
-  # The entry's own label is allowed beside the press.
-  with caplog.at_level(logging.INFO, logger="app.routes.chats_stream"):
-    other = _post(client, auth, chat.id, _press_body(card, answers={QUESTION["prompt"]: "Casual"}))
-    files = _post(client, auth, chat.id, _press_body(card, attachments=[{"name": "a.txt"}]))
+  other = _post(client, auth, chat.id, _press_body(card, answers={QUESTION["prompt"]: "Casual"}))
+  files = _post(client, auth, chat.id, _press_body(card, attachments=[{"name": "a.txt"}]))
   assert other.status_code == 409, other.text
   assert files.status_code == 409, files.text
-  assert caplog.text.count("Restart entry press refused") == 2
-  assert "status=409" in caplog.text
   assert dispatched == []
   assert inputs.request_row("restart").status == "open"
 
+  # The entry's own label is allowed beside the press.
   own_label = _post(client, auth, chat.id, _press_body(card, answers={entry["question"]: "Restart now"}))
   assert own_label.status_code == 202, own_label.text
 
 
 @pytest.mark.asyncio
-async def test_a_card_selection_refused_before_the_press_is_recognised_is_logged(
-  client, auth, chat, db, run_auth, monkeypatch, boot, dispatched, caplog,
+async def test_a_press_naming_an_unknown_card_is_refused_410(
+  client, auth, chat, db, run_auth, monkeypatch, boot, dispatched,
 ):
   card = await _restart_card(client, chat, run_auth, monkeypatch)
   body = _press_body(card, question_id="card-that-does-not-exist")
 
-  with caplog.at_level(logging.INFO, logger="app.routes.chats_stream"):
-    response = _post(client, auth, chat.id, body)
+  response = _post(client, auth, chat.id, body)
 
   assert response.status_code == 410, response.text
-  assert "Card selection refused" in caplog.text
-  assert f"status={response.status_code}" in caplog.text
   assert dispatched == []

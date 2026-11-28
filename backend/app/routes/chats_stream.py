@@ -601,49 +601,18 @@ async def _submit_pending_message(
   return result
 
 
-def _refusal_reason(exc: HTTPException) -> tuple[str, str]:
-  detail = exc.detail
-  if isinstance(detail, dict):
-    return str(detail.get("code") or ""), str(detail.get("message") or "")
-  return "", str(detail or "")
-
-
 def _log_refused_card_selection(
-  db: Session, chat_id: str, body: schemas.SendMessage, exc: HTTPException,
+  chat_id: str, body: schemas.SendMessage, exc: HTTPException,
 ) -> None:
-  """One INFO line for a refused send that selects options on a card.
-
-  The line names the status, code and reason, and the restart entry when the
-  selection presses one; never answers or content.
-  """
-  press = _pressed_restart_request(db, chat_id, body)
-  code, reason = _refusal_reason(exc)
+  """One INFO line for a refused send that selects options on a card (a
+  Restart now press included): the entries it selected, the status, code and
+  reason; never answers or content."""
+  detail = exc.detail if isinstance(exc.detail, dict) else {"message": exc.detail}
   log.info(
-    "%s chat_id=%s question_id=%s request_id=%s status=%s code=%s reason=%s",
-    "Restart entry press refused" if press else "Card selection refused",
-    chat_id, body.question_id, press or "-", exc.status_code, code or "-", reason[:200],
+    "Card selection refused chat_id=%s question_id=%s entries=%s status=%s code=%s reason=%s",
+    chat_id, body.question_id, ",".join(sorted(body.selected_options)), exc.status_code,
+    detail.get("code") or "-", str(detail.get("message") or "")[:200],
   )
-
-
-def _pressed_restart_request(
-  db: Session, chat_id: str, body: schemas.SendMessage,
-) -> str | None:
-  """The restart entry a selection names on its card, if any; never raises."""
-  from app.owner_input_requests import RESTART, entry_kind
-
-  try:
-    chat = db.get(models.Chat, chat_id)
-    card = (questions.saved_question(chat, body.question_id)
-            if chat is not None and body.selected_options else None)
-    if not isinstance(card, dict) or not card.get("input_requests"):
-      return None
-    for question in card.get("questions") or []:
-      if (isinstance(question, dict) and entry_kind(question) == RESTART
-          and question.get("id") in body.selected_options):
-        return question["id"]
-  except Exception:
-    return None
-  return None
 
 
 def _restart_entry_press(
@@ -1084,7 +1053,7 @@ async def send_message(
     # A refused card selection, a Restart now press included, leaves one
     # INFO line.
     if body.selected_options and body.question_id:
-      _log_refused_card_selection(db, chat_id, body, exc)
+      _log_refused_card_selection(chat_id, body, exc)
     raise
   finally:
     if was_archived:
