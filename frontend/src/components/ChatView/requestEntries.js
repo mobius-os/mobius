@@ -213,10 +213,12 @@ export async function pressRestartOnce({ send, readDetail, questionId, requestId
     return await send(...restartPressMessage({ questionId, selectedOptions }))
   } catch (error) {
     const detail = await Promise.resolve().then(readDetail).catch(() => null)
+    const recorded = restartEntryOutcome(detail, questionId, requestId)
     // A refused restart action stays on the card, but no press can run it.
-    const outcome = error?.status === 409 && error?.code === 'restart_action_conflict'
+    const outcome = recorded.kind !== 'recorded'
+      && error?.status === 409 && error?.code === 'restart_action_conflict'
       ? { kind: 'gone' }
-      : restartEntryOutcome(detail, questionId, requestId)
+      : recorded
     if (outcome.kind === 'recorded') return { status: outcome.state.status, state: outcome.state }
     const failure = error instanceof Error ? error : new Error('Restart press failed')
     failure.restartPress = outcome.kind
