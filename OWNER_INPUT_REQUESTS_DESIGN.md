@@ -210,20 +210,22 @@ police tool use.
 
 **Asking.** `add` uses the existing validators (Approval card limits, sealed
 `validate_request_spec`, `validate_consumer_spec`). A restart needs a
-restart-loadable boot, one open per chat (refused when added; a restart
-request that has none by publication is withdrawn there); a secret is refused in an
+restart-loadable boot, one open per chat (refused when added; a restart request
+that has none by publication is withdrawn there); a secret is refused in an
 app-created chat. Kind, `work_key` and a secret's consumer are immutable;
 changing the action means withdraw and add. Only a question can be resolved.
 
 **Approval and claim.** Every check that could refuse an approval runs before
 its `work_key` is claimed; losing the claim to a peer, or finding the action
 completed, records nothing and returns the follower result. The claim layer
-owns "an open approval exists only while this chat holds its claim":
-releasing, completing or transferring a claim (deleting the chat included)
-withdraws its approval in the same transaction (a platform withdrawal), and completion (`finish_agent_work`
-or `finished_claims`) is refused while the approval is open or was closed
-without the owner choosing an option. A completing Goal detaches
-an open approval's claim, held for the answer unless in `finished_claims`.
+owns "an open approval exists only while this chat holds its claim": releasing,
+completing or transferring a claim (deleting the chat included) withdraws its
+approval in the same transaction (a platform withdrawal), and completion
+(`finish_agent_work` or `finished_claims`) is refused while the approval is
+open or was closed without the owner choosing an option (any option: they are
+the agent's own, so which one approves is the agent's to read). A completing
+Goal detaches an open approval's claim, held for the answer unless in
+`finished_claims`.
 
 **Restart entry.** Its action is derived at publication for the publishing run
 and current boot (part of the card identity), with its activation wait linked
