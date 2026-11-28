@@ -311,7 +311,8 @@ test('a failed Restart now press is sent once, then the chat is read once and th
   const gone = /^This restart is no longer offered on this card\./
   const cases = [
     ['recorded by this or an earlier press', refusal(502), () => detail({ request_states: { 'req-restart': landed } }), null],
-    ['still offered after a refusal', refusal(409, { code: 'restart_action_conflict' }), () => detail({}), offered],
+    ['still offered after a refusal', refusal(503), () => detail({}), offered],
+    ['gone when the restart action itself is refused', refusal(409, { code: 'restart_action_conflict' }), () => detail({}), gone],
     ['still offered after a dropped connection', new TypeError('Failed to fetch'), () => detail({}), offered],
     ['unknown because the chat could not be read', new TypeError('Failed to fetch'), unreadable, offered],
     ['gone to a newer card', refusal(410, { code: 'question_state_changed' }), () => detail({}, 'card-2'), gone],
