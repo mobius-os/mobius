@@ -725,7 +725,7 @@ def _summary(row: models.OwnerInputRequest) -> dict[str, Any]:
 
 
 def open_snapshot(db: Session, chat_id: str) -> dict[str, Any]:
-  """The complete open list, as every tool result and turn start carries it."""
+  """The complete open list, as every tool result carries it."""
   return {"open": [_summary(row) for row in open_requests(db, chat_id)]}
 
 
