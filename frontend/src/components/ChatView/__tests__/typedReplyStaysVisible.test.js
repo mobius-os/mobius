@@ -49,7 +49,7 @@ const chosen = (tree, q) => (q.options || [])
 
 // Answer one card, then show what the owner sees: the same card once sent,
 // and the saved card after a reload (block.answers and block.selected_options
-// exactly as posted, which is what the writer stores).
+// as the writer stores them: the transport leaves out an empty pick record).
 async function answerThenReload(questions, act, extra = {}) {
   let posted
   const card = renderHook(QuestionCard, props({
@@ -63,7 +63,8 @@ async function answerThenReload(questions, act, extra = {}) {
   const live = card.result.current
   card.unmount()
   const reload = renderHook(QuestionCard, props({
-    questions, answeredMap: posted[1], submittedOptions: posted[3].selected_options, ...extra,
+    questions, answeredMap: posted[1], ...extra,
+    submittedOptions: Object.keys(posted[3].selected_options || {}).length ? posted[3].selected_options : undefined,
   }))
   const saved = reload.result.current
   reload.unmount()
@@ -167,8 +168,8 @@ test('an answer keyed by request id is shown like one keyed by prompt', () => {
   } finally { card.unmount() }
 })
 
-test('an answer saved without a pick record still reads a label as a pick', () => {
-  const card = renderHook(QuestionCard, props({ questions: [deploy, regions], answeredMap: {
+test('an older card, whose answers carry no pick record, still reads a label as a pick', () => {
+  const card = renderHook(QuestionCard, props({ inputRequests: false, questions: [deploy, regions], answeredMap: {
     [deploy.question]: 'Later', [regions.question]: 'EU, Mars',
   } }))
   try {

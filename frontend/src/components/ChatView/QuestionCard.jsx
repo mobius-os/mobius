@@ -310,11 +310,12 @@ export default function QuestionCard({
   const attachLocked = selectionLocked || submitting || disabled
   const displayAnswers = answeredMap || localAnswer?.body?.answers || submitted?.answers || {}
   // The picks the answer recorded by option id, from the same source as the
-  // answers. On a list card this record, not label text, says what was picked.
+  // answers. On a list card this record, not label text, says what was
+  // picked: every pick names its option, so an answer saved without one
+  // (sent with nothing picked) is typed text, whatever it reads like.
   const answerRecord = answeredMap
     ? (submittedOptions ?? submitted?.selectedOptions)
     : (localAnswer?.body?.selected_options ?? submitted?.selectedOptions)
-  const answerRecorded = Boolean(answerRecord) && typeof answerRecord === 'object'
   const grouped = questions.length > 1
   const restartAction = isRestartCardAction(platformAction)
   const writtenRestartAction = restartAction && platformAction?.version === 2
@@ -797,7 +798,7 @@ export default function QuestionCard({
         // typed stays in their reply box even when it reads like a label.
         const answeredChoice = selectionLocked
           ? answeredParts(q, answeredValue, inputRequests
-              ? { recorded: answerRecorded, ids: Array.isArray(answerRecord?.[q.id]) ? answerRecord[q.id] : null }
+              ? { recorded: true, ids: Array.isArray(answerRecord?.[q.id]) ? answerRecord[q.id] : null }
               : {})
           : { chosen: [], typed: '' }
         const answeredArr = answeredChoice.chosen
