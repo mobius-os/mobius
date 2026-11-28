@@ -1739,43 +1739,29 @@ Both answer paths use `answers_applied` and identity-keyed answer carry.
 Native question futures retain their existing answer/cancel behavior and
 share the same open-card slot as a compatibility path for existing sessions.
 
-**Owner-input request list** (`owner_input_requests.py`, contract in
-`OWNER_INPUT_REQUESTS_DESIGN.md`, which owns the per-kind card entries, answer
-paths and Stop behaviour). An agent records what it needs as durable rows
-(`owner_input_requests`) through the top-level `owner_input` tool without
-ending its turn. The open list is re-delivered to the root agent, never to
-helpers, at every turn start (a bounded summary,
-`context_budget.OPEN_REQUESTS_CONTEXT_CHARS`), prefixed to an owner message
-steered into a running turn, and with the Goal brief after an in-turn provider
-compaction (`compaction_context.py`), together with the requests settled since
-the chat's last completed run (key, who settled it, the answer, an approval's
-`option_chosen`, a withdrawal's reason); `list` returns both. Only the owner
-settles an `approval`, `restart` or `secret`; an agent may resolve only a
-`question`.
-
-Publication happens at turn end only: when a root run completes with rows open
-and no barring card, `_publish_open_owner_requests` saves one
-`input_requests: true` card holding every open request, oldest first, through
-the `QuestionCommit` save-before-broadcast path, superseding the previous list
-card; a turn that ends with nothing open retires it. Each entry settles on its
-own, answering its row in the same writer transaction as the owner's action;
-what an entry settled is kept in the block's `request_states`.
+**Owner-input request list** (`owner_input_requests.py`; the contract, the
+per-kind entries, answer paths, Stop behaviour, guarantees and known debt are
+in `OWNER_INPUT_REQUESTS_DESIGN.md`). An agent records what it needs as
+durable rows through the top-level `owner_input` tool without ending its turn.
+When a root run completes with rows open and no barring card,
+`_publish_open_owner_requests` saves one `input_requests: true` card holding
+every open request through `QuestionCommit`, superseding the previous list
+card; each entry settles on its own in the writer transaction of the owner's
+action, recorded in the block's `request_states`. Only the owner settles an
+approval, restart or secret.
 
 The chat has two markers, and only one bars. `pending_question_id` is the
-**barring** card: a key card, a card saved by an earlier release or a native
-provider question. Every admission and recovery guard reads it, and it alone.
-`open_request_card_id` is the **shown, non-barring** request-list card: owner
-messages, Wait results, helper results and other continuations start
-normally around it, and transcript-tail rebuilds (`_tail_open_question_state`)
-never turn it into a barrier. It is answerable only while it is the current
-list card. A question or approval answer, full or partial, clears it unless
-a secret or unpressed restart entry it did not settle remains, which stays
-usable on that card; a Restart now press or a secret outcome settles only its
-entry and leaves the card open. A barring card or a transcript replacement retires it, leaving its
-rows open and unshown until the next turn end. Waiting projections go through
-`questions.owner_waiting_card_id`, taking the list card from the request rows
-(the card that still shows an open request), and it counts as waiting only
-while no turn runs.
+**barring** card (a key card, a card saved by an earlier release, a native
+provider question); every admission and recovery guard reads it alone.
+`open_request_card_id` is the **shown, non-barring** list card: owner messages
+and continuations start around it, tail rebuilds never make it a barrier, and
+waiting projections (`questions.owner_waiting_card_id`) take it from the rows.
+
+The settled requests reach the root agent (never helpers) at the next turn
+start; the full open list goes again only where the agent's context lost it
+(a new provider session, and after an in-turn compaction through
+`compaction_context.py`), and an owner message steered into a running turn
+names the open keys.
 
 Saved options may explicitly set `on_answer: "close"` (default `"resume"`).
 Every newly saved option receives an immutable ID; the browser sends actual
@@ -1840,8 +1826,7 @@ activation wait; ordinary question,
 secure-input, manual-crash, usage and unrelated wait barriers retain their own
 lifecycle.
 
-Sealed inputs are an `owner_input` request of kind `secret` (or
-`secure-input.py run`, which records the same request), shown as an entry of
+Sealed inputs are an `owner_input` request of kind `secret`, shown as an entry of
 the request-list card with safe `secure_input` metadata (on cards saved by an
 earlier release, on the block, rendered by `SecureInputCard`). The request row
 holds only prompts, labels and the pre-authored consumer. `QuestionCommit`
@@ -1863,21 +1848,6 @@ existing recovery cadence settle orphan execution claims as outcome-unknown;
 neither ever repeats the consumer. Pending cards survive restart indefinitely;
 submitted values do not. Existing transient requests and explicitly approved
 reveal preserve their live one-use behavior, not a persisted secret path.
-
-Regression coverage: `test_owner_input_sensitive_requests.py` and
-`test_owner_input_mixed_card.py` cover the three sensitive kinds end to end as
-entries of the one card (claim at add, follower results, immutable bindings,
-composition and ordering, mixed partial answers, grant only by explicit
-option, boot-bound restart, at-most-once dispatch across duplicates, lost
-commits, supersession and the ready boot, one-use sealed entries across a
-republish, values never stored or broadcast, nothing held,
-Stop/branch/replacement/deletion, legacy barring cards).
-`test_owner_approvals.py` drives the actual control-tool dispatch,
-authenticated route, turn-end publication, writer, answer queue, and terminal
-transition, plus the recorded-receipt turn-end rendezvous. It covers retries,
-save/broadcast failures, immediate and late answers, duplicate submissions,
-stopped/interrupted/failed runs, foreign run authority, and native-question
-overlap.
 
 ## Chat persistence — single-writer actor
 
