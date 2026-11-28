@@ -948,8 +948,10 @@ async def test_deleting_a_chat_with_each_kind_open_leaves_its_request_alone(
 
   with SessionLocal() as session:
     row = session.query(models.OwnerInputRequest).filter_by(key="needs-owner").one()
-    # It stays open on the deleted chat's own card, which a restore brings back.
-    assert (row.status, row.published_question_id) == ("open", card_id)
+    # It stays open on the deleted chat's own card, which a restore brings
+    # back; an approval's claim is released with the chat, which withdraws it.
+    status = "withdrawn" if kind == "approval" else "open"
+    assert (row.status, row.published_question_id) == (status, card_id)
     assert session.get(models.Chat, chat.id).open_request_card_id == card_id
 
 

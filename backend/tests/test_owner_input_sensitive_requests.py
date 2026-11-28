@@ -772,7 +772,8 @@ async def test_deleting_the_chat_leaves_its_request_on_the_chats_own_card(
     deleted = session.get(models.Chat, chat.id)
     row = session.query(models.OwnerInputRequest).filter_by(key="publish-notes").one()
     # The row names the deleted chat's own card, which a restore brings back;
-    # nothing lists a deleted chat's requests, and its claim was released, so
-    # a restored chat's next turn end withdraws the approval with its reason.
+    # its claim was released with the chat, which withdrew the approval, so a
+    # restored card never offers an action nobody holds.
     assert row.published_question_id == deleted.open_request_card_id == card_id
     assert session.query(models.AgentWorkClaim).one().released_at is not None
+    assert (row.status, row.outcome_json["by"]) == ("withdrawn", "platform")
