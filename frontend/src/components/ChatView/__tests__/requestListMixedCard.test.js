@@ -856,3 +856,58 @@ test('an option without a description renders as its label alone', () => {
   assert.ok(publishChoice, html)
   assert.doesNotMatch(publishChoice, /aria-describedby/)
 })
+
+test('a sealed value reaches only its own endpoint: never another request, the transcript or a draft, even when its consumer fails', async () => {
+  const VALUE = 'sealed-sentinel-7f3a91'
+  const leaks = label => value => assert.doesNotMatch(typeof value === 'string' ? value : JSON.stringify(value) || '', new RegExp(VALUE), label)
+  for (const outcome of ['consumer failed', 'submit failed']) {
+    let messages = [{ role: 'assistant', blocks: [{ type: 'question', question_id: 'card-1', input_requests: true, questions: mixed }] }]
+    const states = []
+    if (outcome === 'submit failed') {
+      globalThis.__secureApi.submit = async (...args) => {
+        apiCalls.push(['submit', args, structuredClone(args[2])])
+        return { ok: false, status: 503, detail: 'consumer unavailable' }
+      }
+    }
+    const { card, formNode } = filledSecret({ cardId: 'card-1', onState: (...args) => states.push(args) })
+    formNode.ref.current = fakeForm(VALUE).form
+    const sealedInput = formNode.ref.current.querySelectorAll()[0]
+    try {
+      await formNode.props.onSubmit({ preventDefault() {} })
+      await tick()
+      await tick()
+      assert.equal(sealedInput.value, '', `${outcome}: the field is empty`)
+      leaks(`${outcome}: what the entry renders`)(text(card.result.current))
+    } finally { card.unmount() }
+    // The one request that carried it: its own submit, whose body is wiped once settled.
+    const carried = apiCalls.filter(([, , sent]) => sent && JSON.stringify(sent).includes(VALUE))
+    assert.deepEqual(carried.map(([name, args]) => [name, args[0], args[1]]), [['submit', 'mixed-chat', 'req-secret']], outcome)
+    leaks(`${outcome}: the sent body after settling`)(carried[0][1][2])
+    for (const [name, args] of apiCalls.filter(call => call[0] !== 'submit')) leaks(`${outcome}: ${name}`)(args)
+    assert.deepEqual(states, outcome === 'consumer failed' ? [['req-secret', { status: 'consuming' }]] : [], outcome)
+    // The consumer then fails: the server settles the entry with its outcome.
+    if (outcome === 'consumer failed') {
+      states.push(['req-secret', { status: 'failed', outcome: 'The sealed consumer failed; submitted values were discarded.' }])
+    }
+    // What the entry heard settles the transcript card; the rest of the card is answered as usual.
+    for (const [requestId, state] of states) {
+      messages = applyRequestEntryStateToMessages(messages, { question_id: 'card-1', request_id: requestId, state })
+    }
+    leaks(`${outcome}: transcript`)(messages)
+    let posted
+    const shared = renderHook(QuestionCard, props({
+      requestStates: messages[0].blocks[0].request_states, onAnswer: (...args) => { posted = args; return true },
+    }))
+    try {
+      editor(shared.result.current, 'How formal?').props.onChange('Casual')
+      click(submit(shared.result.current))
+      await tick()
+      leaks(`${outcome}: the shared Submit`)(posted)
+      leaks(`${outcome}: the rendered card`)(renderToStaticMarkup(createElement(StaticQuestionCard, props({
+        requestStates: messages[0].blocks[0].request_states, onAnswer: () => true,
+      }))))
+    } finally { shared.unmount() }
+    leaks(`${outcome}: drafts`)([...globalThis.localStorage.values.entries()])
+    apiCalls.length = 0
+  }
+})
