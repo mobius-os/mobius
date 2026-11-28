@@ -137,10 +137,10 @@ full open list only where that context was lost, and is otherwise silent:
 
 - **Turn start.** The settled section whenever there is one. The full open
   list only for a new provider context (no session id, a retired session, a
-  session reseeded because it cannot resume, a branch's first turn); a resumed
-  session gets at most one line naming the open keys. TODO(coordinator):
-  settle whether resuming a session that compacted since the last turn start
-  counts as new (plan 4b says yes; contract C2 does not list it).
+  session reseeded because it cannot resume, a branch's first turn) and for a
+  session whose previous turn compacted (its transcript carries a
+  `context_compaction` block, so a failed in-turn restore is repaired here); a
+  resumed session otherwise gets at most one line naming the open keys.
 - **Owner message.** One steered into a running turn, or written past an open
   card, carries the open keys and the instruction to resolve, withdraw or
   update by key what it settled. The writer stamps "written past the card"
@@ -205,8 +205,8 @@ police tool use.
 
 **Asking.** `add` uses the existing validators (Approval card limits, sealed
 `validate_request_spec`, `validate_consumer_spec`). A restart needs a
-restart-loadable boot, one open per chat (TODO(coordinator): name the one
-owning boot check once the backend change lands); a secret is refused in an
+restart-loadable boot, one open per chat (refused when added; a restart
+request that has none by publication is withdrawn there); a secret is refused in an
 app-created chat. Kind, `work_key` and a secret's consumer are immutable;
 changing the action means withdraw and add. Only a question can be resolved.
 
@@ -214,8 +214,8 @@ changing the action means withdraw and add. Only a question can be resolved.
 its `work_key` is claimed; losing the claim to a peer, or finding the action
 completed, records nothing and returns the follower result. The claim layer
 owns "an open approval exists only while this chat holds its claim":
-releasing, completing or transferring a claim withdraws its approval in the
-same transaction (a platform withdrawal), and completion (`finish_agent_work`
+releasing, completing or transferring a claim (deleting the chat included)
+withdraws its approval in the same transaction (a platform withdrawal), and completion (`finish_agent_work`
 or `finished_claims`) is refused while the approval is open or was closed
 without the owner choosing an option. A completing Goal detaches
 an open approval's claim, held for the answer unless in `finished_claims`.

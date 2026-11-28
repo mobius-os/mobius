@@ -1759,9 +1759,9 @@ waiting projections (`questions.owner_waiting_card_id`) take it from the rows.
 
 The settled requests reach the root agent (never helpers) at the next turn
 start; the full open list goes again only where the agent's context lost it
-(a new provider session, and after an in-turn compaction through
-`compaction_context.py`), and an owner message steered into a running turn
-names the open keys.
+(a new provider session, a turn after a compaction, and in-turn after a
+compaction through `compaction_context.py`), and an owner message steered
+into a running turn names the open keys.
 
 Saved options may explicitly set `on_answer: "close"` (default `"resume"`).
 Every newly saved option receives an immutable ID; the browser sends actual
