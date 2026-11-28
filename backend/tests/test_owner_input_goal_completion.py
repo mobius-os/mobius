@@ -201,8 +201,12 @@ def test_a_request_recorded_while_the_goal_was_stopped_fences_it_once_resumed(
   requests.record_request(db, chat_id=chat_id, run_id=None, goal_id=None,
                        key="release-target", spec={"prompt": "Staging or production?"},
                        blocks={"tasks": ["deploy"]})
+  # One that names none of the Goal's tasks is not the Goal's to wait on.
+  requests.record_request(db, chat_id=chat_id, run_id=None, goal_id=None,
+                       key="tone", spec={"prompt": "How formal?"})
 
   assert inputs.start_turn(chat_id, "resume-run", "continue")
+  assert inputs.request_row("tone").goal_id is None
   refused = _update(client, db, chat_id, {"complete": True}, run_id="resume-run")
 
   assert refused.status_code == 422 and "release-target" in refused.text, refused.text
@@ -222,11 +226,15 @@ def test_a_request_recorded_before_mid_turn_promotion_belongs_to_the_promoted_go
   requests.record_request(db, chat_id=chat.id, run_id=run.id, goal_id=None,
                        key="release-target", spec={"prompt": "Staging or production?"},
                        blocks={"tasks": ["deploy"]})
+  # Asked by an earlier plain turn: not this attempt's, so not the Goal's.
+  requests.record_request(db, chat_id=chat.id, run_id="earlier", goal_id=None,
+                       key="tone", spec={"prompt": "How formal?"})
 
   promoted = get_writer()._promote_run_to_goal(db, PromoteRunToGoal(
     chat_id=chat.id, run_token=run.id, objective="Ship the release"))
 
   assert inputs.request_row("release-target").goal_id == promoted["goal_id"]
+  assert inputs.request_row("tone").goal_id is None
   with SessionLocal() as session:
     goal = session.get(models.ChatGoal, promoted["goal_id"])
     goal.plan_json = {"tasks": TASKS}

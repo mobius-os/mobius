@@ -1074,21 +1074,32 @@ def goal_waits_on_request_card(
   ).first() is not None
 
 
-def stage_adopt_goal_less_requests(db: Session, chat_id: str, goal_id: str) -> None:
-  """Give an open Goal that a run attaches this chat's open requests that
-  belong to no Goal, in the admitting transaction.
+def stage_adopt_goal_less_requests(
+  db: Session, chat_id: str, goal_id: str, *, run_id: str | None = None,
+) -> None:
+  """Give a Goal the open requests of this chat that were its own before it
+  was attached, in the admitting transaction.
 
-  They were recorded while no Goal was attached: earlier in a turn promoted
-  to this Goal, or while the Goal was stopped. Promotion adopts that
-  attempt's claims the same way, so a request's Goal is simply the one it
-  names. Neither its revision nor its update time changes: adoption is not
-  an edit the owner sees, and an agent's concurrent edit still applies.
+  With ``run_id`` (a turn promoted to the Goal) that is what the attempt
+  recorded before promotion, exactly as its claims are adopted. Without it
+  (a stopped Goal resumed) it is a Goal-less request that names one of the
+  Goal's tasks in ``blocks.tasks``. Any other Goal-less request stays
+  unowned and fences nothing. Neither its revision nor its update time
+  changes: adoption is not an edit the owner sees.
   """
-  db.query(models.OwnerInputRequest).filter(
+  query = db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.chat_id == chat_id,
     models.OwnerInputRequest.status == "open",
     models.OwnerInputRequest.goal_id.is_(None),
-  ).update({models.OwnerInputRequest.goal_id: goal_id}, synchronize_session=False)
+  )
+  if run_id is not None:
+    rows = query.filter(models.OwnerInputRequest.created_by_run_id == run_id).all()
+  else:
+    task_ids = goal_task_ids(db, goal_id) or set()
+    rows = [row for row in query.all()
+            if task_ids & set((row.blocks_json or {}).get("tasks") or [])]
+  for row in rows:
+    row.goal_id = goal_id
 
 
 def shown_request_cards(db: Session, chat_ids: list[str]) -> dict[str, str]:
