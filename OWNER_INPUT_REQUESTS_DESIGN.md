@@ -187,7 +187,11 @@ history with no rows, so the copy refuses answers.
   and the writer; so is a submission naming a request that has moved on
   (`card_out_of_date`), whole, before anything is written. Save-only answers
   (`question-answers`) are refused for list cards: no turn would hear them.
-- Typed replies keep the "treat as a message, not a choice" framing.
+- Typed replies keep the "treat as a message, not a choice" framing. On a
+  list card the saved picks (`selected_options`) alone say what was picked,
+  so typed text equal to a label stays typed; a multi-select question may
+  carry picks plus typed text after them (`typed_after_picks`), never an
+  approval or restart.
   `on_answer: "close"` applies only when every selection is a close option and
   nothing remains open.
 
