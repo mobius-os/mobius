@@ -3333,10 +3333,14 @@ async def _admit_with_selected_results(
         return False, user_message, (), ()
       if not context_marker:
         return True, user_message, wait_results, dependency_results
-      context = "\n\n".join(part for part in (
-        _open_requests_context(db, chat_id, run_token, fresh_context=fresh_context),
-        selected_context,
-      ) if part)
+      # Its own short session: the turn's session already returned its
+      # connection, and must not hold one while the provider runs.
+      from app.database import SessionLocal
+      with SessionLocal() as read_db:
+        requests_text = _open_requests_context(
+          read_db, chat_id, run_token, fresh_context=fresh_context,
+        )
+      context = "\n\n".join(part for part in (requests_text, selected_context) if part)
       rendered = user_message.replace(context_marker, f"{context}\n\n" if context else "", 1)
       return True, rendered, wait_results, dependency_results
     except _SelectedResultUnavailable:
