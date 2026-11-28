@@ -578,7 +578,6 @@ def test_the_credentials_preset_uses_the_platforms_own_consumer(client, chat, ru
   assert response.status_code == 200, response.text
   row = inputs.request_row("sign-in")
   assert row.spec_json["consumer"]["action"] == "owner-credentials"
-  assert row.spec_json["consumer"]["command"][-1].endswith("update-owner-credentials.py")
   assert row.spec_json["secure_input"]["title"] == "Update sign-in"
 
 

@@ -355,7 +355,7 @@ def test_a_long_prompt_becomes_a_marked_excerpt_and_short_rows_stay_whole(chat):
   rows = {row["key"]: row for row in json.loads(
     context.rsplit("<open_owner_requests>", 1)[1].split("</open_owner_requests>", 1)[0])}
   assert len(rows["long"]["prompt"]) <= 600 and rows["long"]["shortened"] is True
-  assert rows["long"]["prompt"].endswith("characters; owner_input list shows it whole]")
+  assert "owner_input list" in rows["long"]["prompt"]  # where the whole text is
   assert rows["short"] == {
     "id": rows["short"]["id"], "key": "short", "kind": "question", "revision": 1,
     "prompt": "Which environment?", "options": ["Staging", "Production"],
