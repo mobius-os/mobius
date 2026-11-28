@@ -25,11 +25,8 @@ requests the current password, new username, new password and confirmation.
 For another local consumer, pass a `title`, optional `description`, `fields`
 such as `[{"name":"api_key","type":"password","label":"API key"}]`, the
 consumer `command` as an argv list (`["python3", "/data/path/to/safe-consumer.py"]`),
-and an absolute `cwd` when it is not `/data`. The same request is recorded by
-`python3 /data/platform/backend/scripts/secure-input.py run --title ... --field
-name:type:label -- <command>` (and `secure-input.py owner-credentials`) for
-shells without the tool; it uses the current directory as `cwd` and derives
-the key from the title unless you pass `--key`.
+and an absolute `cwd` when it is not `/data`. In a shell without the tool,
+record it with `mobius_control_mcp.py call owner_input --args-json ...`.
 
 Möbius persists only the prompts, pre-authored command, working directory and
 safe lifecycle status. An open request and its card survive agent completion

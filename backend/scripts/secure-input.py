@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Request transient input and consume it without exposing submitted values."""
+"""Reveal input to this turn, or submit a saved local value, without echoing it.
+
+A sealed secret request is recorded with the owner_input tool (kind secret);
+this script only reveals on explicit approval and submits saved values.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import urllib.error
 from urllib.parse import quote
@@ -107,47 +110,6 @@ def _submit_saved(args) -> int:
     values.clear()
 
 
-class SecureInputRefused(RuntimeError):
-  """The server refused the request; the message is its static reason."""
-
-
-def _record_refusal(body: dict) -> str:
-  """Name the server's reason; the request route returns static texts only."""
-  detail = _safe_error(body, "The server refused the request.")
-  return f"Could not record secure input; no values were requested. {detail}"
-
-
-def _key_from_title(title: str) -> str:
-  """A stable request key for a title, so repeating the command revises the
-  same request instead of adding another."""
-  slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:72].strip("-")
-  return f"secret-{slug}" if slug else "secret"
-
-
-def _record_secret_request(key: str, request: dict) -> dict:
-  """Record a sealed request on this chat's owner-input list.
-
-  The same request as `owner_input` with kind secret: it does not end the
-  turn, and its card is shown when the turn ends. Values never pass here.
-  """
-  base = os.environ.get("API_BASE_URL", "").rstrip("/")
-  token = os.environ.get("AGENT_TOKEN", "")
-  chat_id = os.environ.get("CHAT_ID", "")
-  if not base or not token or not chat_id:
-    raise RuntimeError("Secure input is unavailable: chat environment is incomplete.")
-  status, result = _post(
-    f"{base}/api/chats/{quote(chat_id, safe='')}/input-requests",
-    {"op": "add", "kind": "secret", "key": key, **request}, token,
-  )
-  if status >= 300:
-    raise SecureInputRefused(
-      _record_refusal(result) + (" Retry the identical request." if status >= 500 else "")
-    )
-  if not isinstance(result, dict) or not isinstance(result.get("open"), list):
-    raise RuntimeError("Secure input request was not confirmed. Retry the identical request.")
-  return result
-
-
 def _request_and_consume(spec: dict) -> tuple[str, str, dict[str, str]]:
   base = os.environ.get("API_BASE_URL", "").rstrip("/")
   token = os.environ.get("AGENT_TOKEN", "")
@@ -212,18 +174,6 @@ def main() -> int:
   )
   sub = parser.add_subparsers(dest="action", required=True)
 
-  owner = sub.add_parser("owner-credentials")
-  owner.add_argument("--key", default="owner-credentials")
-
-  run = sub.add_parser("run")
-  run.add_argument("--key", default=None,
-                   help="Short stable name for the request, e.g. mail-api-key; "
-                        "defaults to one derived from the title.")
-  run.add_argument("--title", required=True)
-  run.add_argument("--description", default="")
-  run.add_argument("--field", action="append", required=True, type=_field)
-  run.add_argument("command", nargs=argparse.REMAINDER)
-
   reveal = sub.add_parser("reveal")
   reveal.add_argument("--title", required=True)
   reveal.add_argument("--description", default="")
@@ -240,26 +190,6 @@ def main() -> int:
     if not args.field_file and not args.field_env:
       parser.error("submit-saved needs --field-file or --field-env")
     return _submit_saved(args)
-  if args.action in ("run", "owner-credentials"):
-    if args.action == "owner-credentials":
-      request = {"preset": "owner_credentials"}
-    else:
-      command = args.command[1:] if args.command[:1] == ["--"] else args.command
-      request = {
-        "title": args.title, "description": args.description,
-        "fields": args.field, "command": command, "cwd": os.getcwd(),
-      }
-    try:
-      key = args.key or _key_from_title(args.title)
-      print(json.dumps(_record_secret_request(key, request)))
-      return 0
-    except SecureInputRefused as exc:
-      print(f"{exc} Do not continue as if values were provided.")
-      return 1
-    except Exception:
-      print("Secure input request was not confirmed. Retry the identical request; do not continue as if values were provided.")
-      return 1
-
   spec = {
     "mode": "reveal",
     "title": args.title,
