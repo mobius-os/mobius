@@ -161,7 +161,7 @@ async def test_an_unchanged_republish_does_not_push_again_but_a_revision_does(
 
   revising_run = await _wake(chat.id, next_wait, monkeypatch)
   with SessionLocal() as session:
-    requests.update_request(session, chat_id=chat.id, ref="sync-target",
+    requests.revise_request(session, chat_id=chat.id, ref="sync-target",
                             spec={**CHOICE, "prompt": REVISED})
   await _complete(chat.id, revising_run, "The schema changed.", monkeypatch)
 

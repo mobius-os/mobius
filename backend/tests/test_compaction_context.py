@@ -20,7 +20,7 @@ from tests.test_claude_sdk_runner import _Bus, _install_fake_client, _run_turn
 
 def _add(chat_id, key, prompt="Which environment should the release go to?", **spec):
   with SessionLocal() as session:
-    requests.add_request(session, chat_id=chat_id, run_id=None, goal_id=None,
+    requests.record_request(session, chat_id=chat_id, run_id=None, goal_id=None,
                          key=key, spec={"prompt": prompt, **spec})
 
 
@@ -38,7 +38,7 @@ def test_a_goal_less_chat_restores_its_open_requests_read_at_delivery(chat):
   # Recorded after the turn started: the restore reads the list now.
   _add(chat.id, "tone", "How formal should the changelog be?")
   with SessionLocal() as session:
-    requests.withdraw_request(session, chat_id=chat.id, ref="release-target",
+    requests.withdraw(session, chat_id=chat.id, ref="release-target",
                               reason="The owner chose staging in chat.")
   assert asyncio.run(refresh.take()) == ""  # nothing owed before a compaction
 

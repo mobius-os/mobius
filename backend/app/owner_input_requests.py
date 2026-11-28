@@ -439,13 +439,17 @@ def record_request(
   the caller before the row exists (see the route).
   """
   require_valid_key(key)
-  task_ids = goal_task_ids(db, goal_id)
   # An add states its kind; a question states none.
   changes = {**spec, "kind": spec.get("kind") or QUESTION}
+
+  def revise() -> tuple[models.OwnerInputRequest, str]:
+    return revise_request(db, chat_id=chat_id, ref=key, spec=changes, blocks=blocks,
+                          goal_id=goal_id)
+
   if open_request_by_key(db, chat_id, key) is not None:
-    return _revise(db, chat_id, key, changes, blocks, task_ids=task_ids)
+    return revise()
   normalized = normalize_spec(spec)
-  normalized_blocks = normalize_blocks(blocks, task_ids=task_ids)
+  normalized_blocks = normalize_blocks(blocks, task_ids=goal_task_ids(db, goal_id))
   require_can_add(db, chat_id, normalized)
   row = models.OwnerInputRequest(
     id=str(uuid.uuid4()), chat_id=chat_id, goal_id=goal_id,
@@ -460,44 +464,25 @@ def record_request(
     db.rollback()
     if open_request_by_key(db, chat_id, key) is None:
       raise
-    return _revise(db, chat_id, key, changes, blocks, task_ids=task_ids)
+    return revise()
   return row, CREATED
-
-
-def add_request(db: Session, **kwargs: Any) -> models.OwnerInputRequest:
-  """`record_request`, for a caller that needs only the row."""
-  return record_request(db, **kwargs)[0]
-
-
-def update_request(
-  db: Session, *, chat_id: str, ref: str,
-  spec: dict[str, Any] | None = None, blocks: Any = None, goal_id: str | None = None,
-) -> models.OwnerInputRequest:
-  """Revise an open request. ``spec`` states only what changes; unstated
-  content is kept. With ``goal_id`` (the attached Goal) `blocks.tasks` must
-  name its tasks."""
-  return revise_request(
-    db, chat_id=chat_id, ref=ref, spec=spec, blocks=blocks, goal_id=goal_id,
-  )[0]
 
 
 def revise_request(
   db: Session, *, chat_id: str, ref: str,
   spec: dict[str, Any] | None = None, blocks: Any = None, goal_id: str | None = None,
 ) -> tuple[models.OwnerInputRequest, str]:
-  return _revise(db, chat_id, ref, spec, blocks, task_ids=goal_task_ids(db, goal_id))
+  """Revise an open request; the row and `revised` or `unchanged`.
 
-
-def _revise(
-  db: Session, chat_id: str, ref: str, changes: dict[str, Any] | None,
-  blocks: Any, *, task_ids: set[str] | None,
-) -> tuple[models.OwnerInputRequest, str]:
-  """Merge ``changes`` into the open request's current content.
-
-  Only a change the owner would see is a new revision. What a request blocks
-  is the agent's bookkeeping; revising it must not invalidate an answer the
-  owner is typing.
+  ``spec`` states only what changes, merged into the request's current
+  content. With ``goal_id`` (the attached Goal) `blocks.tasks` must name its
+  tasks. Only a change the owner would see is a new revision. What a request
+  blocks is the agent's bookkeeping; revising it must not invalidate an
+  answer the owner is typing.
   """
+  changes = spec
+  task_ids = goal_task_ids(db, goal_id)
+
   def change(row: models.OwnerInputRequest) -> dict[str, Any] | None:
     if changes and changes.get("kind", request_kind(row)) != request_kind(row):
       _require_same_binding(row, {"kind": changes["kind"]})
@@ -560,13 +545,6 @@ def _edit_open(
     f"{row.key!r} changed while this edit was applied (now {current.status}, "
     f"revision {current.revision}); list it and edit again if it still matters"
   )
-
-
-def withdraw_request(
-  db: Session, *, chat_id: str, ref: str, reason: str, by: str = "agent",
-) -> models.OwnerInputRequest:
-  """`withdraw`, for a caller that needs only the row."""
-  return withdraw(db, chat_id=chat_id, ref=ref, reason=reason, by=by)[0]
 
 
 def withdraw(

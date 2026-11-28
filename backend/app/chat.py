@@ -3209,8 +3209,8 @@ async def _publish_open_owner_requests_once(
         if reason is not None:
           # Withdrawn with its reason, never silently dropped; the agent's
           # next turn start reports it as settled by the platform.
-          owner_input_requests.withdraw_request(
-            read_db, chat_id=chat_id, ref=row.id, reason=reason, by="platform",
+          owner_input_requests.withdraw(
+            read_db, chat_id=chat_id, ref=row.key, reason=reason, by="platform",
           )
       rows = owner_input_requests.open_requests(read_db, chat_id)
     if rows and pending is None:

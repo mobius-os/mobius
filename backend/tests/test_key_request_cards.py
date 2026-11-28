@@ -156,7 +156,7 @@ async def test_a_key_card_retires_the_open_list_card_until_it_is_answered(
 
   chat_id = chat.id
   for key, prompt in (("target", "Which release target?"), ("tone", "How formal?")):
-    requests.add_request(db, chat_id=chat_id, run_id=None, goal_id=None, key=key,
+    requests.record_request(db, chat_id=chat_id, run_id=None, goal_id=None, key=key,
                          spec={"prompt": prompt})
   start_agent_run(chat)
   await inputs.complete_turn(chat_id, monkeypatch, f"key-{chat_id}-0", db=db)

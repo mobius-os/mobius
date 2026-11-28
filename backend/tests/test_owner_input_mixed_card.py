@@ -332,7 +332,7 @@ async def test_an_answer_to_a_revision_the_agent_replaced_is_refused_whole(
   card = inputs.cards(chat.id)[-1]
   entry = inputs.entry(card, "publish-notes")
   with SessionLocal() as session:
-    requests.update_request(session, chat_id=chat.id, ref="publish-notes", spec={
+    requests.revise_request(session, chat_id=chat.id, ref="publish-notes", spec={
       **requests.editable_spec(inputs.request_row("publish-notes").spec_json),
       "prompt": "Publish the 2.0 release notes now?",
     })

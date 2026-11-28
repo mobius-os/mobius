@@ -9,12 +9,12 @@ def test_a_partial_answer_keeps_the_secret_and_restart_entries_on_their_card(
   chat, db, tmp_path,
 ):
   rows = [
-    requests.add_request(db, chat_id=chat.id, run_id=None, goal_id=None, key="tone",
-                         spec={"prompt": "How formal should the changelog be?"}),
-    requests.add_request(db, chat_id=chat.id, run_id=None, goal_id=None, key="mail-key",
-                         spec=inputs.secret_body(tmp_path)),
-    requests.add_request(db, chat_id=chat.id, run_id=None, goal_id=None, key="restart",
-                         spec={"kind": "restart"}),
+    requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None, key="tone",
+                         spec={"prompt": "How formal should the changelog be?"})[0],
+    requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None, key="mail-key",
+                         spec=inputs.secret_body(tmp_path))[0],
+    requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None, key="restart",
+                         spec={"kind": "restart"})[0],
   ]
   card = requests.compose_card(rows, chat_id=chat.id, run_id="run", boot_id="boot")
   requests.stage_card_shown(db, chat.id, card)

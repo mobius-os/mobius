@@ -129,7 +129,7 @@ def test_an_approval_losing_a_same_key_race_releases_the_claim_it_took(
     if len(calls) == 2:
       # After this add's claim, before its row.
       with SessionLocal() as competing:
-        requests.add_request(competing, chat_id=chat_id, run_id=None, goal_id=None,
+        requests.record_request(competing, chat_id=chat_id, run_id=None, goal_id=None,
                              key="publish", spec={**inputs.APPROVAL,
                                                   "prompt": "Publish the other notes?",
                                                   "work_key": "site:other-notes:publish"})
@@ -209,7 +209,7 @@ def test_an_update_racing_another_update_keeps_both_changes(
   client, chat, run_auth, monkeypatch,
 ):
   inputs.add(client, chat.id, run_auth, "release-target", **CHOICE)
-  _after_first_read(monkeypatch, lambda session, chat_id: requests.update_request(
+  _after_first_read(monkeypatch, lambda session, chat_id: requests.revise_request(
     session, chat_id=chat_id, ref="release-target",
     spec={"prompt": "Staging or production, given the freeze?"}))
 
@@ -268,7 +268,7 @@ def test_an_edit_racing_an_owners_answer_never_overwrites_it(
 def test_an_edit_that_keeps_losing_its_race_is_refused_with_the_state_it_found(
   chat, db, monkeypatch,
 ):
-  requests.add_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+  requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
                        key="release-target", spec=CHOICE)
   real_find_open = requests.find_open
   bumps = iter(range(2, 10))
@@ -284,6 +284,6 @@ def test_an_edit_that_keeps_losing_its_race_is_refused_with_the_state_it_found(
   monkeypatch.setattr(requests, "find_open", find_then_bump)
 
   with pytest.raises(requests.RequestError, match="changed while this edit was applied"):
-    requests.update_request(db, chat_id=chat.id, ref="release-target",
+    requests.revise_request(db, chat_id=chat.id, ref="release-target",
                             spec={"context": "Production needs a sign-off."})
   assert "sign-off" not in str(inputs.request_row("release-target").spec_json)

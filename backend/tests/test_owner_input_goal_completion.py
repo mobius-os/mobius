@@ -40,7 +40,7 @@ def test_an_offer_left_open_does_not_hold_a_finished_goal(
 ):
   chat_id = _planned_goal(client, owner_token, db)
   _finish_tasks(client, db, chat_id)
-  requests.add_request(db, chat_id=chat_id, run_id="goal-root", goal_id=goal_id,
+  requests.record_request(db, chat_id=chat_id, run_id="goal-root", goal_id=goal_id,
                        key="contribute-upstream", spec=OFFER, blocks=blocks)
 
   completed = _update(client, db, chat_id, {"complete": True})
@@ -54,7 +54,7 @@ def test_an_offer_left_open_does_not_hold_a_finished_goal(
 
 def test_another_goals_request_never_fences_a_task_sharing_its_id(client, owner_token, db):
   chat_id = _planned_goal(client, owner_token, db)
-  requests.add_request(db, chat_id=chat_id, run_id="goal-root", goal_id="goal-earlier",
+  requests.record_request(db, chat_id=chat_id, run_id="goal-root", goal_id="goal-earlier",
                        key="earlier-deploy", spec={"prompt": "Deploy the old build?"},
                        blocks={"tasks": ["deploy"]})
 
@@ -65,7 +65,7 @@ def test_another_goals_request_never_fences_a_task_sharing_its_id(client, owner_
 
 def test_this_goals_request_fences_its_task(client, owner_token, db):
   chat_id = _planned_goal(client, owner_token, db)
-  requests.add_request(db, chat_id=chat_id, run_id="goal-root", goal_id="goal-1",
+  requests.record_request(db, chat_id=chat_id, run_id="goal-root", goal_id="goal-1",
                        key="release-target", spec={"prompt": "Staging or production?"},
                        blocks={"tasks": ["deploy"]})
 
@@ -77,7 +77,7 @@ def test_this_goals_request_fences_its_task(client, owner_token, db):
 def test_a_request_fencing_this_goals_task_holds_its_completion(client, owner_token, db):
   chat_id = _planned_goal(client, owner_token, db)
   _finish_tasks(client, db, chat_id)
-  requests.add_request(db, chat_id=chat_id, run_id="goal-root", goal_id="goal-1",
+  requests.record_request(db, chat_id=chat_id, run_id="goal-root", goal_id="goal-1",
                        key="release-target", spec={"prompt": "Staging or production?"},
                        blocks={"tasks": ["deploy"]})
 
@@ -198,7 +198,7 @@ def test_a_request_recorded_while_the_goal_was_stopped_fences_it_once_resumed(
     session.get(models.ChatGoal, "goal-1").status = "stopped"
     session.commit()
   # Recorded by a turn with no Goal attached.
-  requests.add_request(db, chat_id=chat_id, run_id=None, goal_id=None,
+  requests.record_request(db, chat_id=chat_id, run_id=None, goal_id=None,
                        key="release-target", spec={"prompt": "Staging or production?"},
                        blocks={"tasks": ["deploy"]})
 
@@ -219,7 +219,7 @@ def test_a_request_recorded_before_mid_turn_promotion_belongs_to_the_promoted_go
   run = models.ChatRun(id="ordinary", root_run_id="ordinary", chat_id=chat.id, status="running")
   db.add(run)
   db.commit()
-  requests.add_request(db, chat_id=chat.id, run_id=run.id, goal_id=None,
+  requests.record_request(db, chat_id=chat.id, run_id=run.id, goal_id=None,
                        key="release-target", spec={"prompt": "Staging or production?"},
                        blocks={"tasks": ["deploy"]})
 

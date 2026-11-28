@@ -1859,7 +1859,7 @@ def test_task_waiting_on_an_open_owner_request_cannot_be_completed(client, owner
   assert _update(client, db, chat_id, {"tasks": [
     {"id": "build", "title": "Build"}, {"id": "deploy", "title": "Deploy"},
   ]}).status_code == 200
-  owner_input_requests.add_request(
+  owner_input_requests.record_request(
     db, chat_id=chat_id, run_id="goal-root", goal_id="goal-1", key="release-target",
     spec={"prompt": "Staging or production?"}, blocks={"tasks": ["deploy"]},
   )
@@ -1872,7 +1872,7 @@ def test_task_waiting_on_an_open_owner_request_cannot_be_completed(client, owner
   assert blocked.status_code == 422 and "release-target" in blocked.text, blocked.text
   assert closing.status_code == 422 and "open owner requests" in closing.text, closing.text
 
-  owner_input_requests.withdraw_request(
+  owner_input_requests.withdraw(
     db, chat_id=chat_id, ref="release-target", reason="Owner chose staging in chat.",
   )
   assert _update(client, db, chat_id, {

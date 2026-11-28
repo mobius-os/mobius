@@ -114,9 +114,9 @@ def test_an_agents_own_resolve_and_withdrawal_are_attributed_to_it(client, chat,
 
 def test_the_settled_rows_stay_within_their_share_of_the_block(chat, db):
   for index in range(requests.SETTLED_SHOWN + 2):
-    requests.add_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+    requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
                          key=f"q-{index}", spec={"prompt": f"Question {index}?"})
-    requests.withdraw_request(db, chat_id=chat.id, ref=f"q-{index}", reason="x" * 450)
+    requests.withdraw(db, chat_id=chat.id, ref=f"q-{index}", reason="x" * 450)
 
   context = requests.build_open_requests_context(db, chat.id)
 
@@ -143,7 +143,7 @@ def test_a_queued_message_is_framed_as_written_past_the_card_only_once_the_card_
   from app.chat_event_sink import ChatEventSink
   from app.chat_writer import AppendPending
 
-  requests.add_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+  requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
                        key="tone", spec=QUESTION)
   asking = inputs.asking_run_id(chat)
   if card_first:

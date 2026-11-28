@@ -98,7 +98,7 @@ def test_an_approval_for_a_completed_action_records_nothing(client, auth, chat, 
 
 def test_a_refused_approval_never_takes_the_claim(client, chat, db, run_auth):
   for index in range(requests.MAX_OPEN_REQUESTS):
-    requests.add_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+    requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
                          key=f"q-{index}", spec={"prompt": f"Question {index}?"})
 
   response = inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
