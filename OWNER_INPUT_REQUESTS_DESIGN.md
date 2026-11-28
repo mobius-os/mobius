@@ -199,14 +199,12 @@ history with no rows, so the copy refuses answers.
 
 A Goal task named in `blocks.tasks` cannot be completed while the request is
 open, and a Goal cannot complete while one of its requests names one of its
-tasks there. A Goal's requests are exactly those with its `goal_id`. A turn
-promoted to a Goal hands it the requests that attempt recorded, as it hands
-over its claims; a request added or updated with no Goal attached that names a
-Goal's tasks belongs to that Goal (refused unless the ids are all tasks of
-exactly one unfinished Goal; ids no Goal has fence nothing). Any other
-Goal-less request fences nothing. `blocks.work` is a description only.
-Everything else ("do not act on what a request blocks") is agent policy; Möbius
-does not police tool use.
+tasks there. A request recorded while no Goal was attached has no `goal_id`;
+such a request also fences a task edit of the chat's Goal that it names, and
+counts as that Goal waiting on the owner, but does not hold the Goal's
+completion (known debt 6). `blocks.work` is a description only. Everything else
+("do not act on what a request blocks") is agent policy; Möbius does not police
+tool use.
 
 ### Sensitive kinds
 
@@ -345,3 +343,16 @@ judge later changes here against them.
    leaves a claim without a request until the Goal or chat lifecycle releases
    it. Owner: the claim layer. Fix: a staged claim in a savepoint committing
    with the row, removing the compensating release.
+6. **No one definition of a Goal's requests.** A request recorded with no Goal
+   attached keeps `goal_id` NULL, and three readers treat it differently: it
+   fences a named task edit and makes the Goal read as waiting on the owner,
+   but does not hold Goal completion. Owner: the Goal attach path, where claims
+   are already adopted. Adopting such requests was tried and set aside, because
+   every simple rule mis-assigned a case: adopting all of them on attach gives
+   a new or unrelated Goal requests it never asked; adopting by task id on
+   resume cannot tell two stopped Goals that share a task id apart; linking by
+   task id at add or update has to refuse ids shared by, or spread across,
+   Goals, and an update from a turn with no Goal can still move a request's
+   `blocks.tasks` to another Goal's task without moving its `goal_id`. A fix
+   needs the request to name its Goal explicitly (or a turn to carry the Goal
+   it works for) rather than inferring it from task ids.

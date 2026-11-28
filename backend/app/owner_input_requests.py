@@ -423,34 +423,6 @@ def require_can_add(db: Session, chat_id: str, spec: dict[str, Any]) -> None:
 CREATED, REVISED, UNCHANGED = "created", "revised", "unchanged"
 
 
-def _goal_naming_tasks(db: Session, chat_id: str, tasks: list[str]) -> str | None:
-  """The one unfinished Goal of this chat whose plan has every named task.
-
-  A turn with no Goal attached (a stopped Goal's chat) names the Goal its
-  request fences through ``blocks.tasks``, so the request belongs to that
-  Goal. Ids that are not all tasks of one such Goal (shared by two, or
-  spread across them) are refused rather than guessed; ids no Goal has
-  fence nothing.
-  """
-  named = set(tasks)
-  plans = {
-    goal_id: goal_task_ids(db, goal_id) or set()
-    for (goal_id,) in db.query(models.ChatGoal.id).filter(
-      models.ChatGoal.chat_id == chat_id,
-      models.ChatGoal.status.in_(("open", "stopped")),
-    )
-  }
-  matches = [goal_id for goal_id, task_ids in plans.items() if named <= task_ids]
-  if len(matches) == 1:
-    return matches[0]
-  if matches or any(named & task_ids for task_ids in plans.values()):
-    raise RequestError(
-      f"blocks.tasks names {', '.join(sorted(named))}, which are not the tasks "
-      "of exactly one of this chat's Goals; resume the Goal it belongs to and ask there"
-    )
-  return None
-
-
 def record_request(
   db: Session, *, chat_id: str, run_id: str | None, goal_id: str | None,
   key: str, spec: dict[str, Any], blocks: Any = None,
@@ -476,8 +448,6 @@ def record_request(
     return revise()
   normalized = normalize_spec(spec)
   normalized_blocks = normalize_blocks(blocks, task_ids=goal_task_ids(db, goal_id))
-  if goal_id is None and normalized_blocks.get("tasks"):
-    goal_id = _goal_naming_tasks(db, chat_id, normalized_blocks["tasks"])
   require_can_add(db, chat_id, normalized)
   row = models.OwnerInputRequest(
     id=str(uuid.uuid4()), chat_id=chat_id, goal_id=goal_id,
@@ -526,10 +496,6 @@ def revise_request(
       normalized_blocks = normalize_blocks(blocks, task_ids=task_ids)
       if normalized_blocks != (row.blocks_json or {}):
         values["blocks_json"] = normalized_blocks
-      if goal_id is None and row.goal_id is None and normalized_blocks.get("tasks"):
-        owner = _goal_naming_tasks(db, row.chat_id, normalized_blocks["tasks"])
-        if owner is not None:
-          values["goal_id"] = owner
     return values or None
 
   row, changed, _ = _edit_open(db, chat_id, ref, change)
@@ -1096,32 +1062,26 @@ def goal_waits_on_request_card(
 
   Such a Goal has handed its next step to the owner, exactly as with a saved
   question card, even though the card does not bar other turns. A request
-  belongs to the Goal it names (`stage_adopt_goal_less_requests`).
+  belongs to the Goal that recorded it; one recorded while no Goal was
+  attached (the Goal was stopped at that moment and resumed later) belongs to
+  the Goal whose tasks it says it blocks.
   """
   if not card_id:
     return False
-  return db.query(models.OwnerInputRequest.id).filter(
+  rows = db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.chat_id == chat_id,
     models.OwnerInputRequest.status == "open",
     models.OwnerInputRequest.published_question_id == card_id,
-    models.OwnerInputRequest.goal_id == goal_id,
-  ).first() is not None
-
-
-def stage_adopt_goal_less_requests(db: Session, chat_id: str, goal_id: str, run_id: str) -> None:
-  """Give a Goal the open requests a turn promoted to it recorded before
-  promotion, in the promoting transaction, exactly as its claims are adopted.
-
-  Neither revision nor update time changes: adoption is not an edit the
-  owner sees. A request naming a Goal's tasks belongs to that Goal from the
-  start (`_goal_naming_tasks`); any other Goal-less request fences nothing.
-  """
-  db.query(models.OwnerInputRequest).filter(
-    models.OwnerInputRequest.chat_id == chat_id,
-    models.OwnerInputRequest.status == "open",
-    models.OwnerInputRequest.goal_id.is_(None),
-    models.OwnerInputRequest.created_by_run_id == run_id,
-  ).update({models.OwnerInputRequest.goal_id: goal_id}, synchronize_session=False)
+  ).all()
+  if any(row.goal_id == goal_id for row in rows):
+    return True
+  unowned = [row for row in rows if row.goal_id is None]
+  if not unowned:
+    return False
+  task_ids = goal_task_ids(db, goal_id) or set()
+  return any(
+    task_ids.intersection((row.blocks_json or {}).get("tasks") or []) for row in unowned
+  )
 
 
 def shown_request_cards(db: Session, chat_ids: list[str]) -> dict[str, str]:
@@ -1163,13 +1123,15 @@ def require_tasks_not_waiting_on_owner(
   Recording a request is not an answer. This is the one place the list is
   enforced rather than advised: finishing the blocked work would mean the
   agent proceeded without its owner. Only this Goal's requests fence its
-  tasks; another Goal's request never holds a task that shares an id. A
+  tasks (and one recorded while no Goal was attached, which names its task
+  ids); another Goal's request never holds a task that shares an id. A
   completing Goal is refused only by its own open requests that fence a task
   of its plan; an offer the agent leaves open for the owner (no blocks,
   blocked work described only, or another Goal's) does not hold a finished
   outcome open.
   """
-  rows = [row for row in open_requests(db, goal.chat_id) if row.goal_id == goal.id]
+  rows = [row for row in open_requests(db, goal.chat_id)
+          if row.goal_id in (goal.id, None)]
   waiting = {
     task: row.key for row in rows for task in (row.blocks_json or {}).get("tasks", [])
   }
@@ -1185,7 +1147,8 @@ def require_tasks_not_waiting_on_owner(
   task_ids = goal_task_ids(db, goal.id) or set()
   fencing = [
     row.key for row in rows
-    if task_ids.intersection((row.blocks_json or {}).get("tasks") or [])
+    if row.goal_id == goal.id
+    and task_ids.intersection((row.blocks_json or {}).get("tasks") or [])
   ]
   if fencing:
     raise RequestError(

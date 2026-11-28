@@ -4993,8 +4993,6 @@ class ChatWriterActor:
       except ValueError:
         db.rollback()
         return GoalPromotionRejected("claim_adoption_conflict")
-      from app.owner_input_requests import stage_adopt_goal_less_requests
-      stage_adopt_goal_less_requests(db, cmd.chat_id, goal_id, run.id)
       # Bind the same attempt's live ordinary Waits too: native progress and
       # later result admission must agree on one saved ownership snapshot.
       # Card-owned activation and already-disposed history keep their identity.
