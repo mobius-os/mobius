@@ -1018,6 +1018,39 @@ def owner_wrote_past_open_card(db: Session, chat_id: str, run_id: str) -> bool:
   return False
 
 
+def compacted_since_last_turn(db: Session, chat_id: str, run_id: str) -> bool:
+  """Whether the provider compacted its context during the previous turn.
+
+  Both providers record a compaction as a ``context_compaction`` block on
+  the turn's assistant message. A turn-start restore inside that turn may
+  have failed (an undiscovered Codex hook), so the next turn hands the open
+  list over whole again rather than trusting the session still holds it.
+  """
+  from app import transcript_rows
+  from app.chat_message_identity import assistant_message_run_id
+
+  chat = db.get(models.Chat, chat_id)
+  if chat is None:
+    return False
+  seen_previous_turn = False
+  for _seq, message in transcript_rows.reverse_iter(db, chat):
+    if not isinstance(message, dict):
+      continue
+    if message.get("role") == "user":
+      if seen_previous_turn:
+        return False
+      continue
+    if message.get("role") != "assistant" or (
+      run_id and assistant_message_run_id(message.get("id")) == run_id
+    ):
+      continue
+    seen_previous_turn = True
+    if any(isinstance(block, dict) and block.get("type") == "context_compaction"
+           for block in message.get("blocks") or []):
+      return True
+  return False
+
+
 def goal_waits_on_request_card(
   db: Session, chat_id: str, goal_id: str, card_id: str | None,
 ) -> bool:

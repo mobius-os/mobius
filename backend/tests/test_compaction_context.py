@@ -121,15 +121,17 @@ def test_every_top_level_turn_arms_a_restore_that_carries_open_requests(
   assert _restored_keys(restored[0]) == ["release-target", "tone"]
 
 
-@pytest.mark.parametrize("provider, session_id, resumable, whole", [
-  pytest.param("claude", None, True, True, id="claude-new-session"),
-  pytest.param("claude", "s-1", True, False, id="claude-resumed"),
-  pytest.param("claude", "s-1", False, True, id="claude-reseeded"),
-  pytest.param("codex", None, True, True, id="codex-new-thread"),
-  pytest.param("codex", "s-1", True, False, id="codex-resumed"),
+@pytest.mark.parametrize("provider, session_id, resumable, compacted, whole", [
+  pytest.param("claude", None, True, False, True, id="claude-new-session"),
+  pytest.param("claude", "s-1", True, False, False, id="claude-resumed"),
+  pytest.param("claude", "s-1", True, True, True, id="claude-resumed-after-compaction"),
+  pytest.param("claude", "s-1", False, False, True, id="claude-reseeded"),
+  pytest.param("codex", None, True, False, True, id="codex-new-thread"),
+  pytest.param("codex", "s-1", True, False, False, id="codex-resumed"),
+  pytest.param("codex", "s-1", True, True, True, id="codex-resumed-after-compaction"),
 ])
-def test_only_a_new_provider_context_gets_the_whole_open_list_at_turn_start(
-  client, auth, db, monkeypatch, provider, session_id, resumable, whole,
+def test_only_a_new_or_compacted_provider_context_gets_the_whole_open_list_at_turn_start(
+  client, auth, db, monkeypatch, provider, session_id, resumable, compacted, whole,
 ):
   from app import chat as chat_mod, schemas
   from app.broadcast import create_broadcast
@@ -138,6 +140,15 @@ def test_only_a_new_provider_context_gets_the_whole_open_list_at_turn_start(
   _add(chat_id, "tone", "How formal should the changelog be?")
   with SessionLocal() as session:
     requests.withdraw(session, chat_id=chat_id, ref="tone", reason="Moot.")
+  # The previous turn's provider compacted (a restore inside it may have
+  # failed): the session can no longer be trusted to hold the list.
+  from app import transcript_rows
+  transcript_rows.replace_all(db, db.get(models.Chat, chat_id), [
+    {"role": "user", "content": "Earlier", "ts": 1},
+    {"role": "assistant", "id": "earlier-run", "content": "", "ts": 2,
+     "blocks": [{"type": "context_compaction"}] if compacted else []},
+  ])
+  db.commit()
   cls = "ClaudeProvider" if provider == "claude" else "CodexProvider"
   monkeypatch.setattr(f"app.providers.{cls}.check_auth", lambda *a: None)
   monkeypatch.setattr(f"app.providers.{cls}.ensure_auth", lambda *a: asyncio.sleep(0))

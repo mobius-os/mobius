@@ -3293,14 +3293,17 @@ def _open_requests_context(db, chat_id: str, run_token: str, *, fresh_context: b
 
   A new provider context (no session, a retired one, one reseeded because it
   cannot be resumed, a branch's first turn) has lost the list and gets it
-  whole. A resumed session still holds what it asked, so it gets only what
-  was settled since and the open keys.
+  whole, as does a session that compacted during the previous turn. A
+  resumed session still holds what it asked, so it gets only what was
+  settled since and the open keys.
   """
   from app.owner_input_requests import (
-    build_open_requests_context, owner_wrote_past_open_card,
+    build_open_requests_context, compacted_since_last_turn,
+    owner_wrote_past_open_card,
   )
   return build_open_requests_context(
-    db, chat_id, full=fresh_context,
+    db, chat_id,
+    full=fresh_context or compacted_since_last_turn(db, chat_id, run_token),
     owner_wrote_instead=owner_wrote_past_open_card(db, chat_id, run_token),
   )
 
