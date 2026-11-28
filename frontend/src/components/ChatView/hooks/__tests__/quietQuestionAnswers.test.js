@@ -10,7 +10,7 @@ import { shouldRepairRuntimeStream } from '../../chatRuntimeState.js'
 import { clearOutboxForTests, listIntents, outboxPrincipalKey, retireIntent, subscribeOutboxChanges } from '../../chatOutbox.js'
 import { writeStoredStreamSnapshot } from '../../streamSnapshotCache.js'
 import { pressRestartOnce } from '../../requestEntries.js'
-import { readFileSync } from 'node:fs'
+import pressBodyFixture from '../../../../../../backend/tests/fixtures/restart_entry_press_body.json' with { type: 'json' }
 
 const original = Object.fromEntries(
   ['window', 'document', 'sessionStorage', 'fetch', 'localStorage', 'indexedDB'].map(key => [key, globalThis[key]]),
@@ -399,8 +399,7 @@ test('the Restart now body the interface sends is the fixture the backend route 
   try {
     await pressRestartOnce({ ...RESTART_PRESS, send: hook.result.current.sendMessage, readDetail: async () => null })
   } finally { globalThis.Intl = realIntl }
-  const fixture = readFileSync(new URL('../../../../../../backend/tests/fixtures/restart_entry_press_body.json', import.meta.url), 'utf8')
-  const expected = JSON.parse(fixture
+  const expected = JSON.parse(JSON.stringify(pressBodyFixture)
     .replaceAll('<QUESTION_ID>', RESTART_PRESS.questionId)
     .replaceAll('<REQUEST_ID>', RESTART_PRESS.requestId)
     .replaceAll('<RESTART_OPTION_ID>', RESTART_PRESS.selectedOptions[RESTART_PRESS.requestId][0]))
