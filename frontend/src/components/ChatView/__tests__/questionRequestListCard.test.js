@@ -1,77 +1,16 @@
 import assert from 'node:assert/strict'
-import { after, afterEach, beforeEach, test } from 'node:test'
+import { test } from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 import StaticQuestionCard from '../QuestionCard.jsx'
+import {
+  QuestionCard, byClass, click, editor, hint, option, renderHook, submit, tick,
+} from './ownerCardHarness.js'
 
 // A request-list card (block.input_requests) holds independent owner-input
 // requests: the owner answers some, the rest stay open and are republished on
-// a later card with the same request ids. These tests drive the real
-// component's handlers through the existing hook harness, without a DOM.
-const hooksPath = '/src/components/ChatView/hooks/__tests__/react-hook-shim.mjs'
-const vite = await createSsrRenderServer({
-  plugins: [{
-    name: 'request-list-card-hooks', enforce: 'pre',
-    transform(source, id) {
-      if (/\/(QuestionCard\.jsx|useFileUpload\.js)$/.test(id)) {
-        return source.replaceAll("from 'react'", "from 'request-list-card-hooks'")
-      }
-    },
-    resolveId(id) {
-      if (id === 'request-list-card-hooks') return '\0request-list-card-hooks'
-    },
-    load(id) {
-      if (id === '\0request-list-card-hooks') return `export * from '${hooksPath}'; export const useContext = () => null; export const useId = () => 'qcard';`
-    },
-  }],
-})
-const { renderHook } = await vite.ssrLoadModule(hooksPath)
-const { default: QuestionCard } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
-after(() => vite.close())
-
-class MemoryStorage {
-  constructor() { this.values = new Map() }
-  get length() { return this.values.size }
-  getItem(key) { return this.values.get(key) ?? null }
-  setItem(key, value) { this.values.set(key, String(value)) }
-  removeItem(key) { this.values.delete(key) }
-  key(index) { return [...this.values.keys()][index] ?? null }
-}
-let storageDescriptor
-beforeEach(() => {
-  storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: new MemoryStorage() })
-})
-afterEach(() => {
-  if (storageDescriptor) Object.defineProperty(globalThis, 'localStorage', storageDescriptor)
-  else delete globalThis.localStorage
-})
-
-function elements(node) {
-  if (!node || typeof node !== 'object') return []
-  if (Array.isArray(node)) return node.flatMap(elements)
-  return [node, ...elements(node.props?.children)]
-}
-const byClass = (tree, name) => elements(tree)
-  .filter(node => node.props?.className?.split?.(' ').includes(name))
-const submit = tree => byClass(tree, 'qcard__submit')[0]
-const hint = tree => byClass(tree, 'qcard__submit-hint')[0]
-// An answer box is named by its question: through the question text it is
-// labelled by, or its own label ending with the question.
-const editor = (tree, question) => {
-  const all = elements(tree)
-  const textId = all.find(node => node.props?.className === 'qcard__text'
-    && node.props.children?.props?.text === question)?.props.id
-  return all.find(node => node.props && 'onChange' in node.props && 'onSubmitShortcut' in node.props
-    && ((textId && node.props.questionTextId === textId) || node.props.label?.endsWith(`: ${question}`)))
-}
-const option = (tree, label) => elements(tree).find(node => (
-  node.props?.role && ['radio', 'checkbox'].includes(node.props.role)
-  && elements(node.props.children).some(child => child.props?.text === label)
-))
-const click = node => node.props.onClick({ target: { closest: () => null }, currentTarget: { closest: () => null }, detail: 0 })
-const tick = () => new Promise(resolve => setImmediate(resolve))
+// a later card with the same request ids. The harness drives the real
+// component's handlers (ownerCardHarness.js).
 
 const deploy = {
   id: 'req-deploy', request_key: 'deploy', request_revision: 1,

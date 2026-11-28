@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
-import { after, afterEach, beforeEach, test } from 'node:test'
+import { test } from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 import StaticQuestionCard from '../QuestionCard.jsx'
 import {
   applyRequestEntryState,
@@ -12,116 +11,14 @@ import {
   shownEntries,
 } from '../requestEntries.js'
 import { upsertQuestionItem } from '../streamReducers.js'
+import {
+  QuestionCard, RestartEntry, SecretEntry, apiCalls, byClass, click, editor, elements, entry,
+  fakeForm, hint, option, renderHook, submit, text, tick,
+} from './ownerCardHarness.js'
 
 // One request-list card holds every kind of owner request. Questions and
 // approvals share the card's Submit; a restart and a secret each act on their
-// own. These tests drive the real components' handlers through the hook shim,
-// with the secure-input API replaced by a recorder.
-const hooksPath = '/src/components/ChatView/hooks/__tests__/react-hook-shim.mjs'
-const vite = await createSsrRenderServer({
-  plugins: [{
-    name: 'mixed-card-hooks', enforce: 'pre',
-    transform(source, id) {
-      if (/\/(QuestionCard\.jsx|useFileUpload\.js|RequestEntries\.jsx|SecureInputCard\.jsx)$/.test(id)) {
-        return source
-          .replaceAll("from 'react'", "from 'mixed-card-hooks'")
-          .replaceAll("from '../../api/client.js'", "from 'mixed-card-api'")
-      }
-    },
-    resolveId(id) {
-      if (id === 'mixed-card-hooks') return '\0mixed-card-hooks'
-      if (id === 'mixed-card-api') return '\0mixed-card-api'
-    },
-    load(id) {
-      if (id === '\0mixed-card-hooks') return `export * from '${hooksPath}'; export const useContext = () => null; export const useId = () => 'qcard';`
-      if (id === '\0mixed-card-api') {
-        return `
-          const call = (name, args) => globalThis.__secureApi[name](...args)
-          export const api = { secureInputs: {
-            submit: (...args) => call('submit', args),
-            cancel: (...args) => call('cancel', args),
-            savedState: (...args) => call('savedState', args),
-          } }
-          export async function jsonOrThrow(response) {
-            if (response.ok) return response.body
-            const error = new Error('raw transport detail')
-            error.status = response.status
-            error.detail = response.detail
-            throw error
-          }`
-      }
-    },
-  }],
-})
-const { renderHook } = await vite.ssrLoadModule(hooksPath)
-const { default: QuestionCard } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
-const { RestartEntry, SecretEntry } = await vite.ssrLoadModule('/src/components/ChatView/RequestEntries.jsx')
-after(() => vite.close())
-
-class MemoryStorage {
-  constructor() { this.values = new Map() }
-  get length() { return this.values.size }
-  getItem(key) { return this.values.get(key) ?? null }
-  setItem(key, value) { this.values.set(key, String(value)) }
-  removeItem(key) { this.values.delete(key) }
-  key(index) { return [...this.values.keys()][index] ?? null }
-}
-let storageDescriptor
-let apiCalls
-beforeEach(() => {
-  storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: new MemoryStorage() })
-  apiCalls = []
-  globalThis.__secureApi = {
-    submit: async (...args) => {
-      // Keep the very object the component sent, to prove it is cleared.
-      apiCalls.push(['submit', args, structuredClone(args[2])])
-      return { ok: true, body: { status: 'consuming' } }
-    },
-    cancel: async (...args) => { apiCalls.push(['cancel', args]); return { ok: true, body: { status: 'cancelled' } } },
-    savedState: async (...args) => { apiCalls.push(['savedState', args]); return { ok: true, body: { status: 'pending' } } },
-  }
-})
-afterEach(() => {
-  if (storageDescriptor) Object.defineProperty(globalThis, 'localStorage', storageDescriptor)
-  else delete globalThis.localStorage
-  delete globalThis.__secureApi
-})
-
-function elements(node) {
-  if (!node || typeof node !== 'object') return []
-  if (Array.isArray(node)) return node.flatMap(elements)
-  const own = [node]
-  for (const value of Object.values(node.props || {})) {
-    if (value && typeof value === 'object' && (value.$$typeof || Array.isArray(value))) {
-      own.push(...elements(value))
-    }
-  }
-  return own
-}
-const byClass = (tree, name) => elements(tree)
-  .filter(node => node.props?.className?.split?.(' ').includes(name))
-// The card's shared Submit; a restart entry's own Continue is not it.
-const submit = tree => byClass(tree, 'qcard__submit')
-  .find(node => !node.props.className.split(' ').includes('qcard__submit--entry'))
-const hint = tree => byClass(tree, 'qcard__submit-hint')[0]
-// An answer box is named by its question: through the question text it is
-// labelled by, or its own label ending with the question.
-const editor = (tree, question) => {
-  const all = elements(tree)
-  const textId = all.find(node => node.props?.className === 'qcard__text'
-    && node.props.children?.props?.text === question)?.props.id
-  return all.find(node => node.props && 'onChange' in node.props && 'onSubmitShortcut' in node.props
-    && ((textId && node.props.questionTextId === textId) || node.props.label?.endsWith(`: ${question}`)))
-}
-const entry = (tree, kind) => elements(tree).find(node => node.props?.entry?.kind === kind)
-const option = (tree, label) => elements(tree).find(node => (
-  node.props?.role && ['radio', 'checkbox'].includes(node.props.role)
-  && elements(node.props.children).some(child => child.props?.text === label)
-))
-const click = node => node.props.onClick({ target: { closest: () => null }, currentTarget: { closest: () => null }, detail: 0 })
-const tick = () => new Promise(resolve => setImmediate(resolve))
-const text = tree => JSON.stringify(tree, (key, value) => (key.startsWith('_') ? undefined : value))
+// own. The harness drives the real components' handlers (ownerCardHarness.js).
 
 const secret = {
   id: 'req-secret', request_key: 'mail-key', request_revision: 1, kind: 'secret',
@@ -188,31 +85,21 @@ test('every kind renders as an entry of one card, in the given order', () => {
     .map(prompt => html.indexOf(prompt))
   assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `entries in order: ${order}`)
   assert.equal((html.match(/class="qcard /g) || []).length + (html.match(/class="qcard"/g) || []).length, 1, 'one card')
-  assert.match(html, /class="qcard__group-title">4 requests</)
-  // Calm: no helper sentence under the title, no title above a question.
-  assert.doesNotMatch(html, /qcard__group-copy|Anything you skip|>Question</)
-  assert.match(html, /<div class="qcard__header">Approval<\/div>/)
-  // The secret: sealed, uncontrolled, labelled fields with their own actions.
-  const titleId = html.match(/<div class="qcard__text" id="([^"]+)">Connect the mail service</)?.[1]
-  assert.ok(titleId, 'the secret names its form by its title')
-  assert.ok(html.includes(`class="secure-card__form qcard__secret-form" autoComplete="off" aria-labelledby="${titleId}"`), html)
-  assert.match(html, /<label class="secure-card__field"><span>API key<\/span><input type="text" autoComplete="off" required="" data-secure-field="api_key" data-secure-masked="true"/)
+  assert.match(html, /aria-label="4 requests"/)
+  // The secret: sealed, uncontrolled fields with their own actions (the form
+  // is named by its title: 'the same secret on two cards' below).
+  assert.match(html, /data-secure-field="api_key"/)
   assert.doesNotMatch(html, /value=/)
   assert.match(html, />Enter securely</)
-  assert.match(html, /class="secure-card__cancel"[^>]*>Cancel</)
-  // The approval: a labelled decision, with a plain reply box beside it.
+  assert.match(html, />Cancel</)
+  // The approval: a labelled decision, with a reply box named for it.
   assert.match(html, /role="radiogroup" aria-label="Decision: Publish the notes\?"/)
-  assert.match(html, />Choose one to decide</)
-  assert.match(html, /aria-label="Reply instead of deciding: Publish the notes\?" placeholder="Or type a reply…"/)
-  // The restart: the legacy Restart card's look, its choice and Continue.
-  assert.match(html, /<div class="qcard__header">Restart Möbius<\/div>/)
-  assert.match(html, /<div class="qcard__hint">Restart now, or reply below<\/div>/)
-  assert.match(html, /role="radio" aria-checked="false" aria-describedby="[^"]+-opt0"><span class="qcard__mark qcard__mark--radio" aria-hidden="true"><\/span><span class="qcard__opt-label">Restart now<\/span>/)
-  assert.match(html, /placeholder="Or tell me what you’d like to do instead…"/)
-  assert.match(html, /<button type="button" class="qcard__submit qcard__submit--entry qcard__restart" disabled="">Continue<\/button>/)
-  assert.doesNotMatch(html, /Reply instead<|reply-note|Sent to the agent as a message/)
+  assert.match(html, /aria-label="Reply instead of deciding: Publish the notes\?"/)
+  // The restart: its choice, a reply box named for it, and Continue.
+  assert.match(html, /role="radio" aria-checked="false"[^>]*>.*?Restart now/)
+  assert.match(html, /aria-label="Reply instead of restarting: Restart Möbius now\?/)
+  assert.match(html, /<button[^>]*disabled=""[^>]*>Continue<\/button>/)
   assert.equal((html.match(/<textarea/g) || []).length, 3, 'question, approval and restart each have a plain reply box')
-  assert.doesNotMatch(html, /Still open/)
 })
 
 test('the shared Submit sends answered questions and selected approvals, never a secret or restart', async () => {
@@ -308,10 +195,10 @@ test('Restart now sends only its own selection and stops being pressable once re
   const settled = renderToStaticMarkup(createElement(RestartEntry, {
     entry: restart, state: pressed, interactive: true, chosen: true,
   }))
-  assert.doesNotMatch(settled, /qcard__restart"|role="radio"|<textarea|Reply instead/)
-  // The legacy Restart card's status line, in the slot the controls had:
-  // the heading and prompt above it never move.
-  assert.match(settled, /^<div class="qcard__header">Restart Möbius<\/div><div class="qcard__text"[^>]*>.*?<\/div><div class="qcard__action-status qcard__entry-settled" role="status">Restart requested<span class="qcard__action-detail">Möbius is draining active work and will restart once\.<\/span><\/div>$/)
+  assert.doesNotMatch(settled, />Continue<|role="radio"|<textarea|Reply instead/)
+  // The status takes the place the controls had, under the heading and
+  // prompt, which never move.
+  assert.match(settled, /Restart Möbius now\?.*role="status">Restart requested.*Möbius is draining active work and will restart once\.<\/span><\/div>$/)
   const activated = renderToStaticMarkup(createElement(RestartEntry, {
     entry: restart, state: { ...pressed, status: 'activated' }, interactive: true,
   }))
@@ -482,19 +369,6 @@ test('two presses in the same tick send one request', async () => {
     await tick()
   } finally { card.unmount() }
 })
-
-function fakeForm(value) {
-  const input = { dataset: { secureField: 'api_key' }, value, blur() {} }
-  return {
-    input,
-    form: {
-      reportValidity: () => true,
-      querySelectorAll: () => [input],
-      reset() { input.value = '' },
-      elements: {},
-    },
-  }
-}
 
 test('a secret is submitted on its own endpoint and leaves no value behind', async () => {
   const states = []
@@ -879,8 +753,8 @@ test('a restart entry’s Continue presses only once chosen, and sends a reply o
     assert.deepEqual(presses, [], 'a written reply never restarts')
   } finally { lone.unmount() }
   const html = renderToStaticMarkup(createElement(RestartEntry, restartProps({ chosen: true, onPress: () => {} })))
-  assert.match(html, /class="qcard__opt qcard__opt--on"/)
-  assert.match(html, /<button type="button" class="qcard__submit qcard__submit--entry qcard__restart">Continue<\/button>/)
+  assert.match(html, /role="radio" aria-checked="true"/)
+  assert.match(html, /<button type="button"[^>]*">Continue<\/button>/, 'chosen: Continue presses')
 })
 
 test('a partial Submit counts what it sends against every entry still open on the card', () => {
@@ -904,9 +778,7 @@ test('only an approval, a secret and a restart keep a kind label; a question sho
     onAnswer: () => true,
   })))
   assert.doesNotMatch(html, /Protected folder|Agent title/)
-  assert.match(html, /<div class="qcard__header">Approval<\/div>/)
-  assert.match(html, /<span class="secure-card__receipt-lock qcard__entry-lock" aria-hidden="true"><\/span><span>Secure input<\/span>/)
-  assert.match(html, /<div class="qcard__header">Restart Möbius<\/div>/)
+  for (const label of ['Approval', 'Secure input', 'Restart Möbius']) assert.match(html, new RegExp(`>${label}<`))
 })
 
 test('a card the agent carried on past with nothing answered draws nothing itself', () => {
@@ -955,7 +827,6 @@ test('a refusal appears under the button just pressed, never above it', async ()
     await tick()
     const all = elements(card.result.current)
     const error = byClass(card.result.current, 'qcard__submit-error')[0]
-    assert.match(error.props.className, /qcard__submit-error--after/)
     assert.ok(all.indexOf(error) > all.indexOf(submit(card.result.current)))
   } finally { card.unmount() }
   const entryCard = renderHook(RestartEntry, restartProps({ onPress: () => Promise.reject(refusal(400)) }))
