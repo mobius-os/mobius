@@ -911,3 +911,32 @@ test('a sealed value reaches only its own endpoint: never another request, the t
     apiCalls.length = 0
   }
 })
+
+test('replies typed but not sent come back in the same entries of the card that follows a fold', () => {
+  // The owner types into a question, an approval and a restart entry, then
+  // writes in the chat instead of submitting: the card folds into the
+  // "Asked questions" row and the next turn's card offers the same requests.
+  const first = renderHook(QuestionCard, props({ questions: [tone, publish, restart], onAnswer: () => true }))
+  try {
+    editor(first.result.current, tone.question).props.onChange('Keep it light')
+    editor(first.result.current, publish.question).props.onChange('Only after the review')
+    editor(entry(first.result.current, 'restart').props.reply, restart.question)
+      .props.onChange('After the build finishes')
+  } finally { first.unmount() }
+
+  const folded = renderHook(QuestionCard, props({ questions: [tone, publish, restart], disabled: true }))
+  try { assert.equal(folded.result.current, null) } finally { folded.unmount() }
+
+  const next = renderHook(QuestionCard, props({
+    questionId: 'card-2', questions: [restart, publish, tone], onAnswer: () => true,
+  }))
+  try {
+    const tree = next.result.current
+    assert.equal(editor(tree, tone.question).props.value, 'Keep it light')
+    assert.equal(editor(tree, publish.question).props.value, 'Only after the review')
+    assert.equal(editor(entry(tree, 'restart').props.reply, restart.question).props.value,
+      'After the build finishes')
+    // A typed reply is never a choice: nothing is picked on the newer card.
+    assert.equal(option(tree, 'Publish').props['aria-checked'], false)
+  } finally { next.unmount() }
+})
