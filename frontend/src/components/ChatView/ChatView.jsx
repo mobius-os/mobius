@@ -4,6 +4,7 @@ import { RequestEntryActionsContext } from './requestEntryActionsContext.js'
 import {
   applyRequestEntryStateToMessages,
   cardMarkersAfterLiveCard,
+  openCardBarrier,
   pressRestartOnce,
 } from './requestEntries.js'
 import {
@@ -5575,29 +5576,20 @@ export default function ChatView({
   const liveStreamQuestion = activeAssistantIsStreaming
     ? streamItems.find(it => it.type === 'question' && !it.answers)
     : null
-  // A request-list card is answerable but never bars the composer.
-  const pendingStreamQuestion = liveStreamQuestion?.input_requests
-    ? null
-    : liveStreamQuestion
   const chatDiffEntries = useMemo(() => collectChatDiffs([
     ...messages,
     { role: 'assistant', blocks: streamItems },
   ]), [messages, streamItems])
-  const hasPendingQuestion = !!pendingStreamQuestion || !!liveQuestionId
-
-  // Answerability id: prefer the durable pending_question_id marker; during the
+  // Answerability prefers the durable pending_question_id marker; during the
   // streaming window BEFORE that marker persists (or reaches the client via a
-  // runtime poll), fall back to the live streamed question's own id so its card
-  // is answerable immediately. This mirrors the composer lock, which already
-  // trusts pendingStreamQuestion. Without it, a freshly-streamed question is
-  // un-answerable until the marker lands — the regression that broke the
-  // AskUserQuestion / Q&A e2e flows.
-  // A barring card wins over a request-list card; the backend publishes a
-  // list card only when no barring card is open.
-  const answerableQuestionId = liveQuestionId
-    || openRequestCardId
-    || liveStreamQuestion?.question_id
-    || null
+  // runtime poll), the live streamed question's own id makes its card
+  // answerable immediately, mirroring the composer lock. Without it, a
+  // freshly-streamed question is un-answerable until the marker lands, the
+  // regression that broke the AskUserQuestion / Q&A e2e flows. A request-list
+  // card is answerable but never bars the composer.
+  const { hasPendingQuestion, answerableQuestionId } = openCardBarrier({
+    liveQuestionId, openRequestCardId, liveStreamQuestion,
+  })
 
   // A live question parks Codex's JSON-RPC reader inside request_user_input.
   // turn/steer cannot be acknowledged until that question is released, so a

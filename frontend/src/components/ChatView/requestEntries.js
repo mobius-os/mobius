@@ -140,6 +140,22 @@ export function cardMarkersAfterLiveCard(questionId, { inputRequests = false } =
 }
 
 
+/**
+ * Whether an open card holds the composer, and which card is answerable.
+ * Only a barring card holds it: the chat's durable pending_question_id, or a
+ * live streamed card before that marker persists. The open request-list card
+ * is answerable beside a usable composer; a barring card wins over it (the
+ * backend publishes a list card only when no barring card is open).
+ */
+export function openCardBarrier({ liveQuestionId = null, openRequestCardId = null, liveStreamQuestion = null }) {
+  const barringStreamQuestion = liveStreamQuestion?.input_requests ? null : liveStreamQuestion
+  return {
+    hasPendingQuestion: Boolean(barringStreamQuestion) || Boolean(liveQuestionId),
+    answerableQuestionId: liveQuestionId || openRequestCardId || liveStreamQuestion?.question_id || null,
+  }
+}
+
+
 /** What one Restart now press sends: its fixed text and its one selection. */
 export function restartPressMessage({ questionId, selectedOptions }) {
   return ['Restart now', undefined, {
