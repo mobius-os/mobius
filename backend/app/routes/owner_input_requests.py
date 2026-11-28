@@ -29,7 +29,6 @@ class RequestEdit(BaseModel):
   op: Literal["add", "update", "withdraw", "resolve", "list"]
   kind: Literal["question", "approval", "restart", "secret"] | None = None
   key: str | None = Field(default=None, max_length=80)
-  header: str | None = None
   prompt: str | None = None
   context: str | None = None
   options: list[dict] | None = None
@@ -51,7 +50,7 @@ class RequestEdit(BaseModel):
   def spec(self) -> dict:
     return self.model_dump(
       include={
-        "kind", "header", "prompt", "context", "options", "multiple", "work_key",
+        "kind", "prompt", "context", "options", "multiple", "work_key",
         "title", "description", "fields", "command", "cwd", "preset",
       },
       exclude_none=True,

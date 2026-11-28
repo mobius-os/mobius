@@ -262,7 +262,7 @@ def _maximal_rows(chat_id, char):
     with SessionLocal() as session:
       row = requests.open_request_by_key(session, chat_id, key)
       row.spec_json = {
-        "kind": "secret", "header": char * 80, "prompt": char * 2000,
+        "kind": "secret", "prompt": char * 2000,
         "fields": [{"name": "answer", "kind": "choice", "multiple": True, "options": [
           {"id": str(n), "label": f"{n}" + char * 99, "description": "d"}
           for n in range(requests.MAX_OPTIONS)]}],

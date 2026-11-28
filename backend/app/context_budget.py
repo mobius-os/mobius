@@ -38,8 +38,8 @@ CLAIM_TEXT_CHARS = 1_000  # a takeover reason or an outcome
 # fits OPEN_REQUESTS_CONTEXT_CHARS, so the block with its preamble and the
 # compaction lead stays under the 10,000 characters Claude Code keeps inline
 # from one hook's additionalContext. Long prompts and blocked-work text are
-# marked excerpts; if the rows still do not fit, they drop their header,
-# option labels, secret field labels and blocked-work text, then, newest
+# marked excerpts; if the rows still do not fit, they drop their option
+# labels, secret field labels and blocked-work text, then, newest
 # first, keep only their identity.
 OPEN_REQUESTS_CONTEXT_CHARS = 7_000
 OPEN_REQUEST_PROMPT_CHARS = 600

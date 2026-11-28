@@ -66,6 +66,15 @@ def test_an_edit_refers_to_a_request_by_key_only(client, chat, run_auth):
     "release-target"]
 
 
+def test_a_request_takes_no_header_of_its_own(client, chat, run_auth):
+  # The card shows a fixed header per kind; an agent's own is an unknown field.
+  refused = inputs.add(client, chat.id, run_auth, "tone", header="Tone",
+                       prompt="Casual or formal?")
+
+  assert refused.status_code == 422, refused.text
+  assert inputs.edit(client, chat.id, run_auth, op="list").json()["open"] == []
+
+
 def test_an_option_needs_no_description():
   spec = requests.normalize_spec(CHOICE)
 
@@ -73,8 +82,8 @@ def test_an_option_needs_no_description():
     {"id": "0", "label": "Staging"},
     {"id": "1", "label": "Production", "description": "Live now."},
   ]
-  with pytest.raises(requests.RequestError, match="an approval request does not take header"):
-    requests.normalize_spec({"kind": "approval", "header": "Go", "prompt": "Go?"})
+  with pytest.raises(requests.RequestError, match="an approval request does not take multiple"):
+    requests.normalize_spec({"kind": "approval", "multiple": True, "prompt": "Go?"})
 
 
 # ---- add on an open key merges exactly like update ------------------------

@@ -45,7 +45,7 @@ RESTART = "restart"
 SECRET = "secret"
 SENSITIVE_KINDS = frozenset({APPROVAL, RESTART, SECRET})
 _KIND_FIELDS = {
-  QUESTION: {"header", "prompt", "context", "options", "multiple"},
+  QUESTION: {"prompt", "context", "options", "multiple"},
   APPROVAL: {"prompt", "context", "options", "work_key"},
   RESTART: set(),
   SECRET: {"title", "description", "fields", "command", "cwd", "preset"},
@@ -170,9 +170,7 @@ def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
     raise RequestError("multiple must be true or false")
   if multiple and len(saved_options) < 2:
     raise RequestError("multiple needs at least two options")
-  header = _text(raw.get("header"), "header", limit=80, required=False)
   return {
-    **({"header": header} if header else {}),
     **_prompt_and_context(raw),
     "fields": [{
       "name": "answer",
@@ -276,7 +274,7 @@ def editable_spec(spec: dict[str, Any]) -> dict[str, Any]:
       "command": list(spec["consumer"]["command"]), "cwd": spec["consumer"]["cwd"],
     }
   return {
-    **{name: spec[name] for name in ("header", "prompt", "context") if spec.get(name)},
+    **{name: spec[name] for name in ("prompt", "context") if spec.get(name)},
     **({"options": options} if options else {}),
     **({"multiple": True} if field.get("multiple") else {}),
   }
@@ -712,7 +710,6 @@ def _summary(row: models.OwnerInputRequest) -> dict[str, Any]:
     "key": row.key,
     "kind": request_kind(spec),
     "revision": row.revision,
-    **({"header": spec["header"]} if spec.get("header") else {}),
     "prompt": spec.get("prompt"),
     **({"options": [option["label"] for option in field["options"]]}
        if field.get("options") else {}),
@@ -830,7 +827,7 @@ _FULL_READ = "owner_input list shows it whole"
 # What a row keeps when nothing else of it fits: enough to name it in a call.
 _IDENTITY_FIELDS = ("id", "key", "kind", "revision", "shown_to_owner")
 # Dropped, in the compact form, before identity and the prompt's head.
-_DETAIL_FIELDS = ("header", "options", "multiple", "secret_fields")
+_DETAIL_FIELDS = ("options", "multiple", "secret_fields")
 # The settled rows a turn carries: their texts are excerpts, and the oldest
 # are left out first, so the open rows keep the rest of the block's budget.
 SETTLED_CONTEXT_CHARS = 2_000
@@ -1185,7 +1182,8 @@ def compose_card(
     field = spec["fields"][0]
     questions.append({
       **identity, "kind": kind,
-      "header": "Approval" if kind == APPROVAL else spec.get("header") or "Question",
+      # A fixed header per kind, so saved cards and older renderers look the same.
+      "header": "Approval" if kind == APPROVAL else "Question",
       "question": spec["prompt"],
       **({"context": spec["context"]} if spec.get("context") else {}),
       "options": [dict(option) for option in field.get("options", [])],
