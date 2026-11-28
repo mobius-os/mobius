@@ -242,8 +242,12 @@ def test_owner_requests_never_end_the_turn_and_keep_decline_claim_boundaries():
           "and say so") in asking
   assert "An approval, restart or secret is settled only on the card, never by you" in asking
   assert "**Not now** choice that resumes the chat, not `on_answer: \"close\"`" in asking
-  assert "release the approval's work claim with `finish_agent_work(..., release=true)`" in asking
-  assert "Withdrawing an approval releases its claim itself; no second call is needed" in asking
+  assert ("After a decline, release its claim with `finish_agent_work(..., release=true)`; "
+          "a withdrawal releases it for you") in asking
+  # Policy the tool description no longer repeats.
+  assert "resolve with their words as evidence, never by guessing" in asking
+  assert ("Say what a request decides once, when you record or change it; at later turn "
+          "ends, say nothing about requests that did not change") in asking
   assert "Prefer few requests: merge related decisions into one request with options" in asking
   # Only a request fencing this Goal's tasks holds its completion.
   assert ("Only this Goal's requests that name its tasks in `blocks.tasks` keep it from "
