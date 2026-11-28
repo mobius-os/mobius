@@ -352,9 +352,11 @@ async def test_an_answer_to_a_revision_the_agent_replaced_is_refused_whole(
 # ---- Restart entries --------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_pressing_restart_now_twice_through_the_route_dispatches_once(
+async def test_pressing_restart_now_settles_only_the_restart_entry(
   client, auth, chat, db, run_auth, monkeypatch, tmp_path, boot,
 ):
+  # A repeated press, and a press beside other answers, are in
+  # test_restart_entry_press_route.
   dispatched = []
 
   async def restart_worker(*args, **kwargs):
@@ -363,13 +365,11 @@ async def test_pressing_restart_now_twice_through_the_route_dispatches_once(
   monkeypatch.setattr("app.restart_util.restart_this_worker", restart_worker)
   card = await _mixed_card(client, chat, run_auth, monkeypatch, tmp_path)
   entry = inputs.entry(card, "restart")
-  press = {entry["id"]: [entry["platform_action"]["restart_option_id"]]}
 
-  first = _post(client, auth, chat.id, card, selected=press)
-  second = _post(client, auth, chat.id, card, selected=press)
+  first = _post(client, auth, chat.id, card,
+                selected={entry["id"]: [entry["platform_action"]["restart_option_id"]]})
 
   assert first.status_code == 202, first.text
-  assert second.status_code == 202, second.text
   assert first.json()["request_id"] == entry["id"]
   assert first.json()["state"]["status"] == "restart_requested"
   assert dispatched == [True]
@@ -380,23 +380,6 @@ async def test_pressing_restart_now_twice_through_the_route_dispatches_once(
           for k in ("mail-key", "changelog-tone", "publish-notes")} == {"open"}
   stored = inputs.cards(chat.id)[-1]["request_states"][entry["id"]]
   assert stored["platform_action"]["status"] == "restart_requested"
-
-
-@pytest.mark.asyncio
-async def test_restart_now_never_rides_along_with_other_answers(
-  client, auth, chat, db, run_auth, monkeypatch, tmp_path, boot, no_wake,
-):
-  card = await _mixed_card(client, chat, run_auth, monkeypatch, tmp_path)
-  restart, approval = inputs.entry(card, "restart"), inputs.entry(card, "publish-notes")
-
-  response = _post(client, auth, chat.id, card, answers={
-    APPROVAL["prompt"]: "Publish", restart["question"]: "Restart now",
-  }, selected={approval["id"]: ["0"],
-               restart["id"]: [restart["platform_action"]["restart_option_id"]]})
-
-  assert response.status_code == 409, response.text
-  assert {inputs.request_row(k).status for k in ("restart", "publish-notes")} == {"open"}
-  assert inputs.wait_row(restart["platform_action"]["wait_id"]).action_approved_at is None
 
 
 @pytest.mark.asyncio
