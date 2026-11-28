@@ -1017,20 +1017,25 @@ def test_an_approval_carries_its_background_as_context_on_the_card(chat, db):
   assert entry["context"].startswith("They go to the public site")
 
 
-def test_a_goal_waits_on_the_card_only_for_its_own_request(chat, db):
-  """A Goal-less request is adopted when a Goal attaches (see
-  test_owner_input_goal_completion); afterwards the request's Goal decides."""
-  for goal_id in ("goal-resumed", "goal-other"):
-    db.add(models.ChatGoal(id=goal_id, chat_id=chat.id, objective="Finish the release",
-                           status="open", revision=1))
+def test_a_request_recorded_without_a_goal_belongs_to_the_goal_whose_task_it_blocks(chat, db):
+  """A request made while its Goal was stopped still hands the resumed Goal to the owner."""
+  db.add(models.ChatGoal(id="goal-resumed", chat_id=chat.id, objective="Finish the release",
+                         status="open", revision=1, plan_json={"version": 1, "tasks": [
+                           {"id": "deploy", "title": "Deploy", "status": "running",
+                            "depends_on": []}]}))
+  db.add(models.ChatGoal(id="goal-other", chat_id=chat.id, objective="Something else",
+                         status="open", revision=1, plan_json={"version": 1, "tasks": [
+                           {"id": "write", "title": "Write", "status": "running",
+                            "depends_on": []}]}))
   db.commit()
   row, _ = requests.record_request(
-    db, chat_id=chat.id, run_id=None, goal_id="goal-resumed", key="release-target",
-    spec=CHOICE,
+    db, chat_id=chat.id, run_id=None, goal_id=None, key="release-target",
+    spec=CHOICE, blocks={"tasks": ["deploy"]},
   )
   row.published_question_id = "card-1"
   db.commit()
 
   assert requests.goal_waits_on_request_card(db, chat.id, "goal-resumed", "card-1") is True
+  # Naming another Goal's task hands nothing to that Goal.
   assert requests.goal_waits_on_request_card(db, chat.id, "goal-other", "card-1") is False
   assert requests.goal_waits_on_request_card(db, chat.id, "goal-resumed", "card-2") is False
