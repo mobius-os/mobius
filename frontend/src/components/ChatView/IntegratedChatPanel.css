@@ -170,7 +170,8 @@
 }
 .integrated-chat__notice { margin: 20px 16px; color: var(--muted); font-size: 13px; }
 .integrated-chat__notice--error { color: var(--danger); }
-.integrated-chat__earlier { display: block; margin: 16px auto; }
+.integrated-chat__earlier { display: flex; flex-direction: column; align-items: center; gap: 4px; margin: 16px auto; }
+.integrated-chat__earlier p { margin: 0; color: var(--muted); font-size: 0.875em; }
 
 @keyframes integrated-chat-dock-in {
   from { opacity: 0; transform: translateX(24px); }

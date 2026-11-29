@@ -70,6 +70,7 @@ export function useChatPreview(chatId, { read = readWindow, wake = null } = {}) 
   // The chat is gone (404): final, nothing more to read.
   const [unavailable, setUnavailable] = useState(false)
   const [fetchingEarlier, setFetchingEarlier] = useState(false)
+  const [earlierFailed, setEarlierFailed] = useState(false)
   const [retry, setRetry] = useState(0)
   const snapshotRef = useRef(null)
   const earlierControllerRef = useRef(null)
@@ -132,13 +133,15 @@ export function useChatPreview(chatId, { read = readWindow, wake = null } = {}) 
     const controller = new AbortController()
     earlierControllerRef.current = controller
     setFetchingEarlier(true)
+    setEarlierFailed(false)
     try {
       const page = await read(chatId, PAGE_LIMIT, snapshotRef.current.start, controller.signal)
       if (!controller.signal.aborted && earlierControllerRef.current === controller) {
         commit(mergePreviewWindow(snapshotRef.current, page))
       }
     } catch {
-      // The loaded window stays as it is; Load earlier messages can be tried again.
+      // The loaded window stays as it is, and the reader may try again.
+      if (!controller.signal.aborted && earlierControllerRef.current === controller) setEarlierFailed(true)
     } finally {
       if (earlierControllerRef.current === controller) {
         earlierControllerRef.current = null
@@ -155,6 +158,7 @@ export function useChatPreview(chatId, { read = readWindow, wake = null } = {}) 
     isUnavailable: unavailable,
     hasNextPage: !!snapshot?.start,
     isFetchingNextPage: fetchingEarlier,
+    isEarlierError: earlierFailed,
     fetchNextPage,
     refetch: () => {
       earlierControllerRef.current?.abort()

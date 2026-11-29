@@ -9,6 +9,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState 
 import { createPortal } from 'react-dom'
 import { ArrowUpRight, X } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
+import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import useIntegratedChatLayout from './hooks/useIntegratedChatLayout.js'
 import MsgContent from './MsgContent.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
@@ -125,10 +126,14 @@ export function PreviewTranscript({
       <p>Could not load this conversation.</p>
       {onRetry && <button type="button" onClick={onRetry}>Try again</button>}
     </div>}
-    {earlier && <button type="button" className="integrated-chat__earlier"
-      disabled={earlier.loading} onClick={earlier.onLoad}>
-      {earlier.loading ? 'Loading…' : 'Load earlier messages'}
-    </button>}
+    {earlier && <div className="integrated-chat__earlier">
+      {/* A failed older page leaves what is loaded in place; it says so here
+          and offers the same button again. */}
+      {earlier.failed && !earlier.loading && <p role="status">Couldn’t load earlier messages.</p>}
+      <button type="button" disabled={earlier.loading} onClick={earlier.onLoad}>
+        {earlier.loading ? 'Loading…' : earlier.failed ? 'Try again' : 'Load earlier messages'}
+      </button>
+    </div>}
     {lead}
     {!pending && !failed && !shown.length && <p className="integrated-chat__notice">{emptyText}</p>}
     <PeerTimelineContext.Provider value={null}>
@@ -145,7 +150,9 @@ export function PreviewTranscript({
 /* `hostRef` is the chat pane it opens in; `opener` (a ref) is the row that
    opened it, which gets focus back on close. When that row has gone (a preview
    outlives its row), focus goes to `composerRef`, the chat's composer, or else
-   the pane. `openChat` is `{ href, onOpen }`. */
+   the pane. A touch device or a sheet gets the pane: focusing the composer
+   there would raise the keyboard the reader never asked for. `openChat` is
+   `{ href, onOpen }`. */
 export default function IntegratedChatPanel({
   hostRef, composerRef, opener, title, status, openChat = null, onClose, children,
   contentKey, contentStart = 0,
@@ -153,6 +160,8 @@ export default function IntegratedChatPanel({
   const host = useHostElement(hostRef)
   const layout = useIntegratedChatLayout(host)
   const sheet = layout === 'sheet'
+  const sheetRef = useRef(sheet)
+  sheetRef.current = sheet
   const [leaving, setLeaving] = useState(false)
   const layerRef = useRef(null)
   const panelRef = useRef(null)
@@ -183,7 +192,8 @@ export default function IntegratedChatPanel({
     // Move only focus the preview held; the reader may have moved on elsewhere.
     const active = document.activeElement
     if (active && active !== document.body && active.isConnected && !layerRef.current?.contains(active)) return false
-    const fallback = [composerRef?.current, hostRef?.current].find(node => node?.isConnected)
+    const composer = isTouchPrimary() || sheetRef.current ? null : composerRef?.current
+    const fallback = [composer, hostRef?.current].find(node => node?.isConnected)
     fallback?.focus?.({ preventScroll: true })
     return false
   }, [opener, composerRef, hostRef])

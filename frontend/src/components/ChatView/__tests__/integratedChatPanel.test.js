@@ -17,6 +17,10 @@ const vite = await createSsrRenderServer({ plugins: [{
     && source.endsWith('/api/client.js') ? API_STUB : null,
   load: id => id === API_STUB ? 'export const apiFetch = (...args) => globalThis.__previewRead(...args)' : null,
   transform(_source, id) {
+    // Touch as the primary pointer, set per test.
+    if (id.endsWith('/lib/pointerPrimary.js')) {
+      return 'export const isTouchPrimary = () => !!globalThis.__touchPrimary'
+    }
     // Each message renders as its text, so a test reads what the preview shows.
     if (id.endsWith('/ChatView/MsgContent.jsx')) {
       return "import { createElement } from 'react'\nexport default function Message({ msg }) { globalThis.__messageRenders = (globalThis.__messageRenders || 0) + 1; return createElement('p', null, msg.content || (msg.blocks || []).map(b => b.content || b.input).join(' ')) }"
@@ -249,4 +253,71 @@ test('the preview follows a replaced chat pane element', async () => {
   assert.equal(layer().parentNode.getAttribute('data-pane'), 'b', 'it moves into the new pane')
   assert.match(layer().getAttribute('class'), /--sheet/, 'and takes that pane’s layout')
   assert.equal(view.container.querySelectorAll('[role="dialog"]').length, 1)
+})
+
+// A pane whose foot row opens the preview, then leaves.
+function mountWithComposer(width) {
+  const hostRef = { current: null }
+  const composerRef = { current: null }
+  const event = { ...chatEvent }
+  const chat = rows => h(HelperPanelHost, { chatId: 'parent', hostRef, composerRef },
+    h('div', { className: 'chat', ref: node => {
+      if (node) node.clientWidth = width
+      hostRef.current = node
+    } }, rows, h('textarea', { 'aria-label': 'Message', ref: composerRef })))
+  const view = mount(chat(h(HelperResultCard, { event, chatId: 'parent' })),
+    { wrap: node => h(QueryClientProvider, { client }, node) })
+  return { view, pane: hostRef.current, composer: composerRef.current, leave: () => view.rerender(chat(null)) }
+}
+
+for (const [layout, width, touch, target] of [
+  ['a docked preview with a mouse', 1200, false, 'composer'],
+  ['a docked preview on a touch device', 1200, true, 'pane'],
+  ['a sheet', 700, false, 'pane'],
+]) {
+  test(`closing ${layout} whose row has left focuses the ${target}`, async t => {
+    chatReads({ 'child-1': { offset: 0, total: 0, running: false, messages: [] } })
+    globalThis.__touchPrimary = touch
+    window.matchMedia = query => ({ matches: query.includes('reduce') })
+    t.after(() => { delete globalThis.__touchPrimary; delete window.matchMedia })
+    const { view, pane, composer, leave } = mountWithComposer(width)
+    click(view.container.querySelector('.chat__subagent--openable'))
+    await flush()
+    leave()
+    assert.ok(dialog(view), 'the preview outlives its row')
+    click(closeButton(view))
+    assert.equal(dialog(view), null)
+    assert.ok(document.activeElement === (target === 'composer' ? composer : pane),
+      target === 'pane' ? 'the keyboard is not raised for a composer nobody tapped' : 'the reader can type again')
+  })
+}
+
+test('a failed older page keeps the transcript and offers to try again', async () => {
+  let failEarlier = true
+  globalThis.__previewRead = async url => {
+    if (url.includes('before=')) {
+      if (failEarlier) return { ok: false, status: 503 }
+      return { ok: true, status: 200, json: async () => ({ offset: 0, total: 3, running: false,
+        messages: [{ id: 'm0', role: 'user', content: 'Audit the login flow' }] }) }
+    }
+    return { ok: true, status: 200, json: async () => ({ offset: 1, total: 3, running: false, helper_status: 'completed',
+      messages: [{ id: 'm1', role: 'assistant', content: 'Reading.' }, { id: 'm2', role: 'assistant', content: 'Done.' }] }) }
+  }
+  const view = mountChat(1200, h(HelperResultCard, { event: chatEvent, chatId: 'parent' }))
+  click(view.container.querySelector('.chat__subagent--openable'))
+  await flush()
+  const earlierButton = () => dialog(view).querySelector('.integrated-chat__earlier').querySelector('button')
+  assert.equal(earlierButton().textContent, 'Load earlier messages')
+  await act(async () => { await click(earlierButton()) })
+  await flush()
+  assert.match(dialog(view).textContent, /Couldn’t load earlier messages\./)
+  assert.equal(earlierButton().textContent, 'Try again')
+  assert.equal(dialog(view).querySelector('[role="alert"]'), null, 'nothing reads as a failed conversation')
+  assert.match(dialog(view).textContent, /Reading\./, 'the loaded messages stay')
+  failEarlier = false
+  await act(async () => { await click(earlierButton()) })
+  await flush()
+  assert.match(dialog(view).textContent, /Audit the login flow/)
+  assert.doesNotMatch(dialog(view).textContent, /Couldn’t load/)
+  assert.equal(dialog(view).querySelector('.integrated-chat__earlier'), null, 'the whole chat is loaded')
 })

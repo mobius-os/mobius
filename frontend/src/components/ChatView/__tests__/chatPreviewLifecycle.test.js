@@ -192,3 +192,27 @@ test('a settled helper chat stops refreshing until it is woken', async t => {
     assert.equal(calls, 3, 'and a resumed helper is followed at the active cadence')
   } finally { view?.unmount() }
 })
+
+test('a failed older page is reported beside the loaded window, and a retry clears it', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let state
+  let failEarlier = true
+  const read = async (_chatId, _limit, before) => {
+    if (before == null) return page(80, 100)
+    if (failEarlier) throw failure(503)
+    return page(60, 80)
+  }
+  function Harness() { state = useChatPreview('helper', { read }); return null }
+  let view
+  try {
+    await act(async () => { view = mount(h(Harness)) })
+    await act(async () => state.fetchNextPage())
+    assert.equal(state.isEarlierError, true)
+    assert.equal(state.isError, false, 'the loaded conversation shows no failure')
+    assert.equal(state.data.start, 80)
+    failEarlier = false
+    await act(async () => state.fetchNextPage())
+    assert.equal(state.isEarlierError, false)
+    assert.equal(state.data.start, 60)
+  } finally { view?.unmount() }
+})

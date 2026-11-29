@@ -35,6 +35,7 @@ export default function HelperChatPreview({
       : <PreviewTranscript chatId={chatId} messages={data?.messages || []} onInternalNav={onInternalNav}
           pending={conversation.isPending} failed={conversation.isError} onRetry={conversation.refetch}
           earlier={conversation.hasNextPage
-            ? { loading: conversation.isFetchingNextPage, onLoad: conversation.fetchNextPage } : null} />}
+            ? { loading: conversation.isFetchingNextPage, failed: conversation.isEarlierError,
+              onLoad: conversation.fetchNextPage } : null} />}
   </IntegratedChatPanel>
 }
