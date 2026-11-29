@@ -315,8 +315,14 @@ test('a hidden request keeps its draft and files; one that closed elsewhere drop
     view.show({ requests: [tone, regions], hidden: false })
     assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
-    // Answered in another tab: its draft and chips go, and new files fit.
+    // One late or racing list without it drops nothing.
     view.show({ requests: [regions] })
+    view.show({ requests: [tone, regions] })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    // Answered in another tab: two lists in a row lack it; its draft and
+    // chips go, and new files fit.
+    view.show({ requests: [regions] })
+    view.show({ requests: [regions, { ...regions, id: 'r-other', key: 'other', prompt: 'Other?' }] })
     await tick()
     view.show({ requests: [tone, regions] })
     assert.equal(editor(view.tree(), 'How formal?').props.value, '', 'its draft is gone')
@@ -328,25 +334,6 @@ test('a hidden request keeps its draft and files; one that closed elsewhere drop
   } finally { view.panel.unmount(); server.restore() }
 })
 
-test('in an embedded chat an approval and a restart are shown, not offered', async () => {
-  const props = {
-    chatId: 'panel-chat', requests: [tone, publish, restart], turnActive: false, ownerControls: false,
-    onSubmitAnswers: async () => ({ status: 'started' }), onPressRestart: async () => { throw new Error('never') },
-  }
-  const panel = renderHook(OwnerRequestsPanel, props)
-  try {
-    const tree = () => panel.result.current
-    assert.equal(elements(tree()).find(node => node.props?.['data-request-id'] === 'r-publish').props['data-state'], 'owner_only')
-    assert.equal(option(tree(), 'Publish').props['aria-disabled'], true)
-    assert.equal(option(tree(), 'Restart now').props['aria-disabled'], true)
-    assert.match(text(tree()), /Only the owner can approve this/)
-    assert.match(text(tree()), /Only the owner can restart Möbius/)
-    assert.equal(byClass(tree(), 'qcard__attach').length, 0, 'only the owner attaches')
-    editor(tree(), 'How formal?').props.onChange('Plain')
-    assert.equal(submit(tree()).props.children, 'Submit', 'one answerable entry, and it is filled')
-  } finally { panel.unmount() }
-})
-
 test('a permission refusal never invites another try', async () => {
   const forbidden = Object.assign(new Error('no'), { status: 403 })
   const view = mount([tone], { answer: () => { throw forbidden } })
@@ -354,7 +341,7 @@ test('a permission refusal never invites another try', async () => {
     type(view, 'How formal?', 'Casual')
     click(submit(view.tree()))
     await tick()
-    assert.match(text(view.tree()), /Only the owner can send these answers/)
+    assert.match(text(view.tree()), /You can’t send these answers here/)
     assert.doesNotMatch(text(view.tree()), /Try again|again/)
   } finally { view.panel.unmount() }
 })

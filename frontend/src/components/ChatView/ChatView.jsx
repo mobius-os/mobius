@@ -6554,7 +6554,6 @@ export default function ChatView({
             chatId={chatId}
             requests={ownerRequests}
             hidden={ownerRequestsHidden}
-            ownerControls={!embedded}
             turnActive={turnActive}
             onSubmitAnswers={submitOwnerAnswers}
             onPressRestart={pressOwnerRestart}

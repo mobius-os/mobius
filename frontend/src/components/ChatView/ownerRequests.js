@@ -16,9 +16,6 @@ export const SECRET_CONSUMING = 'secret_consuming'
 export const SECRET_DONE = 'secret_done' // this tab entered or cancelled it
 export const RESTART_PRESSING = 'restart_pressing'
 export const RESTART_REQUESTED = 'restart_requested'
-// Shown read-only to a viewer who may not settle it (an approval or restart
-// in an embedded chat): nothing to press there, nothing that invites a retry.
-export const OWNER_ONLY = 'owner_only'
 
 // States the owner can still edit, and the shared Submit carry an answer from.
 const ANSWERABLE = new Set([OFFERED, DRAFTED, UPDATED, CHANGED])
@@ -26,8 +23,8 @@ export const isEditable = state => ANSWERABLE.has(state)
 // Settlements this tab made that leave once a turn after them has ended.
 const LEAVES_AFTER_TURN = new Set([SENT, SECRET_DONE])
 
-export function initialOwnerRequestsLocal(drafts = {}, files = [], { ownerControls = true } = {}) {
-  return { drafts, files, ownerControls, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null, turnActive: false }
+export function initialOwnerRequestsLocal(drafts = {}, files = []) {
+  return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null, turnActive: false }
 }
 
 // A restart's one option: picked, the shared Submit sends it as a press of
@@ -37,10 +34,7 @@ export const isRestartPress = entry => entry.request.kind === 'restart' && (entr
 
 // Files go with a question's or an approval's answer, never a restart's.
 export const takesFiles = request => request.kind === 'question' || request.kind === 'approval'
-// Only the owner settles an approval or a restart, and only the owner attaches.
-const ownerOnly = (local, request) => local.ownerControls === false && (request.kind === 'approval' || request.kind === 'restart')
-export const attaches = (local, request) => local.ownerControls !== false && takesFiles(request)
-const ownFiles = (local, request) => (attaches(local, request) ? local.files.filter(file => file.group === request.id) : [])
+const ownFiles = (local, request) => (takesFiles(request) ? local.files.filter(file => file.group === request.id) : [])
 
 function filled(request, draft) {
   if (!draft) return false
@@ -51,7 +45,6 @@ function openState(request, local) {
   if (request.kind === 'secret') {
     return request.state?.status === 'consuming' ? SECRET_CONSUMING : SECRET_OPEN
   }
-  if (ownerOnly(local, request)) return OWNER_ONLY
   const draft = local.drafts[request.id]
   if (local.changed[request.id] === request.revision) return CHANGED
   // A file alone answers, like typed text, and like it belongs to the

@@ -13,9 +13,9 @@ import { optionRow } from './optionRow.jsx'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
-  CHANGED, DRAFTED, OWNER_ONLY, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN,
+  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN,
   UPDATED, answerAttachments, answerItems, initialOwnerRequestsLocal, isEditable, isRestartPress,
-  attaches, ownerRequestsReducer, ownerRequestsView,
+  ownerRequestsReducer, ownerRequestsView, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -26,17 +26,13 @@ const SUBMIT_ERRORS = {
   answer_invalid: 'Möbius couldn’t accept these answers as sent. Check them and submit again.',
   offline: 'You’re offline. Your answers are kept; submit them when you’re back online.',
   failed: 'Your answers weren’t sent. Try again.',
-  forbidden: 'Only the owner can send these answers.',
+  forbidden: 'You can’t send these answers here.',
 }
 const PRESS_NOTES = {
   offered: 'Möbius didn’t confirm that press. Press Restart now again if you still want it.',
   unavailable: 'Möbius can’t restart right now. Try again later, or reply instead.',
   gone: 'This restart changed before your press reached it. Nothing was restarted.',
-  forbidden: 'Only the owner can restart Möbius.',
-}
-const OWNER_ONLY_NOTES = {
-  approval: 'Only the owner can approve this.',
-  restart: 'Only the owner can restart Möbius.',
+  forbidden: 'You can’t restart Möbius from here.',
 }
 // The server's bound on one submission's files, checked as they are attached.
 const MAX_ANSWER_FILES = 20
@@ -77,13 +73,13 @@ function newCid() {
  * `pressOutcome` set to what that read showed.
  */
 export default function OwnerRequestsPanel({
-  chatId, requests, hidden = false, ownerControls = true, turnActive, onSubmitAnswers, onPressRestart, onInternalNav,
+  chatId, requests, hidden = false, turnActive, onSubmitAnswers, onPressRestart, onInternalNav,
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
     return { drafts, files: files.map((file, index) => ({ ...file, id: `restored-${index}-${file.name}` })) }
   })
-  const [local, dispatch] = useReducer(ownerRequestsReducer, saved, ({ drafts, files }) => initialOwnerRequestsLocal(drafts, files, { ownerControls }))
+  const [local, dispatch] = useReducer(ownerRequestsReducer, saved, ({ drafts, files }) => initialOwnerRequestsLocal(drafts, files))
   // The composer's upload path; each chip's group is the request it answers.
   const filesRef = useRef(saved.files)
   const { addFiles, removeFile, restoreFiles, releaseFiles } = useFileUpload({
@@ -99,22 +95,30 @@ export default function OwnerRequestsPanel({
   useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
   // A request this panel showed that left the open list closed elsewhere
   // (answered in another tab, withdrawn, resolved): its draft and its file
-  // chips go. Never while `hidden`: a barring card only hides the list.
+  // chips go. Never on a list that is only `hidden` by a barring card, and
+  // only once two lists in a row lack it, so one late or racing snapshot
+  // cannot drop a live draft.
   const shownIdsRef = useRef(new Set())
+  const missingRef = useRef(new Set())
   useEffect(() => {
-    const open = new Set((requests || []).map(request => request?.id))
-    for (const id of open) shownIdsRef.current.add(id)
     if (hidden) return
-    const closed = [...shownIdsRef.current].filter(id => !open.has(id) && !local.held[id])
+    const open = new Set((requests || []).map(request => request?.id))
+    for (const id of open) { shownIdsRef.current.add(id); missingRef.current.delete(id) }
+    const closed = []
+    for (const id of shownIdsRef.current) {
+      if (open.has(id) || local.held[id]) continue
+      if (missingRef.current.has(id)) closed.push(id)
+      else missingRef.current.add(id)
+    }
     if (!closed.length) return
-    for (const id of closed) shownIdsRef.current.delete(id)
+    for (const id of closed) { shownIdsRef.current.delete(id); missingRef.current.delete(id) }
     dispatch({ type: 'closed', ids: closed })
     // Dropped locally; the server discards unsent uploads on its own.
     const gone = new Set(closed)
     if (filesRef.current.some(file => gone.has(file.group))) {
       restoreFiles(filesRef.current.filter(file => !gone.has(file.group)))
     }
-  }, [requests, hidden, local.held, restoreFiles])
+  }, [requests, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per list, not per held change
   const { entries, submit } = ownerRequestsView(requests, local)
   if (!entries.length) return null
 
@@ -190,12 +194,12 @@ export default function OwnerRequestsPanel({
                   onAttach: () => { attachTargetRef.current = entry.id; fileInputRef.current?.click() },
                   onPasteFiles: list => attach(list, entry.request),
                   onRemoveFile: removeFile,
-                  withFiles: attaches(local, entry.request),
+                  withFiles: takesFiles(entry.request),
                 })}
           </div>
         ))}
       </div>
-      {entries.some(entry => attaches(local, entry.request)) && (
+      {entries.some(entry => takesFiles(entry.request)) && (
         <input ref={fileInputRef} type="file" multiple className="qcard__file-input" aria-label="Attach files to your answer"
           onChange={event => {
             const list = Array.from(event.target.files || [])
@@ -272,9 +276,6 @@ function answerEntry({
             onInternalNav,
           }))}
         </div>
-      )}
-      {state === OWNER_ONLY && (
-        <div className="owner-requests__context" role="note">{OWNER_ONLY_NOTES[request.kind]}</div>
       )}
       {request.kind === 'restart' && entry.note && (
         <div className="qcard__action-status" role="status">{PRESS_NOTES[entry.note]}</div>
