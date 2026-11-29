@@ -72,6 +72,7 @@ async function boot(page, viewport = WIDE) {
     () => !!(document.querySelector('.chat__empty-wrap')
           || document.querySelector('.chat__scroll')
           || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 })
 }
 
@@ -653,7 +654,7 @@ test.describe('Workspace panes (PR2 gate)', () => {
     const iframeHandle = await iframe.elementHandle()
     const appFrame = await iframeHandle?.contentFrame()
     expect(appFrame, 'the mocked app frame is mounted').not.toBeNull()
-    await appFrame.waitForFunction(() => typeof window.__fi === 'number', { timeout: 4000 })
+    await appFrame.waitForFunction(() => typeof window.__fi === 'number', undefined, { timeout: 4000 })
     const initsBefore = await appFrame.evaluate(() => window.__fi)
 
     // Exactly one iframe wrapper for the app before the move.

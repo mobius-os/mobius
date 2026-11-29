@@ -47,6 +47,7 @@ async function setupChat(page) {
     () => !!(document.querySelector('.chat__empty-wrap')
           || document.querySelector('.chat__scroll')
           || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 }
   )
   const chat = await createTaggedChat(page, 'stream-reconnect')
@@ -64,6 +65,7 @@ async function setupChat(page) {
         && !surface.querySelector('.chat__stop')
         && !surface.querySelector('.queued__row')
     },
+    undefined,
     { timeout: 10000 },
   )
   return chat
@@ -545,7 +547,7 @@ test.describe('Stream reconnection', () => {
     await page.waitForTimeout(50)
     await setVisibility(page, 'visible')
 
-    await page.waitForFunction(() => window.__streamFetchCount === 2, {
+    await page.waitForFunction(() => window.__streamFetchCount === 2, undefined, {
       timeout: 5000,
     })
     await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toContainText(
@@ -974,7 +976,7 @@ test.describe('Stream reconnection', () => {
     // Send the first message. Its /stream fetch is parked by the shim.
     await send(page, 'first turn')
     await expect(page.locator('[data-chat-surface="painted"] button[aria-label="Stop"]')).toHaveCount(1)
-    await page.waitForFunction(() => window.__staleStreamRequested === true, {
+    await page.waitForFunction(() => window.__staleStreamRequested === true, undefined, {
       timeout: 5000,
     })
 
