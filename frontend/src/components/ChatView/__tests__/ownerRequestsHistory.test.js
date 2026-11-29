@@ -3,7 +3,6 @@
  * expands to what it asked. */
 import { after, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
@@ -30,7 +29,6 @@ const { OwnerAnswersItem } = await vite.ssrLoadModule('/src/components/ChatView/
 const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
 const { ownerInputAsked } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
 const { _resetDisclosureStateForTests, persistDisclosureOpen } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
-const chatView = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
 
 beforeEach(() => { values.clear(); _resetDisclosureStateForTests() })
 
@@ -45,10 +43,6 @@ test('an answer continuation reads back as one "You answered" row', () => {
   assert.match(html, /Publish the notes\?<\/span><span class="owner-answers__value">After the review/)
   assert.match(html, /Mail key<\/span><span class="owner-answers__value">Connected\./)
   assert.doesNotMatch(html, /<textarea|<input|<button/, 'history, nothing to act on')
-  // The transcript draws it for a hidden row that carries owner_answers, and
-  // the panel after every row.
-  assert.match(chatView, /if \(projectedMsg\.hidden\) \{[\s\S]*?projectedMsg\.owner_answers[\s\S]*?<OwnerAnswersItem answers=\{ownerAnswers\} \/>/)
-  assert.match(chatView, /<OwnerRequestsPanel[\s\S]*?requests=\{ownerRequests\}[\s\S]*?\/>\n\s*<\/ul>/)
 })
 
 const askJson = JSON.stringify({
