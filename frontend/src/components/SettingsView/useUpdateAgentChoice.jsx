@@ -51,16 +51,16 @@ export function UpdateAgentPicker({ onChoice }) {
     provider={selected.provider} model={effectiveModel}
     configuredProviders={availability.configuredProviders}
     onClose={() => onChoice(null)} notice={notice}
-    efforts={efforts} effort={validEffort(efforts, selected.effort)}
+    efforts={efforts} effort={validEffort(efforts, selected.effort, entry?.default_effort)}
     onEffortChange={effort => setDraft({ ...selected, effort })}
     onPick={(provider, model, row) => {
       const nextEfforts = modelEfforts(providerInfoFor(provider, statusQuery.data).efforts, row)
       setDraft({ provider, model, effort: validEffort(nextEfforts,
-        provider === selected.provider ? selected.effort : undefined) })
+        provider === selected.provider ? selected.effort : undefined, row.default_effort) })
     }}
     confirmLabel="Start update agent" confirmDisabled={!entry || failed || loading}
     onConfirm={() => onChoice({ provider: selected.provider, model: effectiveModel,
-      ...(efforts.length ? { effort: validEffort(efforts, selected.effort) } : {}) })} />
+      ...(efforts.length ? { effort: validEffort(efforts, selected.effort, entry?.default_effort) } : {}) })} />
 }
 
 export default function useUpdateAgentChoice() {
