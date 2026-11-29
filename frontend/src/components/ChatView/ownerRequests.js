@@ -1,7 +1,9 @@
 /* The owner-requests panel's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
 
 // The chat's open requests (`owner_requests`) are the server's projection;
-// `local` is this tab's part: drafts, what it sent or pressed, and refusals.
+// `local` is this tab's part: drafts, the files attached to them (`files`,
+// the upload chips, each grouped by its request id), what it sent or pressed,
+// and refusals.
 // Every entry the panel draws has exactly one of these states.
 export const OFFERED = 'offered' // open, nothing typed or picked
 export const DRAFTED = 'drafted' // open, with an answer for this revision
@@ -21,9 +23,13 @@ export const isEditable = state => ANSWERABLE.has(state)
 // Settlements this tab made that leave once a turn after them has ended.
 const LEAVES_AFTER_TURN = new Set([SENT, SECRET_DONE])
 
-export function initialOwnerRequestsLocal(drafts = {}) {
-  return { drafts, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null, turnActive: false }
+export function initialOwnerRequestsLocal(drafts = {}, files = []) {
+  return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null, turnActive: false }
 }
+
+// Files go with a question's or an approval's answer, never a restart's.
+export const takesFiles = request => request.kind === 'question' || request.kind === 'approval'
+const ownFiles = (local, request) => (takesFiles(request) ? local.files.filter(file => file.group === request.id) : [])
 
 function filled(request, draft) {
   if (!draft) return false
@@ -37,15 +43,16 @@ function openState(request, local) {
   }
   const draft = local.drafts[request.id]
   if (local.changed[request.id] === request.revision) return CHANGED
-  if (!filled(request, draft)) return OFFERED
+  // A file alone answers, like typed text; it belongs to no one revision.
+  if (!filled(request, draft)) return ownFiles(local, request).some(file => file.status === 'done') ? DRAFTED : OFFERED
   return draft.revision === request.revision ? DRAFTED : UPDATED
 }
 
 /**
  * What the panel shows: `entries` in place order, each `{ id, index, request,
- * state, answer, note }`, and the shared Submit's `{ visible, ready, count, total,
- * label }`. `answer` is what the entry shows as picked and typed: the draft
- * while open, what was sent once sent. An entry this tab settled stays where
+ * state, answer, files, note }`, and the shared Submit's `{ visible, ready,
+ * count, total, label }`. `answer` and `files` are what the entry shows as
+ * picked, typed and attached: the draft while open, what was sent once sent. An entry this tab settled stays where
  * it was, even after the projection drops it.
  */
 export function ownerRequestsView(requests, local) {
@@ -56,13 +63,14 @@ export function ownerRequestsView(requests, local) {
     // A request asked again after this tab settled it shows as asked now.
     if (held && !(request.revision > held.request.revision)) {
       shown.add(request.id)
-      return { id: request.id, request: held.request, state: held.status, answer: held.answer, secretStatus: held.secretStatus }
+      return { id: request.id, request: held.request, state: held.status, answer: held.answer, files: held.files || [], secretStatus: held.secretStatus }
     }
     return {
       id: request.id,
       request,
       state: openState(request, local),
       answer: local.drafts[request.id] || null,
+      files: ownFiles(local, request),
       note: local.notes[request.id] || '',
     }
   })
@@ -71,13 +79,16 @@ export function ownerRequestsView(requests, local) {
     .sort((a, b) => a.index - b.index)
   for (const held of away) {
     entries.splice(Math.min(held.index, entries.length), 0, {
-      id: held.request.id, request: held.request, state: held.status, answer: held.answer, secretStatus: held.secretStatus,
+      id: held.request.id, request: held.request, state: held.status, answer: held.answer, files: held.files || [], secretStatus: held.secretStatus,
     })
   }
   entries.forEach((entry, index) => { entry.index = index })
   const answerable = entries.filter(entry => entry.request.kind !== 'secret' && ANSWERABLE.has(entry.state))
-  const count = answerable.filter(entry => entry.state === DRAFTED).length
+  const drafted = answerable.filter(entry => entry.state === DRAFTED)
+  const count = drafted.length
   const total = answerable.length
+  // As in the composer, a file still uploading holds Submit until it lands.
+  const uploading = drafted.some(entry => entry.files.some(file => file.status === 'uploading'))
   let label = count > 0 && count < total ? `Submit ${count} of ${total} answers` : 'Submit'
   if (local.submitting) label = 'Submitting…'
   else if (total === 0) label = 'Submitted'
@@ -85,7 +96,7 @@ export function ownerRequestsView(requests, local) {
     entries,
     submit: {
       visible: total > 0 || entries.some(entry => entry.state === SENDING || entry.state === SENT),
-      ready: count > 0 && !local.submitting,
+      ready: count > 0 && !local.submitting && !uploading,
       count,
       total,
       label,
@@ -105,6 +116,14 @@ export function answerItems(entries) {
       ...(text.trim() ? { text } : {}),
     }
   })
+}
+
+/** The answers endpoint's `attachments`: each uploaded file of the entries a
+ * submission carries, tagged with the request it answers. */
+export function answerAttachments(entries) {
+  return entries.flatMap(({ request, files }) => files
+    .filter(file => file.status === 'done')
+    .map(({ name, size, mime_type }) => ({ name, size, mime_type, request_id: request.id })))
 }
 
 function edited(state, request, change) {
@@ -145,10 +164,16 @@ export function ownerRequestsReducer(state, action) {
     }
     case 'type':
       return edited(state, action.request, () => ({ text: action.text }))
+    case 'files':
+      // The upload chips as they are now; a changed set is a new submission.
+      return { ...state, files: action.files, error: '', cid: state.submitting ? state.cid : null }
     case 'submit': {
       const held = { ...state.held }
       for (const entry of action.entries) {
-        held[entry.id] = { request: entry.request, index: entry.index, status: SENDING, answer: entry.answer, turnSeen: state.turnActive }
+        held[entry.id] = {
+          request: entry.request, index: entry.index, status: SENDING, answer: entry.answer,
+          files: entry.files.filter(file => file.status === 'done'), turnSeen: state.turnActive,
+        }
       }
       return { ...state, held, submitting: true, error: '', cid: action.cid }
     }

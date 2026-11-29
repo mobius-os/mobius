@@ -189,7 +189,8 @@ chat, has been shown, is at the revision the owner answered, and no barring
 card hides it.
 
 - `POST /api/chats/{chat}/input-requests/answers` takes
-  `[{request_id, revision, selected: [option ids], text}]` and attachments.
+  `[{request_id, revision, selected: [option ids], text}]` and attachments,
+  each naming the `request_id` of one answer it carries.
   The writer records the answers and appends one hidden continuation in one
   commit (`AppendPending.owner_answers`); it starts a turn or waits behind the
   running one. A submission naming a request no longer offered at that
@@ -203,10 +204,14 @@ card hides it.
   text alone reaches the agent as a message and leaves it open. A restart
   takes text only (settling it without restarting). A secret is never
   answered here. A participant other than the owner may answer only a
-  question.
-- The continuation's text states what was chosen and what was written
-  ("their own words, not a choice"); its `owner_answers` is what the
-  transcript shows as "You answered".
+  question, and attaches no files.
+- Files are uploaded as for a message and go with a question's or an
+  approval's answer: like typed text they answer a question and leave an
+  approval open; a restart takes none. They stay on the continuation.
+- The continuation's text states what was chosen, what was written ("their
+  own words, not a choice") and which files came with each answer; its
+  `owner_answers` is what the transcript shows as "You answered", with each
+  answer's files under it.
 - The owner may answer some requests and come back for the rest on the same
   panel, any number of times.
 

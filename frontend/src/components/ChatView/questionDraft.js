@@ -145,7 +145,8 @@ export function clearChatQuestionDrafts(chatId, storage) {
 
 
 // The owner's unsent answers to a chat's open requests (OwnerRequestsPanel),
-// one record per chat keyed by request id, under the same per-chat prefix so
+// one record per chat: drafts keyed by request id and the uploaded files
+// attached to them (grouped by request id), under the same per-chat prefix so
 // clearing a chat's question drafts clears these too.
 function ownerRequestDraftsKey(chatId) {
   if (chatId == null || chatId === '') return null
@@ -155,29 +156,35 @@ function ownerRequestDraftsKey(chatId) {
 
 export function readOwnerRequestDrafts(chatId, storage) {
   const key = ownerRequestDraftsKey(chatId)
-  if (!key) return {}
+  const none = { drafts: {}, files: [] }
+  if (!key) return none
   for (const target of storage ? [storage] : browserDraftStorages()) {
     try {
       const parsed = JSON.parse(target.getItem(key) || 'null')
-      if (parsed?.drafts && typeof parsed.drafts === 'object') return parsed.drafts
+      if (parsed?.drafts && typeof parsed.drafts === 'object') {
+        return { drafts: parsed.drafts, files: Array.isArray(parsed.files) ? parsed.files : [] }
+      }
     } catch { /* unreadable record: treat as absent */ }
   }
-  return {}
+  return none
 }
 
 
-export function writeOwnerRequestDrafts(chatId, drafts, storage) {
+export function writeOwnerRequestDrafts(chatId, { drafts, files = [] }, storage) {
   const key = ownerRequestDraftsKey(chatId)
   if (!key) return
   const targets = storage ? [storage] : browserDraftStorages()
+  // Only finished uploads can be restored; an upload in flight is lost.
+  const savedFiles = files.filter(file => file.status === 'done')
+    .map(({ name, size, mime_type, group }) => ({ name, size, mime_type, group, status: 'done' }))
   // Clearing is authoritative across every fallback, as for card drafts.
-  if (!Object.keys(drafts || {}).length) {
+  if (!Object.keys(drafts || {}).length && !savedFiles.length) {
     for (const target of targets) {
       try { target.removeItem(key) } catch { /* blocked store */ }
     }
     return
   }
-  const serialized = JSON.stringify({ version: 1, drafts })
+  const serialized = JSON.stringify({ version: 1, drafts: drafts || {}, files: savedFiles })
   for (const target of targets) {
     try {
       target.setItem(key, serialized)

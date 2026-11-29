@@ -218,3 +218,59 @@ test('an empty projection draws nothing', () => {
   const view = mount([])
   try { assert.equal(view.tree(), null) } finally { view.panel.unmount() }
 })
+
+// The upload routes as the panel's upload hook calls them; `release` lets a
+// test hold an upload in flight.
+function uploadServer() {
+  const saved = globalThis.fetch
+  let release = () => {}
+  const held = new Promise(resolve => { release = resolve })
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/upload-limits')) return { ok: true, json: async () => ({ max_bytes: 1 << 20 }) }
+    await held
+    const file = init.body.get('files')
+    return { ok: true, json: async () => [{ name: file.name, size: file.size, mime_type: file.type }] }
+  }
+  return { release, restore: () => { globalThis.fetch = saved } }
+}
+const filesOf = (view, id) => elements(entryNode(view, id))
+  .find(node => node.props?.className === 'qcard__answer-files')?.props.children
+
+test('a file attached to one answer travels with it, tagged by its request, and stays shown there', async () => {
+  const server = uploadServer()
+  const view = mount([tone, publish, restart])
+  try {
+    assert.equal(byClass(entryNode(view, 'r-restart'), 'qcard__attach').length, 0, 'a restart takes no files')
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick()
+    assert.equal(submit(view.tree()).props.disabled, true, 'held while the file uploads')
+    server.release()
+    await tick(); await tick()
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'drafted', 'a file alone answers a question')
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 3 answers')
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-tone', revision: 1 }])
+    assert.deepEqual(view.sent[0].attachments, [{ name: 'brief.pdf', size: 3, mime_type: 'application/pdf', request_id: 'r-tone' }])
+    view.show({ requests: [publish, restart] })
+    // In place and read-only: the chip became the sent attachment.
+    const shown = filesOf(view, 'r-tone')
+    assert.deepEqual(shown.props.attachments.map(file => file.name), ['brief.pdf'])
+    assert.equal(byClass(entryNode(view, 'r-tone'), 'qcard__attach')[0].props.disabled, true, 'the paperclip stays, inert')
+    assert.deepEqual(filesOf(view, 'r-publish').props.files, [], 'no other answer holds it')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('attached files survive the panel going away and coming back', async () => {
+  const server = uploadServer()
+  server.release()
+  let view = mount([tone])
+  try {
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick(); await tick()
+    view.panel.unmount()
+    view = mount([tone])
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['brief.pdf'])
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'drafted')
+  } finally { view.panel.unmount(); server.restore() }
+})

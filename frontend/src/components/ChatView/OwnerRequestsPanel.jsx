@@ -1,16 +1,21 @@
 /* The chat's open owner requests as one standing panel at the transcript's tail, and the "You answered" history row an answer leaves. */
 
-import { useEffect, useId, useReducer, useRef } from 'react'
+import { useEffect, useId, useReducer, useRef, useState } from 'react'
+import { Paperclip } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { CustomAnswerArea } from './QuestionCard.jsx'
+import Attachments from './Attachments.jsx'
+import FileChips from './FileChips.jsx'
+import useFileUpload from './useFileUpload.js'
 import { optionRow } from './optionRow.jsx'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
   CHANGED, DRAFTED, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, UPDATED,
-  answerItems, initialOwnerRequestsLocal, isEditable, ownerRequestsReducer, ownerRequestsView,
+  answerAttachments, answerItems, initialOwnerRequestsLocal, isEditable, ownerRequestsReducer,
+  ownerRequestsView, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -27,6 +32,8 @@ const PRESS_NOTES = {
   unavailable: 'Möbius can’t restart right now. Try again later, or reply instead.',
   gone: 'This restart changed before your press reached it. Nothing was restarted.',
 }
+// The server's bound on one submission's files, checked as they are attached.
+const MAX_ANSWER_FILES = 20
 const SECRET_STATUS = {
   cancelled: 'You cancelled this.',
   consuming: 'Your values went straight to the local process. Waiting for it to finish.',
@@ -62,13 +69,31 @@ function newCid() {
  * `pressOutcome` set to what that read showed.
  */
 export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSubmitAnswers, onPressRestart, onInternalNav }) {
-  const [local, dispatch] = useReducer(ownerRequestsReducer, chatId, id => initialOwnerRequestsLocal(readOwnerRequestDrafts(id)))
+  const [saved] = useState(() => {
+    const { drafts, files } = readOwnerRequestDrafts(chatId)
+    return { drafts, files: files.map((file, index) => ({ ...file, id: `restored-${index}-${file.name}` })) }
+  })
+  const [local, dispatch] = useReducer(ownerRequestsReducer, saved, ({ drafts, files }) => initialOwnerRequestsLocal(drafts, files))
+  // The composer's upload path; each chip's group is the request it answers.
+  const filesRef = useRef(saved.files)
+  const { addFiles, removeFile, restoreFiles, releaseFiles } = useFileUpload({
+    chatId,
+    initialFiles: saved.files,
+    onFilesChange: files => { filesRef.current = files; dispatch({ type: 'files', files }) },
+  })
+  const fileInputRef = useRef(null)
+  const attachTargetRef = useRef(null)
   const selectionRef = useRef(null)
   const panelId = useId()
   useEffect(() => { dispatch({ type: 'turn', active: Boolean(turnActive) }) }, [turnActive])
-  useEffect(() => { writeOwnerRequestDrafts(chatId, local.drafts) }, [chatId, local.drafts])
+  useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
   const { entries, submit } = ownerRequestsView(requests, local)
   if (!entries.length) return null
+
+  function attach(list, requestId) {
+    const room = MAX_ANSWER_FILES - filesRef.current.length
+    if (room > 0) void addFiles(list.slice(0, room), requestId)
+  }
 
   async function submitAnswers() {
     if (!submit.ready) return
@@ -76,7 +101,11 @@ export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSub
     const cid = local.cid || newCid()
     dispatch({ type: 'submit', entries: sending, cid })
     try {
-      await onSubmitAnswers({ answers: answerItems(sending), attachments: [], cid })
+      await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid })
+      // Sent files now belong to their answers; the panel holds no chip of them.
+      const sent = new Set(sending.flatMap(entry => entry.files.map(file => file.id)))
+      releaseFiles(filesRef.current.filter(file => sent.has(file.id)))
+      restoreFiles(filesRef.current.filter(file => !sent.has(file.id)))
       dispatch({ type: 'submit_ok' })
     } catch (error) {
       dispatch({ type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids })
@@ -110,10 +139,23 @@ export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSub
                   onSubmitShortcut: submitAnswers,
                   canSubmit: submit.ready,
                   onInternalNav,
+                  chatId,
+                  locked: local.submitting,
+                  onAttach: () => { attachTargetRef.current = entry.id; fileInputRef.current?.click() },
+                  onPasteFiles: list => attach(list, entry.id),
+                  onRemoveFile: removeFile,
                 })}
           </div>
         ))}
       </div>
+      {entries.some(entry => takesFiles(entry.request)) && (
+        <input ref={fileInputRef} type="file" multiple className="qcard__file-input" aria-label="Attach files to your answer"
+          onChange={event => {
+            const list = Array.from(event.target.files || [])
+            event.target.value = ''
+            if (attachTargetRef.current) attach(list, attachTargetRef.current)
+          }} />
+      )}
       {submit.visible && (
         <>
           <button type="button" className="qcard__submit" disabled={!submit.ready} onClick={submitAnswers}>
@@ -143,9 +185,13 @@ function entryHead(entry) {
  * A question, approval or restart: its options or Restart now, and one reply
  * box. A plain render function, so the panel's own tree holds the controls.
  */
-function answerEntry({ entry, textId, selectionRef, dispatch, onPress, onSubmitShortcut, canSubmit, onInternalNav }) {
-  const { request, state, answer } = entry
+function answerEntry({
+  entry, textId, selectionRef, dispatch, onPress, onSubmitShortcut, canSubmit, onInternalNav,
+  chatId, locked, onAttach, onPasteFiles, onRemoveFile,
+}) {
+  const { request, state, answer, files } = entry
   const editable = isEditable(state)
+  const withFiles = takesFiles(request)
   // A draft for an older revision keeps its text; its picks answered other options.
   const picked = state === UPDATED ? [] : (answer?.selected || [])
   const options = request.kind === 'restart' ? [] : (request.options || [])
@@ -185,9 +231,24 @@ function answerEntry({ entry, textId, selectionRef, dispatch, onPress, onSubmitS
           )}
         </>
       )}
-      {(editable || answer?.text) && state !== RESTART_REQUESTED && state !== RESTART_PRESSING && (
+      {(editable || answer?.text || files.length > 0) && state !== RESTART_REQUESTED && state !== RESTART_PRESSING && (
         <div className="qcard__answer-row">
+          {/* The paperclip stays once sent, inert, so the box never moves. */}
+          {withFiles && (
+            <button type="button" className="qcard__attach" aria-label="Attach a photo or file to your answer to:"
+              aria-labelledby={`${textId}-attach ${textId}`} id={`${textId}-attach`}
+              title="Attach a photo or file" disabled={!editable || locked} onClick={onAttach}>
+              <Paperclip width={18} height={18} aria-hidden="true" />
+            </button>
+          )}
           <div className={`qcard__composer${answer?.text ? ' qcard__composer--active' : ''}`}>
+            {withFiles && (
+              <div className="qcard__answer-files" role="group" aria-label="Files for this answer">
+                {editable
+                  ? <FileChips files={files} onRemove={onRemoveFile} chatId={chatId} disabled={locked} />
+                  : <Attachments attachments={files} chatId={chatId} />}
+              </div>
+            )}
             <CustomAnswerArea
               answered={!editable}
               canSubmit={canSubmit}
@@ -195,6 +256,7 @@ function answerEntry({ entry, textId, selectionRef, dispatch, onPress, onSubmitS
                 : request.kind === 'approval' ? 'Or reply without deciding…'
                   : options.length ? undefined : 'Type your answer…'}
               onChange={text => dispatch({ type: 'type', request, text })}
+              onPasteFiles={withFiles && editable && !locked ? onPasteFiles : undefined}
               onSubmitShortcut={onSubmitShortcut}
               questionTextId={textId}
               value={answer?.text || ''}
@@ -268,7 +330,7 @@ export function SecretEntry({ chatId, entry, onDone }) {
 
 /** The transcript row a hidden answer continuation leaves: what was answered,
  * and by whom when it was not the owner. */
-export function OwnerAnswersItem({ answers }) {
+export function OwnerAnswersItem({ answers, attachments = [], chatId }) {
   const byParticipant = answers.some(item => item.by === 'participant')
   return (
     <div className="owner-answers">
@@ -277,6 +339,9 @@ export function OwnerAnswersItem({ answers }) {
         <div key={item.key || index} className="owner-answers__item">
           <span className="owner-answers__prompt">{item.prompt}</span>
           <span className="owner-answers__value">{ownerAnswerText(item)}</span>
+          {item.files?.length > 0 && (
+            <Attachments attachments={attachments.filter(file => item.files.includes(file.name))} chatId={chatId} />
+          )}
         </div>
       ))}
     </div>

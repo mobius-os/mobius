@@ -30,6 +30,9 @@ const vite = await createSsrRenderServer({
             cancel: (...args) => call('cancel', args),
             savedState: (...args) => call('savedState', args),
           } }
+          export const BASE = ''
+          export const getAuthHeaders = () => ({})
+          export const chatPath = chatId => '/chats/' + encodeURIComponent(chatId)
           export async function jsonOrThrow(response) {
             if (response.ok) return response.body
             const error = new Error('raw transport detail')

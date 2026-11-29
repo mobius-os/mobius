@@ -6423,7 +6423,7 @@ export default function ChatView({
               const ownerAnswers = projectedMsg.owner_answers
               return Array.isArray(ownerAnswers) && ownerAnswers.length ? [peerRows, (
                 <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className="chat__msg chat__msg--marker" data-key={messageKey(msg, offset + i)}>
-                  <OwnerAnswersItem answers={ownerAnswers} />
+                  <OwnerAnswersItem answers={ownerAnswers} attachments={projectedMsg.attachments} chatId={chatId} />
                 </li>
               )] : [peerRows]
             }

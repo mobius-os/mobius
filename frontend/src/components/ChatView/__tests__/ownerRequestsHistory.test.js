@@ -53,6 +53,21 @@ test('an answer another participant gave is not credited to the owner', () => {
   assert.doesNotMatch(html, /You answered/)
 })
 
+test('a file sent with an answer shows under that answer in its history row', () => {
+  const html = renderToStaticMarkup(createElement(OwnerAnswersItem, {
+    chatId: 'chat-1',
+    attachments: [{ name: 'brief.pdf', size: 3, mime_type: 'application/pdf', request_id: 'r-tone' }],
+    answers: [
+      { key: 'tone', kind: 'question', prompt: 'How formal?', files: ['brief.pdf'] },
+      { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['EU'] },
+    ],
+  }))
+  // The file link itself waits for a media token, which a static render lacks.
+  const [tone, regions] = html.split('Which regions?')
+  assert.match(tone, /class="chat__attachments"/)
+  assert.doesNotMatch(regions, /chat__attachments/)
+})
+
 const askJson = JSON.stringify({
   op: 'add', key: 'publish', kind: 'approval', prompt: 'Publish the notes?', context: 'They are reviewed.',
   options: [{ label: 'Publish', description: 'Post them now.' }, { label: 'Not now' }],
