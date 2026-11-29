@@ -110,6 +110,21 @@ test('a cap reveal held back by an open gesture lands when the reader yields', (
   assert.equal(hook.result.current.revealed, true)
 })
 
+test('jump-to-latest that closes a gesture holding back the cap still reveals', () => {
+  const { elapse, pressWithoutScroll } = mountHiddenEntry()
+  pressWithoutScroll()
+  elapse(QUIET_REVEAL_MS)
+  assert.equal(elapse(REVEAL_CAP_MS), 1)
+  assert.equal(hook.result.current.revealed, false)
+
+  // Jump-to-latest closes the open gesture itself, so that gesture's bounded
+  // release later finds nothing to release.
+  hook.result.current.followLatest()
+  elapse(PENDING_GESTURE_CAP_MS)
+  elapse(QUIET_REVEAL_MS)
+  assert.equal(hook.result.current.revealed, true)
+})
+
 test('a newer settled reader intent re-arms the reveal under its own authority', () => {
   const { elapse } = mountHiddenEntry()
   // Jump-to-latest is visible above the composer while the transcript is

@@ -1047,6 +1047,10 @@ export default function useScrollMode({
     )
     lastAppliedModeRef.current = nextMode
     persistMode()
+    // This closed any open gesture window, so its own release will not run.
+    // Resume what that gesture held back (deferred layout, a hidden entry's
+    // reveal) under this newer intent.
+    resumeLayoutAfterGestureRef.current?.()
   }, [persistMode, scrollRef, transitionMode, writeMode])
 
   // The question nudge is a stronger promise than the resume nudge: the reader
@@ -1080,6 +1084,10 @@ export default function useScrollMode({
     )
     lastAppliedModeRef.current = nextMode
     persistMode()
+    // This closed any open gesture window, so its own release will not run.
+    // Resume what that gesture held back (deferred layout, a hidden entry's
+    // reveal) under this newer intent.
+    resumeLayoutAfterGestureRef.current?.()
   }, [persistMode, revealConversationTail, scrollRef, transitionMode, writeMode])
 
   // The jump-to-latest control: unlike the question/resume nudges (which only
@@ -1100,6 +1108,10 @@ export default function useScrollMode({
     writeMode(scrollEl, mode, 'reader:jump-to-latest', authorityVersion)
     lastAppliedModeRef.current = mode
     persistMode()
+    // This closed any open gesture window, so its own release will not run.
+    // Resume what that gesture held back (deferred layout, a hidden entry's
+    // reveal) under this newer intent.
+    resumeLayoutAfterGestureRef.current?.()
   }, [persistMode, scrollRef, transitionMode, writeMode])
 
   useLayoutEffect(() => () => {
