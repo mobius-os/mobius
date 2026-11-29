@@ -6,6 +6,7 @@ owner's fork; only the anonymous raw-URL read is faked.
 """
 
 import hashlib
+import json
 import subprocess
 import zlib
 from pathlib import Path
@@ -919,38 +920,38 @@ def test_a_stored_image_replaced_by_a_link_is_refused(fork, tmp_path):
 # --- Private repositories -------------------------------------------------------
 
 
-def _blob_reader(remote: Path, calls: list | None = None, lagging: int = 0):
-  """GitHub's contents API for one file at one commit: its Git blob id. The
-  first ``lagging`` reads of each path miss, as for a just-pushed commit."""
-  seen: dict = {}
+def _tree_reader(remote: Path, calls: list | None = None):
+  """GitHub's recursive tree read at one commit: every file's Git blob id."""
 
-  def read_private(assets_repo: str, commit: str, path: str) -> str | None:
+  def read_tree(assets_repo: str, commit: str) -> dict[str, str] | None:
     assert assets_repo == "octocat/project"
     if calls is not None:
-      calls.append(path)
-    seen[path] = seen.get(path, 0) + 1
-    if seen[path] <= lagging:
-      return None
+      calls.append(commit)
     found = subprocess.run(
-      ["git", "rev-parse", "--verify", "--quiet", f"{commit}:{path}"],
-      cwd=remote, capture_output=True, text=True,
+      ["git", "ls-tree", "-r", commit], cwd=remote, capture_output=True, text=True,
     )
-    return found.stdout.strip() if found.returncode == 0 else None
+    if found.returncode != 0:
+      return None
+    return {
+      path: meta.split()[2]
+      for meta, path in (line.split("\t", 1) for line in found.stdout.splitlines())
+    }
 
-  return read_private
+  return read_tree
 
 
 def _no_public_read(url):
   pytest.fail(f"a private repository serves no anonymous address: {url}")
 
 
-def test_a_private_upload_is_proved_by_blob_id_and_linked_for_its_readers(fork):
-  calls: list = []
+def _no_tree_read(*_a):
+  pytest.fail("a fresh upload is pinned by its push, not read back")
+
+
+def test_a_fresh_private_upload_is_linked_for_its_readers_without_a_read_back(fork):
   commit = fork["publish"](
-    private=True, read_public=_no_public_read,
-    read_private=_blob_reader(fork["remote"], calls),
+    private=True, read_public=_no_public_read, read_tree=_no_tree_read,
   )
-  assert calls == ["screenshots/fix/header/before.png", "screenshots/fix/header/after.png"]
   assert shots.git_blob_id(_png(2)) == _git(fork["remote"], "rev-parse", f"{commit}:screenshots/fix/header/after.png")
 
   body = shots.resolve_body(
@@ -966,34 +967,42 @@ def test_a_private_upload_is_proved_by_blob_id_and_linked_for_its_readers(fork):
   assert len(shots.blob_url("o/r", commit, "b", "a.png")) < len(shots.raw_url("o/r", commit, "b", "a.png"))
 
 
-def test_a_fresh_private_upload_is_proved_once_github_catches_up(fork):
-  calls: list = []
-  fork["publish"](
-    private=True, read_public=_no_public_read,
-    read_private=_blob_reader(fork["remote"], calls, lagging=2),
-  )
-  assert calls.count("screenshots/fix/header/after.png") == 3
-
-
-def test_a_private_upload_github_never_confirms_stops_send_after_three_reads(fork):
-  calls: list = []
-  with pytest.raises(ContributionSubmitError) as raised:
-    fork["publish"](
-      private=True, read_public=_no_public_read,
-      read_private=lambda _r, _c, path: calls.append(path) or "0" * 40,
-    )
-  assert raised.value.code == "screenshot_upload_failed"
-  assert calls == ["screenshots/fix/header/before.png"] * 3
-
-
-def test_a_private_retry_reuses_its_upload_only_when_the_blob_ids_still_match(fork):
-  first = fork["publish"](private=True, read_private=_blob_reader(fork["remote"]))
+def test_a_private_retry_reuses_its_upload_after_one_tree_read(fork):
+  first = fork["publish"](private=True, read_tree=_no_tree_read)
   calls: list = []
   again = fork["publish"](
-    private=True, reuse_commit=first, read_private=_blob_reader(fork["remote"], calls),
+    private=True, reuse_commit=first, read_tree=_tree_reader(fork["remote"], calls),
   )
-  assert again == first and len(calls) == 2  # one read per file, no new upload
+  assert again == first and calls == [first]  # one read, no new upload
   assert _git(fork["remote"], "rev-list", "--count", "refs/heads/mobius-screenshots") == "1"
+
+
+def test_a_private_retry_uploads_again_when_the_recorded_commit_holds_other_bytes(fork, tmp_path):
+  other = _push_to_assets_branch(fork, tmp_path, "screenshots/fix/header/after.png", "other\n")
+  commit = fork["publish"](
+    private=True, reuse_commit=other, read_tree=_tree_reader(fork["remote"]),
+  )
+  assert commit != other and _git(fork["remote"], "rev-parse", f"{commit}^") == other
+
+
+def test_a_private_screenshot_over_one_megabyte_is_reused_by_its_tree_entry(fork, tmp_path, monkeypatch):
+  # GitHub's contents API serves files over 1 MB only with a custom media
+  # type; the tree read reports every blob id whatever its size.
+  large = _png(3) + b"\0" * (1024 * 1024 + 1)
+  items = [{"name": "after.png", "path": _write(tmp_path, "large.png", large), "alt": "Big"}]
+  entries = _stage(fork["record_path"], items, "![Big](screenshot:after.png)")
+  first = fork["publish"](entries, private=True, read_tree=_no_tree_read)
+  held = _tree_reader(fork["remote"])("octocat/project", first)
+  tree = [{"path": path, "type": "blob", "sha": sha} for path, sha in held.items()]
+  calls = []
+
+  def gh(_cwd, *args, **_kwargs):
+    calls.append(args)
+    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"tree": tree}), stderr="")
+
+  monkeypatch.setattr(shots, "_gh", gh)
+  assert fork["publish"](entries, private=True, reuse_commit=first, read_tree=shots._read_tree) == first
+  assert calls == [("api", f"repos/octocat/project/git/trees/{first}?recursive=1")]
 
 
 def test_send_links_the_owners_private_repository_screenshots_for_its_readers(fork, monkeypatch, public_target):
@@ -1064,7 +1073,7 @@ def test_a_public_target_keeps_raw_links_and_the_anonymous_proof(fork, monkeypat
         ["git", "show", url.split("/octocat/project/", 1)[1].replace("/", ":", 1)],
         cwd=fork["remote"], capture_output=True,
       ).stdout,
-      read_private=lambda *_a: pytest.fail("a public repository is proved anonymously"),
+      read_tree=lambda *_a: pytest.fail("a public repository is proved anonymously"),
     ),
   )
   body, patch, _ = _send_screenshots(fork)
