@@ -1299,9 +1299,18 @@ export default function useScrollMode({
       syncLayout({ forceApply: true, authorityVersion })
       return true
     }
+    // The entry reveal (quiet edge or cap) yields to a reader who owns the
+    // viewport. Nothing else is guaranteed to ask again: a settled transcript
+    // produces no resize or mutation, and the cap fires once per mount. The
+    // reader yielding therefore resumes exactly the reveal it held back.
+    let revealAfterReaderYields = null
     const resumeLayoutAfterGesture = () => {
-      if (!deferredGestureLayoutPending) return
-      deferLayoutUntilReaderYields(currentAuthority())
+      if (deferredGestureLayoutPending) {
+        deferLayoutUntilReaderYields(currentAuthority())
+      }
+      const resumeReveal = revealAfterReaderYields
+      revealAfterReaderYields = null
+      resumeReveal?.()
     }
     resumeLayoutAfterGestureRef.current = resumeLayoutAfterGesture
 
@@ -1581,12 +1590,18 @@ export default function useScrollMode({
       revealTimer = setTimeout(() => {
         if (scrollRef.current !== scrollEl || !entryReady()) return
         // Authority-gate before resolving: if a reader gesture somehow owns the
-        // scroll, skip both the coordinate resolve and the reveal and let a
-        // later pass retry — a live gesture must never have its mode rewritten
-        // underneath it. (syncLayout re-checks the same gate; this only moves
-        // the skip ahead of the mode write, and the outcome when unowned — no
-        // reveal — is unchanged.)
-        if (!layoutOwnsScroll(authorityVersion)) return
+        // scroll, skip both the coordinate resolve and the reveal — a live
+        // gesture must never have its mode rewritten underneath it. (syncLayout
+        // re-checks the same gate; this only moves the skip ahead of the mode
+        // write.) The skipped reveal is still owed: a newer reader intent that
+        // has already yielded re-arms it under its own authority now, and an
+        // open gesture or touch resumes it when the reader yields.
+        if (!layoutOwnsScroll(authorityVersion)) {
+          if (layoutOwnsScroll()) requestRevealOnQuiet()
+          // A cap already owed keeps precedence over the quiet edge.
+          else revealAfterReaderYields ??= requestRevealOnQuiet
+          return
+        }
         // Rows may have finished painting only now; resolve the entry
         // coordinate from them so reveal never commits at the physical top.
         attemptEntryRestore()
@@ -1605,7 +1620,12 @@ export default function useScrollMode({
       // reveal with rows present still lands on the saved location, not the top.
       attemptEntryRestore()
       if (modeRef.current.kind === 'INITIAL') return
-      if (!syncLayout({ authorityVersion: currentAuthority() })) return
+      if (!syncLayout({ authorityVersion: currentAuthority() })) {
+        // The cap fires once per mount. A reader who owned the viewport at
+        // that moment must not leave the transcript hidden for good.
+        revealAfterReaderYields = forceReveal
+        return
+      }
       mountStabilizingRef.current = false
       revealedRef.current = true
       setRevealed(true)
