@@ -42,8 +42,21 @@ async def steer_into_active_turn(
   content: str,
   user_msgs: list[dict] | None = None,
   consume_pending_cids: list[str] | None = None,
+  *,
+  owner_frame: bool = False,
 ) -> bool:
-  """Admit a durably reserved message without awaiting provider settlement."""
+  """Admit a durably reserved message without awaiting provider settlement.
+
+  ``owner_frame`` marks the owner's own message to a helper; it alone gets
+  the owner frame. Every other steered text (a helper result, a peer note)
+  has that tag disarmed, so it cannot pass as the owner.
+  """
+  from app.delegations import neutralize_owner_frame, owner_message_for_helper
+
+  content = (
+    owner_message_for_helper(content) if owner_frame
+    else neutralize_owner_frame(content)
+  )
   if _claude_engine(provider):
     from app import claude_sdk_runner
 

@@ -11,7 +11,8 @@ export function isModelSelectionRequiredFailure(error) {
 // A helper's chat belongs to the parent agent that started it. The server
 // refuses a send there that the helper cannot take directly: one not from the
 // owner, to an app's helper, or to a helper that was stopped, waits on its
-// parent, or has nowhere to return a result. Retrying can never succeed.
+// parent, or has nowhere to return a result. Retrying the same send now
+// cannot succeed, so the notice never offers it.
 export function isHelperChatSendFailure(error) {
   return Number(error?.status) === 409
     && error?.code === 'delegation_managed'
@@ -20,6 +21,15 @@ export function isHelperChatSendFailure(error) {
 // The notice links these words to the parent chat when the server names it.
 export const HELPER_CHAT_SEND_LINK_TEXT = 'parent chat'
 export const HELPER_CHAT_SEND_MESSAGE = `This is a helper’s chat. Message it from its ${HELPER_CHAT_SEND_LINK_TEXT}.`
+
+// An owner send the helper can't take now carries a `reason` and says why;
+// any other refusal keeps the fixed notice.
+export function helperChatSendMessage(error) {
+  if (!error?.reason || !error?.detail) return HELPER_CHAT_SEND_MESSAGE
+  return error.detail.includes(HELPER_CHAT_SEND_LINK_TEXT)
+    ? error.detail
+    : `${error.detail} Open its ${HELPER_CHAT_SEND_LINK_TEXT}.`
+}
 
 export function isAmbiguousSendFailure(error) {
   return error?.name === 'ChatTransportError'
@@ -87,7 +97,7 @@ export function sendFailureMessage(error, { online = true } = {}) {
   if (isModelSelectionRequiredFailure(error)) {
     return 'Choose a model before sending. Your message is safe in the composer.'
   }
-  if (isHelperChatSendFailure(error)) return HELPER_CHAT_SEND_MESSAGE
+  if (isHelperChatSendFailure(error)) return helperChatSendMessage(error)
   if (retained) {
     return 'Möbius couldn’t confirm the send. Your message is queued and will retry automatically.'
   }
@@ -100,7 +110,7 @@ export function sendFailureMessage(error, { online = true } = {}) {
 export function detachedSendFailureMessage(error, { online = true } = {}) {
   if (error?.outboxRetained === true) return sendFailureMessage(error, { online })
   if (!sendWasOnline(error, online)) return 'You’re offline. Try again when you reconnect.'
-  if (isHelperChatSendFailure(error)) return HELPER_CHAT_SEND_MESSAGE
+  if (isHelperChatSendFailure(error)) return helperChatSendMessage(error)
   if (isAmbiguousSendFailure(error)) {
     return 'Möbius couldn’t confirm the send. It’s safe to try again.'
   }
@@ -117,7 +127,7 @@ export function queueSendFailureMessage(error) {
     return 'Choose a model before sending. Your queued messages are unchanged.'
   }
   if (isHelperChatSendFailure(error)) {
-    return `${HELPER_CHAT_SEND_MESSAGE} Your queued messages are unchanged.`
+    return `${helperChatSendMessage(error)} Your queued messages are unchanged.`
   }
   // A refusal says why; retrying would not change it.
   const status = Number(error?.status)

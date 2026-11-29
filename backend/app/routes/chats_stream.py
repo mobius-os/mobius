@@ -52,7 +52,6 @@ from app.delegations import (
   OwnerHelperMessageRefused,
   admit_owner_helper_message,
   delegation_goal_id,
-  owner_message_for_helper,
   owner_message_parent_note,
 )
 from app.chat_steering import (
@@ -306,13 +305,14 @@ async def send_owner_message_to_helper(
 ) -> JSONResponse:
   """Deliver an owner message into a helper's own chat, then tell its parent.
 
-  The message is an ordinary owner send into the child chat, so a running
-  helper takes it as a steer after its current step (or queues it for its
-  next turn) and a settled one starts a follow-up turn whose result returns
-  to the parent through the usual delegation delivery. Admission facts are
-  reread under the Goal owner's and the parent's transition locks, the same
-  ancestors-first order the parent's follow-up route takes; a helper that
-  cannot be admitted keeps the ``delegation_managed`` refusal.
+  The message is an ordinary owner send into the child chat: a running
+  helper takes it as a steer into its current turn or queues it for its next
+  turn, and a settled one starts a follow-up turn. This takes the Goal
+  owner's and the parent's transition locks, ancestors first like the
+  parent's follow-up route; the send then takes the helper chat's own lock,
+  and ``_send_message_locked`` admits the message under all three
+  (``_admit_owner_helper_send``). A helper that cannot be admitted keeps the
+  ``delegation_managed`` refusal, and nothing is saved.
   """
   delegation_id = row.id
   body._helper_owner_message = True
@@ -324,22 +324,11 @@ async def send_owner_message_to_helper(
   goal_owner = db.query(models.ChatGoal.chat_id).filter(
     models.ChatGoal.id == goal_id,
   ).scalar() if goal_id is not None else None
+  child_chat_id, parent_chat_id = row.child_chat_id, row.parent_chat_id
   async with AsyncExitStack() as admission:
-    for lock_chat_id in dict.fromkeys((goal_owner, row.parent_chat_id)):
+    for lock_chat_id in dict.fromkeys((goal_owner, parent_chat_id)):
       if lock_chat_id is not None:
         await admission.enter_async_context(chat_queue.get_transition_lock(lock_chat_id))
-    db.rollback()
-    db.expire_all()
-    row = db.get(models.Delegation, delegation_id)
-    if row is None:
-      raise HTTPException(status_code=404, detail="Delegation not found.")
-    try:
-      phase = admit_owner_helper_message(db, row)
-    except OwnerHelperMessageRefused as exc:
-      raise _delegation_managed_conflict(
-        db, row.child_chat_id, row.parent_chat_id, exc,
-      ) from exc
-    child_chat_id, parent_chat_id = row.child_chat_id, row.parent_chat_id
     response = await _send_message_impl(
       body, child_chat_id, principal, db, restore_archived=False,
     )
@@ -348,7 +337,12 @@ async def send_owner_message_to_helper(
   except (AttributeError, TypeError, ValueError):
     payload = None
   status = payload.get("status") if isinstance(payload, dict) else None
-  if status in {"queued", "steered", "started"} and not body.force_steer:
+  # A force-steer or an empty Send moves rows the owner already sent, whose
+  # note went out when they were sent.
+  if (
+    status in {"queued", "steered", "started"} and not body.force_steer
+    and body.continuation != "queue"
+  ):
     from app.agent_coordination import note_owner_message_to_parent
     try:
       db.rollback()
@@ -358,7 +352,7 @@ async def send_owner_message_to_helper(
         owner_id=principal.owner.id,
         helper_chat_id=child_chat_id,
         parent_chat_id=parent_chat_id,
-        body=owner_message_parent_note(db, row, body.content),
+        body=owner_message_parent_note(db, row, body.content, status),
         send_id=note_send_id,
       )
     except Exception:
@@ -366,9 +360,36 @@ async def send_owner_message_to_helper(
       # reaches the parent; only this heads-up is lost.
       log.exception("owner helper note failed delegation_id=%s", delegation_id)
   if status is not None:
-    payload.update({"delegation_id": delegation_id, "helper_phase": phase})
+    payload["delegation_id"] = delegation_id
+    if body._helper_owner_phase is not None:
+      payload["helper_phase"] = body._helper_owner_phase
     return JSONResponse(status_code=response.status_code, content=payload)
   return response
+
+
+def _admit_owner_helper_send(
+  db: Session, chat_id: str, body: schemas.SendMessage, parent_chat_id: str,
+) -> None:
+  """Admit an owner message to this helper, or raise its refusal.
+
+  Runs inside ``_send_message_locked``: the helper chat's transition lock is
+  held, and ``send_owner_message_to_helper`` holds the Goal owner's and the
+  parent's. Stop and cancellation take the helper's lock, so a helper that
+  was stopped or settled while this send waited is judged as it is now.
+  """
+  row = db.query(models.Delegation).filter(
+    models.Delegation.child_chat_id == chat_id,
+    models.Delegation.app_id.is_(None),
+    models.Delegation.source_work_id.is_(None),
+  ).first()
+  if row is None:
+    raise _delegation_managed_conflict(db, chat_id, parent_chat_id)
+  try:
+    body._helper_owner_phase = admit_owner_helper_message(db, row)
+  except OwnerHelperMessageRefused as exc:
+    raise _delegation_managed_conflict(
+      db, chat_id, row.parent_chat_id, exc,
+    ) from exc
 
 
 def _pending_question_open_conflict() -> HTTPException:
@@ -1706,8 +1727,10 @@ async def _send_message_locked(
   await sweep_expired_uploads(db, chat, attachment_names(body.attachments))
 
   managing_parent = _delegation_manages_chat(db, chat_id)
-  if managing_parent is not None and not body._helper_owner_message:
-    raise _delegation_managed_conflict(db, chat_id, managing_parent)
+  if managing_parent is not None:
+    if not body._helper_owner_message:
+      raise _delegation_managed_conflict(db, chat_id, managing_parent)
+    _admit_owner_helper_send(db, chat_id, body, managing_parent)
 
   if body.continuation == "manual" and principal.app_id is not None:
     raise HTTPException(
@@ -1891,8 +1914,6 @@ async def _send_message_locked(
         user_msgs = [reserved]
         consume_cids = [reserved_cid] if reserved_cid is not None else []
         steer_content = reserved.get("content", "")
-      if body._helper_owner_message:
-        steer_content = owner_message_for_helper(steer_content)
       if questions.is_waiting(chat_id):
         # A new-message steer awaits AppendPending above. A question can
         # register during that actor round-trip even though the entry gate was
@@ -1903,6 +1924,7 @@ async def _send_message_locked(
           steered = await steer_into_active_turn(
             provider, chat_id, steer_content,
             user_msgs, consume_cids,
+            owner_frame=body._helper_owner_message,
           )
         except Exception:
           # A failed delivery leaves the reserved row pending.

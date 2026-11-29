@@ -5982,23 +5982,28 @@ async def _refuse_delegated_write_replay(
 
 
 def _frame_owner_helper_turn(owner_run, user_message: str) -> str:
-  """Frame a helper turn the owner started, not a generated continuation.
+  """A helper turn's provider copy: owner-framed only if the owner started it.
 
   Queued owner rows may be combined into one provider prompt, so comparing the
   prompt with the final individual transcript row would discard their owner
   provenance. Writer admission stamps `owner_input_at` on fresh and promoted
   owner turns; its two inheritance paths also stamp `continuation_json`.
+  A promoted group never mixes owner rows with another sender's: a helper
+  chat refuses every other caller's ordinary send, and machine rows (hidden
+  carriers, queued answers, product results) have their own group key.
   A helper's first turn and its parent's follow-ups are programmatic and
-  carry no `owner_input_at`.
+  carry no `owner_input_at`; their text has the owner tag disarmed, so it
+  cannot pass as the owner.
   """
+  from app.delegations import neutralize_owner_frame, owner_message_for_helper
+
   if (
     owner_run is not None
     and owner_run.owner_input_at is not None
     and not owner_run.continuation_json
   ):
-    from app.delegations import owner_message_for_helper
     return owner_message_for_helper(user_message)
-  return user_message
+  return neutralize_owner_frame(user_message)
 
 
 async def _refuse_room_provider(
@@ -6355,8 +6360,8 @@ async def _run_chat_impl_with_db(
     if typed_reply:
       user_message = f"{typed_reply}\n\n{user_message}"
 
-  if run_policy is not None and run_token:
-    owner_run = db.get(models.ChatRun, run_token)
+  if run_policy is not None:
+    owner_run = db.get(models.ChatRun, run_token) if run_token else None
     user_message = _frame_owner_helper_turn(owner_run, user_message)
 
   goal_brief_refresh = None
