@@ -254,6 +254,27 @@ test('a helper chat refusal says whose chat it is and never invites a retry', as
   assert.equal(new ChatHttpError(409).parentChatId, null)
 })
 
+test('an owner send a helper cannot take now carries its reason and message', async () => {
+  const response = new Response(JSON.stringify({ detail: {
+    code: 'delegation_managed',
+    reason: 'helper_awaiting_parent',
+    message: 'This helper is waiting for its parent chat to answer a question. Message it once that is answered, or stop it.',
+    parent_chat_id: 'parent-chat',
+  } }), { status: 409 })
+  const error = await chatHttpError(response)
+  assert.equal(isHelperChatSendFailure(error), true)
+  assert.equal(error.reason, 'helper_awaiting_parent')
+  for (const message of [
+    sendFailureMessage(error),
+    detachedSendFailureMessage(error),
+    queueSendFailureMessage(error),
+  ]) {
+    assert.match(message, /^This helper is waiting for its parent chat to answer a question\./)
+    assert.doesNotMatch(message, /Message it from its parent chat/)
+  }
+  assert.equal(new ChatHttpError(409).reason, null)
+})
+
 test('a helper chat refusal settles an earlier lost send so reconciliation keeps the notice', () => {
   const previousStorage = globalThis.sessionStorage
   const previousFrame = globalThis.requestAnimationFrame

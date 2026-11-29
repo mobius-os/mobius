@@ -323,7 +323,13 @@ def read_goal_text(db, chat_id, run_id, *, delegation_id=None, task_id=None, fie
 
 def turn_goal_brief(db, chat_id, run_id, *, delegated):
   """The one Goal brief a turn carries: coordinator view or helper assignment."""
-  return helper_goal_brief(db, chat_id) if delegated else resume_context(db, run_id)
+  if not delegated:
+    return resume_context(db, run_id)
+  # A helper's brief carries task text its parent wrote, which must not pass
+  # as the owner's frame (delegations.OWNER_HELPER_MESSAGE_FRAME).
+  from app.delegations import neutralize_owner_frame
+  brief = helper_goal_brief(db, chat_id)
+  return neutralize_owner_frame(brief) if brief else brief
 
 
 class CompactionBriefRefresh:

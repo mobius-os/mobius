@@ -960,6 +960,13 @@ class SendMessage(BaseModel):
   # private attribute, so request JSON can never set it; the send carries it
   # onto the writer command that accepts the message (app_chat_scopes).
   _scoped_start: tuple[int, str] | None = PrivateAttr(default=None)
+  # Set only by send_owner_message_to_helper (routes/chats_stream.py): the
+  # owner is messaging a helper's own chat directly. Private for the same
+  # reason, so request JSON can never claim owner authorship.
+  _helper_owner_message: bool = PrivateAttr(default=False)
+  # How the locked admission placed that message (``running`` or
+  # ``settled``), echoed in the send's response as ``helper_phase``.
+  _helper_owner_phase: str | None = PrivateAttr(default=None)
 
   @model_validator(mode="after")
   def validate_continuation(self):

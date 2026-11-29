@@ -3379,8 +3379,8 @@ export default function ChatView({
     // elsewhere only re-reads the transcript, which shows it if it arrived.
     function keepFailedDraft(failedAttempt, error) {
       if (!fromComposer) return
-      // A helper's chat refuses every owner send, so nothing landed and there
-      // is no delivery to reconcile. Any attempt still remembered (an earlier
+      // A helper's chat refused this send (nothing is saved on a refusal), so
+      // there is no delivery to reconcile. Any attempt still remembered (an earlier
       // lost send of this draft) is settled too, or a later transcript read
       // would replace the refusal with "send it again".
       if (isHelperChatSendFailure(error)) clearFailedAttempt()

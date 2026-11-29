@@ -6,15 +6,17 @@ export class ChatTransportError extends Error {
 }
 
 export class ChatHttpError extends Error {
-  constructor(status, { code = null, detail = null, parentChatId = null } = {}) {
+  constructor(status, { code = null, detail = null, parentChatId = null, reason = null } = {}) {
     super(`HTTP ${status}`)
     this.name = 'ChatHttpError'
     this.status = Number(status)
     this.code = typeof code === 'string' ? code : null
     this.detail = typeof detail === 'string' ? detail : null
-    // A helper's chat refuses owner sends and names the parent chat that
-    // messages it (`delegation_managed`).
+    // A helper's chat that refuses a send names the parent chat that can
+    // message it (`delegation_managed`), and for an owner send it cannot take
+    // now, why (`reason`, with the specific `detail` message).
     this.parentChatId = typeof parentChatId === 'string' && parentChatId ? parentChatId : null
+    this.reason = typeof reason === 'string' && reason ? reason : null
   }
 }
 
@@ -22,6 +24,7 @@ export async function chatHttpError(response) {
   let code = null
   let detail = null
   let parentChatId = null
+  let reason = null
   try {
     const payload = await response.json()
     const responseDetail = payload?.detail
@@ -34,8 +37,9 @@ export async function chatHttpError(response) {
         ? responseDetail.message
         : null
     parentChatId = responseDetail?.parent_chat_id ?? null
+    reason = responseDetail?.reason ?? null
   } catch {}
-  return new ChatHttpError(response.status, { code, detail, parentChatId })
+  return new ChatHttpError(response.status, { code, detail, parentChatId, reason })
 }
 
 export function isQuestionStateChangedError(error) {
