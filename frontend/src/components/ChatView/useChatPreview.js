@@ -3,6 +3,7 @@
    older reads stay pinned as the tail grows. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../../api/client.js'
+import { isTerminalHelperStatus } from './workingHelper.js'
 
 const HEAD_LIMIT = 20
 const PAGE_LIMIT = 100
@@ -12,9 +13,18 @@ const IDLE_REFRESH_MS = 15000
 async function readWindow(chatId, limit, before, signal) {
   const cursor = before == null ? '' : `&before=${before}`
   const response = await apiFetch(`/chats/${encodeURIComponent(chatId)}?limit=${limit}&compact=1${cursor}`, { signal })
-  if (!response.ok) throw new Error('Could not load this conversation.')
+  if (!response.ok) throw Object.assign(new Error('Could not load this conversation.'), { status: response.status })
   return response.json()
 }
+
+// The next refresh, in ms, after reading `detail`; null once a helper chat has
+// settled. A settled helper wakes the reader again through `wake`.
+export function previewRefreshDelay(detail) {
+  if (detail?.running) return ACTIVE_REFRESH_MS
+  return isTerminalHelperStatus(detail?.helper_status) ? null : IDLE_REFRESH_MS
+}
+
+const sameMessage = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b)
 
 export function mergePreviewWindow(current, page, { head = false } = {}) {
   if (!current || (head && page.total < current.total)) {
@@ -24,7 +34,12 @@ export function mergePreviewWindow(current, page, { head = false } = {}) {
   const end = Math.max(current.start + current.messages.length, page.offset + (page.messages || []).length)
   const messages = Array(end - start)
   current.messages.forEach((message, index) => { messages[current.start + index - start] = message })
-  for (const [index, message] of (page.messages || []).entries()) messages[page.offset + index - start] = message
+  // Keep a message's object while it is unchanged, so the transcript renders
+  // again only what changed.
+  for (const [index, message] of (page.messages || []).entries()) {
+    const prior = messages[page.offset + index - start]
+    messages[page.offset + index - start] = prior && sameMessage(prior, message) ? prior : message
+  }
   if (messages.includes(undefined)) throw new Error('Preview window has a gap.')
   return { detail: head ? page : current.detail, start, messages, total: head ? page.total : current.total }
 }
@@ -47,9 +62,13 @@ export async function readPreviewHead(chatId, current, signal, read = readWindow
   return next
 }
 
-export function useChatPreview(chatId, read = readWindow) {
+/* A change of `wake` refreshes at once, which also restarts reading a settled
+   helper that has resumed. */
+export function useChatPreview(chatId, { read = readWindow, wake = null } = {}) {
   const [snapshot, setSnapshot] = useState(null)
   const [error, setError] = useState(null)
+  // The chat is gone (404): final, nothing more to read.
+  const [unavailable, setUnavailable] = useState(false)
   const [fetchingEarlier, setFetchingEarlier] = useState(false)
   const [retry, setRetry] = useState(0)
   const snapshotRef = useRef(null)
@@ -59,7 +78,10 @@ export function useChatPreview(chatId, read = readWindow) {
     setSnapshot(next)
   }, [])
 
+  useEffect(() => () => earlierControllerRef.current?.abort(), [])
+
   useEffect(() => {
+    if (unavailable) return undefined
     let closed = false
     let timer
     const controller = new AbortController()
@@ -85,18 +107,25 @@ export function useChatPreview(chatId, read = readWindow) {
         commit(next)
         setError(null)
       } catch (cause) {
-        if (!closed && cause.name !== 'AbortError') setError(cause)
+        if (closed || cause.name === 'AbortError') return
+        if (cause.status === 404) {
+          setUnavailable(true)
+          return
+        }
+        // A failed refresh keeps what is on screen and tries again later.
+        setError(cause)
       }
-      if (!closed) timer = setTimeout(refresh, next?.detail?.running ? ACTIVE_REFRESH_MS : IDLE_REFRESH_MS)
+      if (closed) return
+      const delay = previewRefreshDelay((next || snapshotRef.current)?.detail)
+      if (delay != null) timer = setTimeout(refresh, delay)
     }
     refresh()
     return () => {
       closed = true
       clearTimeout(timer)
       controller.abort()
-      earlierControllerRef.current?.abort()
     }
-  }, [chatId, retry, commit, read])
+  }, [chatId, retry, commit, read, wake, unavailable])
 
   const fetchNextPage = useCallback(async () => {
     if (earlierControllerRef.current || !snapshotRef.current?.start) return
@@ -107,10 +136,9 @@ export function useChatPreview(chatId, read = readWindow) {
       const page = await read(chatId, PAGE_LIMIT, snapshotRef.current.start, controller.signal)
       if (!controller.signal.aborted && earlierControllerRef.current === controller) {
         commit(mergePreviewWindow(snapshotRef.current, page))
-        setError(null)
       }
-    } catch (cause) {
-      if (!controller.signal.aborted && earlierControllerRef.current === controller) setError(cause)
+    } catch {
+      // The loaded window stays as it is; Load earlier messages can be tried again.
     } finally {
       if (earlierControllerRef.current === controller) {
         earlierControllerRef.current = null
@@ -121,8 +149,10 @@ export function useChatPreview(chatId, read = readWindow) {
 
   return {
     data: snapshot,
-    isPending: !snapshot && !error,
-    isError: !!error,
+    isPending: !snapshot && !error && !unavailable,
+    // Only a conversation that never loaded shows the failure.
+    isError: !snapshot && !!error && !unavailable,
+    isUnavailable: unavailable,
     hasNextPage: !!snapshot?.start,
     isFetchingNextPage: fetchingEarlier,
     fetchNextPage,

@@ -5,37 +5,34 @@
    transcript and composer keep their place, the preview is read-only, and
    "Open chat" is the separate way into the full conversation. The transcript
    itself is `children`. */
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowUpRight, X } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
+import useIntegratedChatLayout from './hooks/useIntegratedChatLayout.js'
 import MsgContent from './MsgContent.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
 import { isPlainLeftClick } from './internalLink.js'
 import './IntegratedChatPanel.css'
 
-// Measured on the host, not the window: a wide desktop can still hold a narrow
-// workspace pane, which reads better as a sheet than as two cramped columns.
-export const DOCK_MIN_HOST_WIDTH = 1000
 // A drag past this share of the sheet's height (or a quick flick) dismisses it.
 const DISMISS_FRACTION = 0.25
 const DISMISS_VELOCITY = 0.6 // px per ms
 const SHEET_EXIT_MS = 200
 
-export function integratedChatLayout(hostWidth) {
-  return hostWidth >= DOCK_MIN_HOST_WIDTH ? 'dock' : 'sheet'
-}
-
-function useHostLayout(hostRef) {
-  const [layout, setLayout] = useState(() => integratedChatLayout(hostRef.current?.clientWidth || 0))
+// The chat pane element `hostRef` names now. The pane attaches its ref before
+// the panel's layout effects run, so a replaced pane is picked up in the same
+// commit, before paint.
+function useHostElement(hostRef) {
+  const [host, setHost] = useState(() => hostRef?.current || null)
+  // Every commit: a ref change re-renders nothing by itself. It settles at
+  // once, since it sets state only when the element differs.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
-    const host = hostRef.current
-    if (!host || typeof ResizeObserver === 'undefined') return undefined
-    const observer = new ResizeObserver(() => setLayout(integratedChatLayout(host.clientWidth)))
-    observer.observe(host)
-    return () => observer.disconnect()
-  }, [hostRef])
-  return layout
+    const current = hostRef?.current || null
+    if (current !== host) setHost(current)
+  })
+  return host
 }
 
 function prefersReducedMotion() {
@@ -105,6 +102,14 @@ function useSheetDrag(sheetRef, enabled, onDismiss) {
   }
 }
 
+// A refresh keeps unchanged message objects (mergePreviewWindow), so only the
+// messages that changed render again.
+const PreviewMessage = memo(function PreviewMessage({ msg, chatId, messageKey, onInternalNav }) {
+  return <li className={`chat__msg chat__msg--${msg.role}`}>
+    <MsgContent msg={msg} chatId={chatId} messageKey={messageKey} onInternalNav={onInternalNav} />
+  </li>
+})
+
 /* The panel's read-only body: the ordinary message renderer over a window of
    messages, with its loading, failure, earlier-history and empty states. No
    answer, resume or send handlers are passed, so nothing here acts. `lead`
@@ -130,9 +135,7 @@ export function PreviewTranscript({
       <ul className="chat__list">
         {shown.map((msg, index) => {
           const key = msg.cid || msg.id || msg.ts || String(index)
-          return <li key={key} className={`chat__msg chat__msg--${msg.role}`}>
-            <MsgContent msg={msg} chatId={chatId} messageKey={key} onInternalNav={onInternalNav} />
-          </li>
+          return <PreviewMessage key={key} msg={msg} chatId={chatId} messageKey={key} onInternalNav={onInternalNav} />
         })}
       </ul>
     </PeerTimelineContext.Provider>
@@ -140,12 +143,15 @@ export function PreviewTranscript({
 }
 
 /* `hostRef` is the chat pane it opens in; `opener` (a ref) is the row that
-   opened it, which gets focus back on close. `openChat` is `{ href, onOpen }`. */
+   opened it, which gets focus back on close. When that row has gone (a preview
+   outlives its row), focus goes to `composerRef`, the chat's composer, or else
+   the pane. `openChat` is `{ href, onOpen }`. */
 export default function IntegratedChatPanel({
-  hostRef, opener, title, status, openChat = null, onClose, children,
+  hostRef, composerRef, opener, title, status, openChat = null, onClose, children,
   contentKey, contentStart = 0,
 }) {
-  const layout = useHostLayout(hostRef)
+  const host = useHostElement(hostRef)
+  const layout = useIntegratedChatLayout(host)
   const sheet = layout === 'sheet'
   const [leaving, setLeaving] = useState(false)
   const layerRef = useRef(null)
@@ -171,10 +177,19 @@ export default function IntegratedChatPanel({
   // its host, so only the host's own content goes inert: sibling workspace
   // panes are never reached. Crossing the width only swaps what it blocks, so
   // focus is neither recaptured nor restored.
-  useDialogFocus({ containerRef: layerRef, initialFocusRef: closeRef, restoreFocusRef: opener, onClose: requestClose,
-    modal: false, lockScroll: false, inertBoundaryRef: sheet ? hostRef : undefined })
+  const shouldRestoreFocus = useCallback(() => {
+    const row = opener?.current
+    if (!row || row.isConnected) return true
+    // Move only focus the preview held; the reader may have moved on elsewhere.
+    const active = document.activeElement
+    if (active && active !== document.body && active.isConnected && !layerRef.current?.contains(active)) return false
+    const fallback = [composerRef?.current, hostRef?.current].find(node => node?.isConnected)
+    fallback?.focus?.({ preventScroll: true })
+    return false
+  }, [opener, composerRef, hostRef])
+  useDialogFocus({ containerRef: layerRef, initialFocusRef: closeRef, restoreFocusRef: opener, shouldRestoreFocus,
+    onClose: requestClose, modal: false, lockScroll: false, inertBoundaryRef: sheet ? hostRef : undefined })
 
-  const host = hostRef?.current
   if (!host) return null
   const layerClass = `integrated-chat-layer integrated-chat-layer--${layout}${leaving ? ' integrated-chat-layer--leaving' : ''}`
   return createPortal(

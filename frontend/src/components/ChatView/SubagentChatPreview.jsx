@@ -50,7 +50,7 @@ async function readSubagent(chatId, taskId, signal) {
   }
 }
 
-export default function SubagentChatPreview({ target, hostRef, opener, onClose, onInternalNav }) {
+export default function SubagentChatPreview({ target, hostRef, composerRef, opener, onClose, onInternalNav }) {
   const { chatId, taskId, title, status } = target
   const [state, setState] = useState({ phase: 'loading' })
   const currentStatus = state.status || status
@@ -80,7 +80,7 @@ export default function SubagentChatPreview({ target, hostRef, opener, onClose, 
   const open = href && onInternalNav ? () => onInternalNav(new URL(href, window.location.origin)) : null
   const ready = state.phase === 'ready'
 
-  return <IntegratedChatPanel hostRef={hostRef} opener={opener} title={title}
+  return <IntegratedChatPanel hostRef={hostRef} composerRef={composerRef} opener={opener} title={title}
     status={[PROVIDER_NAMES[state.provider], helperPresentation(currentStatus).label].filter(Boolean).join(' · ')}
     openChat={href ? { href, onOpen: open } : null} onClose={onClose}
     contentKey={state}>

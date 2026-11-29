@@ -19,11 +19,11 @@ const vite = await createSsrRenderServer({ plugins: [{
   transform(_source, id) {
     // Each message renders as its text, so a test reads what the preview shows.
     if (id.endsWith('/ChatView/MsgContent.jsx')) {
-      return "import { createElement } from 'react'\nexport default function Message({ msg }) { return createElement('p', null, msg.content || (msg.blocks || []).map(b => b.content || b.input).join(' ')) }"
+      return "import { createElement } from 'react'\nexport default function Message({ msg }) { globalThis.__messageRenders = (globalThis.__messageRenders || 0) + 1; return createElement('p', null, msg.content || (msg.blocks || []).map(b => b.content || b.input).join(' ')) }"
     }
   },
 }] })
-const { integratedChatLayout, DOCK_MIN_HOST_WIDTH } = await vite.ssrLoadModule('/src/components/ChatView/IntegratedChatPanel.jsx')
+const { integratedChatLayout, DOCK_MIN_HOST_WIDTH } = await vite.ssrLoadModule('/src/components/ChatView/hooks/useIntegratedChatLayout.js')
 const { subagentBlocksAsMessages } = await vite.ssrLoadModule('/src/components/ChatView/SubagentChatPreview.jsx')
 const { default: HelperPanelHost } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
 const { default: SubagentChips } = await vite.ssrLoadModule('/src/components/ChatView/SubagentChips.jsx')
@@ -178,4 +178,75 @@ test('a background helper row in the foot previews its own chat as well', async 
   await flush()
   assert.match(dialog(view).textContent, /Checking the build/)
   assert.match(dialog(view).querySelector('.integrated-chat__open').getAttribute('href'), /chat=child-2/)
+})
+
+const chatEvent = { delegation_id: 'd1', child_chat_id: 'child-1', task_key: 'audit-login', title: 'Auditing login',
+  provider: 'codex', status: 'running', created_at: 1000 }
+
+test('an embedded chat previews a helper with its own chat through its parent’s record of it', async () => {
+  const reads = []
+  globalThis.__previewRead = async url => {
+    reads.push(url)
+    // An embedded session may read only its own chat.
+    if (!url.startsWith('/chats/parent/')) return { ok: false, status: 403 }
+    return { ok: true, status: 200, json: async () => ({ status: 'running', provider: 'codex', child_chat_id: 'child-1',
+      blocks: [{ role: 'user', content: 'Audit the login flow' }] }) }
+  }
+  const view = mountChat(1200, h(HelperResultCard, { event: chatEvent, chatId: 'parent' }), { embedded: true })
+  click(view.container.querySelector('.chat__subagent--openable'))
+  await flush()
+  assert.deepEqual(reads, ['/chats/parent/helpers/d1'])
+  assert.match(dialog(view).textContent, /Audit the login flow/)
+  assert.equal(dialog(view).querySelector('[role="alert"]'), null, 'nothing reads as a failure')
+})
+
+test('a deleted helper chat reads as unavailable, with nothing to open', async () => {
+  globalThis.__previewRead = async () => ({ ok: false, status: 404 })
+  const view = mountChat(1200, h(HelperResultCard, { event: chatEvent, chatId: 'parent' }))
+  click(view.container.querySelector('.chat__subagent--openable'))
+  await flush()
+  assert.match(dialog(view).textContent, /isn’t available/)
+  assert.equal(dialog(view).querySelector('[role="alert"]'), null)
+  assert.equal(dialog(view).querySelector('.integrated-chat__open'), null)
+})
+
+test('a refresh renders again only the messages that changed', async t => {
+  const messages = [
+    { id: 'm1', role: 'user', content: 'Audit the login flow' },
+    { id: 'm2', role: 'assistant', content: 'Reading the session code.' },
+  ]
+  let detail = { offset: 0, total: 2, running: true, messages }
+  globalThis.__previewRead = async () => ({ ok: true, status: 200, json: async () => structuredClone(detail) })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const view = mountChat(1200, h(HelperResultCard, { event: chatEvent, chatId: 'parent' }))
+  click(view.container.querySelector('.chat__subagent--openable'))
+  await flush()
+  globalThis.__messageRenders = 0
+  await act(async () => t.mock.timers.tick(3000))
+  assert.equal(globalThis.__messageRenders, 0, 'an unchanged refresh renders no message again')
+  detail = { ...detail, total: 3, messages: [...messages, { id: 'm3', role: 'assistant', content: 'Found it.' }] }
+  await act(async () => t.mock.timers.tick(3000))
+  assert.match(dialog(view).textContent, /Found it\./)
+  assert.equal(globalThis.__messageRenders, 1, 'only the new message renders')
+})
+
+test('the preview follows a replaced chat pane element', async () => {
+  subagentRead()
+  const hostRef = { current: null }
+  const pane = (key, width) => h(HelperPanelHost, { chatId: 'parent', hostRef },
+    h('div', { key, className: 'chat', 'data-pane': key, ref: node => {
+      if (node) node.clientWidth = width
+      hostRef.current = node
+    } }, h(SubagentChips, { subagent: running, chatId: 'parent' })))
+  const view = mount(pane('a', 1200), { wrap: node => h(QueryClientProvider, { client }, node) })
+  click(view.container.querySelector('.chat__subagent--openable'))
+  await flush()
+  const layer = () => view.container.querySelector('.integrated-chat-layer')
+  assert.equal(layer().parentNode.getAttribute('data-pane'), 'a')
+  assert.match(layer().getAttribute('class'), /--dock/)
+  view.rerender(pane('b', 700))
+  await flush()
+  assert.equal(layer().parentNode.getAttribute('data-pane'), 'b', 'it moves into the new pane')
+  assert.match(layer().getAttribute('class'), /--sheet/, 'and takes that pane’s layout')
+  assert.equal(view.container.querySelectorAll('[role="dialog"]').length, 1)
 })

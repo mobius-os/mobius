@@ -1043,6 +1043,7 @@ def _chat_detail_response(
     # anything else a helper's recovery card needs is done in its parent.
     "helper_delegation_id": (helper or {}).get("delegation_id"),
     "helper_parent_chat_id": (helper or {}).get("parent_chat_id"),
+    "helper_status": (helper or {}).get("status"),
     # Armed durable waits: the visible "Waiting for …" state. Refreshed by the
     # detail refetches the run lifecycle already triggers, so declare (during a
     # run) and resume (a new run) both reach the UI without extra plumbing.

@@ -6746,5 +6746,6 @@ export default function ChatView({
   )
   // One helper preview per chat pane, docked beside it or a sheet over it:
   // opening another helper replaces the open one.
-  return <HelperPanelHost chatId={chatId} hostRef={chatRef} onInternalNav={internalNav}>{pane}</HelperPanelHost>
+  return <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
+    onInternalNav={internalNav}>{pane}</HelperPanelHost>
 }

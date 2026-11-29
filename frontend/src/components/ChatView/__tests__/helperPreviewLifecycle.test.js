@@ -13,7 +13,8 @@ import { TEST_MODEL_REGISTRY } from './modelRegistryRender.js'
 const API_STUB = '\0preview-http'
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'preview-http', enforce: 'pre',
-  resolveId: (source, importer) => importer?.endsWith('/SubagentChatPreview.jsx') && source.endsWith('/api/client.js') ? API_STUB : null,
+  resolveId: (source, importer) => /\/(SubagentChatPreview\.jsx|useChatPreview\.js)$/.test(importer || '')
+    && source.endsWith('/api/client.js') ? API_STUB : null,
   load: id => id === API_STUB ? 'export const apiFetch = (...args) => globalThis.__previewRead(...args)' : null,
 }] })
 after(() => vite.close())
@@ -113,4 +114,68 @@ for (const [initialStatus, finalStatus] of [['running', 'needs_review'], ['needs
     }
   })
 
+}
+
+// A helper with its own chat previews that chat, and the chat's detail carries
+// the helper's delegation status: no row has to be left to report it.
+for (const [initialStatus, finalStatus] of [['running', 'completed'], ['needs_input', 'completed'], ['running', 'failed']]) {
+  test(`a ${initialStatus} helper chat preview learns settlement after its row leaves, then stops refreshing until a row reports it again`, async t => {
+    const page = (status, running) => ({ offset: 0, total: 1, running, helper_status: status,
+      messages: [{ id: 'm1', role: 'user', content: 'Review the change' }] })
+    let detail = page(initialStatus, initialStatus === 'running')
+    const reads = []
+    globalThis.__previewRead = async (url, { signal }) => {
+      reads.push({ url, signal })
+      return { ok: true, status: 200, json: async () => detail }
+    }
+    const timers = new Map()
+    const originalSet = globalThis.setTimeout
+    const originalClear = globalThis.clearTimeout
+    t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+      if (delay !== 3000 && delay !== 15000) return originalSet(callback, delay, ...args)
+      const id = Symbol('preview timer')
+      timers.set(id, callback)
+      return id
+    })
+    t.mock.method(globalThis, 'clearTimeout', id => {
+      if (timers.has(id)) timers.delete(id)
+      else if (typeof id !== 'symbol') originalClear(id)
+    })
+    const tick = () => act(async () => {
+      const [id, callback] = timers.entries().next().value
+      timers.delete(id)
+      await callback()
+    })
+    const chatHelper = { ...helper, child_chat_id: 'child', status: initialStatus }
+    const view = mount(chatView({ chatId: 'parent', helpers: [chatHelper] }), {
+      wrap: node => h(QueryClientProvider, { client }, h('div', { className: 'chat', ref: setHost }, node)),
+    })
+    click(row(view.container))
+    await flush()
+    const opened = dialog()
+    assert.equal(reads[0].url, '/chats/child?limit=20&compact=1', 'it reads the helper’s own chat')
+    assert.match(opened.textContent, initialStatus === 'running' ? /Working/ : /Waiting for coordinating agent/)
+    assert.equal(timers.size, 1)
+    view.rerender(chatView({ chatId: 'parent', helpers: [], hidden: true }))
+    assert.equal(dialog(), opened, 'departure does not remount the preview')
+
+    detail = page(finalStatus, false)
+    await tick()
+    assert.equal(dialog(), opened)
+    assert.match(dialog().textContent, finalStatus === 'completed' ? /Finished/ : /Failed/,
+      'the chat’s own detail reports how the helper ended, with no row left to say so')
+    assert.doesNotMatch(dialog().textContent, /Working/)
+    assert.equal(timers.size, 0, 'a settled helper chat stops refreshing')
+
+    detail = page('running', true)
+    view.rerender(chatView({ chatId: 'parent', helpers: [{ ...chatHelper, status: 'running' }] }))
+    await flush()
+    assert.match(dialog().textContent, /Working/, 'a row reporting the helper resumed wakes the read at once')
+    assert.equal(timers.size, 1)
+    click(closeButton())
+    assert.equal(dialog(), null)
+    assert.equal(timers.size, 0)
+    assert.ok(reads.at(-1).signal.aborted)
+    assert.ok(reads.every(read => read.url === '/chats/child?limit=20&compact=1'))
+  })
 }

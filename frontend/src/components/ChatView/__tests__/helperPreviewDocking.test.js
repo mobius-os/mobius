@@ -13,9 +13,14 @@ import { TEST_MODEL_REGISTRY } from './modelRegistryRender.js'
 const API_STUB = '\0docking-http'
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'docking-http', enforce: 'pre',
-  resolveId: (source, importer) => importer?.endsWith('/SubagentChatPreview.jsx') && source.endsWith('/api/client.js') ? API_STUB : null,
+  resolveId: (source, importer) => /\/(SubagentChatPreview\.jsx|useChatPreview\.js)$/.test(importer || '')
+    && source.endsWith('/api/client.js') ? API_STUB : null,
+  // A helper's recorded conversation, or a helper chat's paged detail.
   load: id => id === API_STUB
-    ? 'export const apiFetch = async (...args) => globalThis.__dockingRead ? globalThis.__dockingRead(...args) : ({ ok: true, status: 200, json: async () => ({ status: "completed", provider: "codex", blocks: [] }) })'
+    ? `export const apiFetch = async (url, ...args) => globalThis.__dockingRead ? globalThis.__dockingRead(url, ...args)
+      : ({ ok: true, status: 200, json: async () => url.includes('/helpers/')
+        ? { status: 'completed', provider: 'codex', blocks: [] }
+        : { offset: 0, total: 0, running: false, helper_status: 'completed', messages: [] } })`
     : null,
 }] })
 after(() => vite.close())
@@ -49,6 +54,8 @@ afterEach(() => {
 })
 
 const helper = (id, name, status = 'completed') => ({ id, delegation_id: id, task_key: name, provider: 'codex', status })
+// The same helper as a Möbius helper with its own chat.
+const chatHelper = (id, name, status = 'completed') => ({ ...helper(id, name, status), child_chat_id: `chat-${id}` })
 const dialogs = () => document.body.querySelectorAll('[role="dialog"]')
 const rowNamed = (root, name) => root.querySelectorAll('button').find(node => node.getAttribute('aria-label')?.startsWith(`${name}:`))
 const closeButton = () => dialogs()[0].querySelectorAll('button').find(node => node.getAttribute('aria-label') === 'Close conversation preview')
@@ -56,15 +63,19 @@ const flush = () => act(async () => {})
 
 function mountPane(width, { transcript = [], foot = [], subagent = null, panel = null } = {}) {
   const hostRef = { current: null }
-  const view = mount(h(HelperPanelHost, { chatId: 'parent', hostRef }, h('div', { className: 'chat', ref: node => { hostRef.current = node } },
+  const composerRef = { current: null }
+  const chat = ({ transcript, foot, subagent }) => h(HelperPanelHost, { chatId: 'parent', hostRef, composerRef },
+    h('div', { className: 'chat', ref: node => { hostRef.current = node } },
     panel,
     h('div', { className: 'chat__scroll' },
       transcript.map(event => h(HelperResultCard, { key: event.id, event, chatId: 'parent' })),
       subagent && h(SubagentChips, { subagent, chatId: 'parent' })),
     h('div', { className: 'chat__foot' },
       h(WaitingChip, { chatId: 'parent', helpers: foot }),
-      h('textarea', { 'aria-label': 'Message' })),
-  )), { wrap: node => h(QueryClientProvider, { client }, node) })
+      h('textarea', { 'aria-label': 'Message', ref: composerRef })),
+  ))
+  const view = mount(chat({ transcript, foot, subagent }), { wrap: node => h(QueryClientProvider, { client }, node) })
+  view.rerenderRows = rows => view.rerender(chat({ transcript, foot, subagent, ...rows }))
   const pane = view.container.querySelector('.chat')
   pane.clientWidth = width
   const resize = async next => {
@@ -74,10 +85,11 @@ function mountPane(width, { transcript = [], foot = [], subagent = null, panel =
   return { view, pane, resize, composer: pane.querySelector('textarea') }
 }
 
-test('opening another helper in the same pane replaces its preview, whichever row opens it', async () => {
+for (const [kind, row] of [['a recorded conversation', helper], ['its own chat', chatHelper]]) {
+test(`opening another helper in the same pane replaces its preview, whichever row opens it (${kind})`, async () => {
   const { pane } = mountPane(1200, {
-    transcript: [helper('one', 'Survey'), helper('two', 'Draft')],
-    foot: [helper('three', 'Check', 'running')],
+    transcript: [row('one', 'Survey'), row('two', 'Draft')],
+    foot: [row('three', 'Check', 'running')],
   })
   click(rowNamed(pane, 'Survey'))
   await flush()
@@ -103,8 +115,8 @@ test('opening another helper in the same pane replaces its preview, whichever ro
   assert.equal(dialogs().length, 0, 'closing the preview reveals no older one underneath')
 })
 
-test('closing a preview that replaced another returns focus to the row that opened it', async () => {
-  const { pane } = mountPane(1200, { transcript: [helper('one', 'Survey'), helper('two', 'Draft')] })
+test(`closing a preview that replaced another returns focus to the row that opened it (${kind})`, async () => {
+  const { pane } = mountPane(1200, { transcript: [row('one', 'Survey'), row('two', 'Draft')] })
   const survey = rowNamed(pane, 'Survey')
   const draft = rowNamed(pane, 'Draft')
   survey.focus()
@@ -118,6 +130,21 @@ test('closing a preview that replaced another returns focus to the row that open
   click(closeButton())
   assert.ok(document.activeElement === draft, 'focus returns to Draft, not to the row of the preview it replaced')
 })
+
+test(`closing a preview whose row has left returns focus to the composer (${kind})`, async () => {
+  const { view, pane, composer } = mountPane(1200, { foot: [row('one', 'Check', 'running')] })
+  const check = rowNamed(pane, 'Check')
+  check.focus()
+  click(check)
+  await flush()
+  view.rerenderRows({ foot: [] })
+  assert.equal(check.isConnected, false, 'the opening row has left the tray')
+  assert.equal(dialogs().length, 1, 'the preview stays open')
+  click(closeButton())
+  assert.equal(dialogs().length, 0)
+  assert.ok(document.activeElement === composer, 'focus goes to the chat composer, not to the detached row')
+})
+}
 
 // Each helper's read: its own transcript, or a failure for the one named.
 function readsByHelper(failing) {

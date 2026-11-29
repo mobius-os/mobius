@@ -52,3 +52,16 @@ test('a failed bridge never publishes a head that would leave a gap', async () =
   }), /network failed/)
   assert.deepEqual(ids(old), Array.from({ length: 20 }, (_, index) => index))
 })
+
+test('a refresh keeps the objects of unchanged messages and replaces changed ones', async () => {
+  const previous = mergePreviewWindow(null, page(0, 3, 3, true), { head: true })
+  const next = await readPreviewHead('helper', previous, undefined, async () => ({
+    offset: 0, total: 4, running: true,
+    messages: [{ id: 0 }, { id: 1, edited: true }, { id: 2 }, { id: 3 }],
+  }))
+  assert.equal(next.messages[0], previous.messages[0])
+  assert.equal(next.messages[2], previous.messages[2])
+  assert.notEqual(next.messages[1], previous.messages[1])
+  assert.equal(next.messages[1].edited, true)
+  assert.deepEqual(ids(next), [0, 1, 2, 3])
+})

@@ -12,10 +12,13 @@ export function useHelperPanel() {
 /* What a helper row previews. A Möbius helper with its own chat previews that
    chat; any other helper (a provider Task/Agent subagent, or a delegation row
    that does not name its chat) previews the conversation its parent chat
-   recorded for it. `key` names one preview: the same key keeps it mounted. */
+   recorded for it. `key` names one preview: the same key keeps it mounted. A
+   chat target keeps its parent and delegation, so a session that may not read
+   the helper's chat can still preview it through its parent. */
 export function helperPreviewTarget(helper, chatId) {
   if (helper?.child_chat_id) {
     return { kind: 'chat', key: `chat:${helper.child_chat_id}`, chatId: String(helper.child_chat_id),
+      parentChatId: chatId || null, taskId: helper.delegation_id || null,
       title: helperTitle(helper), status: helper.status || null, provider: helper.provider || null,
       model: helper.model || null }
   }
