@@ -87,22 +87,13 @@ export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSub
   const panelId = useId()
   useEffect(() => { dispatch({ type: 'turn', active: Boolean(turnActive) }) }, [turnActive])
   useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
-  // Files of a request this panel showed and that then closed elsewhere
-  // (withdrawn, resolved, answered in another tab) are discarded, so they
-  // neither linger in the draft nor count against new attachments.
-  const shownIdsRef = useRef(new Set())
-  useEffect(() => {
-    const open = new Set((requests || []).map(request => request?.id))
-    for (const id of open) shownIdsRef.current.add(id)
-    for (const file of filesRef.current) {
-      if (shownIdsRef.current.has(file.group) && !open.has(file.group) && !local.held[file.group]) removeFile(file.id)
-    }
-  }, [requests, local.held, removeFile])
   const { entries, submit } = ownerRequestsView(requests, local)
   if (!entries.length) return null
 
   function attach(list, request) {
-    // The server bounds one submission's files: count those of open entries.
+    // The server bounds one submission's files: count those of open entries,
+    // not of a request no longer shown (closed elsewhere, or hidden while a
+    // barring card is pending, when they must survive its return).
     const open = new Set(entries.filter(entry => isEditable(entry.state)).map(entry => entry.id))
     const room = MAX_ANSWER_FILES - filesRef.current.filter(file => open.has(file.group)).length
     if (room <= 0) return

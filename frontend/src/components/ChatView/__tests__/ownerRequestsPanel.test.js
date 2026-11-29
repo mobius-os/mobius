@@ -295,26 +295,29 @@ test('an entry answered by a pick alone keeps its reply box, read-only, so nothi
   } finally { view.panel.unmount() }
 })
 
-test('files of a request that closed elsewhere are discarded, and never block new ones', async () => {
+test('files of a request no longer shown are kept for its return and never block new ones', async () => {
   const server = uploadServer()
   server.release()
   const deleted = []
   const fetchUpload = globalThis.fetch
   globalThis.fetch = async (url, init) => {
-    if (init?.method === 'DELETE') { deleted.push(decodeURIComponent(String(url).split('/').pop())); return { ok: true } }
+    if (init?.method === 'DELETE') { deleted.push(String(url)); return { ok: true } }
     return fetchUpload(url, init)
   }
   const view = mount([tone, regions])
   try {
-    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    editor(view.tree(), 'How formal?').props.onPasteFiles(
+      Array.from({ length: 20 }, (_, i) => new File(['abc'], `page-${i}.pdf`, { type: 'application/pdf' })))
     await tick(); await tick()
-    // Withdrawn by the agent, or answered in another tab.
+    // Hidden while a barring card is pending, then shown again.
+    view.show({ requests: [] })
     view.show({ requests: [regions] })
-    await tick()
-    assert.deepEqual(deleted, ['brief.pdf'])
     editor(view.tree(), 'Which regions?').props.onPasteFiles([new File(['x'], 'map.pdf', { type: 'application/pdf' })])
     await tick(); await tick()
     assert.deepEqual(filesOf(view, 'r-regions').props.files.map(file => file.name), ['map.pdf'])
+    view.show({ requests: [tone, regions] })
+    assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
+    assert.deepEqual(deleted, [])
   } finally { view.panel.unmount(); server.restore() }
 })
 
