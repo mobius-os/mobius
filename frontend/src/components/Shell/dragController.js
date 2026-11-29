@@ -125,13 +125,15 @@ export function touchTabMoveIntent(dx, dy, limit = PRE_HOLD_MOVE_PX) {
 // vertical movement belongs to native scrolling and horizontal movement to
 // drawer swipe. Only a stationary hold may reserve the pin's drag stream.
 // Afterwards (or immediately for a mouse), vertical movement reorders a pin and
-// outward movement lifts the row into the workspace. Keeping this classification
-// pure prevents the menu, reorder and workspace branches from growing separate
-// threshold logic.
+// outward movement lifts the row into the workspace; an Apps-row icon instead
+// pans its row on a sideways mouse drag and lifts when moved up or down.
+// Keeping this classification pure prevents the menu, reorder and workspace
+// branches from growing separate threshold logic.
 export function drawerRowMoveIntent(dx, dy, {
   held = false,
   isTouch = false,
   pinned = false,
+  strip = false,
 } = {}) {
   const limit = isTouch && !held
     ? (pinned ? DRAWER_HOLD_MOVE_PX : PRE_HOLD_MOVE_PX)
@@ -139,6 +141,12 @@ export function drawerRowMoveIntent(dx, dy, {
   if (hypot(dx, dy) <= limit) return 'pending'
   if (isTouch && !held) {
     return 'yield'
+  }
+  // An icon in the sideways-scrolling Apps row: a sideways mouse drag pans
+  // the row (the row owns that pan); moving up or down lifts the icon into
+  // the workspace. A held touch on the icon follows the usual rule below.
+  if (strip && !isTouch) {
+    return Math.abs(dx) >= Math.abs(dy) ? 'yield' : 'workspace'
   }
   if (Math.abs(dy) > Math.abs(dx)) return pinned ? 'reorder' : 'cancel'
   return dx > 0 ? 'workspace' : 'cancel'
