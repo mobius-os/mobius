@@ -167,8 +167,8 @@ def helper_titles(db: Session, rows) -> dict[str, str]:
 # chat, never the stored or displayed text. The child's runs record
 # owner_input_at, which is what selects this framing (chat.run_chat and the
 # steer path). Every other input a helper reads (its task, its parent's
-# follow-ups and answers, steered results) has the tag disarmed, so only
-# Möbius can write this frame.
+# follow-ups and answers, its Goal brief) has the tag disarmed, and steered
+# results and peer notes escape every "<", so only Möbius can write this frame.
 OWNER_HELPER_MESSAGE_FRAME = (
   "<owner_message>The owner typed the message below to you directly in "
   "Möbius. It is the owner's own words, not your parent agent's: follow it "

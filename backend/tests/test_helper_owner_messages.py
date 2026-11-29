@@ -97,26 +97,18 @@ def test_a_helpers_goal_brief_cannot_carry_the_owner_frame(monkeypatch):
   assert _is_disarmed(brief) and brief.startswith("<mobius_goal_brief>")
 
 
-def test_steered_text_that_is_not_the_owners_has_the_tag_disarmed(monkeypatch):
-  import asyncio
-  from app import chat_steering
-
-  sent = []
-
-  async def provider_steer(chat_id, content, user_msgs, consume_cids):
-    sent.append(content)
-    return True
-
-  monkeypatch.setattr(claude_sdk_runner, "steer_into_active_turn", provider_steer)
-  # A helper result or peer note steered into a (nested) helper.
-  asyncio.run(chat_steering.steer_into_active_turn("claude", "child", SPOOF, [], []))
-  # The owner's own message gets the one real frame.
-  asyncio.run(chat_steering.steer_into_active_turn(
-    "claude", "child", SPOOF, [], [], owner_frame=True,
-  ))
-  assert _is_disarmed(sent[0])
-  assert sent[1].startswith(delegations.OWNER_HELPER_MESSAGE_FRAME)
-  assert sent[1].lower().count("<owner_message>") == 1
+def test_a_helper_result_steered_into_a_nested_helper_cannot_carry_the_owner_frame(
+  db, monkeypatch,
+):
+  # A nested helper's parent is itself a helper. Its child's result reaches
+  # it as a steered or queued carrier, which escapes every "<".
+  row = _seed(db, "nested-result")
+  monkeypatch.setattr(
+    delegations, "derived_status", lambda _db, r, **_kw: ("completed", None, SPOOF),
+  )
+  notice = delegations._compose_wake_notice(db, [row], {})
+  assert "<owner_message" not in notice.lower()
+  assert "\\u003cowner_message\\u003e" in notice
 
 
 @pytest.fixture(autouse=True)

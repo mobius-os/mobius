@@ -52,6 +52,7 @@ from app.delegations import (
   OwnerHelperMessageRefused,
   admit_owner_helper_message,
   delegation_goal_id,
+  owner_message_for_helper,
   owner_message_parent_note,
 )
 from app.chat_steering import (
@@ -1914,6 +1915,10 @@ async def _send_message_locked(
         user_msgs = [reserved]
         consume_cids = [reserved_cid] if reserved_cid is not None else []
         steer_content = reserved.get("content", "")
+      if body._helper_owner_message:
+        # The provider's copy says the owner is speaking; any other text
+        # steered into a helper (a result or peer carrier) is escaped data.
+        steer_content = owner_message_for_helper(steer_content)
       if questions.is_waiting(chat_id):
         # A new-message steer awaits AppendPending above. A question can
         # register during that actor round-trip even though the entry gate was
@@ -1924,7 +1929,6 @@ async def _send_message_locked(
           steered = await steer_into_active_turn(
             provider, chat_id, steer_content,
             user_msgs, consume_cids,
-            owner_frame=body._helper_owner_message,
           )
         except Exception:
           # A failed delivery leaves the reserved row pending.
