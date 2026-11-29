@@ -127,9 +127,7 @@ test('a restored image with no media token stops spinning and exposes its failur
 
 test('QuestionCard gives the custom answer area a durable accessible name', () => {
   const source = read('../QuestionCard.jsx')
-  // A reply that stands in for a decision or a restart names itself; every
-  // other answer box is named by its own label plus the question it answers.
-  assert.match(source, /aria-label=\{label \|\| 'Custom answer for:'\}\n\s*aria-labelledby=\{label \? undefined : `\$\{id\} \$\{questionTextId\}`\}/)
+  assert.match(source, /aria-label="Custom answer for:"\n\s*aria-labelledby=\{`\$\{id\} \$\{questionTextId\}`\}/)
   assert.match(source, /placeholder=\{answered \? 'No custom answer' : \(placeholder \|\| 'Or type your own answer…'\)\}/)
 })
 

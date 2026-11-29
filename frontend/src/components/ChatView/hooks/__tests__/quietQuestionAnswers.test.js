@@ -9,8 +9,6 @@ import { restartCardSelectedOptions } from '../../restartCard.js'
 import { shouldRepairRuntimeStream } from '../../chatRuntimeState.js'
 import { clearOutboxForTests, listIntents, outboxPrincipalKey, retireIntent, subscribeOutboxChanges } from '../../chatOutbox.js'
 import { writeStoredStreamSnapshot } from '../../streamSnapshotCache.js'
-import { pressRestartOnce } from '../../requestEntries.js'
-import pressBodyFixture from '../../../../../../backend/tests/fixtures/restart_entry_press_body.json' with { type: 'json' }
 
 const original = Object.fromEntries(
   ['window', 'document', 'sessionStorage', 'fetch', 'localStorage', 'indexedDB'].map(key => [key, globalThis[key]]),
@@ -349,95 +347,3 @@ for (const approvesRestart of [false, true]) {
     resolveStream(new Response(null, { status: 204 }))
   })
 }
-
-test('Restart now on a card entry posts only its selection and leaves the stream as it is', async () => {
-  await setup()
-  const requests = []
-  globalThis.fetch = async (url, options) => {
-    requests.push({ url, ...options })
-    return Response.json({
-      status: 'restart_requested', answer_turn: 'none', running: false,
-      question_id: 'list-card', request_id: 'req-restart', state: { status: 'restart_requested' },
-    }, { status: 202 })
-  }
-  const response = await hook.result.current.sendMessage('Restart now', undefined, {
-    hidden: true, question_id: 'list-card',
-    selected_options: { 'req-restart': ['opt-restart'] }, entryPress: true,
-  })
-  assert.equal(response.status, 'restart_requested')
-  assert.equal(requests.length, 1)
-  assert.match(requests[0].url, /\/api\/chats\/a\/messages$/)
-  const body = JSON.parse(requests[0].body)
-  // The documented press: content, hidden, question_id and the one selection.
-  // Timezone and viewport ride every send; no answers, files or replay cid.
-  assert.deepEqual(Object.keys(body).sort(), ['content', 'hidden', 'question_id', 'selected_options', 'timezone', 'viewport'])
-  assert.deepEqual(body.selected_options, { 'req-restart': ['opt-restart'] })
-  assert.equal(body.hidden, true)
-  assert.equal(body.question_id, 'list-card')
-  assert.deepEqual(hook.result.current.streamItems, [{ type: 'text', content: 'Existing answer' }])
-  assert.equal(hook.result.current.isStreaming, false)
-  assert.deepEqual(await listIntents(outboxPrincipalKey(token)), [], 'a restart press is never queued for later')
-})
-
-// The press every Restart now button sends (requestListMixedCard.test.js
-// checks each button path produces exactly this), sent the way ChatView
-// sends it. The backend route test posts the same fixture.
-const RESTART_PRESS = {
-  questionId: 'card-1', requestId: 'req-restart', selectedOptions: { 'req-restart': ['opt-restart'] },
-}
-
-test('the Restart now body the interface sends is the fixture the backend route accepts', async () => {
-  await setup()
-  Object.assign(globalThis.window, { innerWidth: 390, innerHeight: 844, devicePixelRatio: 3 })
-  const realIntl = globalThis.Intl
-  globalThis.Intl = { ...realIntl, DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: 'Etc/UTC' }) }) }
-  const bodies = []
-  globalThis.fetch = async (_url, options) => {
-    bodies.push(JSON.parse(options.body))
-    return Response.json({ status: 'restart_requested', answer_turn: 'none', state: { status: 'restart_requested' } }, { status: 202 })
-  }
-  try {
-    await pressRestartOnce({ ...RESTART_PRESS, send: hook.result.current.sendMessage, readDetail: async () => null })
-  } finally { globalThis.Intl = realIntl }
-  const expected = JSON.parse(JSON.stringify(pressBodyFixture)
-    .replaceAll('<QUESTION_ID>', RESTART_PRESS.questionId)
-    .replaceAll('<REQUEST_ID>', RESTART_PRESS.requestId)
-    .replaceAll('<RESTART_OPTION_ID>', RESTART_PRESS.selectedOptions[RESTART_PRESS.requestId][0]))
-  assert.deepEqual(bodies, [expected])
-})
-
-test('a refused Restart now press keeps the stream and leaves nothing to replay', async () => {
-  await setup()
-  globalThis.fetch = async () => Response.json({
-    detail: { code: 'question_state_changed', message: 'This restart is no longer offered on this card.' },
-  }, { status: 410 })
-  await assert.rejects(hook.result.current.sendMessage('Restart now', undefined, {
-    hidden: true, question_id: 'list-card', selected_options: { r: ['o'] }, entryPress: true,
-  }), error => error.status === 410 && error.detail === 'This restart is no longer offered on this card.')
-  assert.equal(hook.result.current.streamItems[0].content, 'Existing answer')
-  assert.deepEqual(await listIntents(outboxPrincipalKey(token)), [])
-})
-
-const pressOptions = {
-  hidden: true, question_id: 'list-card', selected_options: { 'req-restart': ['opt-restart'] }, entryPress: true,
-}
-
-test('a Restart now press whose response is lost or refused is never sent again', async () => {
-  await setup()
-  let posts = 0
-  globalThis.fetch = async (_url, options) => {
-    if (options?.method === 'POST') {
-      posts++
-      // The server commits the press, then the connection drops.
-      throw new TypeError('Failed to fetch')
-    }
-    return Response.json({ ready: true, boot_id: 'quiet-fixture' })
-  }
-  await assert.rejects(hook.result.current.sendMessage('Restart now', undefined, pressOptions))
-  assert.equal(posts, 1, 'no ambiguity retry, no replay')
-  globalThis.fetch = async () => { posts++; return Response.json({ detail: 'gateway' }, { status: 502 }) }
-  await assert.rejects(hook.result.current.sendMessage('Restart now', undefined, pressOptions), error => error.status === 502)
-  assert.equal(posts, 2)
-  assert.deepEqual(await listIntents(outboxPrincipalKey(token)), [])
-  assert.equal(hook.result.current.streamItems[0].content, 'Existing answer')
-})

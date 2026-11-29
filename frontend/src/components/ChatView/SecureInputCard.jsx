@@ -124,8 +124,8 @@ function messageOf(error, fallback) {
  *
  * `describeError(error, action)` turns a failure into owner-facing copy.
  * `revealFlag` keeps the original card's body, which always names
- * `reveal_confirmed`; a request-list entry sends `{fields}` and `shown`,
- * its card id and request revision, which Cancel also names.
+ * `reveal_confirmed`; an owner request sends `{fields}` and `shown`, the
+ * request revision it shows, which Cancel also names.
  */
 export function useSecureSubmission({
   chatId, requestId, fields, reveal = false, revealFlag = true, open,

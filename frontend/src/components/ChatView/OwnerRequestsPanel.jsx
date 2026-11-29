@@ -1,0 +1,287 @@
+/* The chat's open owner requests as one standing panel at the transcript's tail, and the "You answered" history row an answer leaves. */
+
+import { useEffect, useId, useReducer, useRef } from 'react'
+import { api, jsonOrThrow } from '../../api/client.js'
+import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
+import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
+import { CustomAnswerArea } from './QuestionCard.jsx'
+import { optionRow } from './optionRow.jsx'
+import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
+import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
+import {
+  CHANGED, DRAFTED, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, UPDATED,
+  answerItems, initialOwnerRequestsLocal, isEditable, ownerRequestsReducer, ownerRequestsView,
+} from './ownerRequests.js'
+import './QuestionCard.css'
+import './OwnerRequestsPanel.css'
+
+// Fixed copy only: server text never reaches the panel.
+const SUBMIT_ERRORS = {
+  request_changed: 'A question changed while you were answering. Nothing was sent; your answers are kept.',
+  answer_invalid: 'Möbius couldn’t accept these answers as sent. Check them and submit again.',
+  offline: 'You’re offline. Your answers are kept; submit them when you’re back online.',
+  failed: 'Your answers weren’t sent. Try again.',
+}
+const PRESS_NOTES = {
+  offered: 'Möbius didn’t confirm that press. Press Restart now again if you still want it.',
+  unavailable: 'Möbius can’t restart right now. Try again later, or reply instead.',
+  gone: 'This restart changed before your press reached it. Nothing was restarted.',
+}
+const SECRET_STATUS = {
+  cancelled: 'You cancelled this.',
+  consuming: 'Your values went straight to the local process. Waiting for it to finish.',
+}
+
+/** A submission's failure in the reducer's terms. */
+export function refusalCode(error) {
+  const code = error?.code || error?.detail?.code
+  if (code === 'request_changed' || code === 'answer_invalid') return code
+  return getOnlineSnapshot() ? 'failed' : 'offline'
+}
+
+/** Fixed copy for a sealed entry's failed submit or cancel. */
+function secretError(error, action) {
+  const status = Number(error?.status)
+  if (status === 410) return 'This secure input is no longer offered.'
+  if (status === 400) return 'Those values weren’t accepted. Check them and enter them again.'
+  if (!getOnlineSnapshot()) return 'You’re offline. Try again when you’re back online.'
+  return action === 'cancel' ? 'Couldn’t cancel. Please try again.' : 'That didn’t go through. Please enter the values again.'
+}
+
+function newCid() {
+  return typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `cid-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
+}
+
+/**
+ * `requests` is the chat's `owner_requests`; `turnActive` says whether an
+ * agent turn is running. `onSubmitAnswers({answers, attachments, cid})` and
+ * `onPressRestart(entry)` reach the server and throw on failure;
+ * `onPressRestart` reads the chat once after a failure and throws with
+ * `pressOutcome` set to what that read showed.
+ */
+export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSubmitAnswers, onPressRestart, onInternalNav }) {
+  const [local, dispatch] = useReducer(ownerRequestsReducer, chatId, id => initialOwnerRequestsLocal(readOwnerRequestDrafts(id)))
+  const selectionRef = useRef(null)
+  const panelId = useId()
+  useEffect(() => { dispatch({ type: 'turn', active: Boolean(turnActive) }) }, [turnActive])
+  useEffect(() => { writeOwnerRequestDrafts(chatId, local.drafts) }, [chatId, local.drafts])
+  const { entries, submit } = ownerRequestsView(requests, local)
+  if (!entries.length) return null
+
+  async function submitAnswers() {
+    if (!submit.ready) return
+    const sending = entries.filter(entry => entry.state === DRAFTED)
+    const cid = local.cid || newCid()
+    dispatch({ type: 'submit', entries: sending, cid })
+    try {
+      await onSubmitAnswers({ answers: answerItems(sending), attachments: [], cid })
+      dispatch({ type: 'submit_ok' })
+    } catch (error) {
+      dispatch({ type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids })
+    }
+  }
+
+  async function pressRestart(entry) {
+    dispatch({ type: 'press', entry })
+    try {
+      await onPressRestart(entry)
+      dispatch({ type: 'press_ok', id: entry.id })
+    } catch (error) {
+      dispatch({ type: 'press_failed', id: entry.id, outcome: error?.pressOutcome || 'offered' })
+    }
+  }
+
+  return (
+    <li className="chat__msg chat__msg--assistant owner-requests-row">
+    <section className="qcard qcard--grouped owner-requests" aria-label="What the agent needs from you">
+      <div className="qcard__questions">
+        {entries.map(entry => (
+          <div key={entry.id} className={`qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}`} data-request-id={entry.id} data-state={entry.state}>
+            {entry.request.kind === 'secret'
+              ? <SecretEntry chatId={chatId} entry={entry} onDone={status => dispatch({ type: 'secret_done', entry, status })} />
+              : answerEntry({
+                  entry,
+                  textId: `${panelId}-${entry.index}`,
+                  selectionRef,
+                  dispatch,
+                  onPress: () => pressRestart(entry),
+                  onSubmitShortcut: submitAnswers,
+                  canSubmit: submit.ready,
+                  onInternalNav,
+                })}
+          </div>
+        ))}
+      </div>
+      {submit.visible && (
+        <>
+          <button type="button" className="qcard__submit" disabled={!submit.ready} onClick={submitAnswers}>
+            {submit.label}
+          </button>
+          {local.error && <div className="qcard__submit-error owner-requests__error" role="status">{SUBMIT_ERRORS[local.error]}</div>}
+        </>
+      )}
+    </section>
+    </li>
+  )
+}
+
+function entryHead(entry) {
+  const label = { approval: 'Approval', restart: 'Restart Möbius' }[entry.request.kind]
+  const tag = entry.state === UPDATED ? 'Updated' : entry.state === CHANGED ? 'This question changed' : ''
+  if (!label && !tag) return null
+  return (
+    <div className="qcard__header">
+      {label}
+      {tag && <span className="owner-requests__tag">{tag}</span>}
+    </div>
+  )
+}
+
+/**
+ * A question, approval or restart: its options or Restart now, and one reply
+ * box. A plain render function, so the panel's own tree holds the controls.
+ */
+function answerEntry({ entry, textId, selectionRef, dispatch, onPress, onSubmitShortcut, canSubmit, onInternalNav }) {
+  const { request, state, answer } = entry
+  const editable = isEditable(state)
+  // A draft for an older revision keeps its text; its picks answered other options.
+  const picked = state === UPDATED ? [] : (answer?.selected || [])
+  const options = request.kind === 'restart' ? [] : (request.options || [])
+  const role = request.kind === 'question' && request.multiple ? 'checkbox' : 'radio'
+  const restartStatus = state === RESTART_REQUESTED
+    ? 'Restart requested. Möbius finishes active work, then restarts once.'
+    : entry.note ? PRESS_NOTES[entry.note] : ''
+  return (
+    <>
+      {entryHead(entry)}
+      <div className="qcard__text" id={textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>
+      {request.context && <div className="owner-requests__context">{request.context}</div>}
+      {options.length > 0 && (
+        <div className="qcard__opts" role={role === 'checkbox' ? 'group' : 'radiogroup'} aria-labelledby={textId}>
+          {options.map(option => optionRow({
+            rowKey: option.id,
+            label: option.label,
+            description: option.description,
+            descriptionId: `${textId}-opt${option.id}`,
+            role,
+            active: picked.includes(option.id),
+            dimmed: !editable && !picked.includes(option.id),
+            inactive: !editable,
+            selectionRef,
+            onPick: () => dispatch({ type: 'pick', request, optionId: option.id }),
+            onInternalNav,
+          }))}
+        </div>
+      )}
+      {request.kind === 'restart' && (
+        <>
+          {restartStatus && <div className="qcard__action-status" role="status">{restartStatus}</div>}
+          {(editable || state === RESTART_PRESSING) && (
+            <button type="button" className="qcard__submit owner-requests__restart" disabled={!editable} onClick={onPress}>
+              {state === RESTART_PRESSING ? 'Restarting…' : 'Restart now'}
+            </button>
+          )}
+        </>
+      )}
+      {(editable || answer?.text) && state !== RESTART_REQUESTED && state !== RESTART_PRESSING && (
+        <div className="qcard__answer-row">
+          <div className={`qcard__composer${answer?.text ? ' qcard__composer--active' : ''}`}>
+            <CustomAnswerArea
+              answered={!editable}
+              canSubmit={canSubmit}
+              placeholder={request.kind === 'restart' ? 'Or tell me what you’d like to do instead…'
+                : request.kind === 'approval' ? 'Or reply without deciding…'
+                  : options.length ? undefined : 'Type your answer…'}
+              onChange={text => dispatch({ type: 'type', request, text })}
+              onSubmitShortcut={onSubmitShortcut}
+              questionTextId={textId}
+              value={answer?.text || ''}
+            />
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
+/**
+ * A secret: its sealed fields with their own Enter securely and Cancel. The
+ * values live only in the uncontrolled inputs until submit takes and clears
+ * them, and go only to the secure endpoint, bound to the revision shown.
+ */
+export function SecretEntry({ chatId, entry, onDone }) {
+  const { request, state } = entry
+  const secure = request.secure_input || {}
+  const fields = secure.fields || []
+  const titleId = useId()
+  const open = state === SECRET_OPEN
+  const readSavedState = () => api.secureInputs.savedState(chatId, request.id)
+    .then(response => jsonOrThrow(response, 'Could not check secure input'))
+    .then(result => { if (result.status && result.status !== 'pending') onDone(result.status) })
+    .catch(() => {})
+  const { formRef, submitting, cancelling, error, submit, cancel } = useSecureSubmission({
+    chatId, requestId: request.id, fields, revealFlag: false, open,
+    shown: { request_revision: request.revision },
+    onStatus: onDone,
+    describeError: secretError,
+    // Never resent: after a failure with no verdict, read what was recorded.
+    afterFailure: failure => {
+      const status = Number(failure?.status)
+      if (!status || status >= 500) return readSavedState()
+    },
+  })
+  const status = state === SECRET_CONSUMING ? 'consuming' : entry.secretStatus
+  return (
+    <>
+      <div className="qcard__header owner-requests__secret-head">
+        <span className="secure-card__receipt-lock" aria-hidden="true" />
+        Secure input
+      </div>
+      <div className="qcard__text" id={titleId}>{secure.title || request.prompt}</div>
+      {open && (secure.description || request.context) && (
+        <div className="owner-requests__context">{secure.description || request.context}</div>
+      )}
+      {open ? (
+        <form ref={formRef} className="secure-card__form" autoComplete={secureFormAutoComplete(fields)} aria-labelledby={titleId} onSubmit={submit}>
+          <SecureFields fields={fields} disabled={submitting || cancelling} />
+          {error && <p className="secure-card__error" role="alert">{error}</p>}
+          <div className="secure-card__actions">
+            <button className="secure-card__cancel" type="button" onClick={cancel} disabled={submitting || cancelling}>
+              {cancelling ? 'Cancelling…' : 'Cancel'}
+            </button>
+            <button className="secure-card__submit" type="submit" disabled={submitting || cancelling}>
+              {submitting ? 'Entering…' : 'Enter securely'}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <SecureReceipts fields={fields} status={status} />
+          {SECRET_STATUS[status] && <p className="owner-requests__context" role="status">{SECRET_STATUS[status]}</p>}
+        </>
+      )}
+    </>
+  )
+}
+
+/** The transcript row a hidden answer continuation leaves: what the owner answered. */
+export function OwnerAnswersItem({ answers }) {
+  return (
+    <div className="owner-answers">
+      <div className="owner-answers__title">You answered</div>
+      {answers.map((item, index) => (
+        <div key={item.key || index} className="owner-answers__item">
+          <span className="owner-answers__prompt">{item.prompt}</span>
+          <span className="owner-answers__value">{ownerAnswerText(item)}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** One answer as read back: picked labels, then the typed text. */
+export function ownerAnswerText(item) {
+  return [...(item.selected || []), item.text].filter(Boolean).join(' · ')
+}

@@ -2,17 +2,13 @@ import DependencyBacklinks from './DependencyBacklinks.jsx'
 import { InlineMarkdown, StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import { LocalAnswersContext } from './localAnswersContext.js'
-import { RequestEntryActionsContext } from './requestEntryActionsContext.js'
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import './QuestionCard.css'
 import {
   clearQuestionDraft,
-  clearRequestListDrafts,
   questionDraftKey,
   readQuestionDraft,
-  readRequestListDraft,
   writeQuestionDraft,
-  writeRequestListDraft,
 } from './questionDraft.js'
 import { autoGrowTextarea, textareaUsesNativeSizing } from './composerTextareaSizing.js'
 import { placeCaretAtTextEnd } from './composerFocusPolicy.js'
@@ -29,7 +25,7 @@ import FileChips from './FileChips.jsx'
 import Attachments from './Attachments.jsx'
 import { pastedFiles, filePasteNeedsDefaultPrevented } from './pasteUpload.js'
 import { Paperclip } from '@openai/apps-sdk-ui/components/Icon'
-import { ORPHANED_FILE_GROUP, answeredParts, fileBelongsToQuestion, fileQuestionTag, restoredQuestionFiles, resolveQuestionAnswer, questionOptionSubmission, typedLastAnswer, unansweredQuestions } from './questionSubmission.js'
+import { ORPHANED_FILE_GROUP, fileBelongsToQuestion, fileQuestionTag, restoredQuestionFiles, resolveQuestionAnswer, questionOptionSubmission, unansweredQuestions } from './questionSubmission.js'
 import {
   isRestartCardAction,
   restartCardSelectedOptions,
@@ -40,41 +36,14 @@ import { questionActionCompleted } from './questionOpen.js'
 import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import KeyRequestDetails from './KeyRequestDetails.jsx'
-import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
-import {
-  APPROVAL,
-  QUESTION,
-  RESTART,
-  SECRET,
-  entryAnswer,
-  entryKind,
-  entryState,
-  mergedEntryStates,
-  restartPressSelection,
-  sharedAnswerValues,
-  shownEntries,
-} from './requestEntries.js'
-import { RestartEntry, SecretEntry } from './RequestEntries.jsx'
 import { optionRow } from './optionRow.jsx'
+import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
 
 
 const CUSTOM_ANSWER_MAX_HEIGHT = 180
 // The server's bound on one answer's files; checked here so the owner hears
 // it when attaching rather than as a failed submit.
 const MAX_ANSWER_FILES = 20
-
-
-// A refused list-card submission gets fixed copy; server text never reaches
-// the card. The refusal's code says which copy applies.
-function listCardRefusalMessage(error) {
-  const status = Number(error?.status)
-  if (error?.code === 'card_out_of_date') {
-    return 'A question on this card changed while you were answering. The updated card appears when the agent finishes this step.'
-  }
-  if (status === 410) return 'This card was replaced by a newer one. What you entered here is kept there.'
-  if (status === 409) return 'Möbius couldn’t accept these answers as sent. Check your choices and submit again.'
-  return ''
-}
 
 
 function resizeCustomAnswer(textarea) {
@@ -86,7 +55,6 @@ export function CustomAnswerArea({
   answered,
   canSubmit,
   disabled,
-  label,
   placeholder,
   onChange,
   onSubmitShortcut,
@@ -161,8 +129,8 @@ export function CustomAnswerArea({
       data-chat-scroll-region
       data-chat-inline-editor="question-answer"
       id={id}
-      aria-label={label || 'Custom answer for:'}
-      aria-labelledby={label ? undefined : `${id} ${questionTextId}`}
+      aria-label="Custom answer for:"
+      aria-labelledby={`${id} ${questionTextId}`}
       placeholder={answered ? 'No custom answer' : (placeholder || 'Or type your own answer…')}
       autoComplete="off"
       rows={1}
@@ -205,18 +173,6 @@ export default function QuestionCard({
   onPrepareAnswer,
   onCancelAnswer,
   disabled,
-  // A request-list card (block.input_requests): each question is one
-  // independent owner-input request, identified across republication by its
-  // `id`. The owner may answer some and leave the rest open.
-  inputRequests = false,
-  // block.request_states: what a list card's restart and secret entries
-  // settled on their own, keyed by request id.
-  requestStates,
-  // Press Restart now on one entry; defaults to the chat's entry actions.
-  onRestartEntry,
-  // The list card is still the chat's open card. Once answered in part it
-  // stays open only for its secret and restart entries, which act on their own.
-  entriesOffered = false,
   // Callback ref that publishes this card's node to the "Möbius asked you
   // something — tap to answer" offscreen observer. Set only by the surface
   // rendering the answerable tail question, and only while the card is still
@@ -228,39 +184,24 @@ export default function QuestionCard({
 }) {
   const draftKey = questionDraftKey(chatId, questionId, questions)
   const cardId = useId()
-  // Ordinary cards keep one draft per card. A request-list card keeps one per
-  // request (see readRequestListDraft), so a republished request restores the
-  // owner's half-typed input. Only an answerable list card reads or writes
-  // them: a superseded card must neither echo nor overwrite the draft its
-  // successor now owns, so a card first shown inactive loads them once it
-  // becomes answerable.
-  const requestDraftsLoadedRef = useRef(false)
-  const initialDraftRef = useRef(null)
-  if (initialDraftRef.current === null) {
-    if (!inputRequests) {
-      initialDraftRef.current = { ...readQuestionDraft(draftKey), updated: [] }
-    } else if (!disabled && !answeredMap) {
-      requestDraftsLoadedRef.current = true
-      initialDraftRef.current = readRequestListDraft(chatId, questions)
-    } else {
-      initialDraftRef.current = { answers: {}, otherTexts: {}, files: [], updated: [] }
-    }
-  }
-  const [answers, setAnswers] = useState(() => initialDraftRef.current.answers)
-  const [otherTexts, setOtherTexts] = useState(() => initialDraftRef.current.otherTexts)
-  // Request ids whose question changed since the owner's draft was typed.
-  const [updatedRequests, setUpdatedRequests] = useState(() => initialDraftRef.current.updated)
+  const [answers, setAnswers] = useState(
+    () => readQuestionDraft(draftKey).answers,
+  )
+  const [otherTexts, setOtherTexts] = useState(
+    () => readQuestionDraft(draftKey).otherTexts,
+  )
   const [submitting, setSubmitting] = useState(false)
   const [submitted, setSubmitted] = useState(null)
   const [submitError, setSubmitError] = useState('')
   // Set by a tap on Submit while answers are missing: the unanswered
   // questions' hints turn to the accent colour so the gap is easy to find.
   const [showMissing, setShowMissing] = useState(false)
+  const submitHintId = `qcard-submit-hint-${encodeURIComponent(draftKey)}`
   const pointerSelectionRef = useRef(null)
   const preparedSubmissionRef = useRef(null)
   const fileInputRef = useRef(null)
   const initialFilesRef = useRef(null)
-  if (initialFilesRef.current === null) initialFilesRef.current = restoredQuestionFiles(initialDraftRef.current.files, questions)
+  if (initialFilesRef.current === null) initialFilesRef.current = restoredQuestionFiles(readQuestionDraft(draftKey).files, questions)
   const attachTargetRef = useRef(null)
   const { files, addFiles, removeFile, clearFiles, discardFiles } = useFileUpload({ chatId, initialFiles: initialFilesRef.current })
   const readyFiles = files.filter(file => file.status === 'done')
@@ -275,15 +216,6 @@ export default function QuestionCard({
   const pendingFiles = files.some(file => file.status === 'uploading')
 
   const localAnswers = useContext(LocalAnswersContext)
-  const entryActions = useContext(RequestEntryActionsContext)
-  // A state this tab saw an entry settle into before the block carries it
-  // (a Restart now or sealed-submit response). The block's own record wins.
-  const [localEntryStates, setLocalEntryStates] = useState({})
-  const states = inputRequests ? mergedEntryStates(requestStates, localEntryStates) : {}
-  const noteEntryState = (requestId, state) => {
-    setLocalEntryStates(prev => ({ ...prev, [requestId]: state }))
-    entryActions?.applyEntryState?.(questionId, requestId, state)
-  }
   const localAnswer = (localAnswers || []).find(record => (
     String(record.chatId) === String(chatId)
     && record.body?.question_id === questionId
@@ -309,13 +241,6 @@ export default function QuestionCard({
   const showsAnswerControls = answered || shownAnswerableRef.current
   const attachLocked = selectionLocked || submitting || disabled
   const displayAnswers = answeredMap || localAnswer?.body?.answers || submitted?.answers || {}
-  // The picks the answer recorded by option id, from the same source as the
-  // answers. On a list card this record, not label text, says what was
-  // picked: every pick names its option, so an answer saved without one
-  // (sent with nothing picked) is typed text, whatever it reads like.
-  const answerRecord = answeredMap
-    ? (submittedOptions ?? submitted?.selectedOptions)
-    : (localAnswer?.body?.selected_options ?? submitted?.selectedOptions)
   const grouped = questions.length > 1
   const restartAction = isRestartCardAction(platformAction)
   const writtenRestartAction = restartAction && platformAction?.version === 2
@@ -327,32 +252,6 @@ export default function QuestionCard({
   const chosenKeyOption = keyCard
     ? (questions[0]?.options || []).find(option => option.label === answers[questions[0]?.question])?.id
     : null
-  // A list card no longer answerable (submitted, superseded, or copied into a
-  // branch) keeps only the entries answered or settled on it. The others were
-  // never answered here: they come back on the next card.
-  const listClosed = inputRequests && (answered || (disabled && !locallyQueued))
-  // Answered in part but still the open card: what the answer left of the
-  // secret and restart entries stays usable here.
-  const stillOffered = inputRequests && answered && entriesOffered
-  const visibleQuestions = inputRequests
-    ? shownEntries(questions, { answers: displayAnswers, states, closed: listClosed, offered: stillOffered })
-    : questions
-  const shownGrouped = visibleQuestions.length > 1
-  // Restart and secret entries settle on their own; questions, approvals and
-  // a written reply to a restart go through the shared Submit. An entry
-  // already settled takes no further part.
-  const settledIds = inputRequests
-    ? questions.filter(q => q.id && entryState(states, q)).map(q => q.id).join('\n')
-    : ''
-  const sharedQuestions = inputRequests
-    ? questions.filter(q => entryKind(q) !== SECRET && !entryState(states, q))
-    : questions
-  const openEntryCount = inputRequests
-    ? questions.filter(q => !entryState(states, q)).length
-    : questions.length
-  const onlyRestartReplies = inputRequests && sharedQuestions.length > 0
-    && sharedQuestions.every(q => entryKind(q) === RESTART)
-  const pressRestart = onRestartEntry || entryActions?.pressRestartEntry
 
   // ChatView is keyed by chat, so switching away remounts this card. Keep an
   // unsubmitted selection in the same per-tab cache as composer drafts; the
@@ -362,7 +261,6 @@ export default function QuestionCard({
   // sources can briefly hand off through a disabled card. Clearing there used
   // to erase the owner's selection precisely when the network returned.
   useEffect(() => {
-    if (inputRequests) return
     if (answered) {
       clearQuestionDraft(draftKey)
       // Files still held here were never sent from this tab. The server keeps
@@ -371,91 +269,30 @@ export default function QuestionCard({
       return
     }
     writeQuestionDraft(draftKey, { answers, otherTexts, files })
-  }, [inputRequests, draftKey, answers, otherTexts, files, answered, discardFiles])
+  }, [draftKey, answers, otherTexts, files, answered, discardFiles])
 
-  // A list card first shown inactive (e.g. before the open-card marker
-  // arrived) picks up its requests' drafts once it becomes answerable.
-  useEffect(() => {
-    if (!inputRequests || requestDraftsLoadedRef.current || disabled || answered) return
-    requestDraftsLoadedRef.current = true
-    const draft = readRequestListDraft(chatId, questions)
-    setAnswers(prev => ({ ...draft.answers, ...prev }))
-    setOtherTexts(prev => ({ ...draft.otherTexts, ...prev }))
-    setUpdatedRequests(draft.updated)
-  }, [inputRequests, disabled, answered, chatId, questions])
-
-  // Answered requests never reappear, so their drafts are cleared; requests
-  // left open keep theirs for the card that republishes them. A list card
-  // writes only while it is the answerable one.
-  const answeredRequestIds = inputRequests && answered
-    ? questions.filter(q => q.id && entryAnswer(displayAnswers, q)).map(q => q.id).join('\n')
-    : ''
-  useEffect(() => {
-    if (!inputRequests) return
-    // An entry settled on its own (Restart now, a sealed submission) is never
-    // offered again, so its reply draft goes with it. A secret entry never
-    // has a draft: its values exist only in its form until submitted.
-    const settled = settledIds ? settledIds.split('\n') : []
-    if (answered) {
-      clearRequestListDrafts(chatId, [...(answeredRequestIds ? answeredRequestIds.split('\n') : []), ...settled])
-      if (files.length) discardFiles()
-      return
-    }
-    if (disabled || !requestDraftsLoadedRef.current) return
-    if (settled.length) clearRequestListDrafts(chatId, settled)
-    // A Restart now choice is never kept: a later card must not come back
-    // with the restart already chosen.
-    writeRequestListDraft(
-      chatId,
-      questions.filter(q => entryKind(q) !== SECRET && !settled.includes(q.id)),
-      { answers: sharedAnswerValues(questions, answers), otherTexts, files, updated: updatedRequests },
-    )
-  }, [inputRequests, chatId, questions, answers, otherTexts, files, updatedRequests, answered, answeredRequestIds, settledIds, disabled, discardFiles])
-
-  // What the shared Submit carries: choosing Restart now is not an answer.
-  const sharedAnswers = inputRequests ? sharedAnswerValues(questions, answers) : answers
-  // A list card sends a multi-select answer's typed text after its picks,
-  // with the picks recorded by id, so the saved card keeps the two apart.
-  const sentAnswers = inputRequests
-    ? Object.fromEntries(Object.entries(sharedAnswers).map(([prompt, value]) => [prompt, typedLastAnswer(value)]))
-    : sharedAnswers
-  const unanswered = unansweredQuestions(sharedQuestions, sharedAnswers, otherTexts, readyFiles)
-  const answeredCount = sharedQuestions.length - unanswered.length
-  // On a list card "all answered" means nothing open is left behind, so an
-  // open secret or unpressed restart keeps a submission partial.
-  const allAnswered = inputRequests
-    ? answeredCount === openEntryCount
-    : unanswered.length === 0
-  // A request-list card submits whatever is answered; the rest stay open.
-  const enoughAnswered = inputRequests ? answeredCount > 0 : allAnswered
-  const partialSubmit = inputRequests && answeredCount > 0 && !allAnswered
+  const unanswered = unansweredQuestions(questions, answers, otherTexts, readyFiles)
+  const allAnswered = unanswered.length === 0
   const selectedOptions = restartCardSelectedOptions(
     platformAction,
     questions,
     answers,
   )
-  const canSubmit = enoughAnswered && !pendingFiles && (!restartAction || selectedOptions !== null)
+  const canSubmit = allAnswered && !pendingFiles && (!restartAction || selectedOptions !== null)
     && (!keyCard || ['pending', 'denied', 'allowed', 'gone'].includes(keyCard.state) && keyCard.ready(chosenKeyOption))
   // Incomplete cards stay tappable to reveal the first missing answer. Pending
   // uploads alone still disable submission until their durable IDs arrive.
-  const unansweredLook = !enoughAnswered && !pendingFiles && !restartAction
+  const unansweredLook = !allAnswered && !pendingFiles && !restartAction
     && !selectionLocked
   const needsAnswers = unansweredLook && !disabled && !submitting
-  // Quiet until a tap: the card shows no progress count up front. A partial
-  // list submission says what it sends in its button (submitLabel).
-  let submitHint = ''
-  if (needsAnswers && showMissing) {
-    submitHint = inputRequests
-      ? 'Answer at least one question to submit'
-      : 'Answer each question before submitting'
-  }
+  // Quiet until a tap: the card shows no progress count up front.
+  const submitHint = needsAnswers && showMissing
+    ? 'Answer each question before submitting'
+    : ''
 
   function showFirstUnanswered(questionCard) {
     setShowMissing(true)
-    // A restart has no answer to point at; lead to something answerable.
-    const index = questions.indexOf(
-      unanswered.find(q => entryKind(q) !== RESTART) || unanswered[0],
-    )
+    const index = questions.indexOf(unanswered[0])
     const node = questionCard?.querySelector(`[data-question-index="${index}"]`)
     if (!node) return
     const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
@@ -480,14 +317,6 @@ export default function QuestionCard({
       }
       return { ...prev, [question]: label }
     })
-  }
-
-  // Choosing Restart now is not an answer, so it stays possible on a card
-  // that is still offered after its shared answers were submitted.
-  function chooseRestart(question, label) {
-    if (disabled || (selectionLocked && !stillOffered)) return
-    setOtherTexts(prev => ({ ...prev, [question]: '' }))
-    setAnswers(prev => ({ ...prev, [question]: label }))
   }
 
   function setOtherText(question, text) {
@@ -549,19 +378,9 @@ export default function QuestionCard({
       }
     }
     const resolved = {}
-    // A list card sends only the requests that have an answer; a blank one is
-    // omitted entirely so it stays open rather than being answered with "".
-    // Only questions, approvals and written restart replies take part: a
-    // secret or Restart now never travels through the answers path.
-    const submittedQuestions = inputRequests
-      ? sharedQuestions.filter(q => !unanswered.includes(q))
-      : questions
-    const optionSubmission = questionOptionSubmission(submittedQuestions, sentAnswers, { typedBesidePicks: inputRequests })
-    // `on_answer: "close"` must not end the conversation while requests stay open.
-    if (inputRequests && !allAnswered) optionSubmission.closeOnlySelection = false
-    const lines = submittedQuestions.map(q => {
+    const lines = questions.map(q => {
       const own = readyFiles.filter(file => fileBelongsToQuestion(file.group, q.question, questions.length))
-      const val = resolveQuestionAnswer(sentAnswers[q.question], otherTexts[q.question])
+      const val = resolveQuestionAnswer(answers[q.question], otherTexts[q.question])
         || (own.length ? `Attached ${own.length} file${own.length === 1 ? '' : 's'}` : '')
       resolved[q.question] = val
       const filesLine = own.length ? `\n  Files: ${own.map(file => file.name).join(', ')}` : ''
@@ -577,14 +396,14 @@ export default function QuestionCard({
         lines.join('\n'),
         resolved,
         questionId,
-        { questionCard, preparedSubmission, attachments: answerAttachments, ...optionSubmission },
+        { questionCard, preparedSubmission, attachments: answerAttachments, ...questionOptionSubmission(questions, answers) },
       )
       // Only settle (and therefore clear the durable per-tab draft) after the
       // answer endpoint confirms that the transcript write committed.
       if (accepted === false || accepted?.status === 'locally_queued' || accepted?.status === 'locally_settled') {
         if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
       } else {
-        setSubmitted({ answers: resolved, attachments: answerAttachments, selectedOptions: optionSubmission.selected_options })
+        setSubmitted({ answers: resolved, attachments: answerAttachments })
         clearFiles()
       }
     } catch (error) {
@@ -595,13 +414,9 @@ export default function QuestionCard({
       // Only a 409 explains the answer itself (why it cannot be accepted), so
       // show its detail; every other failure keeps the friendly retry copy so
       // raw backend strings never reach the card.
-      // An ordinary card keeps its existing 409 explanation; a list card
-      // shows only fixed copy (listCardRefusalMessage).
-      const rejectionDetail = inputRequests
-        ? listCardRefusalMessage(error)
-        : error?.status === 409 && typeof error?.detail === 'string'
-          ? error.detail.trim()
-          : ''
+      const rejectionDetail = error?.status === 409 && typeof error?.detail === 'string'
+        ? error.detail.trim()
+        : ''
       setSubmitError(
         !getOnlineSnapshot()
           ? 'You’re offline. Your choice is saved — submit it when you’re back online.'
@@ -613,11 +428,7 @@ export default function QuestionCard({
     }
   }
 
-  // A partial list submission counts what it sends against everything the
-  // card still has open, of every kind: "Submit 1 of 3 answers" on a card
-  // with a question, a secret and a restart says two stay open.
   let submitLabel = writtenRestartAction ? 'Continue' : 'Submit'
-  if (partialSubmit) submitLabel = `Submit ${answeredCount} of ${openEntryCount} answers`
   if (answered) submitLabel = 'Submitted'
   if (submitting) submitLabel = 'Submitting…'
   if (locallyQueued) submitLabel = localAnswer.deliveryOutcome === 'delivered'
@@ -639,62 +450,15 @@ export default function QuestionCard({
     ? sentAttachments.some(file => cardLevel(file.question))
     : files.some(file => cardLevel(file.group))
 
-  // A list card the agent carried on past with nothing answered or settled
-  // is drawn by the reply as an "Asked a question" activity row instead
-  // (askedQuestionsActivity.js); entries left unanswered on a card that kept
-  // answers are not listed.
-  if (inputRequests && listClosed && visibleQuestions.length === 0) return null
-
-  // A list card's title counts what it shows; a card holding more than
-  // questions and approvals counts requests rather than decisions.
-  const sensitiveShown = inputRequests && visibleQuestions.some(q => entryKind(q) === RESTART || entryKind(q) === SECRET)
-  let groupNoun = sensitiveShown ? 'requests' : 'decisions'
-  if (listClosed && !stillOffered) groupNoun = answered ? 'answered' : 'settled here'
-  const groupTitle = `${visibleQuestions.length} ${groupNoun}`
-  // A list card says nothing its Submit button does not already say.
-  const groupCopy = inputRequests ? '' : 'Answer each question, then submit them together.'
-  const entryInteractive = !disabled && !selectionLocked
-  // A secret or restart entry the submitted answers left stays usable.
-  const ownEntryInteractive = entryInteractive || (stillOffered && !submitting)
-  // The shared Submit belongs to questions, approvals and restart replies. A
-  // card of only secrets has none, and a restart that would be its only entry
-  // sends its reply with its own Continue, as the legacy Restart card did. A
-  // card closed without answers (superseded) shows no Submit slot.
-  const showsSharedSubmit = !inputRequests || (listClosed
-    ? answered
-    : (sharedQuestions.length > 0 && !onlyRestartReplies) || locallyQueued)
-
-  // One reply box: what the owner writes on an entry, in place of or beside
-  // its options. Enter stays a newline until every request is answered, so a
-  // list card never sends a partial answer by a keystroke.
-  const replyRow = (q, { active, value, attach = null, files = null, ...area }) => (
-    <div className="qcard__answer-row">
-      {attach}
-      <div className={`qcard__composer${active ? ' qcard__composer--active' : ''}`}>
-        {files}
-        <CustomAnswerArea
-          answered={selectionLocked}
-          canSubmit={canSubmit && allAnswered}
-          onChange={text => setOtherText(q.question, text)}
-          onSubmitShortcut={(questionCard) => {
-            if (canSubmit) handleSubmit(questionCard, null)
-          }}
-          value={selectionLocked ? value : (otherTexts[q.question] || '')}
-          {...area}
-        />
-      </div>
-    </div>
-  )
-
   return (
     <div
-      className={`qcard${shownGrouped ? ' qcard--grouped' : ''}${answered ? ' qcard--answered' : ''}`}
+      className={`qcard${grouped ? ' qcard--grouped' : ''}${answered ? ' qcard--answered' : ''}`}
       data-scroll-anchor-key={draftKey}
       data-question-id={questionId}
       tabIndex={-1}
       ref={answered ? null : pendingCardRef}
       aria-disabled={disabled && !answered ? true : undefined}
-      aria-label={shownGrouped ? groupTitle : undefined}
+      aria-label={grouped ? `${questions.length} decisions` : undefined}
     >
       {actionStatusLabel && (
         <div className="qcard__action-status" role="status">
@@ -704,74 +468,19 @@ export default function QuestionCard({
           )}
         </div>
       )}
-      {shownGrouped && (
+      {grouped && (
         <div className="qcard__group-head">
           <div>
-            <div className="qcard__group-title">{groupTitle}</div>
-            {groupCopy && <div className="qcard__group-copy">{groupCopy}</div>}
+            <div className="qcard__group-title">{questions.length} decisions</div>
+            <div className="qcard__group-copy">
+              Answer each question, then submit them together.
+            </div>
           </div>
-          <span className="qcard__group-count">{visibleQuestions.length}</span>
+          <span className="qcard__group-count">{questions.length}</span>
         </div>
       )}
       <div className="qcard__questions">
-        {visibleQuestions.map(q => {
-        const qi = questions.indexOf(q)
-        const kind = inputRequests ? entryKind(q) : QUESTION
-        const state = inputRequests ? entryState(states, q) : null
-        const missing = showMissing && needsAnswers && unanswered.includes(q)
-        if (kind === SECRET) {
-          return (
-            <div key={q.id ?? qi} className="qcard__q qcard__q--secret" data-question-index={qi}>
-              <SecretEntry
-                chatId={chatId}
-                cardId={questionId}
-                entry={q}
-                state={state}
-                interactive={ownEntryInteractive}
-                onState={noteEntryState}
-              />
-            </div>
-          )
-        }
-        if (kind === RESTART) {
-          const selection = restartPressSelection(q)
-          const answeredText = entryAnswer(displayAnswers, q) || ''
-          const restartOption = (q.options || []).find(opt => selection?.[q.id]?.[0] === opt.id)
-          const restartTextId = `${cardId}-q${qi}`
-          return (
-            <div key={q.id ?? qi} className={`qcard__q qcard__q--restart${missing ? ' qcard__q--missing' : ''}`} data-question-index={qi}>
-              <RestartEntry
-                entry={q}
-                state={state}
-                interactive={ownEntryInteractive}
-                textId={restartTextId}
-                chosen={Boolean(restartOption) && answers[q.question] === restartOption.label}
-                onChoose={() => restartOption && chooseRestart(q.question, restartOption.label)}
-                onPress={pressRestart && selection
-                  ? () => pressRestart({ questionId, requestId: q.id, selectedOptions: selection })
-                  : undefined}
-                onState={noteEntryState}
-                answeredText={answeredText}
-                onInternalNav={onInternalNav}
-                onSubmitReply={onlyRestartReplies && !stillOffered
-                  ? questionCard => handleSubmit(questionCard, null)
-                  : undefined}
-                replyReady={canSubmit}
-                replySubmitting={submitting}
-                replyError={onlyRestartReplies && !answered && !locallyQueued ? submitError : ''}
-                // The shared answers were already sent: only Restart now is left.
-                reply={stillOffered && !answeredText ? null : replyRow(q, {
-                  active: Boolean(otherTexts[q.question] || answeredText),
-                  value: answeredText,
-                  disabled: selectionLocked || disabled || submitting,
-                  label: `Reply instead of restarting: ${q.question}`,
-                  placeholder: 'Or tell me what you’d like to do instead…',
-                })}
-              />
-            </div>
-          )
-        }
-        const isApproval = kind === APPROVAL
+        {questions.map((q, qi) => {
         const selected = answers[q.question]
         const isMulti = q.multiSelect
         const options = q.options || []
@@ -791,18 +500,18 @@ export default function QuestionCard({
           : selected === '__other__'
         const inactive = selectionLocked || disabled || submitting
 
-        const answeredValue = entryAnswer(displayAnswers, q)
+        const answeredValue = displayAnswers[q.question]
           || (submitted ? resolveQuestionAnswer(answers[q.question], otherTexts[q.question]) : '')
-        // A list card records which option ids were picked, so a label that
-        // itself contains ", " still highlights correctly, and text the owner
-        // typed stays in their reply box even when it reads like a label.
-        const answeredChoice = selectionLocked
-          ? answeredParts(q, answeredValue, inputRequests
-              ? { recorded: true, ids: Array.isArray(answerRecord?.[q.id]) ? answerRecord[q.id] : null }
-              : {})
-          : { chosen: [], typed: '' }
-        const answeredArr = answeredChoice.chosen
-        const unmatchedAnswers = answeredChoice.typed ? [answeredChoice.typed] : []
+        const answeredArr = selectionLocked && isMulti
+          ? (answeredValue ? answeredValue.split(', ').map(s => s.trim()) : [])
+          : []
+        const unmatchedAnswers = selectionLocked
+          ? (isMulti
+              ? answeredArr.filter(v => !options.some(o => o.label === v))
+              : (answeredValue && !options.some(o => o.label === answeredValue)
+                  ? [answeredValue]
+                  : []))
+          : []
         const writtenRestartResponse = Boolean(
           respondedRestartAction
           && submittedOptions
@@ -813,41 +522,23 @@ export default function QuestionCard({
           : unmatchedAnswers.join(', ')
         const answeredWithOther = writtenAnswer.length > 0
         const selectionCount = selectionLocked
-          ? (isMulti ? answeredArr.length + (answeredChoice.typed ? 1 : 0) : (answeredValue ? 1 : 0))
+          ? (isMulti ? answeredArr.length : (answeredValue ? 1 : 0))
           : selectedArr.length
         // Screen-reader names point at the rendered question, not its Markdown.
         const questionTextId = `${cardId}-q${qi}`
         const attachId = `${questionTextId}-attach`
-        const showsUpdated = inputRequests && !selectionLocked
-          && updatedRequests.includes(q.id)
-        // A list card's question carries no title of its own (the agent's
-        // header repeated the prompt); an approval keeps the label that says
-        // it decides something.
-        const headerText = inputRequests ? (isApproval ? 'Approval' : '') : q.header
 
         return (
           <div
-            key={inputRequests ? (q.id ?? qi) : qi}
-            className={`qcard__q${isApproval ? ' qcard__q--approval' : ''}${missing ? ' qcard__q--missing' : ''}`}
+            key={qi}
+            className={`qcard__q${showMissing && needsAnswers && unanswered.includes(q) ? ' qcard__q--missing' : ''}`}
             data-question-index={qi}
           >
-            {(headerText || showsUpdated) && (
-              <div className="qcard__header">
-                {headerText && <InlineMarkdown text={headerText} />}
-                {showsUpdated && <span className="qcard__updated">Updated</span>}
-              </div>
+            {q.header && (
+              <div className="qcard__header"><InlineMarkdown text={q.header} /></div>
             )}
             <div className="qcard__text" id={questionTextId}><StandardMarkdown text={q.question} literalTags onInternalNav={onInternalNav} /></div>
             {keyCard && !answered && <KeyRequestDetails card={keyCard} />}
-            {inputRequests && q.context && (
-              <div className="qcard__context">{q.context}</div>
-            )}
-            {isApproval && selectionLocked && answeredWithOther && (
-              <div className="qcard__entry-status" role="status">
-                Replied instead
-                <span className="qcard__action-detail">Your reply went to the agent as a message. This was neither approved nor declined.</span>
-              </div>
-            )}
             {/* Single- vs multi-select was indistinguishable until you tapped
                 and watched whether a prior pick cleared. Surface it up front:
                 a caption (with a live count for multi) plus a per-option glyph
@@ -858,8 +549,6 @@ export default function QuestionCard({
                   ? platformAction.observation?.observed_at
                     ? 'Restart again, or reply below'
                     : 'Restart now, or reply below'
-                  : isApproval
-                  ? 'Choose one to decide'
                   : isMulti
                   ? `Select all that apply${selectionCount ? ` · ${selectionCount} selected` : ''}`
                   : 'Choose one'}
@@ -871,14 +560,13 @@ export default function QuestionCard({
             {!completedAction && hasOptions && <div
               className="qcard__opts"
               role={isMulti ? 'group' : 'radiogroup'}
-              aria-label={isApproval ? `Decision: ${q.question}` : undefined}
-              aria-labelledby={isApproval ? undefined : questionTextId}
+              aria-labelledby={questionTextId}
             >
               {/* For multi-select answered state, the comma-joined value is
                   parsed above so each chosen option highlights correctly. */}
               {visibleOptions.map((opt, oi) => {
                 const isChosen = selectionLocked
-                  ? answeredArr.includes(opt.label)
+                  ? (isMulti ? answeredArr.includes(opt.label) : answeredValue === opt.label)
                   : false
                 const isActive = selectionLocked
                   ? isChosen
@@ -901,31 +589,15 @@ export default function QuestionCard({
             {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW && (
               <KeyPasteField answer={keyCard.answer} disabled={inactive} />
             )}
-            {/* An approval is decided only by one of its options. A reply
-                written instead is sent as a message that neither approves nor
-                declines and leaves the approval open; its accessible name
-                says so. */}
-            {isApproval && ((!selectionLocked && showsAnswerControls) || (selectionLocked && answeredWithOther)) && (
-              replyRow(q, {
-                active: isOtherSelected || answeredWithOther,
-                value: writtenAnswer,
-                disabled: inactive,
-                label: `Reply instead of deciding: ${q.question}`,
-                placeholder: 'Or type a reply…',
-              })
-            )}
-            {!isApproval && (!completedAction || respondedRestartAction)
+            {(!completedAction || respondedRestartAction)
               && !keyCard
               && (!restartAction || writtenRestartAction) && (
-              replyRow(q, {
-                active: isOtherSelected || answeredWithOther,
-                value: writtenAnswer,
-                disabled: inactive,
-                // Each answer has its own paperclip on the left of its box.
-                // It stays while the action row does, so Submit, queueing and
-                // the Submitted state never move the card; once the answer is
-                // locked it only stops taking files.
-                attach: !choicesOnly && showsAnswerControls && (
+              <div className="qcard__answer-row">
+                {/* Each answer has its own paperclip on the left of its box.
+                    It stays while the action row does, so Submit, queueing
+                    and the Submitted state never move the card; once the
+                    answer is locked it only stops taking files. */}
+                {!choicesOnly && showsAnswerControls && (
                   <button type="button" className="qcard__attach"
                     id={attachId}
                     aria-label={grouped ? 'Attach a photo or file to your answer to:' : 'Attach a photo or file'}
@@ -936,14 +608,28 @@ export default function QuestionCard({
                     }}>
                     <Paperclip width={18} height={18} aria-hidden="true" />
                   </button>
-                ),
-                files: fileTray(tag => fileBelongsToQuestion(tag, q.question, questions.length), 'Files for this answer'),
-                placeholder: writtenRestartAction
-                  ? 'Or tell me what you’d like to do instead…'
-                  : hasOptions ? undefined : 'Type your answer…',
-                onPasteFiles: platformAction || inactive ? undefined : pasted => addAnswerFiles(pasted, q.question),
-                questionTextId,
-              })
+                )}
+                <div className={`qcard__composer${isOtherSelected || answeredWithOther ? ' qcard__composer--active' : ''}`}>
+                  {fileTray(tag => fileBelongsToQuestion(tag, q.question, questions.length), 'Files for this answer')}
+                  <CustomAnswerArea
+                    answered={selectionLocked}
+                    canSubmit={canSubmit}
+                    disabled={inactive}
+                    placeholder={writtenRestartAction
+                      ? 'Or tell me what you’d like to do instead…'
+                      : hasOptions ? undefined : 'Type your answer…'}
+                    onChange={text => setOtherText(q.question, text)}
+                    onPasteFiles={platformAction || inactive ? undefined : pasted => addAnswerFiles(pasted, q.question)}
+                    onSubmitShortcut={(questionCard) => {
+                      if (canSubmit) handleSubmit(questionCard, null)
+                    }}
+                    questionTextId={questionTextId}
+                    value={selectionLocked
+                      ? writtenAnswer
+                      : (otherTexts[q.question] || '')}
+                  />
+                </div>
+              </div>
             )}
           </div>
         )
@@ -964,7 +650,7 @@ export default function QuestionCard({
             if (!attachLocked) addAnswerFiles(selected, attachTargetRef.current)
           }} />
       )}
-      {!completedAction && showsAnswerControls && showsSharedSubmit && (
+      {!completedAction && showsAnswerControls && (
         <>
           {locallyQueued && (
             <div className="qcard__queue-status" role="status">
@@ -973,15 +659,14 @@ export default function QuestionCard({
                 : 'Your answer is saved here and will send when Möbius reconnects.'}
             </div>
           )}
-          {submitError && !answered && !locallyQueued && !inputRequests && (
+          {submitError && !answered && !locallyQueued && (
             <div className="qcard__submit-error" role="status">{submitError}</div>
           )}
-          {/* The hint a tap on an incomplete Submit asks for is the button's
-              own label, so it appears without moving anything; this copy
-              only announces it. */}
-          <div className="qcard__submit-hint chat__sr-only" role="status">{submitHint}</div>
+          {submitHint && (
+            <div className="qcard__submit-hint" id={submitHintId}>{submitHint}</div>
+          )}
           {keyCard && keyCard.guard.early !== null && !answered && (
-            <div className="qcard__key-hint" role="status">{earlyAnswerHint(keyCard.guard.early)}</div>
+            <div className="qcard__submit-hint" role="status">{earlyAnswerHint(keyCard.guard.early)}</div>
           )}
           <button
             type="button"
@@ -989,6 +674,7 @@ export default function QuestionCard({
             // dimmed by :disabled, rather than turning into a dimmed primary.
             className={`qcard__submit${unansweredLook ? ' qcard__submit--incomplete' : ''}`}
             aria-disabled={needsAnswers || (keyCard && !keyCard.guard.active) || undefined}
+            aria-describedby={submitHint ? submitHintId : undefined}
             onPointerDown={(event) => {
               if (needsAnswers) return
               if (event.button !== 0 || event.isPrimary === false) return
@@ -1017,13 +703,8 @@ export default function QuestionCard({
             }}
             disabled={(!canSubmit && !needsAnswers) || disabled || selectionLocked || submitting}
           >
-            {submitHint || submitLabel}
+            {submitLabel}
           </button>
-          {/* A list card's refusal sits under its Submit: the button the owner
-              just pressed stays where it was. */}
-          {submitError && !answered && !locallyQueued && inputRequests && (
-            <div className="qcard__submit-error qcard__submit-error--after" role="status">{submitError}</div>
-          )}
         </>
       )}
     </div>

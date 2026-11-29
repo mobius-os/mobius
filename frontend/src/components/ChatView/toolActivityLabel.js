@@ -3,7 +3,6 @@ import { peerMessageCardModel } from './peerMessageCard.js'
 import { appActivityLabel } from './appActivityCard.js'
 import { runningBackgroundTask } from './toolTasks.js'
 import { toolBlockFailed } from './toolResultFormat.js'
-import { ASKED_QUESTIONS_TOOL, askedQuestionsLabel } from './askedQuestionsActivity.js'
 
 // Owner-facing activity labels for raw tool names. Collapsed summary lines
 // (the activity-group header, a running tool's header) speak in activities —
@@ -32,8 +31,6 @@ const ACTIVITY_LABELS = new Map([
   ['Workflow', 'Working in the background'],
   ['TaskOutput', 'Working in the background'],
   ['AskUserQuestion', 'Asking you'],
-  // A request-list card the agent carried on past (askedQuestionsActivity.js).
-  [ASKED_QUESTIONS_TOOL, 'Asking you'],
   ['Skill', 'Using skills'],
   // Image-viewing (owner ref 2026-07-17). Codex will emit ViewImage directly
   // once its ImageViewThreadItem is wired; a Claude image view is a Read of an
@@ -89,7 +86,6 @@ const PAST_LABELS = new Map([
   ['Workflow', 'Worked in the background'],
   ['TaskOutput', 'Worked in the background'],
   ['AskUserQuestion', 'Asked you'],
-  [ASKED_QUESTIONS_TOOL, 'Asked questions'],
   ['Skill', 'Used skills'],
   ['ViewImage', 'Viewed images'],
   ['ImageGen', 'Generated images'],
@@ -141,7 +137,6 @@ const PAST_SINGULAR = new Map([
   ['Generated images', 'Generated an image'],
   ['Tried to generate images', 'Tried to generate an image'],
   ['Used skills', 'Used a skill'],
-  ['Asked questions', 'Asked a question'],
 ])
 
 // A small muted type glyph keyed off the FIRST activity in a settled line
@@ -285,6 +280,30 @@ function controlInputValue(input, key) {
   return match ? match[1].trim() : undefined
 }
 
+/**
+ * What an `owner_input` call asked, read from its input for the row's
+ * detail: `{ op, key, kind, prompt, context, options: [{ label,
+ * description }] }`, or null for any other tool.
+ */
+export function ownerInputAsked(tool) {
+  if (bareControlName(tool?.tool) !== 'owner_input') return null
+  const text = key => {
+    const value = controlInputValue(tool.input, key)
+    return typeof value === 'string' ? value.trim() : ''
+  }
+  let options = controlInputValue(tool.input, 'options')
+  if (typeof options === 'string') {
+    try { options = JSON.parse(options) } catch { options = [{ label: options }] }
+  }
+  return {
+    op: text('op'), key: text('key'), kind: text('kind'), prompt: text('prompt'), context: text('context'),
+    options: (Array.isArray(options) ? options : [])
+      .map(option => (typeof option === 'string' ? { label: option } : option))
+      .filter(option => typeof option?.label === 'string')
+      .map(option => ({ label: option.label, description: typeof option.description === 'string' ? option.description : '' })),
+  }
+}
+
 function summaryValue(input, key) {
   const value = controlInputValue(input, key)
   return typeof value === 'string' ? value.trim() : ''
@@ -398,7 +417,6 @@ export function toolCallLabel(tool) {
   if (name === 'AppActivity') return appActivityLabel(tool)
   if (name === 'MemoryRecall') return memoryRecallLabel(tool)
   if (name === 'PeerMessage') return peerMessageLabel(tool)
-  if (name === ASKED_QUESTIONS_TOOL) return askedQuestionsLabel(tool)
   const controlCall = controlCallLabel(tool)
   if (controlCall) return controlCall
   if (CATEGORY_ONLY.has(name)) {

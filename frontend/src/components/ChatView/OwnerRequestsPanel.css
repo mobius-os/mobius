@@ -1,0 +1,64 @@
+/* The owner-requests panel builds on the grouped question card (QuestionCard.css). */
+
+.owner-requests__context {
+  margin: -2px 0 8px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre-line;
+}
+
+/* "Updated" or "This question changed" beside an entry's header. */
+.qcard__header:has(.owner-requests__tag) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+.owner-requests__tag {
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: 999px;
+  color: var(--accent-text, var(--accent));
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.owner-requests__secret-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--green-text, var(--green));
+}
+
+/* Restart now acts on its own entry, never through the shared Submit. */
+.qcard--grouped .qcard__submit.owner-requests__restart {
+  width: 100%;
+  margin: 0 0 10px;
+}
+
+/* A refusal follows the shared Submit, so the button just pressed stays put. */
+.qcard--grouped .owner-requests__error {
+  margin: -8px 16px 16px;
+}
+
+/* A hidden answer continuation, read back in the transcript. */
+.owner-answers {
+  display: grid;
+  gap: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.owner-answers__title {
+  font-weight: 600;
+}
+.owner-answers__prompt::after {
+  content: ' — ';
+}
+.owner-answers__value {
+  color: var(--text);
+  white-space: pre-line;
+}

@@ -15,7 +15,7 @@ test('a restart that was only offered reads as the owner\'s move, not a check in
   assert.equal(restartOnlyOffered(wait), true)
   assert.equal(waitNeedsOwner(wait), true)
   const shown = waitPresentation(wait)
-  assert.equal(shown.summary, 'press Restart now on the card')
+  assert.equal(shown.summary, 'press Restart now')
   assert.doesNotMatch(`${shown.summary} ${shown.checker}`, /next check|every/i)
 })
 

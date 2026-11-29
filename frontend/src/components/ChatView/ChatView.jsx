@@ -1,12 +1,7 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
-import { RequestEntryActionsContext } from './requestEntryActionsContext.js'
-import {
-  applyRequestEntryStateToMessages,
-  cardMarkersAfterLiveCard,
-  openCardBarrier,
-  pressRestartOnce,
-} from './requestEntries.js'
+import OwnerRequestsPanel, { OwnerAnswersItem } from './OwnerRequestsPanel.jsx'
+import { ownerRequestsOf, restartPressOutcome } from './ownerRequests.js'
 import {
   chatCompactingKind,
   compactionNotice,
@@ -784,10 +779,10 @@ export default function ChatView({
   // restores it on reload and names the exact unanswered card that owns the
   // composer barrier.
   const [liveQuestionId, setLiveQuestionId] = useState(() => cached?.pending_question_id ?? null)
-  // The open request-list card (chat.open_request_card_id). It is shown and
-  // answerable but, unlike pending_question_id, never bars the composer or a
-  // turn: the owner may write instead of answering.
-  const [openRequestCardId, setOpenRequestCardId] = useState(() => cached?.open_request_card_id ?? null)
+  // The chat's open owner requests (`owner_requests`), drawn as one panel at
+  // the transcript's tail. Detail, runtime, cache and the stream event all
+  // replace it whole; unlike pending_question_id it never bars the composer.
+  const [ownerRequests, setOwnerRequests] = useState(() => ownerRequestsOf(cached))
   // Acceptance and response activity may commit in either order. One explicit
   // reducer owns that handshake so neither boundary can move the card alone.
   const [questionFollowHandoff, dispatchQuestionFollowHandoff] = useReducer(
@@ -1548,7 +1543,7 @@ export default function ChatView({
         setActiveAssistantMessageId(data.active_assistant_message_id || null)
       }
       setLiveQuestionId(data.pending_question_id || null)
-      setOpenRequestCardId(data.open_request_card_id || null)
+      setOwnerRequests(ownerRequestsOf(data))
       if (Array.isArray(data.waits)) setArmedWaits(data.waits)
       setServerHandoff(data.handoff || null)
       if (!staleSnapshot) setChatCompacting(chatId, data.compacting || null)
@@ -1565,7 +1560,7 @@ export default function ChatView({
         pending_messages: data.pending_messages || [],
         pending_revision: data.pending_revision,
         pending_question_id: data.pending_question_id || null,
-        open_request_card_id: data.open_request_card_id || null,
+        owner_requests: ownerRequestsOf(data),
         ...(adoptAssistantOwner ? {
           activeAssistantMessageId: data.active_assistant_message_id || null,
         } : {}),
@@ -1756,7 +1751,7 @@ export default function ChatView({
       setGoalPresentationLocalState(runtimeGoal)
       const pendingQuestionId = runtime.pendingQuestionId
       setLiveQuestionId(pendingQuestionId)
-      setOpenRequestCardId(data.open_request_card_id || null)
+      setOwnerRequests(ownerRequestsOf(data))
       if (Array.isArray(data.waits)) setArmedWaits(data.waits)
       setServerHandoff(data.handoff || null)
       setChatCompacting(chatId, data.compacting || null)
@@ -1773,7 +1768,7 @@ export default function ChatView({
         pending_messages: serverPending,
         pending_revision: data.pending_revision,
         pending_question_id: pendingQuestionId,
-        open_request_card_id: data.open_request_card_id || null,
+        owner_requests: ownerRequestsOf(data),
         ...(adoptAssistantOwner ? {
           activeAssistantMessageId: runtime.activeAssistantMessageId,
         } : {}),
@@ -1899,7 +1894,7 @@ export default function ChatView({
     disconnect,
     clearStreamItems,
     patchQuestionAnswers,
-    patchRequestEntryState,
+    attachStartedTurn,
     lastReadAtRef: streamLastReadAtRef,
   } = useStreamConnection(chatId, {
     onOwnerSendAccepted: () => { void modelQueries.prefs.invalidate(queryClient) },
@@ -2037,14 +2032,11 @@ export default function ChatView({
       }
       forgetSendIntent({ cidList: consumedCids })
     },
-    onLiveQuestion: (questionId, info) => {
-      const markers = cardMarkersAfterLiveCard(questionId, info)
-      if ('liveQuestionId' in markers) setLiveQuestionId(markers.liveQuestionId)
-      setOpenRequestCardId(markers.openRequestCardId)
+    onLiveQuestion: setLiveQuestionId,
+    onOwnerRequests: (requests) => {
+      setOwnerRequests(requests)
+      updateChatRuntimeCache(queryClient, chatMessagesQueryKey(chatId), { owner_requests: requests })
     },
-    // The live card is already patched; keep the transcript (and so the
-    // cached chat detail) in step for a card that was promoted before it.
-    onInputRequestSettled: event => commitRequestEntryState(event),
     onQuestionResponseStart: handleQuestionResponseStart,
     onContextUsage: setLiveContext,
     onSteeredIntoTurn: ({
@@ -2686,7 +2678,7 @@ export default function ChatView({
       setGoalPresentationLocalState(goalPresentationFromRuntime(runtime))
       hadMessagesRef.current = visibleMessages.length > 0
       setLiveQuestionId(runtime.pending_question_id || null)
-      setOpenRequestCardId(runtime.open_request_card_id || null)
+      setOwnerRequests(ownerRequestsOf(runtime))
       setArmedWaits(Array.isArray(runtime.waits) ? runtime.waits : [])
       setServerHandoff(runtime.handoff || null)
       setBackgroundHelpers(normalizeBackgroundHelpers(runtime.background_helpers))
@@ -2843,7 +2835,7 @@ export default function ChatView({
           pending_messages: runtime.pending_messages || [],
           pending_revision: runtime.pending_revision,
           pending_question_id: runtime.pending_question_id || null,
-          open_request_card_id: runtime.open_request_card_id || null,
+          owner_requests: ownerRequestsOf(runtime),
           waits: runtime.waits || [],
           background_helpers: normalizeBackgroundHelpers(
             runtime.background_helpers,
@@ -4117,14 +4109,6 @@ export default function ChatView({
       const recoveredRows = keepsCurrentTurn
         ? []
         : (startedMessagesFromResponse(response) || [])
-      // The card's picks by option id travel with its answers, exactly as
-      // sent and saved, so the answered card tells a typed reply from a pick
-      // the way the saved card does after a reload.
-      const answerDisposition = {
-        ...(questionSubmissionContext?.selected_options ? { selected_options: questionSubmissionContext.selected_options } : {}),
-        ...response,
-        attachments: questionSubmissionContext?.attachments,
-      }
       if (resolvedAnswers) {
         commitMessages(prev => {
           const updated = [...prev]
@@ -4134,7 +4118,7 @@ export default function ChatView({
             msg.blocks = (msg.blocks || []).map(b => {
               if (b.type !== 'question') return b
               if (questionId && b.question_id !== questionId) return b
-              return { ...b, ...questionAnswerPatch(response.answers || resolvedAnswers, answerDisposition) }
+              return { ...b, ...questionAnswerPatch(response.answers || resolvedAnswers, { ...response, attachments: questionSubmissionContext?.attachments }) }
             })
             updated[lastIdx] = msg
           }
@@ -4145,7 +4129,7 @@ export default function ChatView({
         })
         // A mid-turn question may still live in streamItems rather than the
         // durable message list. Keep both render sources in agreement.
-        patchQuestionAnswers(questionId, response.answers || resolvedAnswers, answerDisposition)
+        patchQuestionAnswers(questionId, response.answers || resolvedAnswers, { ...response, attachments: questionSubmissionContext?.attachments })
       }
       // Acceptance and visible response activity are deliberately separate.
       // Keep the card fixed through this answer-only commit; the stream hook
@@ -4173,10 +4157,7 @@ export default function ChatView({
       // drawer recency immediately, instead of waiting for the resumed turn to
       // finish and emit its terminal refresh.
       onOwnerActivityRef.current?.()
-      if (questionId) {
-        setLiveQuestionId(prev => prev === questionId ? null : prev)
-        setOpenRequestCardId(prev => prev === questionId ? null : prev)
-      }
+      if (questionId) setLiveQuestionId(prev => prev === questionId ? null : prev)
       // A composer send may have discovered this hidden question through the
       // backend's 409 guard. Its recovery notice is stale once the answer
       // commits; the preserved draft itself remains untouched.
@@ -4237,48 +4218,60 @@ export default function ChatView({
     patchQuestionAnswers,
   ])
 
-  // One entry of a request-list card settled on its own. Leave the transcript
-  // untouched when nothing changes, so its authoritative version survives.
-  const commitRequestEntryState = useCallback((event) => {
-    const next = applyRequestEntryStateToMessages(messagesRef.current, event)
-    if (next !== messagesRef.current) commitMessages(next)
-  }, [messagesRef, commitMessages])
+  // The chat's open requests as the server holds them now, read once.
+  const readOwnerRequests = useCallback(async () => {
+    const data = await jsonOrThrow(await api.chats.runtime(chatId, { timeoutMs: CHAT_FETCH_TIMEOUT_MS }), 'Runtime refresh failed')
+    const requests = ownerRequestsOf(data)
+    if (!chatIdStaleRef.current) setOwnerRequests(requests)
+    return requests
+  }, [chatId])
 
-  // Restart now on one entry of the open request-list card. It settles only
-  // that entry: no answers are sent, no turn starts, the rest of the card
-  // stays open, and the press is never queued on this device for later.
-  const pressRestartEntry = useCallback(async ({ questionId, requestId, selectedOptions }) => {
-    // The server checks the press against the current card; nothing is
-    // refused locally. A failed press is never resent: the entry says what
-    // the chat, read once, now shows.
-    const response = await pressRestartOnce({
-      send: streamSend,
-      questionId,
-      requestId,
-      selectedOptions,
-      readDetail: async () => {
-        const res = await apiFetch(`${chatPath(chatId)}?limit=20&compact=1`, { timeoutMs: CHAT_FETCH_TIMEOUT_MS })
-        if (!res.ok) throw new Error(`CHAT_FETCH_FAILED_${res.status}`)
-        return res.json()
-      },
-    }).catch(async (err) => {
-      if (err?.restartPress === 'gone') await fetchMessages({ force: true, authoritative: true })
-      throw err
-    })
+  // Answers to some of the open requests, through their own endpoint. The
+  // hidden continuation they wrote joins the transcript (as its "You
+  // answered" row), and a turn they started attaches like a recovered card
+  // answer. A refusal as changed keeps the drafts and re-reads the list.
+  const submitOwnerAnswers = useCallback(async (body) => {
+    let data
+    try {
+      data = await jsonOrThrow(await api.chats.ownerAnswers(chatId, body), 'Answers failed')
+    } catch (error) {
+      if (error?.code === 'request_changed') void readOwnerRequests().catch(() => {})
+      throw error
+    }
+    if (chatIdStaleRef.current) return data
+    if (Array.isArray(data.requests)) setOwnerRequests(data.requests)
+    const rows = startedMessagesFromResponse(data) || []
+    if (rows.length) commitMessages(prev => appendMessageBatch(prev, rows))
+    if (data.status === 'started') {
+      bridgeHook.markBridged()
+      activeAssistantDataKeyRef.current = null
+      onMessageStartRef.current?.()
+      sendingRef.current = true
+      setSending(true)
+      setServerRunningState(true)
+      attachStartedTurn()
+    }
     onOwnerActivityRef.current?.()
-    return response
-  }, [chatId, streamSend, fetchMessages])
+    return data
+  }, [chatId, commitMessages, readOwnerRequests, attachStartedTurn, bridgeHook, setServerRunningState])
 
-  // The entry hears its new state from the press (or its sealed submit) and
-  // reports it here: the one place that commits it to the transcript and the
-  // live card.
-  const requestEntryActions = useMemo(() => ({
-    pressRestartEntry,
-    applyEntryState: (questionId, requestId, state) => {
-      commitRequestEntryState({ question_id: questionId, request_id: requestId, state })
-      patchRequestEntryState(questionId, requestId, state)
-    },
-  }), [pressRestartEntry, commitRequestEntryState, patchRequestEntryState])
+  // Restart now on one restart request. Sent once: after a failure the chat
+  // is read once and the panel says whether the press was recorded, is still
+  // offered, or is no longer offered; it is never resent by itself.
+  const pressOwnerRestart = useCallback(async ({ request }) => {
+    try {
+      const data = await jsonOrThrow(await api.chats.ownerRestart(chatId, request.id, request.revision), 'Restart failed')
+      if (Array.isArray(data.requests) && !chatIdStaleRef.current) setOwnerRequests(data.requests)
+      onOwnerActivityRef.current?.()
+      return data
+    } catch (error) {
+      error.pressOutcome = await readOwnerRequests().then(
+        requests => restartPressOutcome(requests, request, error),
+        () => 'offered',
+      )
+      throw error
+    }
+  }, [chatId, readOwnerRequests])
 
   const {
     preparing: preparingCompaction, compactionProgress,
@@ -5581,23 +5574,25 @@ export default function ChatView({
   // marker instead of the card's block position is what lets a still-open card
   // trailed by parallel output or a terminal error keep blocking the composer.
   // The live-stream branch covers the window before the question_id persists.
-  const liveStreamQuestion = activeAssistantIsStreaming
+  const pendingStreamQuestion = activeAssistantIsStreaming
     ? streamItems.find(it => it.type === 'question' && !it.answers)
     : null
   const chatDiffEntries = useMemo(() => collectChatDiffs([
     ...messages,
     { role: 'assistant', blocks: streamItems },
   ]), [messages, streamItems])
-  // Answerability prefers the durable pending_question_id marker; during the
+  const hasPendingQuestion = !!pendingStreamQuestion || !!liveQuestionId
+
+  // Answerability id: prefer the durable pending_question_id marker; during the
   // streaming window BEFORE that marker persists (or reaches the client via a
-  // runtime poll), the live streamed question's own id makes its card
-  // answerable immediately, mirroring the composer lock. Without it, a
-  // freshly-streamed question is un-answerable until the marker lands, the
-  // regression that broke the AskUserQuestion / Q&A e2e flows. A request-list
-  // card is answerable but never bars the composer.
-  const { hasPendingQuestion, answerableQuestionId } = openCardBarrier({
-    liveQuestionId, openRequestCardId, liveStreamQuestion,
-  })
+  // runtime poll), fall back to the live streamed question's own id so its card
+  // is answerable immediately. This mirrors the composer lock, which already
+  // trusts pendingStreamQuestion. Without it, a freshly-streamed question is
+  // un-answerable until the marker lands — the regression that broke the
+  // AskUserQuestion / Q&A e2e flows.
+  const answerableQuestionId = liveQuestionId
+    || pendingStreamQuestion?.question_id
+    || null
 
   // A live question parks Codex's JSON-RPC reader inside request_user_input.
   // turn/steer cannot be acknowledged until that question is released, so a
@@ -6410,7 +6405,6 @@ export default function ChatView({
             elastic min-height out of the spacer formula at all times. */}
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
-        <RequestEntryActionsContext.Provider value={requestEntryActions}>
         <PeerTimelineContext.Provider value={peerTimeline}>
         <ul className="chat__list" style={{ minHeight: 0 }}>
           {displayedMessages.flatMap((msg, i) => {
@@ -6424,7 +6418,15 @@ export default function ChatView({
             if (replyGroup) return i === replyGroup.start
               ? [peerRows, renderAssistantReply(replyGroup)] : []
             const projectedMsg = peerTimeline.messages[i] || msg
-            if (projectedMsg.hidden) return [peerRows]
+            if (projectedMsg.hidden) {
+              // An owner answer's hidden continuation reads back as one row.
+              const ownerAnswers = projectedMsg.owner_answers
+              return Array.isArray(ownerAnswers) && ownerAnswers.length ? [peerRows, (
+                <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className="chat__msg chat__msg--marker" data-key={messageKey(msg, offset + i)}>
+                  <OwnerAnswersItem answers={ownerAnswers} />
+                </li>
+              )] : [peerRows]
+            }
             const ownerBatch = ownerMessageBatch(displayedMessages, i)
             if (ownerBatch && !ownerBatch.first) return [peerRows]
             const renderedMsg = ownerBatch
@@ -6536,9 +6538,18 @@ export default function ChatView({
               </li>
             )
           })()}
+          {/* The chat's open requests: one standing panel after everything
+              else, never part of the saved transcript. */}
+          <OwnerRequestsPanel
+            chatId={chatId}
+            requests={ownerRequests}
+            turnActive={turnActive}
+            onSubmitAnswers={submitOwnerAnswers}
+            onPressRestart={pressOwnerRestart}
+            onInternalNav={internalNav}
+          />
         </ul>
         </PeerTimelineContext.Provider>
-        </RequestEntryActionsContext.Provider>
         </LocalAnswersContext.Provider>
         </AppBlockChatContext.Provider>
 

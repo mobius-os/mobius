@@ -10,7 +10,7 @@ const vite = await createSsrRenderServer({
   plugins: [{
     name: 'owner-card-hooks', enforce: 'pre',
     transform(source, id) {
-      if (/\/(QuestionCard\.jsx|useFileUpload\.js|RequestEntries\.jsx|SecureInputCard\.jsx)$/.test(id)) {
+      if (/\/(QuestionCard\.jsx|useFileUpload\.js|OwnerRequestsPanel\.jsx|SecureInputCard\.jsx)$/.test(id)) {
         return source
           .replaceAll("from 'react'", "from 'owner-card-hooks'")
           .replaceAll("from '../../api/client.js'", "from 'owner-card-api'")
@@ -43,7 +43,7 @@ const vite = await createSsrRenderServer({
 })
 export const { renderHook } = await vite.ssrLoadModule(hooksPath)
 export const { default: QuestionCard } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
-export const { RestartEntry, SecretEntry } = await vite.ssrLoadModule('/src/components/ChatView/RequestEntries.jsx')
+export const { default: OwnerRequestsPanel, SecretEntry } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 export const { default: SecureInputCard } = await vite.ssrLoadModule('/src/components/ChatView/SecureInputCard.jsx')
 after(() => vite.close())
 

@@ -76,10 +76,11 @@ function runtimeFieldMatches(current, field, value) {
     if (currentValue === nextValue) return true
     return JSON.stringify(currentValue) === JSON.stringify(nextValue)
   }
-  // Waits arrive as a fresh array every response, so a reference compare
-  // would defeat the skip guard and persist the whole chat again.
-  if (field === 'waits') {
-    const currentValue = current?.waits || []
+  // Waits and owner requests arrive as a fresh array every response, so a
+  // reference compare would defeat the skip guard and persist the whole chat
+  // again.
+  if (field === 'waits' || field === 'owner_requests') {
+    const currentValue = current?.[field] || []
     const nextValue = value || []
     if (currentValue === nextValue) return true
     return JSON.stringify(currentValue) === JSON.stringify(nextValue)

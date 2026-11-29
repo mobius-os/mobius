@@ -189,7 +189,7 @@ export function waitPresentation(wait, now = Date.now()) {
       command,
       condition: waitConditionLabel(wait.description) || 'Restart Möbius',
       owner: 'You',
-      summary: 'press Restart now on the card',
+      summary: 'press Restart now',
       checker: 'Starts when you press Restart now',
       activity: 'Not started',
       timeoutLabel: 'Wake-up',

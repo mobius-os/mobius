@@ -1036,6 +1036,17 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/runtime`,
       options,
     ),
+    // Answer some of the chat's open owner requests:
+    // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
+    ownerAnswers: (chatId, body) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/answers`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+    // Restart now on one restart request, at the revision shown.
+    ownerRestart: (chatId, requestId, revision) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,
+      { method: 'POST', body: JSON.stringify({ revision }) },
+    ),
     activity: (chatId, { before, limit = 50, ...options } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/activity?${new URLSearchParams({ limit, ...(before ? { before } : {}) })}`,
       options,
@@ -1151,8 +1162,8 @@ export const api = {
       `/secure-inputs/${encodeURIComponent(chatId)}/${encodeURIComponent(requestId)}/submit`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
-    // A request-list card's secret entry names the card and the revision it
-    // shows (`{ question_id, request_revision }`), so a stale tab cancels nothing.
+    // A request names the revision the owner was shown (`{ request_revision }`),
+    // so a stale tab cancels nothing.
     cancel: (chatId, requestId, shown = {}) => apiFetch(
       `/secure-inputs/${encodeURIComponent(chatId)}/${encodeURIComponent(requestId)}/cancel`,
       { method: 'POST', body: JSON.stringify(shown) },

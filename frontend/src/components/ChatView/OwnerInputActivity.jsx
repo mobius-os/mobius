@@ -1,28 +1,30 @@
-/* The "Asked a question" activity row: a tool-call row whose detail lists what a card asked. */
+/* An owner_input tool row: a tool-call row whose detail shows what the agent asked the owner. */
 
 import { useId, useRef } from 'react'
 import { InlineMarkdown, StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import { useDisclosureState } from './disclosureState.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
-import { toolActivityIcon, toolCallLabel } from './toolActivityLabel.js'
-import { ASKED_QUESTIONS_TOOL } from './askedQuestionsActivity.js'
+import { effectiveToolName, toolActivityIcon, toolCallLabel } from './toolActivityLabel.js'
+
+const KIND_LABELS = { approval: 'Approval', restart: 'Restart Möbius', secret: 'Secure input' }
 
 /**
- * Rendered by ToolBlock for the AskedQuestions activity, in the generic tool
- * row's own classes. Its detail is read-only: nothing in it can be chosen,
- * typed or sent.
+ * Rendered by ToolBlock for an `owner_input` call, in the generic tool row's
+ * own classes. `asked` is ownerInputAsked(t). Its detail is read-only: the
+ * request itself is answered on the owner-requests panel.
  */
-export default function AskedQuestionsActivity({ t, chatId, compact = false, disclosureKey, onInternalNav }) {
+export default function OwnerInputActivity({ t, asked, chatId, compact = false, disclosureKey, onInternalNav }) {
   const [open, setOpen] = useDisclosureState(chatId, disclosureKey)
   const headerRef = useRef(null)
   const detailRef = useRef(null)
   const headerId = useId()
   const detailId = useId()
   const label = toolCallLabel(t)
-  const iconKind = toolActivityIcon(ASKED_QUESTIONS_TOOL)
+  const iconKind = toolActivityIcon(effectiveToolName(t))
+  const facts = [asked.op, asked.key, asked.kind && (KIND_LABELS[asked.kind] || asked.kind)].filter(Boolean).join(' · ')
   return (
-    <div className={`chat__tool chat__tool--done${compact ? ' chat__tool--compact' : ''}`}>
+    <div className={`chat__tool chat__tool--${t.status === 'running' ? 'running' : 'done'}${compact ? ' chat__tool--compact' : ''}`}>
       <button
         ref={headerRef}
         id={headerId}
@@ -50,15 +52,18 @@ export default function AskedQuestionsActivity({ t, chatId, compact = false, dis
         aria-labelledby={headerId}
         hidden={!open}
       >
-        {open && (t.asked || []).map(entry => (
-          <div key={entry.key} className="chat__tool-section chat__asked-entry">
-            {entry.label && <span className="chat__tool-section-label">{entry.label}</span>}
-            <div className="chat__asked-prompt">
-              <StandardMarkdown text={entry.prompt} literalTags onInternalNav={onInternalNav} />
-            </div>
-            {entry.options.length > 0 && (
+        {open && (
+          <div className="chat__tool-section">
+            {facts && <span className="chat__tool-section-label">{facts}</span>}
+            {asked.prompt && (
+              <div className="chat__asked-prompt">
+                <StandardMarkdown text={asked.prompt} literalTags onInternalNav={onInternalNav} />
+              </div>
+            )}
+            {asked.context && <div className="chat__asked-context">{asked.context}</div>}
+            {asked.options.length > 0 && (
               <ul className="chat__asked-options">
-                {entry.options.map((option, i) => (
+                {asked.options.map((option, i) => (
                   <li key={i}>
                     <InlineMarkdown text={option.label} />
                     {option.description && <span className="chat__asked-option-desc"> · <InlineMarkdown text={option.description} /></span>}
@@ -67,7 +72,7 @@ export default function AskedQuestionsActivity({ t, chatId, compact = false, dis
               </ul>
             )}
           </div>
-        ))}
+        )}
       </div>
     </div>
   )

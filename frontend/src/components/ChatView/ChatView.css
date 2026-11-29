@@ -1563,13 +1563,18 @@
   overflow-wrap: anywhere;
 }
 
-/* "Asked a question": what a card asked, read like the skill list above. */
+/* An owner_input row's detail: what the agent asked, read like the skill list above. */
 .chat__asked-prompt {
   color: var(--text);
   font-size: 12.5px;
   overflow-wrap: anywhere;
 }
 .chat__asked-prompt .md-paragraph { margin: 0; padding: 0; line-height: inherit; }
+.chat__asked-context {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: pre-line;
+}
 .chat__asked-options {
   margin: 2px 0 0;
   padding-left: 1.2em;

@@ -1,0 +1,228 @@
+/* The owner-requests panel's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
+
+// The chat's open requests (`owner_requests`) are the server's projection;
+// `local` is this tab's part: drafts, what it sent or pressed, and refusals.
+// Every entry the panel draws has exactly one of these states.
+export const OFFERED = 'offered' // open, nothing typed or picked
+export const DRAFTED = 'drafted' // open, with an answer for this revision
+export const UPDATED = 'updated' // open, with a draft typed for an older revision
+export const CHANGED = 'changed' // the server refused an answer to this revision
+export const SENDING = 'sending' // in a submission still in flight
+export const SENT = 'sent' // accepted; read-only until the turn it started ends
+export const SECRET_OPEN = 'secret_open'
+export const SECRET_CONSUMING = 'secret_consuming'
+export const SECRET_DONE = 'secret_done' // this tab entered or cancelled it
+export const RESTART_PRESSING = 'restart_pressing'
+export const RESTART_REQUESTED = 'restart_requested'
+
+// States the owner can still edit, and the shared Submit carry an answer from.
+const ANSWERABLE = new Set([OFFERED, DRAFTED, UPDATED, CHANGED])
+export const isEditable = state => ANSWERABLE.has(state)
+// Settlements this tab made that leave once a turn after them has ended.
+const LEAVES_AFTER_TURN = new Set([SENT, SECRET_DONE])
+
+export function initialOwnerRequestsLocal(drafts = {}) {
+  return { drafts, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null }
+}
+
+function filled(request, draft) {
+  if (!draft) return false
+  if (String(draft.text || '').trim()) return true
+  return request.kind !== 'restart' && (draft.selected || []).length > 0
+}
+
+function openState(request, local) {
+  if (request.kind === 'secret') {
+    return request.state?.status === 'consuming' ? SECRET_CONSUMING : SECRET_OPEN
+  }
+  const draft = local.drafts[request.id]
+  if (local.changed[request.id] === request.revision) return CHANGED
+  if (!filled(request, draft)) return OFFERED
+  return draft.revision === request.revision ? DRAFTED : UPDATED
+}
+
+/**
+ * What the panel shows: `entries` in place order, each `{ id, index, request,
+ * state, answer, note }`, and the shared Submit's `{ visible, ready, count, total,
+ * label }`. `answer` is what the entry shows as picked and typed: the draft
+ * while open, what was sent once sent. An entry this tab settled stays where
+ * it was, even after the projection drops it.
+ */
+export function ownerRequestsView(requests, local) {
+  const open = (requests || []).filter(request => request?.id)
+  const shown = new Set()
+  const entries = open.map(request => {
+    const held = local.held[request.id]
+    // A request asked again after this tab settled it shows as asked now.
+    if (held && !(request.revision > held.request.revision)) {
+      shown.add(request.id)
+      return { id: request.id, request: held.request, state: held.status, answer: held.answer, secretStatus: held.secretStatus }
+    }
+    return {
+      id: request.id,
+      request,
+      state: openState(request, local),
+      answer: local.drafts[request.id] || null,
+      note: local.notes[request.id] || '',
+    }
+  })
+  const away = Object.values(local.held)
+    .filter(held => !shown.has(held.request.id) && !open.some(request => request.id === held.request.id))
+    .sort((a, b) => a.index - b.index)
+  for (const held of away) {
+    entries.splice(Math.min(held.index, entries.length), 0, {
+      id: held.request.id, request: held.request, state: held.status, answer: held.answer, secretStatus: held.secretStatus,
+    })
+  }
+  entries.forEach((entry, index) => { entry.index = index })
+  const answerable = entries.filter(entry => entry.request.kind !== 'secret' && ANSWERABLE.has(entry.state))
+  const count = answerable.filter(entry => entry.state === DRAFTED).length
+  const total = answerable.length
+  let label = count > 0 && count < total ? `Submit ${count} of ${total} answers` : 'Submit'
+  if (local.submitting) label = 'Submitting…'
+  else if (total === 0) label = 'Submitted'
+  return {
+    entries,
+    submit: {
+      visible: total > 0 || entries.some(entry => entry.state === SENDING || entry.state === SENT),
+      ready: count > 0 && !local.submitting,
+      count,
+      total,
+      label,
+    },
+  }
+}
+
+/** The answers endpoint's items for the entries a submission carries. */
+export function answerItems(entries) {
+  return entries.map(({ request, answer }) => {
+    const text = String(answer?.text || '')
+    const selected = request.kind === 'restart' ? [] : (answer?.selected || [])
+    return {
+      request_id: request.id,
+      revision: request.revision,
+      ...(selected.length ? { selected } : {}),
+      ...(text.trim() ? { text } : {}),
+    }
+  })
+}
+
+function edited(state, request, change) {
+  const prior = state.drafts[request.id]
+  const base = prior?.revision === request.revision ? prior : { selected: [], text: prior?.text || '' }
+  const draft = { ...base, ...change(base), revision: request.revision }
+  const { [request.id]: _refused, ...changed } = state.changed
+  return { ...state, drafts: { ...state.drafts, [request.id]: draft }, changed, error: '', cid: null }
+}
+
+function withHeld(state, id, update) {
+  const held = state.held[id]
+  if (!held) return state
+  return { ...state, held: { ...state.held, [id]: { ...held, ...update } } }
+}
+
+function withoutHeld(state, ids) {
+  const held = { ...state.held }
+  for (const id of ids) delete held[id]
+  return held
+}
+
+const sendingIds = state => Object.values(state.held)
+  .filter(held => held.status === SENDING).map(held => held.request.id)
+
+/** Owner actions and network outcomes. Every transition is here. */
+export function ownerRequestsReducer(state, action) {
+  switch (action.type) {
+    case 'pick': {
+      const { request, optionId } = action
+      return edited(state, request, draft => {
+        const on = draft.selected.includes(optionId)
+        if (request.kind === 'question' && request.multiple) {
+          return { selected: on ? draft.selected.filter(id => id !== optionId) : [...draft.selected, optionId] }
+        }
+        return { selected: on ? [] : [optionId] }
+      })
+    }
+    case 'type':
+      return edited(state, action.request, () => ({ text: action.text }))
+    case 'submit': {
+      const held = { ...state.held }
+      for (const entry of action.entries) {
+        held[entry.id] = { request: entry.request, index: entry.index, status: SENDING, answer: entry.answer, turnSeen: false }
+      }
+      return { ...state, held, submitting: true, error: '', cid: action.cid }
+    }
+    case 'submit_ok': {
+      const ids = sendingIds(state)
+      const held = { ...state.held }
+      const drafts = { ...state.drafts }
+      for (const id of ids) {
+        held[id] = { ...held[id], status: SENT }
+        delete drafts[id]
+      }
+      return { ...state, held, drafts, submitting: false, cid: null }
+    }
+    case 'submit_refused': {
+      const ids = sendingIds(state)
+      const changed = { ...state.changed }
+      if (action.code === 'request_changed') {
+        const named = action.requestIds?.length ? action.requestIds : ids
+        for (const id of named) {
+          const request = state.held[id]?.request
+          if (request) changed[id] = request.revision
+        }
+      }
+      // A refusal is final for these answers; a lost response may be retried
+      // with the same cid, which the server answers without a second write.
+      const cid = action.code === 'failed' || action.code === 'offline' ? state.cid : null
+      return { ...state, held: withoutHeld(state, ids), changed, submitting: false, error: action.code, cid }
+    }
+    case 'press': {
+      const { [action.entry.id]: _note, ...notes } = state.notes
+      return {
+        ...state,
+        notes,
+        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, turnSeen: false } },
+      }
+    }
+    case 'press_ok':
+      return withHeld(state, action.id, { status: RESTART_REQUESTED })
+    case 'press_failed':
+      // The chat was read once after the failure: either the press was
+      // recorded, or the entry is shown again with what that read said.
+      if (action.outcome === 'recorded') return withHeld(state, action.id, { status: RESTART_REQUESTED })
+      return { ...state, held: withoutHeld(state, [action.id]), notes: { ...state.notes, [action.id]: action.outcome } }
+    case 'secret_done':
+      return {
+        ...state,
+        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: SECRET_DONE, secretStatus: action.status, turnSeen: false } },
+      }
+    case 'turn': {
+      const held = {}
+      for (const [id, entry] of Object.entries(state.held)) {
+        if (action.active) held[id] = { ...entry, turnSeen: true }
+        else if (!(entry.turnSeen && LEAVES_AFTER_TURN.has(entry.status))) held[id] = entry
+      }
+      return { ...state, held }
+    }
+    default:
+      return state
+  }
+}
+
+/** The `owner_requests` of a chat detail, runtime or cache value. */
+export function ownerRequestsOf(data) {
+  return Array.isArray(data?.owner_requests) ? data.owner_requests : []
+}
+
+/**
+ * What a failed Restart now press amounts to, from the requests read once
+ * after it: recorded (the request left the list), offered again at the same
+ * revision (or refused as unavailable), or gone (changed since it was shown).
+ */
+export function restartPressOutcome(requests, request, error) {
+  const now = (requests || []).find(entry => entry?.id === request.id)
+  if (!now) return 'recorded'
+  if (now.revision !== request.revision) return 'gone'
+  return (error?.code || error?.detail?.code) === 'restart_unavailable' ? 'unavailable' : 'offered'
+}
