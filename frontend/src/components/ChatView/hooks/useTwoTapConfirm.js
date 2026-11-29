@@ -34,10 +34,9 @@ export default function useTwoTapConfirm(onConfirm, { resetKey, disabled = false
   // Derived, not synced: the render that brings a new target is already
   // disarmed, with no frame in which a tap could confirm it.
   const armed = !disabled && armedFor !== null && Object.is(armedFor.key, resetKey)
-  useEffect(() => {
-    // Drop a stale arming, so a key that comes back does not re-arm.
-    if (armedFor !== null && !armed) setArmedFor(null)
-  }, [armedFor, armed])
+  // Drop a stale arming while rendering, so a key that comes back does not
+  // re-arm. React re-renders at once; the next pass finds nothing to drop.
+  if (armedFor !== null && !armed) setArmedFor(null)
   useEffect(() => {
     // A disabled button loses focus without a dependable blur.
     if (disabled) setFocused(false)

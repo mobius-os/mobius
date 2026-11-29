@@ -295,7 +295,7 @@ test('the goal rail confirms and clears directly, sourced domain-neutrally', () 
   assert.match(chatView, /onClearItem=\{handleClearGoal\}/,
     'ChatView must wire the clear handler into the rail')
   // The rail itself stays domain-neutral: the label text comes from item data.
-  // Clearing uses the shared two-tap × (TwoTapButton, useTwoTapConfirm):
+  // Clearing uses the shared two-tap × (RowDismissButton, useTwoTapConfirm):
   // the first tap arms it, only a second tap within its window clears.
   assert.match(progressRail, /<RowDismissButton[\s\S]*?resetKey=\{item\.clearConfirmationKey\}[\s\S]*?onConfirm=\{\(\) => onClear\(item\)\}/,
     'the rail must render the clear × through the shared two-tap control')
