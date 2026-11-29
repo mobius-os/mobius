@@ -28,7 +28,6 @@ test('without a parent id, or for other failures, the notice stays plain copy', 
 test('an owner send the helper cannot take now shows why, with the parent chat linked', () => {
   const error = new ChatHttpError(409, {
     code: 'delegation_managed',
-    reason: 'helper_stopped',
     detail: 'This helper was stopped. Ask its parent chat to start a new one.',
     parentChatId: 'parent-1',
   })
@@ -37,22 +36,4 @@ test('an owner send the helper cannot take now shows why, with the parent chat l
   assert.match(html, /href="\/shell\?chat=parent-1"/)
   assert.match(html, />parent chat<\/a> to start a new one\.$/)
   assert.doesNotMatch(html, /Message it from its/)
-})
-
-test('a specific refusal that does not name the parent chat still links it', () => {
-  const error = new ChatHttpError(409, {
-    code: 'delegation_managed',
-    reason: 'helper_cannot_resume',
-    detail: 'This helper can’t continue.',
-    parentChatId: 'parent-2',
-  })
-  const html = render(h(Fragment, null, sendFailureNotice(error)))
-  assert.match(html, /^This helper can’t continue\. Open its <a [^>]*>parent chat<\/a>\.$/)
-  // Without a parent link it stays plain copy, the server's own words.
-  assert.equal(
-    sendFailureNotice(new ChatHttpError(409, {
-      code: 'delegation_managed', reason: 'helper_cannot_resume', detail: 'This helper can’t continue.',
-    })),
-    'This helper can’t continue. Open its parent chat.',
-  )
 })
