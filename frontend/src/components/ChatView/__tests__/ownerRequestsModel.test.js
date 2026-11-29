@@ -91,6 +91,15 @@ test('an answer sent while a turn already runs leaves when that turn ends', () =
   assert.equal(stateOf([], local, tone.id), undefined)
 })
 
+test('an answer whose turn ended while it was in flight leaves when it is accepted', () => {
+  let local = run([{ type: 'turn', active: true }, { type: 'type', request: tone, text: 'Casual' }])
+  local = reduce(local, submitting(all, local))
+  local = reduce(local, { type: 'turn', active: false })
+  assert.equal(stateOf([], local, tone.id), 'sending', 'still in flight')
+  local = reduce(local, { type: 'submit_ok' })
+  assert.equal(stateOf([], local, tone.id), undefined)
+})
+
 test('a restart requested stays after a turn ends', () => {
   const local = run([
     { type: 'press', entry: { id: restart.id, request: restart, index: 0 } }, { type: 'press_ok', id: restart.id },

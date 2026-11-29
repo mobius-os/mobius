@@ -2145,9 +2145,13 @@ class ChatWriterActor:
           # serving.  For a coalesced `_SnapshotReady`, `cmd.ack` is the
           # marker's None ack — the ack a caller awaits is the popped
           # snapshot's (`_inflight_ack`), so fail that too.
+          from app.owner_input_requests import RequestError
           if isinstance(exc, ScopedStartRefused):
             # An expected outcome the caller maps, not a writer failure.
             log.info("chat writer refused a scoped start: %s", exc)
+          elif isinstance(exc, (RequestError, RestartCardStateChanged)):
+            # An owner request that changed since it was read: refused, mapped.
+            log.info("chat writer refused %s: %s", type(cmd).__name__, exc)
           else:
             log.exception(
               "chat writer command failed: %s", type(cmd).__name__
@@ -5099,17 +5103,20 @@ class ChatWriterActor:
     """Claim a secret request's one-use consumer, once, before it runs.
 
     Claimable only while the owner is offered exactly the revision they
-    filled in. The pending -> consuming transition on the request's single
-    receipt is the at-most-once fence: a duplicate submission or a retry
-    finds it consuming.
+    filled in, asserted in the claiming commit: an agent's reword or
+    withdrawal landing after the read refuses the claim, and one that read
+    the request before fails its own condition. The pending -> consuming
+    transition on the request's single receipt is the at-most-once fence: a
+    duplicate submission or a retry finds it consuming.
     """
-    from app.owner_input_requests import offered
+    from app.owner_input_requests import offered, stage_fenced
 
     if row is None or row.chat_id != cmd.chat_id:
       return {"status": "closed"}
     if row.status != "pending":
       return {"status": row.status}
-    if not offered(request, chat, cmd.revision):
+    if not offered(request, chat, cmd.revision) or not stage_fenced(db, request, cmd.revision):
+      db.rollback()
       return {"status": "closed"}
     row.status = "consuming"
     if not _commit_or_rollback(db):
@@ -5122,7 +5129,8 @@ class ChatWriterActor:
 
     A consumer's outcome answers the request whatever it shows now, because
     its values already reached the immutable consumer: it must never be
-    offered again. The owner's Cancel applies only to the revision shown.
+    offered again. The owner's Cancel applies only to the revision shown,
+    asserted by its settling write; refused, it writes nothing.
     """
     from app.owner_input_requests import offered, stage_answered
     from app.saved_secure_inputs import SAFE_OUTCOMES
@@ -5135,13 +5143,19 @@ class ChatWriterActor:
       return {"status": row.status}
     if cmd.status != "cancelled" and row.status != "consuming":
       return {"status": "pending"}
-    if cmd.status == "cancelled" and not offered(request, chat, cmd.revision):
-      # A stale tab cancels nothing.
+    outcome = SAFE_OUTCOMES[cmd.outcome]
+    if cmd.status == "cancelled" and not (
+      offered(request, chat, cmd.revision)
+      and stage_answered(db, request, {"text": outcome, "status": cmd.status},
+                         revision=cmd.revision)
+    ):
+      # A stale tab, or a reword or withdrawal since the read, cancels nothing.
+      db.rollback()
       return {"status": "closed"}
+    if cmd.status != "cancelled" and request.status == "open":
+      stage_answered(db, request, {"text": outcome, "status": cmd.status})
     row.status = cmd.status
-    row.outcome = SAFE_OUTCOMES[cmd.outcome]
-    if request.status == "open":
-      stage_answered(db, request, {"text": row.outcome, "status": cmd.status})
+    row.outcome = outcome
     if chat is None:
       if not _commit_or_rollback(db):
         raise _PersistFailed("Secure input outcome did not persist")

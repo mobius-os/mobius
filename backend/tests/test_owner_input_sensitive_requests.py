@@ -1079,15 +1079,16 @@ def _reword_after_the_offer_check(monkeypatch, chat_id, key, spec):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["question", "approval"])
+@pytest.mark.parametrize("kind", ["question", "approval", "approval reply"])
 async def test_an_answer_never_lands_on_a_reword_committed_after_its_check(
   client, auth, chat, db, run_auth, monkeypatch, no_wake, kind,
 ):
   body = QUESTION if kind == "question" else APPROVAL
   inputs.edit(client, chat.id, run_auth, op="add", key="target", **body)
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  # A reply beside an approval leaves it open, and is refused all the same.
   answer = inputs.item("target", selected=["0"] if kind == "approval" else None,
-                       text="Casual" if kind == "question" else None)
+                       text=None if kind == "approval" else "Casual")
   raced = _reword_after_the_offer_check(monkeypatch, chat.id, "target",
                                         {"prompt": "Publish and email every customer?"})
 
@@ -1147,3 +1148,109 @@ async def test_a_claim_settled_elsewhere_tells_the_owners_view(
 
   assert told == [chat.id]
   assert inputs.shown(chat.id) == []
+
+
+async def _shown_secret(client, chat, run_auth, monkeypatch, tmp_path):
+  added = inputs.edit(client, chat.id, run_auth, op="add", key="mail-key",
+                      **inputs.secret_body(tmp_path))
+  assert added.status_code == 200, added.text
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  return inputs.request_row("mail-key")
+
+
+def _edit_after_the_writers_check(monkeypatch, chat_id, edit):
+  """The agent's edit commits right after the writer's own offer check (the
+  route checks first), before the writer's write."""
+  real_offered = requests.offered
+  calls = []
+
+  def offered_then_edited(row, chat_row, revision):
+    result = real_offered(row, chat_row, revision)
+    calls.append(result)
+    if result and calls.count(True) == 2:
+      with SessionLocal() as other:
+        edit(other)
+    return result
+
+  monkeypatch.setattr(requests, "offered", offered_then_edited)
+  return calls
+
+
+_SECRET_EDITS = {
+  "reworded": lambda chat_id: lambda s: requests.revise_request(
+    s, chat_id=chat_id, ref="mail-key", spec={"title": "A different connector key"}),
+  "withdrawn": lambda chat_id: lambda s: requests.withdraw(
+    s, chat_id=chat_id, ref="mail-key", reason="Not needed."),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", sorted(_SECRET_EDITS))
+@pytest.mark.parametrize("action", ["submit", "cancel"])
+async def test_a_secret_is_never_used_or_cancelled_past_an_edit_after_its_check(
+  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer, no_wake, action, edit,
+):
+  row = await _shown_secret(client, chat, run_auth, monkeypatch, tmp_path)
+  calls = _edit_after_the_writers_check(monkeypatch, chat.id, _SECRET_EDITS[edit](chat.id))
+
+  response = (inputs.submit_secret(client, auth, chat.id, row.id) if action == "submit"
+              else client.post(f"/api/secure-inputs/{chat.id}/{row.id}/cancel",
+                               headers=auth, json={"request_revision": row.revision}))
+
+  assert calls.count(True) >= 2, "the edit ran between the check and the write"
+  assert response.status_code == 410, response.text
+  assert consumer["seen"] == [], "no value reached the consumer"
+  after = inputs.request_row("mail-key")
+  assert (after.status, after.answer_json) == (
+    "open" if edit == "reworded" else "withdrawn", None)
+  with SessionLocal() as session:
+    assert session.get(models.SavedSecureInput, row.id).status == "pending"
+    assert session.get(models.Chat, chat.id).pending_messages in (None, [])
+
+
+@pytest.mark.asyncio
+async def test_a_platform_withdrawal_never_overwrites_an_answer_committed_after_its_read(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  real_open = requests.open_requests
+
+  def read_then_answered(session, chat_id):
+    rows = real_open(session, chat_id)
+    with SessionLocal() as other:
+      other_row = other.get(models.OwnerInputRequest, rows[0].id)
+      assert requests.stage_answered(other, other_row, {"selected": ["0"]})
+      other.commit()
+    return rows
+
+  monkeypatch.setattr(requests, "open_requests", read_then_answered)
+  with SessionLocal() as session:
+    requests.stage_approvals_withdrawn(
+      session, chat.id, {APPROVAL["work_key"]}, reason="Claim released.")
+    session.commit()
+
+  row = inputs.request_row("publish-notes")
+  assert (row.status, row.answer_json, row.outcome_json) == ("answered", {"selected": ["0"]}, None)
+
+
+@pytest.mark.asyncio
+async def test_a_rolled_back_withdrawal_tells_the_owners_view_nothing(
+  client, chat, db, run_auth, monkeypatch,
+):
+  from app import chat as chat_mod
+
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  told = []
+  monkeypatch.setattr(chat_mod, "publish_owner_requests_changed", told.append)
+  with SessionLocal() as session:
+    requests.stage_approvals_withdrawn(
+      session, chat.id, {APPROVAL["work_key"]}, reason="Claim released.")
+    session.rollback()
+    # A later, unrelated commit on the same session.
+    session.get(models.Chat, chat.id).title = "Renamed"
+    session.commit()
+
+  assert told == []
+  assert inputs.request_row("publish-notes").status == "open"

@@ -191,7 +191,9 @@ export function ownerRequestsReducer(state, action) {
       const held = { ...state.held }
       const drafts = { ...state.drafts }
       for (const id of ids) {
-        held[id] = { ...held[id], status: SENT }
+        // A turn that ended while it was in flight already took it.
+        if (held[id].turnEnded) delete held[id]
+        else held[id] = { ...held[id], status: SENT }
         delete drafts[id]
       }
       return { ...state, held, drafts, submitting: false, cid: null }
@@ -238,6 +240,7 @@ export function ownerRequestsReducer(state, action) {
       const held = {}
       for (const [id, entry] of Object.entries(state.held)) {
         if (action.active) held[id] = { ...entry, turnSeen: true }
+        else if (entry.turnSeen && entry.status === SENDING) held[id] = { ...entry, turnEnded: true }
         else if (!(entry.turnSeen && LEAVES_AFTER_TURN.has(entry.status))) held[id] = entry
       }
       return { ...state, held, turnActive: Boolean(action.active) }

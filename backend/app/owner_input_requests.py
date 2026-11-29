@@ -16,12 +16,16 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from sqlalchemy import func
+import logging
+
+from sqlalchemy import event, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import models
 from app.timeutil import now_naive_utc
+
+log = logging.getLogger(__name__)
 
 
 MAX_OPEN_REQUESTS = 20
@@ -623,24 +627,49 @@ def stage_approvals_withdrawn(
   if not work_keys:
     return
   now = now_naive_utc()
-  withdrawn = False
   for row in open_requests(db, chat_id):
-    if request_kind(row) == APPROVAL and row.spec_json.get("work_key") in work_keys:
-      row.status = "withdrawn"
-      row.outcome_json = {"reason": reason, "by": "platform"}
-      row.updated_at = now
+    if request_kind(row) != APPROVAL or row.spec_json.get("work_key") not in work_keys:
+      continue
+    # Conditional, like an owner's answer: one the owner committed since the
+    # read above stays answered.
+    written = db.query(models.OwnerInputRequest).filter(
+      models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "open",
+    ).update({
+      models.OwnerInputRequest.status: "withdrawn",
+      models.OwnerInputRequest.outcome_json: {"reason": reason, "by": "platform"},
+      models.OwnerInputRequest.updated_at: now,
+    }, synchronize_session=False)
+    db.refresh(row)
+    if written == 1:
       stage_decision_closed(db, row)
-      withdrawn = True
-  if withdrawn:
-    # Whoever settled the claim (another chat, a Goal, finish_work) commits
-    # it; the owner's view hears of the withdrawal after that commit.
-    from sqlalchemy import event
+      # Whoever settled the claim (another chat, a Goal, finish_work) commits
+      # it; the owner's view hears of the withdrawal after that commit.
+      db.info.setdefault(_WITHDRAWN_CHATS, set()).add(chat_id)
 
-    def publish(_session):
+
+_WITHDRAWN_CHATS = "mobius_owner_requests_withdrawn"
+
+
+@event.listens_for(Session, "after_commit")
+def _publish_withdrawn(session: Session) -> None:
+  # Also fired when a savepoint is released; others see the withdrawal only
+  # once the outermost transaction commits.
+  if session.in_nested_transaction():
+    return
+  for chat_id in session.info.pop(_WITHDRAWN_CHATS, ()):
+    try:
       from app.chat import publish_owner_requests_changed
       publish_owner_requests_changed(chat_id)
+    except Exception:
+      # The withdrawal is committed; a missed push is caught by the next read.
+      log.exception("owner requests: could not push a withdrawal for %s", chat_id)
 
-    event.listen(db, "after_commit", publish, once=True)
+
+@event.listens_for(Session, "after_transaction_end")
+def _forget_withdrawn(session: Session, transaction) -> None:
+  # A rolled-back unit of work withdrew nothing.
+  if transaction.parent is None:
+    session.info.pop(_WITHDRAWN_CHATS, None)
 
 
 def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
@@ -1350,6 +1379,18 @@ def stage_answered(
   return True
 
 
+def stage_fenced(db: Session, row: models.OwnerInputRequest, revision: int) -> bool:
+  """Assert, in the caller's transaction, that a request is still open at
+  ``revision`` and mark it touched, so an agent edit that read it before
+  fails its own condition. False when the row moved (the caller refuses)."""
+  written = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "open",
+    models.OwnerInputRequest.revision == revision,
+  ).update({models.OwnerInputRequest.updated_at: now_naive_utc()}, synchronize_session=False)
+  db.refresh(row)
+  return written == 1
+
+
 class RequestChanged(RequestError):
   """An owner settlement names requests no longer offered as they were shown."""
 
@@ -1419,11 +1460,14 @@ def stage_owner_answers(
       **({"files": answer["files"]} if answer.get("files") else {}),
       **({} if settles else {"left_open": True}),
     })
+    # Every item, settling or left open, holds only at the revision read:
+    # one reworded or closed since makes the writer roll back the whole
+    # submission.
+    revision = row.revision
+    if not (stage_answered(db, row, answer, revision=revision) if settles
+            else stage_fenced(db, row, revision)):
+      raise RequestChanged([row.id])
     if settles:
-      if not stage_answered(db, row, answer, revision=row.revision):
-        # Reworded or closed after it was read: the writer rolls back the
-        # whole submission.
-        raise RequestChanged([row.id])
       if request_kind(row) == RESTART:
         stage_restart_wait_withdrawn(db, chat.id, row.id)
   return reports
