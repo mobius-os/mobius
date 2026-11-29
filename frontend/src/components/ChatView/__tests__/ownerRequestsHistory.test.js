@@ -1,0 +1,82 @@
+/* What owner requests leave in the transcript: a "You answered" row for each
+ * answer the agent received, and the agent's own owner_input tool row, which
+ * expands to what it asked. */
+import { after, beforeEach, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
+
+globalThis.location = { origin: 'http://localhost' }
+globalThis.window = { location: globalThis.location, innerHeight: 800 }
+const values = new Map()
+globalThis.sessionStorage = {
+  getItem: key => values.get(key) ?? null,
+  setItem: (key, value) => values.set(key, String(value)),
+  removeItem: key => values.delete(key),
+}
+
+const vite = await createSsrRenderServer({
+  noExternal: ['dompurify'],
+  plugins: [{
+    name: 'dompurify-ssr-passthrough', enforce: 'pre',
+    resolveId: id => id === 'dompurify' ? '\0dompurify-passthrough' : null,
+    load: id => id === '\0dompurify-passthrough' ? 'export default { sanitize: value => String(value) }' : null,
+  }],
+})
+after(() => vite.close())
+const { OwnerAnswersItem } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
+const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
+const { ownerInputAsked } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
+const { _resetDisclosureStateForTests, persistDisclosureOpen } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
+const chatView = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
+
+beforeEach(() => { values.clear(); _resetDisclosureStateForTests() })
+
+test('an answer continuation reads back as one "You answered" row', () => {
+  const html = renderToStaticMarkup(createElement(OwnerAnswersItem, { answers: [
+    { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['EU', 'US'], text: 'and APAC' },
+    { key: 'publish', kind: 'approval', prompt: 'Publish the notes?', text: 'After the review' },
+    { key: 'mail', kind: 'secret', prompt: 'Mail key', text: 'Connected.' },
+  ] }))
+  assert.match(html, /You answered/)
+  assert.match(html, /Which regions\?<\/span><span class="owner-answers__value">EU · US · and APAC/)
+  assert.match(html, /Publish the notes\?<\/span><span class="owner-answers__value">After the review/)
+  assert.match(html, /Mail key<\/span><span class="owner-answers__value">Connected\./)
+  assert.doesNotMatch(html, /<textarea|<input|<button/, 'history, nothing to act on')
+  // The transcript draws it for a hidden row that carries owner_answers, and
+  // the panel after every row.
+  assert.match(chatView, /if \(projectedMsg\.hidden\) \{[\s\S]*?projectedMsg\.owner_answers[\s\S]*?<OwnerAnswersItem answers=\{ownerAnswers\} \/>/)
+  assert.match(chatView, /<OwnerRequestsPanel[\s\S]*?requests=\{ownerRequests\}[\s\S]*?\/>\n\s*<\/ul>/)
+})
+
+const askJson = JSON.stringify({
+  op: 'add', key: 'publish', kind: 'approval', prompt: 'Publish the notes?', context: 'They are reviewed.',
+  options: [{ label: 'Publish', description: 'Post them now.' }, { label: 'Not now' }],
+})
+
+test('what an owner_input call asked is read from JSON or key=value input', () => {
+  assert.deepEqual(ownerInputAsked({ tool: 'mcp__mobius_control__owner_input', input: askJson }), {
+    op: 'add', key: 'publish', kind: 'approval', prompt: 'Publish the notes?', context: 'They are reviewed.',
+    options: [{ label: 'Publish', description: 'Post them now.' }, { label: 'Not now', description: '' }],
+  })
+  const summary = ownerInputAsked({ tool: 'mcp__mobius_control__owner_input', input: 'op=add, key=tone, prompt=How formal?' })
+  assert.deepEqual([summary.op, summary.key, summary.prompt, summary.options], ['add', 'tone', 'How formal?', []])
+  assert.equal(ownerInputAsked({ tool: 'mcp__mobius_control__declare_wait', input: askJson }), null)
+})
+
+test('the owner_input tool row expands to what the agent asked', () => {
+  const t = { type: 'tool', tool: 'mcp__mobius_control__owner_input', tool_use_id: 'ask-1', input: askJson, status: 'done' }
+  const render = () => renderToStaticMarkup(createElement(ToolBlock, { t, chatId: 'chat-1', disclosureKey: 'reply:tool:ask-1' }))
+  const folded = render()
+  assert.match(folded, /aria-expanded="false"[^>]*>[\s\S]*Noted what I need from you/)
+  assert.doesNotMatch(folded, /Publish the notes\?/, 'folded until opened')
+  persistDisclosureOpen('chat-1', 'reply:tool:ask-1', true)
+  const opened = render()
+  assert.match(opened, /add · publish · Approval/)
+  assert.match(opened, /Publish the notes\?/)
+  assert.match(opened, /They are reviewed\./)
+  assert.match(opened, /Publish[\s\S]*Post them now\.[\s\S]*Not now/)
+  assert.doesNotMatch(opened, /<textarea|<input|role="radio"/, 'read-only: the panel is where it is answered')
+})

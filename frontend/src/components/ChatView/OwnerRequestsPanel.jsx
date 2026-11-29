@@ -179,7 +179,7 @@ function answerEntry({ entry, textId, selectionRef, dispatch, onPress, onSubmitS
         <>
           {restartStatus && <div className="qcard__action-status" role="status">{restartStatus}</div>}
           {(editable || state === RESTART_PRESSING) && (
-            <button type="button" className="qcard__submit owner-requests__restart" disabled={!editable} onClick={onPress}>
+            <button type="button" className="qcard__submit qcard__submit--entry owner-requests__restart" disabled={!editable} onClick={onPress}>
               {state === RESTART_PRESSING ? 'Restarting…' : 'Restart now'}
             </button>
           )}

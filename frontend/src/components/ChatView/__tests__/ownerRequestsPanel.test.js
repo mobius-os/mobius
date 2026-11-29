@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, editor, elements, fakeForm, option, renderHook,
+  submit, text, tick,
+} from './ownerCardHarness.js'
+
+// The owner-requests panel: the chat's open requests as one standing panel.
+// The harness drives the real component's handlers (ownerCardHarness.js).
+
+const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal?', options: [] }
+const regions = {
+  id: 'r-regions', key: 'regions', kind: 'question', revision: 1, prompt: 'Which regions?', multiple: true,
+  options: [{ id: '0', label: 'EU' }, { id: '1', label: 'US' }],
+}
+const publish = {
+  id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, prompt: 'Publish the notes?', action_key: 'notes:publish',
+  options: [{ id: '0', label: 'Publish' }, { id: '1', label: 'Not now' }],
+}
+const restart = { id: 'r-restart', key: 'restart', kind: 'restart', revision: 1, prompt: 'Restart Möbius now?', options: [] }
+const secret = {
+  id: 'r-secret', key: 'mail', kind: 'secret', revision: 1, prompt: 'Mail key', state: { status: 'pending' },
+  secure_input: { title: 'Mail key', description: 'Goes to the mail connector.', fields: [{ name: 'api_key', label: 'API key', type: 'password' }] },
+}
+
+// A panel whose server is a recorder: `sent` lists every answers body and
+// `presses` every Restart now; `answer` decides each submission's outcome.
+function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }) } = {}) {
+  const sent = []
+  const presses = []
+  const props = {
+    chatId: 'panel-chat', requests, turnActive: false,
+    onSubmitAnswers: async body => { sent.push(structuredClone(body)); return answer(body) },
+    onPressRestart: async entry => { presses.push(entry.id); return press(entry) },
+  }
+  const panel = renderHook(OwnerRequestsPanel, props)
+  return {
+    panel, sent, presses,
+    tree: () => panel.result.current,
+    show: next => { Object.assign(props, next); panel.rerender(props) },
+  }
+}
+const type = (view, prompt, value) => editor(view.tree(), prompt).props.onChange(value)
+const entryNode = (view, id) => elements(view.tree()).find(node => node.props?.['data-request-id'] === id)
+const restartButton = view => byClass(view.tree(), 'owner-requests__restart')[0]
+
+test('answering some leaves the rest answerable on the same panel, again and again', async () => {
+  const view = mount([tone, regions, publish])
+  try {
+    type(view, 'How formal?', 'Casual')
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 3 answers')
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-tone', revision: 1, text: 'Casual' }])
+    assert.deepEqual(view.sent[0].attachments, [])
+    assert.ok(view.sent[0].cid)
+    // The server's list no longer holds the answered request.
+    view.show({ requests: [regions, publish] })
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent', 'the answer stays where it was')
+    click(option(view.tree(), 'US'))
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers')
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[1].answers, [{ request_id: 'r-regions', revision: 1, selected: ['1'] }])
+    assert.notEqual(view.sent[1].cid, view.sent[0].cid)
+    view.show({ requests: [publish] })
+    click(option(view.tree(), 'Not now'))
+    assert.equal(submit(view.tree()).props.children, 'Submit')
+    click(submit(view.tree()))
+    await tick()
+    assert.equal(view.sent.length, 3)
+    view.show({ requests: [] })
+    assert.equal(submit(view.tree()).props.children, 'Submitted', 'the Submit slot stays where it was')
+    assert.equal(byClass(view.tree(), 'qcard__q').length, 3)
+  } finally { view.panel.unmount() }
+})
+
+test('a typed reply stays in its box, read-only, after it was sent, and leaves when its turn ends', async () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual, but precise')
+    click(submit(view.tree()))
+    const sending = editor(view.tree(), 'How formal?')
+    assert.equal(sending.props.answered, true, 'read-only while it is sent')
+    assert.equal(sending.props.value, 'Casual, but precise')
+    await tick()
+    view.show({ requests: [regions] })
+    const sent = editor(view.tree(), 'How formal?')
+    assert.equal(sent.props.answered, true)
+    assert.equal(sent.props.value, 'Casual, but precise')
+    view.show({ turnActive: true })
+    assert.ok(entryNode(view, 'r-tone'), 'kept while the turn the answer started runs')
+    view.show({ turnActive: false })
+    assert.equal(entryNode(view, 'r-tone'), undefined, 'then the history row alone shows it')
+    assert.ok(entryNode(view, 'r-regions'))
+  } finally { view.panel.unmount() }
+})
+
+test('a reply typed on an approval is sent as text and never picks an option', async () => {
+  const view = mount([publish])
+  try {
+    type(view, 'Publish the notes?', 'Publish')
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], false)
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-publish', revision: 1, text: 'Publish' }])
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], false, 'not shown as approved either')
+  } finally { view.panel.unmount() }
+})
+
+test('a refusal as changed keeps every draft and says which question changed', async () => {
+  const refused = Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-publish'] } })
+  const view = mount([tone, publish], { answer: () => { throw refused } })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(option(view.tree(), 'Publish'))
+    const button = submit(view.tree())
+    click(button)
+    await tick()
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    assert.equal(editor(view.tree(), 'How formal?').props.answered, false, 'still editable')
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], true)
+    assert.equal(entryNode(view, 'r-publish').props['data-state'], 'changed')
+    assert.match(text(entryNode(view, 'r-publish')), /This question changed/)
+    assert.match(text(view.tree()), /Nothing was sent; your answers are kept/)
+    assert.equal(submit(view.tree()).props.className, button.props.className, 'the button pressed stays put')
+    // The fresh list shows the reworded approval: the kept draft is marked Updated.
+    view.show({ requests: [tone, { ...publish, revision: 2, prompt: 'Publish the notes today?' }] })
+    assert.match(text(entryNode(view, 'r-publish')), /Updated/)
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], false, 'a pick for the old wording is not an answer now')
+  } finally { view.panel.unmount() }
+})
+
+test('Restart now and a secret stay usable after a partial answer', async () => {
+  const view = mount([tone, restart, secret])
+  try {
+    type(view, 'How formal?', 'Casual')
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers', 'a secret acts on its own')
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [restart, secret] })
+    assert.equal(restartButton(view).props.disabled, false)
+    const secretEntry = elements(view.tree()).find(node => node.props?.entry?.id === 'r-secret')
+    assert.equal(secretEntry.props.entry.state, 'secret_open')
+    click(restartButton(view))
+    await tick()
+    assert.deepEqual(view.presses, ['r-restart'])
+    view.show({ requests: [secret] })
+    assert.equal(entryNode(view, 'r-restart').props['data-state'], 'restart_requested')
+    assert.match(text(entryNode(view, 'r-restart')), /Restart requested/)
+    assert.equal(restartButton(view), undefined, 'nothing left to press')
+
+    // The secret's own form sends its values to the secure endpoint only,
+    // bound to the revision shown, and clears them before the request.
+    const done = []
+    const form = fakeForm('sk-live-value')
+    const entry = renderHook(SecretEntry, { chatId: 'panel-chat', entry: secretEntry.props.entry, onDone: status => done.push(status) })
+    try {
+      const formNode = elements(entry.result.current).find(node => node.type === 'form')
+      formNode.ref.current = form.form
+      const sending = formNode.props.onSubmit({ preventDefault() {} })
+      assert.equal(form.input.value, '', 'cleared before the network call')
+      await sending
+      await tick()
+      const [name, args, body] = apiCalls.find(call => call[0] === 'submit')
+      assert.equal(name, 'submit')
+      assert.deepEqual(args.slice(0, 2), ['panel-chat', 'r-secret'])
+      assert.deepEqual(body, { request_revision: 1, fields: { api_key: 'sk-live-value' } })
+      assert.equal(args[2].fields.api_key, '', 'the sent copy is dropped too')
+      assert.deepEqual(done, ['consuming'])
+    } finally { entry.unmount() }
+    assert.doesNotMatch(JSON.stringify(view.sent), /sk-live-value/, 'never through the answers endpoint')
+  } finally { view.panel.unmount() }
+})
+
+for (const [outcome, says] of [
+  ['offered', /didn’t confirm that press/],
+  ['unavailable', /can’t restart right now/],
+  ['gone', /changed before your press reached it/],
+]) {
+  test(`a failed Restart now press is never resent: the chat read once says ${outcome}`, async () => {
+    const failure = Object.assign(new Error('lost'), { pressOutcome: outcome })
+    const view = mount([restart], { press: () => { throw failure } })
+    try {
+      click(restartButton(view))
+      assert.equal(restartButton(view).props.children, 'Restarting…')
+      await tick()
+      await tick()
+      assert.deepEqual(view.presses, ['r-restart'], 'one press, no retry')
+      assert.match(text(entryNode(view, 'r-restart')), says)
+      assert.equal(restartButton(view).props.disabled, false, 'a deliberate press is still possible')
+    } finally { view.panel.unmount() }
+  })
+}
+
+test('a failed press the chat recorded reads as requested', async () => {
+  const view = mount([restart], { press: () => { throw Object.assign(new Error('lost'), { pressOutcome: 'recorded' }) } })
+  try {
+    click(restartButton(view))
+    await tick()
+    view.show({ requests: [] })
+    assert.equal(entryNode(view, 'r-restart').props['data-state'], 'restart_requested')
+    assert.deepEqual(view.presses, ['r-restart'])
+  } finally { view.panel.unmount() }
+})
+
+test('drafts survive the panel going away and coming back', () => {
+  let view = mount([tone])
+  type(view, 'How formal?', 'Casual')
+  view.panel.unmount()
+  view = mount([tone])
+  try {
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+  } finally { view.panel.unmount() }
+})
+
+test('an empty projection draws nothing', () => {
+  const view = mount([])
+  try { assert.equal(view.tree(), null) } finally { view.panel.unmount() }
+})
