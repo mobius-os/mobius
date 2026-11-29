@@ -42,12 +42,12 @@ def fixture(action="pr", phase="pr_ambiguous", labels=None):
                  "effective_request": request}
 
 
-def github_reads(monkeypatch, *, head=HEAD, base="main", title="Exact title", labels=(),
+def github_reads(monkeypatch, *, head=HEAD, base="main", title="Exact title", body="Exact body", labels=(),
                  branch_code=0, pr_code=0):
   calls = []
   live = {
     "number": 7, "html_url": "https://github.com/owner/repo/pull/7",
-    "state": "open", "draft": False, "title": title, "body": "Exact body",
+    "state": "open", "draft": False, "title": title, "body": body,
     "head": {"repo": {"full_name": "owner/repo"}, "ref": "topic", "sha": head},
     "base": {"ref": base, "repo": {"full_name": "owner/repo"}},
   }
@@ -90,6 +90,21 @@ def test_known_update_requires_signed_head_not_old_public_head(monkeypatch):
   github_reads(monkeypatch)
   assert proof.observe_publication_effect(record, attempt)["outcome"] == "settled"
   attempt["effective_request"]["head_sha"] = OLD
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
+
+
+@pytest.mark.parametrize("phase", ["pr_ambiguous", "complete"])
+def test_observe_lost_description_edit_never_replays_it(monkeypatch, phase):
+  record, attempt = fixture("pr_update", phase)
+  record["plan"]["pr_metadata"]["old_body"] = "Old body"
+  attempt["effective_request"].update(
+    action="update_pr", number=7, title="Exact title", body="Exact body",
+  )
+  github_reads(monkeypatch, body="Old body")
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "pending"
+  github_reads(monkeypatch)
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "settled"
+  attempt["effective_request"]["body"] = "Other body"
   assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
 
 
@@ -147,6 +162,28 @@ def test_successor_requires_new_head_target_base_and_target_tip(monkeypatch):
   assert proof.observe_publication_effect(record, attempt)["outcome"] == "settled"
   attempt["record_patch"] = {}
   assert proof.observe_publication_effect(record, attempt)["outcome"] == "unavailable"
+
+
+def test_successor_description_edit_receipt_observes_desired_text(monkeypatch):
+  record, attempt = fixture("pr_update", "pr_ambiguous")
+  record["plan"].update(
+    successor={"old_head_sha": OLD, "old_base_sha": "d" * 40,
+               "old_base_branch": "old-parent", "base_branch": "main"},
+    base_sha=BASE, body_draft="New body",
+  )
+  attempt["record_patch"] = {"last_submit_push_sha": HEAD}
+  attempt["effective_request"].update(
+    action="update_pr", number=7, title="Exact title", body="New body",
+  )
+  proof_remote(monkeypatch, parent_sha=BASE)
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "pending"
+  proof_remote(monkeypatch, parent_sha=BASE, live_patch={"body": "New body"})
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "settled"
+  attempt["effective_request"].update(action="retarget_successor_pr")
+  attempt["effective_request"].pop("body")
+  attempt["effective_request"].pop("title")
+  proof_remote(monkeypatch, parent_sha=BASE)
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "pending"
 
 
 def proof_remote(monkeypatch, *, live_patch=None, branch=HEAD, list_rows=None,

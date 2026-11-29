@@ -193,6 +193,7 @@ from app.github_contributions import (
   _authoritative_public_reconciliation,
   observe_publication_effect,
   _exact_reviewed_pr_text,
+  _published_pr_body,
   assert_publishable_review_text,
   _find_existing_pr,
   _existing_branch_pr,
@@ -681,10 +682,15 @@ def _personal_resume_allowed(
             recovery.head_repository,
             str(plan.get("branch") or current.get("branch") or ""),
           )
-          metadata_state = _assert_reviewed_existing_pr_metadata(
-            current,
-            live_title=target.get("title"),
-            live_body=target.get("body"),
+          desired_title, desired_body = _exact_reviewed_pr_text(current)
+          desired_body = _published_pr_body(
+            plan, desired_body, current,
+            str(plan.get("branch") or current.get("branch") or ""),
+          )
+          metadata_state = (
+            "desired" if desired_body is not None
+            and (target.get("title"), target.get("body"))
+            == (desired_title, desired_body) else ""
           )
         except (ContributionSubmitError, TypeError, ValueError):
           metadata_state = ""
@@ -1177,9 +1183,9 @@ class ContributionStageBody(BaseModel):
   """What an agent supplies to stage a review branch; Git supplies the rest.
 
   A new record names its review checkout, target repository and the reviewed
-  public text. A restage keeps its checkout and may replace the text of a PR
-  that is not public yet. An open PR's title and description are never staged:
-  an update publishes only its branch, so staging copies the live text.
+  public text. A restage keeps its checkout and may replace reviewed public
+  text. For an open PR, omitted text copies GitHub's current text while an
+  explicit title or description is reviewed as the desired replacement.
   ``base_sha`` overrides the accepted base (normally the merge base with the
   target's freshly fetched default branch; a stack layer uses its parent).
   ``chat_id`` names the source conversation the work belongs to when a helper
@@ -1447,9 +1453,6 @@ _REVIEW_STATUS_MESSAGES = {
   ),
   "screenshot_changed": (
     "An attached screenshot is missing or changed since it was reviewed."
-  ),
-  "screenshot_update_unsupported": (
-    "Screenshots cannot be sent with an update to an open pull request."
   ),
   "screenshot_body_too_large": (
     "With its screenshot links, this description exceeds GitHub's size limit."
@@ -2454,15 +2457,6 @@ def _stage_inputs(
       )
     # Whatever action first published it, a public PR is now updated in place.
     action = "pr_update"
-  if action == "pr_update" and (
-    body.title is not None or body.body_draft is not None
-    or body.screenshots
-  ):
-    raise ContributionSubmitError(
-      "An open pull request's title and description are edited on GitHub "
-      "directly; staging its update copies the live text.",
-      status_code=422, code="stage_public_text",
-    )
   if not (repo_path / ".git").exists():
     raise ContributionSubmitError(
       "The review checkout is missing.", code="missing_checkout",
@@ -2563,9 +2557,18 @@ def _stage_record(
     if value is not None:
       plan[field] = value
   if live is not None:
-    plan["title"], plan["body_draft"] = live["title"], live["body"]
+    plan["title"] = body.title if body.title is not None else live["title"]
+    plan["body_draft"] = (
+      body.body_draft if body.body_draft is not None else live["body"]
+    )
     plan["pr_metadata"] = {"old_title": live["title"], "old_body": live["body"]}
-    plan.pop("screenshots", None)
+    if body.screenshots is not None:
+      plan["screenshots"], screenshot_bytes = contribution_screenshots.read(
+        [item.model_dump() for item in body.screenshots], plan["body_draft"],
+      )
+    else:
+      plan.pop("screenshots", None)
+      contribution_screenshots.check_references([], plan["body_draft"])
   elif body.screenshots is not None:
     plan["screenshots"], screenshot_bytes = contribution_screenshots.read(
       [item.model_dump() for item in body.screenshots],
@@ -4048,6 +4051,18 @@ async def update_existing_contribution(
         code="review_refresh_needed",
         detail=target_error,
       )
+    previous_effect = (
+      (attempt_owner.receipt() or {}).get("effective_request") or {}
+    )
+    if (
+      attempt_owner.replay_phase() == "pr_ambiguous"
+      and previous_effect.get("action") == "update_pr"
+    ):
+      raise ContributionSubmitError(
+        "The PR description edit may have reached GitHub. Observe the signed "
+        "attempt; it will not be sent a second time.",
+        status_code=503, code="update_unconfirmed",
+      )
     _assert_reviewed_existing_pr_metadata(
       publication_record,
       live_title=live_target.get("title"),
@@ -4108,11 +4123,18 @@ async def update_existing_contribution(
           branch,
         )
         expected_head = str(plan.get("head_sha") or "")
+        desired_title, desired_draft = _exact_reviewed_pr_text(publication_record)
+        desired_body = _published_pr_body(
+          plan, desired_draft, record_patch, branch,
+        )
         if (
           settled_target.get("error")
           or str(settled_target.get("head_sha") or "") != expected_head
           or str(settled_target.get("base_branch") or "")
           != target_base_branch
+          or desired_body is None
+          or (settled_target.get("title"), settled_target.get("body"))
+          != (desired_title, desired_body)
         ):
           unconfirmed_patch = dict(record_patch or {})
           # Never persist an old base as the successful submit base merely
@@ -4124,8 +4146,8 @@ async def update_existing_contribution(
             "last_successor_base_branch": target_base_branch,
           })
           raise ContributionSubmitError(
-            "The reviewed successor branch is live, but GitHub did not "
-            "confirm its base retarget.",
+            "GitHub did not confirm the reviewed successor branch, base, "
+            "and description together.",
             status_code=503,
             code="update_unconfirmed",
             detail=(
@@ -4138,6 +4160,18 @@ async def update_existing_contribution(
             ),
             record_patch=unconfirmed_patch,
           )
+        old_title, old_body = (
+          (plan.get("pr_metadata") or {}).get("old_title"),
+          (plan.get("pr_metadata") or {}).get("old_body"),
+        )
+        if (desired_title, desired_body) != (old_title, old_body):
+          successor_request = {
+            "action": "update_pr", "repo": repo, "number": number,
+            "url": pr_url, "head_repository": head_repository,
+            "branch": branch, "head_sha": expected_head,
+            "base_branch": target_base_branch,
+            "title": desired_title, "body": desired_body,
+          }
         attempt_owner.event("complete", successor_request, record_patch)
 
       else:
@@ -7044,6 +7078,19 @@ async def autopilot_update(
       live_title=live_target.get("title"),
       live_body=live_target.get("body"),
     )
+    # A standing Autopilot grant covers source fixes, not a new public PR
+    # description or screenshot upload. Only the owner's Update PR press may
+    # authorize those effects, even though both paths share the push helper.
+    if (
+      _exact_reviewed_pr_text(record)
+      != (live_target.get("title"), live_target.get("body"))
+      or plan.get("screenshots") not in (None, [])
+    ):
+      raise ContributionSubmitError(
+        "Autopilot may update this PR's source only. Review and send any "
+        "title, description, or screenshot change with Update PR.",
+        status_code=422, code="autopilot_public_text",
+      )
 
   except ContributionSubmitError as exc:
     raise HTTPException(

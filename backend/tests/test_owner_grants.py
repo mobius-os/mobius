@@ -1,11 +1,11 @@
 """The owner grant: the owner's confirmation, minted only by the owner's own session and spent once."""
 import json
 
-from app import applied_app_runtime, auth as auth_mod, models, owner_grants
+from app import applied_app_runtime, auth as auth_mod, contribution_records, models, owner_grants
 from tests.test_contribution_direct_merge import MOVED, NAME, NUMBER, SHA, desk  # noqa: F401  (fixture and constants)
 
 MERGE = {"repo": NAME, "number": NUMBER, "head_sha": SHA}
-POST = {"repo": NAME, "number": NUMBER, "result_id": "result-1", "digest": "a" * 64}
+POST = {"repo": NAME, "number": NUMBER, "result_id": "r-" + "1" * 12, "digest": "a" * 64}
 
 
 def confirm(desk, action, body, **scope):
@@ -30,6 +30,63 @@ def test_the_owner_confirms_once_and_the_posting_agent_spends_it_exactly_once(de
   assert spend().status_code == 200
   again = spend()
   assert again.status_code == 403 and again.json()["detail"]["code"] == "owner_grant_required"
+
+
+def test_respond_delivery_wakes_only_approved_pr_source_chat(desk, db, monkeypatch):
+  from app.routes import chats_stream
+  owner = db.query(models.Owner).first()
+  app = db.get(models.App, desk.app_id)
+  app_header = {"Authorization": "Bearer " + auth_mod.create_app_token(
+    app.id, owner.username, owner.token_epoch, app_nonce=app.token_nonce,
+  )}
+  payload = {**POST, "chat_id": "desk-chat"}
+  path, _ = contribution_records.record_paths(app.id, "source-pr")
+  path.parent.mkdir(parents=True, exist_ok=True)
+  contribution_records.write_record(path, {
+    "id": "source-pr", "type": "pr", "status": "open", "repo": NAME,
+    "number": NUMBER, "url": f"https://github.com/{NAME}/pull/{NUMBER}",
+    "chat_id": "desk-chat", "chat_ids": ["desk-chat"],
+    "plan": {"action": "pr_update"},
+  })
+  endpoint = "/api/owner-grants/respond-deliver"
+  assert desk.client.post(endpoint, json=payload, headers=app_header).status_code == 403
+  assert confirm(desk, "respond_post", payload).status_code == 200
+  sent = []
+  reject = {"on": False}
+  async def send(body, chat_id, principal, _db):
+    sent.append((body, chat_id, principal))
+    from fastapi.responses import JSONResponse
+    return JSONResponse(status_code=202, content={
+      "status": "rejected" if reject["on"] else "sent",
+    })
+  monkeypatch.setattr(chats_stream, "send_message", send)
+  for _ in range(2):
+    reply = desk.client.post(endpoint, json=payload, headers=app_header)
+    assert reply.status_code == 200, reply.text
+  assert len(sent) == 2 and sent[0][0].cid == sent[1][0].cid
+  assert sent[0][0].hidden is True
+  assert sent[0][1] == "desk-chat" and sent[0][2].app_id is None
+  assert "respond_result.py post" in sent[0][0].content
+  assert "--id r-111111111111" in sent[0][0].content
+  agent = {"Authorization": "Bearer " + auth_mod.create_agent_token(
+    "desk-chat", owner.username, owner.token_epoch, run_id="desk-run",
+  )}
+  consumed = desk.client.post("/api/owner-grants/consume", headers=agent,
+                              json={"app_id": app.id, "action": "respond_post", "body": POST})
+  assert consumed.status_code == 200
+  assert confirm(desk, "respond_post", payload).status_code == 200
+  assert desk.client.post(endpoint, json=payload, headers=app_header).status_code == 200
+  assert sent[-1][0].cid != sent[0][0].cid
+  reject["on"] = True
+  assert desk.client.post(endpoint, json=payload, headers=app_header).status_code == 409
+  linked = contribution_records.read_record(path)
+  linked.update(chat_id="somewhere-else", chat_ids=[])
+  contribution_records.write_record(path, linked)
+  before = len(sent)
+  assert desk.client.post(endpoint, json=payload, headers=app_header).status_code == 404
+  assert len(sent) == before, "a live grant does not bypass the source association"
+  other = {**payload, "chat_id": "unrelated-chat"}
+  assert desk.client.post(endpoint, json=other, headers=app_header).status_code in (403, 404)
 
 
 def test_an_app_an_agent_and_a_helper_can_neither_preview_nor_mint(desk, db):

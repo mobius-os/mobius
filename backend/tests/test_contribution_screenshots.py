@@ -289,16 +289,34 @@ def test_a_failed_public_readback_follows_a_real_image_push(fork):
   assert pushed.returncode == 0  # the upload landed before the error
 
 
-def test_an_open_pr_update_cannot_carry_screenshots(fork):
-  with pytest.raises(ContributionSubmitError) as raised:
-    _publish_reviewed_screenshots(
-      {}, fork["record_path"].with_suffix(".diff"), Path("/nonexistent"),
-      fork["entries"], BODY, upstream_repo="octo/project", login="octocat",
-      branch="fix/header", author=("octocat", "e"), is_update=True,
-      record_patch={"head_repository": "octocat/project"},
-    )
-  assert raised.value.code == "screenshot_update_unsupported"
-  assert raised.value.record_patch == {"head_repository": "octocat/project"}
+def test_an_open_pr_update_can_host_reviewed_screenshots(fork, monkeypatch):
+  from app import github_contributions
+  monkeypatch.setattr(
+    github_contributions, "_ensure_owner_fork_remote",
+    lambda *_: "octocat/project",
+  )
+  original_publish = shots.publish
+  monkeypatch.setattr(
+    shots, "publish",
+    lambda *_a, **_k: original_publish(
+      fork["record_path"], fork["entries"], assets_repo="octocat/project",
+      branch="fix/header", author=("octocat", "e"),
+      remote_url=str(fork["remote"]),
+      read_public=lambda url: subprocess.run(
+        ["git", "show", url.split("/octocat/project/", 1)[1].replace("/", ":", 1)],
+        cwd=fork["remote"], capture_output=True,
+      ).stdout,
+    ),
+  )
+  body, patch, repo = _publish_reviewed_screenshots(
+    {}, fork["record_path"].with_suffix(".diff"), fork["remote"],
+    fork["entries"], BODY, upstream_repo="octo/project", login="octocat",
+    branch="fix/header", author=("octocat", "e"),
+    record_patch={"head_repository": "octocat/project"},
+  )
+  assert repo == "octocat/project"
+  assert "screenshot:" not in body
+  assert patch["last_submit_screenshots"]["repo"] == repo
 
 
 # --- Record fields are re-checked at Send -------------------------------------
@@ -390,7 +408,7 @@ def _send_screenshots(fork, **overrides):
     record={}, diff_path=fork["record_path"].with_suffix(".diff"),
     repo=Path("/nonexistent"), screenshots=fork["entries"], body=BODY,
     upstream_repo="octo/project", login="octocat", branch="fix/header",
-    author=("octocat", "e"), is_update=False, record_patch={"k": "v"},
+    author=("octocat", "e"), record_patch={"k": "v"},
   )
   args.update(overrides)
   return _publish_reviewed_screenshots(
@@ -469,7 +487,7 @@ def test_the_image_route_is_never_cached(staging, tmp_path, client, owner_token)
   assert missing.status_code == 404
 
 
-def test_an_open_pr_update_cannot_stage_screenshots(staging, tmp_path, monkeypatch):
+def test_an_open_pr_update_stages_screenshots_with_explicit_desired_body(staging, tmp_path, monkeypatch):
   import json
   from app.routes import github as github_routes
   record = staging["new_record"]().json()["record"]
@@ -485,9 +503,12 @@ def test_an_open_pr_update_cannot_stage_screenshots(staging, tmp_path, monkeypat
     "error": None, "head_sha": record["plan"]["head_sha"], "base_branch": "main",
     "base_sha": staging["base"], "title": "T", "body": "B",
   })
-  refused = staging["stage"](screenshots=_items(tmp_path))
-  assert refused.status_code == 422
-  assert refused.json()["detail"]["code"] == "stage_public_text"
+  staged = staging["stage"](body_draft=BODY, screenshots=_items(tmp_path))
+  assert staged.status_code == 200, staged.text
+  plan = staged.json()["record"]["plan"]
+  assert plan["body_draft"] == BODY
+  assert plan["pr_metadata"] == {"old_title": "T", "old_body": "B"}
+  assert len(plan["screenshots"]) == 2
 
 
 def test_a_failed_stage_stores_no_images(staging, tmp_path):
