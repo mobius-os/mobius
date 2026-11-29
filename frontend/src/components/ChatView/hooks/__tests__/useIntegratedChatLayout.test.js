@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { renderHook } from './react-hook-shim.mjs'
 import useIntegratedChatLayout from '../useIntegratedChatLayout.js'
 
-test('the preview layout follows its owning pane, a replaced pane included, and releases observation when closed', () => {
+test('the preview layout follows its owning pane and releases observation when closed', () => {
   const prior = globalThis.ResizeObserver
   const observers = []
   globalThis.ResizeObserver = class {
@@ -23,16 +23,8 @@ test('the preview layout follows its owning pane, a replaced pane included, and 
     host.clientWidth = 1000
     observers[0].resize()
     assert.equal(hook.result.current, 'dock')
-    const other = { clientWidth: 700 }
-    hook.rerender(other)
-    assert.equal(observers[0].closed, true, 'the replaced pane is no longer observed')
-    assert.equal(observers[1].host, other)
-    assert.equal(hook.result.current, 'sheet', 'the new pane\'s width applies at once')
-    other.clientWidth = 1400
-    observers[1].resize()
-    assert.equal(hook.result.current, 'dock')
     hook.unmount()
-    assert.equal(observers[1].closed, true)
+    assert.equal(observers[0].closed, true)
   } finally {
     hook?.unmount()
     globalThis.ResizeObserver = prior

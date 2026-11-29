@@ -2,7 +2,7 @@
 import { createContext, useContext } from 'react'
 import { helperTitle } from './helperTitle.js'
 
-// `{ open(target, opener), sync(target) }`, or null outside a HelperPanelHost.
+// `{ open(target, opener) }`, or null outside a HelperPanelHost.
 export const HelperPanelContext = createContext(null)
 
 export function useHelperPanel() {

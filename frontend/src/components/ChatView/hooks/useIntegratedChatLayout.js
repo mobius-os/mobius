@@ -12,8 +12,6 @@ export function integratedChatLayout(hostWidth) {
 
 const layoutOf = host => integratedChatLayout(host?.clientWidth || 0)
 
-// `host` is the pane element itself, so a replaced pane is observed in place
-// of the old one.
 export default function useIntegratedChatLayout(host) {
   const [layout, setLayout] = useState(() => layoutOf(host))
   useLayoutEffect(() => {

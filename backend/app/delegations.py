@@ -897,9 +897,9 @@ def derived_status(
 
 
 def delegation_statuses(
-  db: Session, rows: list[models.Delegation],
+  db: Session, rows: list[models.Delegation], *, load_failed_results: bool = False,
 ) -> dict[str, str]:
-  return _delegation_status_batch(db, rows)[0]
+  return _delegation_status_batch(db, rows, load_failed_results=load_failed_results)[0]
 
 
 def _project_delegation_status(

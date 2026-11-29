@@ -2,6 +2,7 @@ import { fetchFreshShellList, letSystemStreamOwnListRefresh } from './shellListR
 import { invalidateEventFedCachesAfterReconnect } from './eventFedCaches.js'
 import { ownerStore, sessionStore } from '../../lib/workspaceStorage.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
+import { notifyChatRun, notifyChatRunsReopened } from '../../lib/chatRunEvents.js'
 import { openChatWithAppDraft, openExistingChat } from '../../lib/appChatNavigation.js'
 import { clearAppNavLocation } from '../../lib/appNavLocationStore.js'
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useMemo, useReducer, useRef } from 'react'
@@ -3601,6 +3602,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (ev.type === 'chat_run_started') {
       if (ev.chatId) {
+        notifyChatRun(ev.chatId)
         markChatRunActivity(ev.chatId)
         markStreamingAcknowledged(ev.chatId)
         markChatRunState(ev.chatId, true)
@@ -3616,6 +3618,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     } else if (ev.type === 'chat_run_finished') {
       const chatId = ev.chatId
       if (chatId) {
+        notifyChatRun(chatId)
         // Finish is activity too: if start was missed during a reconnect, or
         // both events batch together, the active ChatView still fetches the
         // final durable transcript.
@@ -3728,6 +3731,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     reconcileNotifications()
     // App activity nudges do not replay, so each mounted app checks once now.
     observeSystemStreamReopened()
+    // Neither do run events, so a chat followed from outside reads once now.
+    notifyChatRunsReopened()
     // App/project refreshes own different state. They must not hold the chat
     // catch-up barrier open when an editor request or offline cache is stalled.
     void Promise.allSettled([
