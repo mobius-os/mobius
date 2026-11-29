@@ -94,14 +94,15 @@ def test_known_update_requires_signed_head_not_old_public_head(monkeypatch):
 
 
 @pytest.mark.parametrize("phase", ["pr_ambiguous", "complete"])
-def test_observe_lost_description_edit_never_replays_it(monkeypatch, phase):
+def test_observe_settles_a_description_edit_only_once_its_text_shows(monkeypatch, phase):
+  """The old text is not a pending edit: Update PR sends it again."""
   record, attempt = fixture("pr_update", phase)
   record["plan"]["pr_metadata"]["old_body"] = "Old body"
   attempt["effective_request"].update(
     action="update_pr", number=7, title="Exact title", body="Exact body",
   )
   github_reads(monkeypatch, body="Old body")
-  assert proof.observe_publication_effect(record, attempt)["outcome"] == "pending"
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
   github_reads(monkeypatch)
   assert proof.observe_publication_effect(record, attempt)["outcome"] == "settled"
   attempt["effective_request"]["body"] = "Other body"
@@ -176,14 +177,13 @@ def test_successor_description_edit_receipt_observes_desired_text(monkeypatch):
     action="update_pr", number=7, title="Exact title", body="New body",
   )
   proof_remote(monkeypatch, parent_sha=BASE)
-  assert proof.observe_publication_effect(record, attempt)["outcome"] == "pending"
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
   proof_remote(monkeypatch, parent_sha=BASE, live_patch={"body": "New body"})
   assert proof.observe_publication_effect(record, attempt)["outcome"] == "settled"
   attempt["effective_request"].update(action="retarget_successor_pr")
   attempt["effective_request"].pop("body")
   attempt["effective_request"].pop("title")
-  proof_remote(monkeypatch, parent_sha=BASE)
-  assert proof.observe_publication_effect(record, attempt)["outcome"] == "pending"
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "settled"
 
 
 def proof_remote(monkeypatch, *, live_patch=None, branch=HEAD, list_rows=None,
