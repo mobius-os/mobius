@@ -85,7 +85,7 @@ function misplacedOptions(source) {
   for (const match of source.matchAll(CALL)) {
     const args = callArguments(source, match.index + match[0].length - 1)
     if (args.length !== 2) continue
-    if (/^\{\s*(timeout|polling)\s*:/.test(args[1])) {
+    if (/^\{\s*(timeout|polling|signal)\s*[:,}]/.test(args[1])) {
       found.push(source.slice(0, match.index).split('\n').length)
     }
   }
@@ -108,6 +108,12 @@ test('detector flags options in the arg slot and nothing else', () => {
   ), [1])
   assert.deepEqual(misplacedOptions(
     'page.waitForFunction(\n  () => x,\n  {\n    polling: 100,\n  },\n)',
+  ), [1])
+  assert.deepEqual(misplacedOptions(
+    'page.waitForFunction(() => x, { timeout })',
+  ), [1])
+  assert.deepEqual(misplacedOptions(
+    'page.waitForFunction(() => x, { signal: ac.signal })',
   ), [1])
   assert.deepEqual(misplacedOptions(
     'page.waitForFunction(() => x, undefined, { timeout: 5 })',
