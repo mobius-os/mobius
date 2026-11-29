@@ -7578,13 +7578,19 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   carries them to the agent, in its commit.
 
   The continuation's text says what was picked and what was typed, apart,
-  and keeps any upload note the route added; `owner_answers` is what the
+  and keeps any upload note the route added (each attached file is named
+  under the answer it belongs to); `owner_answers` is what the
   transcript shows as "You answered". Its Goal and source are the answered
   requests' own when they share one.
   """
   from app.owner_input_requests import answers_message, stage_owner_answers
 
-  reports = stage_owner_answers(db, chat, cmd.owner_answers, owner=cmd.owner_input)
+  files: dict[str, list[str]] = {}
+  for attachment in new_msg.get("attachments") or []:
+    files.setdefault(attachment["request_id"], []).append(attachment["name"])
+  reports = stage_owner_answers(
+    db, chat, cmd.owner_answers, owner=cmd.owner_input, files=files,
+  )
   rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
   # The history row names a participant other than the owner as such.
   new_msg["owner_answers"] = reports if cmd.owner_input else [

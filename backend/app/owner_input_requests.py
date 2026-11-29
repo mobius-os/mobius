@@ -794,7 +794,8 @@ def _settled_answer(row: models.OwnerInputRequest, kind: str) -> dict[str, Any]:
   elif selected and isinstance(text, str) and text.startswith(f"{chosen}, "):
     text = text[len(chosen) + 2:]
   return {**({"selected": selected} if selected else {}),
-          **({"text": text} if text is not None else {})}
+          **({"text": text} if text is not None else {}),
+          **({"files": answer["files"]} if answer.get("files") else {})}
 
 
 def _settled_report(row: models.OwnerInputRequest) -> dict[str, Any]:
@@ -1370,6 +1371,7 @@ MAX_ANSWER_CHARS = 20_000
 
 def stage_owner_answers(
   db: Session, chat: models.Chat, items: Any, *, owner: bool,
+  files: dict[str, list[str]] | None = None,
 ) -> list[dict[str, Any]]:
   """Record answers to some of the chat's requests, all or none.
 
@@ -1380,10 +1382,13 @@ def stage_owner_answers(
   a message, never a choice: an approval is settled only by exactly one of
   its own option ids and is left open by text alone; a restart reply settles
   it without restarting; a secret is never answered here. A participant other
-  than the owner (``owner`` False) may answer only a question.
+  than the owner (``owner`` False) may answer only a question. ``files``
+  names, per request id, the uploaded files sent with that answer: like typed
+  text they answer a question and leave an approval open, and a restart or a
+  secret takes none.
 
-  Returns, per item, what the owner is reported to have answered (labels and
-  text), in the order given.
+  Returns, per item, what the owner is reported to have answered (labels,
+  text and file names), in the order given.
   """
   if not isinstance(items, list) or not items or len(items) > MAX_OPEN_REQUESTS:
     raise AnswerInvalid(f"answers must list 1-{MAX_OPEN_REQUESTS} requests")
@@ -1399,7 +1404,9 @@ def stage_owner_answers(
     raise AnswerInvalid("each request is answered at most once per submission")
   if changed:
     raise RequestChanged(changed)
-  answers = [_owner_answer(row, item, owner=owner) for row, item in zip(rows, items)]
+  files = files or {}
+  answers = [_owner_answer(row, item, owner=owner, files=files.get(row.id) or [])
+             for row, item in zip(rows, items)]
   reports = []
   for row, (answer, settles) in zip(rows, answers):
     field = (row.spec_json.get("fields") or [{}])[0]
@@ -1409,6 +1416,7 @@ def stage_owner_answers(
       "prompt": row.spec_json["prompt"],
       **({"selected": [labels[i] for i in answer["selected"]]} if answer.get("selected") else {}),
       **({"text": answer["text"]} if answer.get("text") else {}),
+      **({"files": answer["files"]} if answer.get("files") else {}),
       **({} if settles else {"left_open": True}),
     })
     if settles:
@@ -1422,7 +1430,7 @@ def stage_owner_answers(
 
 
 def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
-                  owner: bool) -> tuple[dict[str, Any], bool]:
+                  owner: bool, files: list[str]) -> tuple[dict[str, Any], bool]:
   """One item as the answer it records, and whether it settles the request."""
   kind = request_kind(row)
   selected, text = item.get("selected") or [], item.get("text")
@@ -1444,9 +1452,14 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
     raise AnswerInvalid(f"{row.key!r}: an approval takes exactly one option")
   if kind == QUESTION and len(selected) > 1 and not field.get("multiple"):
     raise AnswerInvalid(f"{row.key!r} takes one option")
-  if not selected and not text:
+  if files and kind == RESTART:
+    raise AnswerInvalid("a restart reply takes no files")
+  if not selected and not text and not files:
     raise AnswerInvalid(f"{row.key!r}: pick an option or write an answer")
-  answer = {**({"selected": selected} if selected else {}), **({"text": text} if text else {})}
+  answer = {
+    **({"selected": selected} if selected else {}), **({"text": text} if text else {}),
+    **({"files": files} if files else {}),
+  }
   # Typed text alone never approves: the approval stays open for its choice.
   return answer, kind != APPROVAL or bool(selected)
 
@@ -1463,6 +1476,8 @@ def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
     if report.get("text"):
       lines.append("  Wrote (their own words, not a choice):")
       lines.extend(f"  > {line}" for line in report["text"].splitlines() or [""])
+    if report.get("files"):
+      lines.append("  Attached: " + ", ".join(report["files"]))
     if report.get("left_open"):
       lines.append("  Not approved: an approval is settled only by one of its options; it stays open.")
   if any(report.get("text") for report in reports):

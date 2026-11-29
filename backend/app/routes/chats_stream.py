@@ -466,11 +466,14 @@ MAX_QUESTION_ATTACHMENTS = 20
 
 def _canonical_question_attachments(
   chat: models.Chat, attachments: list[dict] | None, card: dict | None = None,
+  *, request_ids: set[str] | None = None,
 ) -> list[dict] | None:
   """Resolve an answer's file references once, before either answer path writes.
 
   A file may name the saved card's `question` it answers, so the card shows it
-  under that answer; untagged files (older clients) stay card-level.
+  under that answer; untagged files (older clients) stay card-level. Answers
+  to open requests (``request_ids``) instead tag every file with the
+  `request_id` of one answer the submission carries.
   """
   if not attachments:
     return None
@@ -480,7 +483,9 @@ def _canonical_question_attachments(
       detail=f"Attach at most {MAX_QUESTION_ATTACHMENTS} files to one card.",
     )
   uploads = {entry.get("name"): entry for entry in (chat.uploads or [])}
-  asked = {q.get("question") for q in (card or {}).get("questions") or []}
+  tag = "question" if request_ids is None else "request_id"
+  asked = request_ids if request_ids is not None else {
+    q.get("question") for q in (card or {}).get("questions") or []}
   canonical: dict[tuple[str, str | None], dict] = {}
   for attachment in attachments:
     name = attachment.get("name") if isinstance(attachment, dict) else None
@@ -491,18 +496,20 @@ def _canonical_question_attachments(
         status_code=409,
         detail=f"{label} is no longer available. Remove it and attach it again.",
       )
-    question = attachment.get("question")
-    if question is not None and (not isinstance(question, str) or question not in asked):
+    question = attachment.get(tag)
+    if ((question is not None or request_ids is not None)
+        and (not isinstance(question, str) or question not in asked)):
       raise HTTPException(
         status_code=422,
-        detail=f"{label} is attached to a question this card does not ask.",
+        detail=f"{label} is attached to a question this card does not ask."
+        if request_ids is None else f"{label} is not attached to an answer this submission sends.",
       )
     # Same shape as composer attachments: the file is addressed by name.
     canonical.setdefault((name, question), {
       "name": name,
       "size": entry.get("size", 0),
       "mime_type": entry.get("mime_type", "application/octet-stream"),
-      **({"question": question} if question is not None else {}),
+      **({tag: question} if question is not None else {}),
     })
   return list(canonical.values())
 
@@ -2126,7 +2133,14 @@ async def answer_owner_requests(
   restore = principal.scope == "owner" and owner
   chat = get_active_chat_for_principal(db, chat_id, principal)
   was_archived = bool(restore and chat.archived_at)
-  attachments = _canonical_question_attachments(chat, body.attachments, None)
+  if body.attachments and not owner:
+    # As on a card: another participant answers, but attaches nothing.
+    raise HTTPException(status_code=409, detail={
+      "code": "answer_invalid", "message": "Only the owner attaches files to an answer.",
+    })
+  attachments = _canonical_question_attachments(
+    chat, body.attachments, request_ids={item.request_id for item in body.answers},
+  )
   user_msg = {
     "role": "user", "hidden": True, "kind": "continuation",
     "continuation_reason": "question_answer",

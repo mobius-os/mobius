@@ -314,3 +314,84 @@ def test_settled_report_uses_request_keys(client, auth, chat, db, run_auth, no_w
     report = requests.settled_since_last_turn(s, chat.id)
   assert any(entry.get('key') == 'deployment' for entry in report)
   assert all(entry.get('key') != f.request_row('deployment').id for entry in report)
+
+
+def _upload(client, auth, chat_id, name):
+  import io
+  response = client.post(f'/api/chats/{chat_id}/uploads', headers=auth,
+                         files=[('files', (name, io.BytesIO(b'x'), 'image/png'))])
+  assert response.status_code == 200, response.text
+  return response.json()[0]['name']
+
+
+def test_answers_carry_their_own_files_to_the_agent(client, auth, chat, db, run_auth,
+                                                    tmp_path, no_wake):
+  question = _add(client, chat, run_auth, 'question', tmp_path, key='tone')
+  approval = _add(client, chat, run_auth, 'approval', tmp_path, key='publish')
+  _show(chat, f.asking_run_id(chat))
+  photo, notes = _upload(client, auth, chat.id, 'photo.png'), _upload(client, auth, chat.id, 'notes.png')
+
+  response = f.answer(client, auth, chat.id, f.item('tone'),
+                      f.item('publish', text='Check the screenshot first'),
+                      attachments=[{'name': photo, 'request_id': question.id},
+                                   {'name': notes, 'request_id': approval.id}])
+
+  assert response.status_code == 202, response.text
+  # A file answers a question by itself; beside an approval it is a message.
+  assert (f.request_row('tone').status, f.request_row('publish').status) == ('answered', 'open')
+  with SessionLocal() as s:
+    pending = list(s.get(models.Chat, chat.id).pending_messages or [])
+    report = requests.settled_since_last_turn(s, chat.id)
+  message = next(m for m in [*f.transcript(chat.id)[1], *pending] if m.get('owner_answers'))
+  assert [(a['name'], a['request_id']) for a in message['attachments']] == [
+    (photo, question.id), (notes, approval.id)]
+  assert [item.get('files') for item in message['owner_answers']] == [[photo], [notes]]
+  # The agent reads each file under the answer it belongs to.
+  tone, publish = message['content'].split('- publish')
+  assert f'Attached: {photo}' in tone and f'Attached: {notes}' in publish
+  assert 'attached to this message' in message['content']
+  assert next(e for e in report if e['key'] == 'tone')['answer'] == {'files': [photo]}
+
+
+@pytest.mark.parametrize('attachment, code', [
+  ({}, 422),  # untagged: it must belong to one answer
+  ({'request_id': 'another-request'}, 422),
+])
+def test_an_answer_file_must_belong_to_an_answer_it_sends(client, auth, chat, db, run_auth,
+                                                         tmp_path, no_wake, attachment, code):
+  _add(client, chat, run_auth, 'question', tmp_path, key='tone')
+  _show(chat, f.asking_run_id(chat))
+  photo = _upload(client, auth, chat.id, 'photo.png')
+
+  response = f.answer(client, auth, chat.id, f.item('tone', text='Plain'),
+                      attachments=[{'name': photo, **attachment}])
+
+  assert response.status_code == code, response.text
+  assert f.request_row('tone').status == 'open'
+
+
+def test_a_restart_reply_takes_no_files(client, auth, chat, db, run_auth, tmp_path,
+                                        boot, no_wake):
+  row = _add(client, chat, run_auth, 'restart', tmp_path)
+  _show(chat, f.asking_run_id(chat))
+  photo = _upload(client, auth, chat.id, 'photo.png')
+
+  response = f.answer(client, auth, chat.id, f.item('target', text='Not now'),
+                      attachments=[{'name': photo, 'request_id': row.id}])
+
+  assert _status(response) == 'answer_invalid', response.text
+  assert f.request_row('target').status == 'open'
+
+
+def test_only_the_owner_attaches_files_to_an_answer(client, auth, chat, db, run_auth,
+                                                    tmp_path, no_wake):
+  row = _add(client, chat, run_auth, 'question', tmp_path, key='tone')
+  _show(chat, f.asking_run_id(chat))
+  photo = _upload(client, auth, chat.id, 'photo.png')
+  agent = f.start_run(db, chat.id, 'agent-turn')
+
+  response = f.answer(client, agent, chat.id, f.item('tone', text='Plain'),
+                      attachments=[{'name': photo, 'request_id': row.id}])
+
+  assert _status(response) == 'answer_invalid', response.text
+  assert f.request_row('tone').status == 'open'
