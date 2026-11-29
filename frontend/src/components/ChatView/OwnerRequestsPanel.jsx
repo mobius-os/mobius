@@ -101,7 +101,9 @@ export default function OwnerRequestsPanel({
   const shownIdsRef = useRef(new Set())
   const missingRef = useRef(new Set())
   useEffect(() => {
-    if (hidden) return
+    // A hidden list restarts the count: an empty list just before it was
+    // most likely the same barring card, reported without the flag.
+    if (hidden) { missingRef.current.clear(); return }
     const open = new Set((requests || []).map(request => request?.id))
     for (const id of open) { shownIdsRef.current.add(id); missingRef.current.delete(id) }
     const closed = []

@@ -315,8 +315,13 @@ test('a hidden request keeps its draft and files; one that closed elsewhere drop
     view.show({ requests: [tone, regions], hidden: false })
     assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
-    // One late or racing list without it drops nothing.
+    // One late or racing list without it drops nothing, nor does an
+    // unflagged empty list right before a hidden one.
     view.show({ requests: [regions] })
+    view.show({ requests: [tone, regions] })
+    view.show({ requests: [] })
+    view.show({ requests: [], hidden: true })
+    view.show({ requests: [regions], hidden: false })
     view.show({ requests: [tone, regions] })
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
     // Answered in another tab: two lists in a row lack it; its draft and
