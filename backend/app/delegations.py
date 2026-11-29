@@ -2237,6 +2237,9 @@ async def _cancel_delegation_execution_locked(
     ):
       return False
   if not active:
+    # Cancelling a settled helper leaves its record as it was, so a helper
+    # that can still be messaged keeps the owner rows it would release.
+    await _drop_owner_messages(delegation_id)
     return True
 
   if is_chat_running(child_id):
@@ -2259,7 +2262,9 @@ async def _cancel_delegation_execution_locked(
     if durable_active or is_chat_running(row.child_chat_id):
       return False
     mark_cancelled(db, row)
-  await _drop_owner_messages(child_id)
+  # Its direct helpers settled first, before this cancellation cut them off.
+  for owner_helper_id in (delegation_id, *descendants):
+    await _drop_owner_messages(owner_helper_id)
   # Cancellation is a settle transition that bypasses run_chat's finally when
   # the child was not running. The hook's first-observation latch keeps an
   # earlier Stop's frontier; its cancelled guard never wakes the parent.
@@ -2267,26 +2272,51 @@ async def _cancel_delegation_execution_locked(
   return True
 
 
-async def _drop_owner_messages(chat_id: str) -> None:
-  """Remove the owner's queued messages from a helper that was just stopped.
+def owner_messages_unreachable(db: Session, row: models.Delegation) -> bool:
+  """Whether no owner message can ever reach this helper again.
 
-  Stop holds owner-typed rows for the owner's next send, but a stopped
-  helper refuses that send (``admit_owner_helper_message``), so they would
-  wait forever. Rows of an owner message to a helper carry ``author:
-  "owner"``. The caller holds the helper chat's transition lock; this takes
-  its queue lock, in the canonical order. Advisory: the cancellation stands.
+  These are the permanent refusals of ``admit_owner_helper_message``: a
+  stopped, interrupted or read-only helper, or one whose parent is a helper
+  that was stopped or interrupted (``parent_wake_blocker``). A refusal that
+  can lift (a question awaiting its parent, a parent turn that was stopped
+  but can run again, a Goal on hold) is not one.
+  """
+  if row.cancelled_at is not None or row.interrupted_at is not None or row.scope != "write":
+    return True
+  parent_helper = db.query(models.Delegation).filter(
+    models.Delegation.child_chat_id == row.parent_chat_id,
+  ).first()
+  return parent_helper is not None and (
+    parent_helper.cancelled_at is not None
+    or parent_helper.interrupted_at is not None
+    or parent_helper.scope != "write"
+  )
+
+
+async def _drop_owner_messages(delegation_id: str) -> None:
+  """Remove the owner's queued messages from a helper no owner send can reach.
+
+  Stop holds owner-typed rows for the owner's next send, which releases them.
+  Once the helper can never take that send (``owner_messages_unreachable``)
+  they would wait forever. Rows of an owner message to a helper carry
+  ``author: "owner"``. This takes the helper chat's queue lock, after any
+  transition lock the caller holds. Advisory: the cancellation stands.
   """
   from app import chat_queue
   from app.chat_writer import CancelPending, await_ack, cid_of, get_writer
   from app.database import SessionLocal
 
   with SessionLocal() as db:
+    row = db.get(models.Delegation, delegation_id)
+    if row is None or not owner_messages_unreachable(db, row):
+      return
+    chat_id = row.child_chat_id
     chat = db.get(models.Chat, chat_id)
     pending = list(chat.pending_messages or []) if chat is not None else []
   cids = [
     cid for cid in (
-      cid_of(row) for row in pending
-      if isinstance(row, dict) and row.get("author") == "owner"
+      cid_of(message) for message in pending
+      if isinstance(message, dict) and message.get("author") == "owner"
     ) if cid
   ]
   if not cids:

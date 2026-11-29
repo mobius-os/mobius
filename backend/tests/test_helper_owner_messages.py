@@ -393,6 +393,58 @@ def test_stopping_a_helper_drops_the_owners_queued_messages(
   assert again.json()["detail"]["reason"] == "helper_stopped"
 
 
+def _hold_owner_row(db, row, cid):
+  """An owner message a Stop held in the helper's chat, for the next owner send."""
+  chat = db.get(models.Chat, row.child_chat_id)
+  chat.pending_messages = [{
+    "role": "user", "content": "Then check the icons.", "cid": cid,
+    "author": "owner", "held": True, "ts": 1,
+  }]
+  db.commit()
+
+
+def test_cancelling_a_helper_drops_held_owner_rows_its_settled_helpers_can_no_longer_take(
+  client, owner_token, db,
+):
+  # A running helper whose own helper already settled; the owner had messaged
+  # that inner helper and then stopped it in its chat, so the row is held.
+  outer = _seed(db, "nest-outer", child_status="running")
+  inner = _seed(db, "nest-inner")
+  db.get(models.Delegation, inner.id).parent_chat_id = outer.child_chat_id
+  db.commit()
+  _hold_owner_row(db, inner, "held-inner")
+  assert not delegations.owner_messages_unreachable(db, db.get(models.Delegation, inner.id))
+
+  stopped = client.post(f"/api/delegations/{outer.id}/cancel", headers=_bearer(owner_token))
+
+  assert stopped.status_code == 200, stopped.text
+  db.expire_all()
+  # The settled inner helper's record is unchanged, but its parent is now a
+  # stopped helper, so no owner send can release the row.
+  inner_row = db.get(models.Delegation, inner.id)
+  assert inner_row.cancelled_at is None
+  assert delegations.owner_messages_unreachable(db, inner_row)
+  assert not db.get(models.Chat, inner.child_chat_id).pending_messages
+  again = _post(client, inner, "Keep going.", owner_token)
+  assert again.status_code == 409
+  assert again.json()["detail"]["reason"] == "followup_owner_unavailable"
+
+
+def test_a_settled_helper_that_can_still_be_messaged_keeps_its_held_owner_rows(db):
+  import asyncio
+
+  row = _seed(db, "held-settled")
+  _hold_owner_row(db, row, "held-settled")
+
+  # Cancelling a settled helper changes nothing on its record.
+  assert asyncio.run(delegations.cancel_delegation_execution(row.id)) is True
+
+  db.expire_all()
+  assert db.get(models.Delegation, row.id).cancelled_at is None
+  # The owner's next send releases the held row, so it stays.
+  assert [m["cid"] for m in db.get(models.Chat, row.child_chat_id).pending_messages] == ["held-settled"]
+
+
 @pytest.mark.parametrize("change", ["stopped", "work_ended"])
 def test_admission_is_judged_under_the_helpers_own_lock(
   client, owner_token, db, child_turns, monkeypatch, change,
