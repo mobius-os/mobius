@@ -180,13 +180,17 @@ def test_boot_starts_with_default_signal_handling_like_under_tini(tmp_path):
     'esac; done < /proc/$$/status; exit 0',
   )
   assert proc.wait(timeout=15) == 0
-  # Under tini the boot ignores exactly what the container started with; the
+  # The boot may ignore only what the container started with, and the
   # supervisor must add nothing to that. Here the container start is this test
   # process, minus the SIGPIPE and SIGXFSZ that Popen restores for the
-  # supervisor. That covers glibc's internal signals 32 and 33 too, which
-  # posix_spawn leaves ignored where clone3 is unavailable (for example under
-  # a container seccomp profile).
-  inherited = _signals(_own_status_mask("SigIgn")) - {signal.SIGPIPE, signal.SIGXFSZ}
+  # supervisor, and minus the stop and restart signals: the supervisor installs
+  # handlers for those, so exec always resets them to default. That covers
+  # glibc's internal signals 32 and 33 too, which posix_spawn leaves ignored
+  # where clone3 is unavailable (for example under a container seccomp profile).
+  inherited = _signals(_own_status_mask("SigIgn")) - {
+    signal.SIGPIPE, signal.SIGXFSZ, signal.SIGUSR1,
+    signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT,
+  }
   assert _signals(int(_log_lines(log, "ignored")[0][0], 16)) == inherited
   assert _signals(int(_log_lines(log, "blocked")[0][0], 16)) == set()
 

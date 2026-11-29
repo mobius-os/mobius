@@ -40,6 +40,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import NoReturn
 
 PLANNED_RESTART_SIGNAL = signal.SIGUSR1
 HOST_STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
@@ -62,7 +63,7 @@ def _log(message: str) -> None:
   print(f"container-supervisor: {message}", file=sys.stderr, flush=True)
 
 
-def _exec_boot(command: list[str], env: dict[str, str]) -> None:
+def _exec_boot(command: list[str], env: dict[str, str]) -> NoReturn:
   """In the forked child: undo this process's own signal setup, then exec.
 
   The boot must start with the signal handling it would have had directly
