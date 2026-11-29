@@ -36,7 +36,7 @@ import {
   drawerWidthFromPointerDelta,
   isGeneratedTouchClick,
   isHorizontalDrawerSwipe,
-  shouldRestoreDrawerFocus,
+  restoreDrawerFocus,
   shouldSuppressDrawerSwipeClick,
   shouldAutoRevealActiveChat,
   clearDrawerGestureStyles,
@@ -773,16 +773,12 @@ export default function Drawer({
       // Restore focus when the drawer closes so keyboard users land
       // back on the toggle that opened it (or whatever was focused). Do not
       // steal focus back from a destination that already accepted the handoff.
-      const shouldRestore = shouldRestoreDrawerFocus({
+      restoreDrawerFocus({
+        target: previousFocusRef.current,
         drawer: drawerRef.current,
         activeElement: document.activeElement,
         body: document.body,
       })
-      if (shouldRestore
-          && previousFocusRef.current
-          && typeof previousFocusRef.current.focus === 'function') {
-        previousFocusRef.current.focus()
-      }
       previousFocusRef.current = null
     }
   }, [open, persistent])
