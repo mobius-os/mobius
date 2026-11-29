@@ -1710,8 +1710,8 @@ def test_restart_guidance_registers_each_chat_without_duplicating_the_executor()
   assert "never a peer handoff instead" in flat
   assert "a later ready boot resumes every still-registered chat" in flat
   assert "admits one restart per worker" in flat
-  # A restart is an entry of the one card, which never holds the chat.
-  assert "entry of the one card that holds every open request" in maintenance
+  # A restart is shown beside every open request and never holds the chat.
+  assert "request beside every other open one" in maintenance
   assert "own Restart card" not in maintenance and "holds the chat until" not in maintenance
   assert "not duplicate restart\n   executors" in maintenance
 

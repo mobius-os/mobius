@@ -240,8 +240,8 @@ def test_owner_requests_never_end_the_turn_and_keep_decline_claim_boundaries():
   assert "never ask twice for the same exact action" in asking
   assert ("When the partner settles something in a message, resolve or withdraw it "
           "and say so") in asking
-  assert "An approval, restart or secret is settled only on the card, never by you" in asking
-  assert "**Not now** choice that resumes the chat, not `on_answer: \"close\"`" in asking
+  assert "An approval, restart or secret is settled only by the owner, never by you" in asking
+  assert "includes a **Not now** choice." in asking
   assert ("After a decline, release its claim with `finish_agent_work(..., release=true)`; "
           "a withdrawal releases it for you") in asking
   # Policy the tool description no longer repeats.
@@ -268,8 +268,8 @@ def test_core_never_ends_a_live_turn_with_a_prose_only_question():
   assert "take a confident default or finish declaratively" in core
 
 
-def test_seed_skills_describe_every_request_as_an_entry_of_one_non_barring_card():
-  """Approvals, restarts and secrets are entries of the one request card,
+def test_seed_skills_describe_every_request_as_shown_and_never_barring():
+  """Approvals, restarts and secrets are shown beside every open request and
   settled on their own; only an earlier release's barring cards hold a chat
   or cannot be followed."""
   seeds = Path(__file__).resolve().parents[2] / "backend" / "scripts" / "seed-skills"
@@ -281,19 +281,20 @@ def test_seed_skills_describe_every_request_as_an_entry_of_one_non_barring_card(
   planning, maintenance = read("goal-planning.md"), read("platform-maintenance.md")
   development = read("mobius-development.md")
 
-  assert "shows the request as a sealed entry of the one card that holds every open request" in secure
-  assert "That card never holds the chat: the owner submits or cancels this entry on its own" in secure
-  assert "`<request-id>` is the request's `id` from the open list, accepted once a card shows it" in secure
-  assert "`open_request_card_id`, the one card that shows every open request, approvals included" in waiting
+  assert "shows it to the owner as a sealed form beside every other open request" in secure
+  assert "It never holds the chat: the owner submits or cancels it on its own" in secure
+  assert ("`<request-id>` and `<revision>` are the request's `id` and `revision` from the open "
+          "list, accepted once a turn end has shown it") in secure
+  assert "The id is the open request's `id` from that chat's `owner_requests`" in waiting
   assert "`pending_question_id` for a barring card an older chat still shows" in waiting
   assert ("A barring Restart or sealed secure-input card saved by an earlier release cannot be "
           "followed") in waiting
   assert "A barring Restart or sealed-input card from an earlier release is not followable" in planning
-  assert "the one card that shows every open request does not hold the chat" in maintenance
+  assert "open requests never hold the chat, and each settles on its own" in maintenance
   assert ("Only a barring card saved by an earlier release (an old chat's approval, Restart, "
-          "secure-input or question card) still holds the chat") in maintenance
-  assert "may settle any of its entries (question, approval, restart or sealed input)" in development
-  assert "**Restart entries.** A restart request's card entry is bound" in development
+          "secure-input or question card) or a key card still holds the chat") in maintenance
+  assert "the request's exact id and revision (`owner_input_requests.offered`)" in development
+  assert "**Restart requests.** A restart request's one activation wait is bound" in development
   for text in (secure, waiting, planning, maintenance, development):
     assert "alone on its own" not in text and "holds the chat until" not in text
   assert "Restart cards and sealed secure-input cards cannot be followed" not in waiting
@@ -307,7 +308,7 @@ def test_background_runs_may_record_requests_but_never_wait_on_a_card():
     repo / "backend" / "scripts" / "seed-skills" / "secure-input.md"
   ).read_text(encoding="utf-8").split())
 
-  assert "Background and scheduled runs may record requests, shown when the run ends, but never wait on a card" in core
+  assert "Background and scheduled runs may record requests, shown when the run ends, but never wait on one" in core
   assert "helpers ask their parent with `ask_parent` instead" in core
   assert "never open cards" not in core
   assert "may record a secret request, shown when the run ends, but never waits on it" in secure
@@ -539,10 +540,10 @@ def test_owner_policy_and_card_access_stay_simple_and_explicit():
   ).read_text(encoding="utf-8").split())
   assert "any authenticated participant that can read" in normalized_core
   # A secret entry has its own submit endpoint, not the card's.
-  assert "may settle each entry through its own endpoint" in normalized_core
+  assert "may answer a question, or submit a secret's sealed values, through its own endpoint" in normalized_core
   assert "through that card's endpoint" not in normalized_core
-  assert "Card access is deliberately uniform" in development
-  assert "do not add a second card-answer role or token hierarchy" in development
+  assert "are the authority boundary" in development
+  assert "Do not add a second answer role or token hierarchy" in development
   assert "An explicit partner request may record a restart request" in normalized_core
   assert "platform-owned dispatch" in normalized_core
   assert "agents never issue or replay the shell command" in normalized_core
@@ -573,7 +574,7 @@ def test_owner_policy_and_card_access_stay_simple_and_explicit():
     normalized_maintenance
   )
   assert "request_restart" not in maintenance
-  assert "Any authenticated participant that can read the card may answer it" in (
+  assert "Only the owner presses **Restart now**, which the platform dispatches" in (
     normalized_maintenance
   )
   assert "Do not use an approval request (`kind: \"approval\"`)" in normalized_maintenance
@@ -791,9 +792,9 @@ def test_notifications_skill_leaves_card_notifications_to_the_platform():
     repo / "backend" / "scripts" / "seed-skills" / "notifications.md"
   ).read_text()
 
-  assert "## Owner-input cards notify for you" in notifications
+  assert "## Owner requests notify for you" in notifications
   assert "request_question" not in notifications
-  assert "Do not call\n`notify_owner` for a card" in notifications
+  assert "not call `notify_owner` for a request" in notifications
   assert "you fire the push yourself" not in notifications
   assert "firing the push yourself" not in notifications
   assert 'Title: "Möbius needs your answer"' not in notifications
@@ -907,7 +908,7 @@ def test_core_prompt_states_the_runtime_facts_a_replaced_provider_prompt_gave():
     "**Your reply text is the conversation.**",
     "Thinking is folded away and is not a reply",
     "**End every turn with a closing message:**",
-    "Open requests are shown on a card after it, so it also says what each one decides",
+    "Open requests are shown to the owner after it, so it also says what each one decides",
     "A denied tool call means the partner or a Möbius guard declined it",
     "System reminders and hook output come from Möbius",
     "**Report outcomes faithfully.**",

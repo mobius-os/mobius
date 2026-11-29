@@ -41,19 +41,19 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   the commit holding the old copies at
   `refs/mobius/platform-set-aside/retired-<time>-<release>` (the three most
   recently retired stay).
-- **Owner-input cards.** Card access is deliberately uniform: any authenticated
-  participant that can read a card may settle any of its entries (question,
-  approval, restart or sealed input) through that entry's ordinary endpoint. The
-  chat access check and exact card identity are the authority boundary; do not
-  add a second card-answer role or token hierarchy.
+- **Owner-input settlement.** The chat access check and the request's exact id
+  and revision (`owner_input_requests.offered`) are the authority boundary; any
+  participant that can read the chat may answer a question, and only the owner
+  settles an approval, restart or secret. Do not add a second answer role or
+  token hierarchy.
 - **Owner-input requests.** Agents record what they need on the chat's
   durable request list (`owner_input`, `app/owner_input_requests.py`); asking
-  never ends a turn, and the platform shows what is open as the turn's last
-  item. Never reintroduce a tool or receipt that cuts a turn at a card; read
-  that module's docstring and the card lifecycle in `app/questions.py` before
-  changing how requests are asked, shown or answered.
-- **Restart entries.** A restart request's card entry is bound, when it is
-  shown, to the publishing run and ready boot and owns at-most-once admission
+  never ends a turn, and a turn end shows what is open as a projection of the
+  rows, never a transcript block. Never reintroduce a tool or receipt that
+  cuts a turn at a card, or a card minted per turn; read that module's
+  docstring before changing how requests are asked, shown or answered.
+- **Restart requests.** A restart request's one activation wait is bound, when
+  it is shown, to the showing run and ready boot and owns at-most-once admission
   for that exact action; the worker admits one drain and restart handoff. A lost
   response, duplicate click, or ambiguous process death must never cause an
   agent to replay the restart. Any later ready boot resumes every chat with a

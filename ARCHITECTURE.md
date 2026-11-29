@@ -1682,8 +1682,8 @@ A per-chat Stop also returns `stop_receipt: {chat_id, run_id}` when it ended run
 
 Owner questions have one advertised lifecycle: the provider-neutral
 `mobius_control.owner_input` tool records a durable request without ending the
-turn, a durable card shows it when the turn ends, and the owner's answer
-starts exactly one continuation. Codex turns set `tools.experimental_request_user_input.enabled=false`
+turn, the turn's end shows it to the owner, and the owner's answer starts
+exactly one continuation. Codex turns set `tools.experimental_request_user_input.enabled=false`
 to exclude the native tool in every collaboration mode; Claude turns disallow
 both `AskUserQuestion` and `request_user_input`. This is a
 capability invariant rather than a prompting preference: agents cannot choose a
@@ -1711,12 +1711,9 @@ asked through `mobius_control.owner_input` (`POST /api/chats/{id}/input-requests
 records a durable request and never ends the turn (see the request list
 below). This is an application decision, not the provider's sandbox-permission
 or clarifying-question protocol. When the turn ends by itself, the platform
-saves a card with `response_mode: "continuation"` through the active
-`ChatEventSink` and `QuestionCommit` save-before-broadcast path, after all of
-the turn's output, so the card is terminal by construction. No SDK future,
-held HTTP request, or new approval table is involved. Recording is neither an
-answer nor consent. Every request, of every kind, is an entry of one
-non-barring card. The one exception is the key vault's `request_key`
+shows the owner every open request; nothing is added to the transcript. No SDK
+future or held HTTP request is involved. Recording is neither an answer nor
+consent, and no request bars a turn. The one exception is the key vault's `request_key`
 (`POST /api/chats/{id}/key-request`), which saves its own key card mid-turn
 when the owner must answer. That key card, cards saved by an earlier release
 (a lone approval, restart or secure-input card, or an old question card) and a
@@ -1743,19 +1740,23 @@ share the same open-card slot as a compatibility path for existing sessions.
 per-kind entries, answer paths, Stop behaviour, guarantees and known debt are
 in `OWNER_INPUT_REQUESTS_DESIGN.md`). An agent records what it needs as
 durable rows through the top-level `owner_input` tool without ending its turn.
-When a root run completes with rows open and no barring card,
-`_publish_open_owner_requests` saves one `input_requests: true` card holding
-every open request through `QuestionCommit`, superseding the previous list
-card; each entry settles on its own in the writer transaction of the owner's
-action, recorded in the block's `request_states`. Only the owner settles an
-approval, restart or secret.
+When a root run completes with no barring card, the `ShowOwnerRequests` writer
+command stamps each open row's `shown_revision` (pushing only for a revision
+not shown before). The owner's view is a projection of the open, shown rows
+(`owner_requests` on chat detail and `/runtime`, pushed whole as
+`owner_requests_changed`), rendered as one standing panel at the transcript's
+tail, never saved. The owner settles each request on its own by id and the
+revision shown (`POST /api/chats/{id}/input-requests/answers`, `.../{request
+id}/restart`, the sealed submit); one predicate, `offered`, guards every path,
+and each settlement that reaches the agent is one hidden continuation whose
+`owner_answers` the transcript shows as "You answered". Only the owner settles
+an approval, restart or secret.
 
-The chat has two markers, and only one bars. `pending_question_id` is the
-**barring** card (a key card, a card saved by an earlier release, a native
-provider question); every admission and recovery guard reads it alone.
-`open_request_card_id` is the **shown, non-barring** list card: owner messages
-and continuations start around it, tail rebuilds never make it a barrier, and
-waiting projections (`questions.owner_waiting_card_id`) take it from the rows.
+Only `pending_question_id` bars: a key card, a card saved by an earlier
+release, a native provider question; every admission and recovery guard reads
+it alone. Open requests never bar; waiting projections
+(`questions.owner_waiting`, `owner_input_requests.waiting_chat_ids`) read the
+rows, and while a barring card is pending the panel is empty.
 
 The settled requests reach the root agent (never helpers) at the next turn
 start; the full open list goes again only where the agent's context lost it
@@ -1763,7 +1764,8 @@ start; the full open list goes again only where the agent's context lost it
 compaction through `compaction_context.py`), and an owner message steered
 into a running turn names the open keys.
 
-Saved options may explicitly set `on_answer: "close"` (default `"resume"`).
+Options of saved cards (not of requests, whose every answer reaches the agent)
+may explicitly set `on_answer: "close"` (default `"resume"`).
 Every newly saved option receives an immutable ID; the browser sends actual
 selections in `selected_options`, keyed by subquestion ID, alongside the normal
 prompt-keyed `answers`. Free text, including text equal to an option label,
@@ -1796,12 +1798,13 @@ separate failure database or logout lifetime is introduced. The server's queue
 continues to own turn ordering, and each question card owns its answer draft.
 
 Platform restarts are an `owner_input` request of kind `restart`. The caller
-supplies no command, commit, or option identity. When the card is shown, the
-server derives an immutable action from the relevant committed
-restart-loadable source and the current boot, and gives the restart entry
-(or, on a card saved by an earlier release, the typed card) a
-server-generated option id for one **Restart now** action beside an ordinary
-written-response path. A selected **Restart now** is an owner action dispatched by the platform,
+supplies no command, commit, or option identity. When the request is shown,
+the server derives an immutable action from the relevant committed
+restart-loadable source and the current boot into the request's one
+activation wait (`activation-<request id>`, refreshed by later turn ends until
+pressed); the owner gets one **Restart now** button beside an ordinary
+written reply (a card saved by an earlier release keeps its typed card and
+server-generated option id). A pressed **Restart now** is an owner action dispatched by the platform,
 not a synthetic Yes message or a new agent turn. Written feedback atomically
 cancels that card's activation wait and queues a normal continuation without
 granting restart authority. The durable execution claim precedes the side
@@ -1826,16 +1829,15 @@ activation wait; ordinary question,
 secure-input, manual-crash, usage and unrelated wait barriers retain their own
 lifecycle.
 
-Sealed inputs are an `owner_input` request of kind `secret`, shown as an entry of
-the request-list card with safe `secure_input` metadata (on cards saved by an
-earlier release, on the block, rendered by `SecureInputCard`). The request row
-holds only prompts, labels and the pre-authored consumer. `QuestionCommit`
-atomically creates a private `SavedSecureInput` row (keyed by the request id
-for an entry, by the card id on an earlier card) containing only
+Sealed inputs are an `owner_input` request of kind `secret`, shown with safe
+`secure_input` metadata (on cards saved by an earlier release, on the block,
+rendered by `SecureInputCard`). The request row holds only prompts, labels and
+the pre-authored consumer. The turn end that shows it (on an earlier card,
+`QuestionCommit`) atomically creates a private `SavedSecureInput` row (keyed
+by the request id, or by the card id on an earlier card) containing only
 command/cwd/action/status, never values or a saved agent environment. Values
-go only to `POST /api/secure-inputs/{chat}/{id}/submit`; an entry is
-claimable only while the chat's current card shows the revision the owner
-filled in.
+go only to `POST /api/secure-inputs/{chat}/{id}/submit`, claimable only while
+the request is offered at the revision the owner filled in.
 `ClaimSecureInput` commits pending → consuming before backend-owned execution;
 values travel solely through RAM/stdin, output is discarded, and execution is
 limited to two minutes. `SettleSecureInput` commits a fixed safe result, answer

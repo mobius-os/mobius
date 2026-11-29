@@ -171,16 +171,16 @@ code locations, never concrete paths or query strings; `<unmatched>` means no
 API route matched or routing had not run yet. Read it before reproducing a
 reported slowdown.
 
-Exercising owner-input cards programmatically (for a test, never to answer for
-the owner): the one card that shows every open request does not hold the chat.
-A chat message is never held by it, `question-answers` refuses it, and each
-entry settles on its own: question and approval answers are a chat message
-carrying `answers` or `selected_options` and the card's `question_id`; a
-**Restart now** press is such a message carrying only that entry's
-`selected_options`; a secret entry's values go only to its secure-input submit
-endpoint. Only a barring card saved by an earlier release (an old chat's
-approval, Restart, secure-input or question card) still holds the chat (409
-`pending_question_open`); settle it the way the card itself offers.
+Exercising owner requests programmatically (for a test, never to answer for
+the owner): open requests never hold the chat, and each settles on its own by
+id and the revision shown (`owner_requests` on chat detail): question and
+approval answers go to `POST /api/chats/{id}/input-requests/answers` (option
+ids in `selected`, typed text in `text`); **Restart now** is
+`POST /api/chats/{id}/input-requests/{request id}/restart`; a secret's values
+go only to its secure-input submit endpoint. Only a barring card saved by an
+earlier release (an old chat's approval, Restart, secure-input or question
+card) or a key card still holds the chat (409 `pending_question_open`); settle
+it the way the card itself offers.
 
 ---
 
@@ -214,21 +214,20 @@ because `/data/platform` is the persistent served clone. The baked
    pm-commit --from <starting-sha> '<what and why>' -- <paths>`.
 3. Run the activation preflight. For routine activation, ask only when the
    settled backend change is not live; an explicit partner request may create
-   the card without a pending change. Explain that the restart interrupts active
+   the request without a pending change. Explain that the restart interrupts active
    turns and may make service unavailable for tens of seconds, then record
    `owner_input` with `op: "add"`, `kind: "restart"` and a key.
 
    A restart request takes no other arguments, and recording it does not end
    your turn: finish your closing message (what is inactive and why only a
    restart loads it) and end normally. When the turn ends, the platform derives
-   the exact committed, restart-loadable source and shows the request as an
-   entry of the one card that holds every open request, with one exact
-   **Restart now** action plus a written-response path. The card never holds
-   the chat; the entry stays open until it is answered.
+   the exact committed, restart-loadable source and shows the owner the
+   request beside every other open one, with one exact **Restart now** button
+   plus a written reply. It never holds the chat and stays open until it is
+   answered.
    Recording the request is not consent: never restart on your own, and never
    resolve the request yourself.
-   Any authenticated participant that can read the card may answer it, just as
-   with ordinary Q&A. A **Restart now** selection is dispatched by the platform;
+   Only the owner presses **Restart now**, which the platform dispatches;
    the answering agent never issues or replays a shell command. A written
    response continues the conversation without restarting. Do not use an
    approval request (`kind: "approval"`) or Codex's
@@ -238,7 +237,7 @@ because `/data/platform` is the persistent served clone. The baked
    restart request, even if another chat already shows one.
    Each request saves that chat's visible owner decision and post-restart
    continuation. These are separate chat handoffs, not duplicate restart
-   executors: pressing any card's **Restart now** requests one platform-owned
+   executors: pressing any chat's **Restart now** requests one platform-owned
    restart (the platform admits one restart per worker), and a later ready
    boot resumes every still-registered chat independently. Each agent then
    verifies its own changes before completing its Goal. Record your own

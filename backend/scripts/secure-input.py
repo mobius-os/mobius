@@ -96,15 +96,17 @@ def _submit_saved(args) -> int:
     status, result = _post(
       f"{base}/api/secure-inputs/{quote(args.chat_id, safe='')}/"
       f"{quote(args.request_id, safe='')}/submit",
-      {"fields": values}, token,
+      {"fields": values,
+       **({"request_revision": args.revision} if args.revision is not None else {})},
+      token,
     )
     if (status != 200 or not isinstance(result, dict)
         or result.get("status") != "consuming"):
       raise ValueError("Secure input not accepted")
-    print("Secure input accepted; check the card for its final outcome.")
+    print("Secure input accepted; check the request for its final outcome.")
     return 0
   except (OSError, ValueError):
-    print("Secure input submission failed; check the card status.")
+    print("Secure input submission failed; check the request's status.")
     return 1
   finally:
     values.clear()
@@ -182,6 +184,8 @@ def main() -> int:
   submit = sub.add_parser("submit-saved")
   submit.add_argument("--chat-id", required=True)
   submit.add_argument("--request-id", required=True)
+  # A secret request is accepted only at the revision the owner is shown.
+  submit.add_argument("--revision", type=int, default=None)
   submit.add_argument("--field-file", action="append", type=_named_source, default=[])
   submit.add_argument("--field-env", action="append", type=_named_source, default=[])
 

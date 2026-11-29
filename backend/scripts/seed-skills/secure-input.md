@@ -12,10 +12,10 @@ Prepare the narrow local consumer and explain what it will do, then record a
 secret request with `owner_input` (`op: "add"`, `kind: "secret"`, a stable
 `key`). Recording it does **not** end your turn, wait for an answer, or receive
 values; keep doing the work that does not need the credential and say in your
-closing message what the card is for. When your turn ends, the platform shows
-the request as a sealed entry of the one card that holds every open request.
-That card never holds the chat: the owner submits or cancels this entry on its
-own, and its consumer's outcome then starts your next turn.
+closing message what the request is for. When your turn ends, the platform
+shows it to the owner as a sealed form beside every other open request. It
+never holds the chat: the owner submits or cancels it on its own, and its
+consumer's outcome then starts your next turn.
 The request is not an answer: never continue as if values were provided, and
 put the work that needs them in `blocks`.
 
@@ -29,27 +29,27 @@ and an absolute `cwd` when it is not `/data`. In a shell without the tool,
 record it with `mobius_control_mcp.py call owner_input --args-json ...`.
 
 Möbius persists only the prompts, pre-authored command, working directory and
-safe lifecycle status. An open request and its card survive agent completion
-and server restarts with no human deadline. The consumer is fixed when the
-request is added: to change it, withdraw the request and add a new one. Only
-a submission or cancel on the card settles it; an agent can never resolve a
+safe lifecycle status. An open request survives agent completion and server
+restarts with no human deadline. The consumer is fixed when the request is
+added: to change it, withdraw the request and add a new one. Only the owner's
+submission or cancel settles it; an agent can never resolve a
 secret request itself. A
 refused or unconfirmed request records nothing and never means credentials
 were provided; retrying the identical request is safe.
 
-Any authenticated participant that can read the card may submit or cancel it;
-there is no separate card-answer role. For a value already held in an
+Any authenticated participant that can read the chat may submit or cancel it;
+there is no separate answer role. For a value already held in an
 authorized local file or environment variable, an agent can keep the bytes out
 of model-visible arguments with:
 
 ```bash
 python3 /data/platform/backend/scripts/secure-input.py submit-saved \
-  --chat-id <chat-id> --request-id <request-id> \
+  --chat-id <chat-id> --request-id <request-id> --revision <revision> \
   --field-file field=/path/to/value
 ```
 
-`<request-id>` is the request's `id` from the open list, accepted once a card
-shows it. Use `--field-env field=ENV_NAME` for an environment value. This
+`<request-id>` and `<revision>` are the request's `id` and `revision` from the
+open list, accepted once a turn end has shown it. Use `--field-env field=ENV_NAME` for an environment value. This
 preserves the submission path; it cannot undo earlier disclosure to a model.
 
 When submitted, the backend runs the consumer once with one JSON object

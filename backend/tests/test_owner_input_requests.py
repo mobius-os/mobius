@@ -787,3 +787,43 @@ def test_a_request_recorded_without_a_goal_belongs_to_the_goal_whose_task_it_blo
   assert requests.goal_waits_on_owner_requests(db, chat.id, "goal-resumed") is True
   # Naming another Goal's task hands nothing to that Goal.
   assert requests.goal_waits_on_owner_requests(db, chat.id, "goal-other") is False
+
+
+@pytest.mark.asyncio
+async def test_another_chats_goal_follows_a_shown_request_by_its_id(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  from app.decision_cards import stage_wait_for_decision
+
+  chat_id = chat.id
+  waiting = create_chat(id=f"waiting-{chat_id}", title="Waits on the release", messages=[])
+  waiting_id = waiting.id
+  db.add(waiting)
+  db.add(models.ChatGoal(id="waiting-goal", chat_id=waiting_id, objective="Ship after it"))
+  db.add(models.ChatRun(id="waiting-run", root_run_id="waiting-run", chat_id=waiting_id,
+                        goal_id="waiting-goal", status="completed", provider="claude"))
+  db.commit()
+  requests.record_request(db, chat_id=chat_id, run_id=None, goal_id=None,
+                          key="release-target", spec=CHOICE)
+  request_id = inputs.request_row("release-target").id
+  # Not followable until the owner has been shown it.
+  with pytest.raises(ValueError):
+    stage_wait_for_decision(db, chat_id=waiting_id, run_id="waiting-run",
+                            source_chat_id=chat_id, question_id=request_id)
+  db.rollback()
+  await _end_turn(db, chat, monkeypatch, f"input-{chat_id}")
+
+  with SessionLocal() as session:
+    followed = stage_wait_for_decision(session, chat_id=waiting_id, run_id="waiting-run",
+                                       source_chat_id=chat_id, question_id=request_id)
+    session.commit()
+    dependency_id = followed.id
+    assert followed.resolved_at is None
+  answered = inputs.answer(client, auth, chat_id, inputs.item("release-target", selected=["1"]))
+  assert answered.status_code == 202, answered.text
+
+  with SessionLocal() as session:
+    dependency = session.get(models.GoalDependency, dependency_id)
+    assert dependency.resolved_at is not None
+    assert dependency.outcome_json["kind"] == "answered"
+    assert dependency.outcome_json["selected_options"] == {request_id: ["1"]}

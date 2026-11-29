@@ -10,7 +10,7 @@ Send push notifications for meaningful events — not routine confirmations. If 
 
 - A long-running task finishes (app built, data imported).
 - Something needs the partner's attention that no owner request covers (an
-  error, for example). A question is an owner request, whose card notifies by
+  error, for example). A question is an owner request, which notifies by
   itself.
 - The partner explicitly asks to be notified.
 
@@ -39,16 +39,15 @@ than implying it is done. The matching push target is `/shell/?settings=SECTION`
 
 ---
 
-## Owner-input cards notify for you
+## Owner requests notify for you
 
 Requests recorded with `owner_input` (questions, approvals, restarts and secure
-input) are shown on a card when the turn ends, and Möbius sends the owner one
-"Möbius needs your answer" notification when that card shows a request, or a
-revision of one, they have not been shown before. A background or scheduled
-run that republishes the same open requests sends nothing new. Its tap opens
-this chat at the card, and it stays quiet while the owner is already watching
-the chat. Do not call
-`notify_owner` for a card: a second push would only duplicate it. Asking in
+input) are shown to the owner when the turn ends, and Möbius sends one
+"Möbius needs your answer" notification for a request, or a revision of one,
+they have not been shown before. A background or scheduled run that ends with
+the same open requests sends nothing new. Its tap opens this chat at its
+requests, and it stays quiet while the owner is already watching the chat. Do
+not call `notify_owner` for a request: a second push would only duplicate it. Asking in
 prose without a request sends nothing and is not a way to wait for the owner.
 
 ---

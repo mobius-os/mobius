@@ -43,14 +43,11 @@ When NOT to use it:
 
 Do independent work first. If your remaining next step is another chat's
 saved Q&A or approval, call `wait_for_decision(chat_id: "SOURCE_CHAT",
-question_id: "EXACT_CARD")`. The source chat's open card id is its
-`open_request_card_id`, the one card that shows every open request, approvals
-included, or `pending_question_id` for a barring card an older chat still shows
-(`mapi "/api/chats/SOURCE_CHAT?limit=1"`); a peer may also name it. The request
-card is replaced each time that chat's turn ends, so its result can be
-**superseded**; follow the newer card if the decision is still open. It
-also resolves as answered when the owner answers any entry of that card, so
-check that the entry you follow was answered before acting on it. Only an open top-level Goal can subscribe;
+question_id: "EXACT_ID")`. The id is the open request's `id` from that chat's
+`owner_requests` (a question or approval the owner has been shown), or its
+`pending_question_id` for a barring card an older chat still shows
+(`mapi "/api/chats/SOURCE_CHAT?limit=1"`); a peer may also name it. A request
+resolves when it is answered or withdrawn. Only an open top-level Goal can subscribe;
 helpers return the condition to their parent. Use the existing card: never
 copy it, poll its answer, or ask a peer to interrupt you later. Claim-owned
 work uses the confirmed claim dependency instead; approval is not completion.

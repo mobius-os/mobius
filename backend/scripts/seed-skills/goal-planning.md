@@ -115,16 +115,14 @@ request; do not use it to mean “continue after this dependency is ready.”
   record a question or approval request naming the work it blocks. Its answer
   resumes the same work. For a task the owner must perform elsewhere, choices such as
   **Done — verify and continue** and **I need help** make it actionable. A
-  `blocked` task only records the gate; it is not a handoff. Do not offer
-  `on_answer: "close"` for routine Goal blockers: that explicit no-reply choice
-  pauses the card's Goal by owner choice, rather than continuing its work.
+  `blocked` task only records the gate; it is not a handoff.
 - **External work:** a durable Wait (read `waiting.md`) or a wake-enabled helper
   owns automatic continuation only when its actual condition/result can wake
   this chat; keep the Goal open for it and add no second Wait or hold on top.
   Never promise a wake for an unarmed condition or manual hold.
 - **Another chat's decision:** finish independent work, then use
-  `wait_for_decision(chat_id: "SOURCE_CHAT", question_id: "EXACT_CARD")` on its
-  already-saved Q&A or approval. This is a real handoff for your exact open
+  `wait_for_decision(chat_id: "SOURCE_CHAT", question_id: "EXACT_ID")` on its
+  already-shown question or approval request (or saved card). This is a real handoff for your exact open
   Goal, not polling owner action. Never duplicate the card, poll its transcript,
   or ask its agent to interrupt you. Results are facts, not transferred approval;
   held Goals keep them without reopening. A barring Restart or sealed-input
