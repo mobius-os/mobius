@@ -10052,6 +10052,7 @@ def test_existing_pr_update_uses_verified_fork_even_with_upstream_permission(
     expected_base_sha,
     expected_title,
     expected_body,
+    reviewed_text=None,
   ):
     confirmations.append((
       upstream,
@@ -10098,11 +10099,12 @@ def test_existing_pr_update_uses_verified_fork_even_with_upstream_permission(
   assert patch["publication_stage"] == "draft"
 
 
-def _existing_description_edit(tmp_path, monkeypatch, *, timeouts=0):
+def _existing_description_edit(tmp_path, monkeypatch, *, timeouts=0, lost=0):
   """An open fork PR whose reviewed update also edits its description.
 
   GitHub's text starts as the reviewed old text and becomes the new text only
-  when a PATCH lands; the first ``timeouts`` PATCHes time out unsent.
+  when a PATCH lands; the first ``timeouts`` PATCHes time out unsent, and the
+  next ``lost`` land but lose their response.
   """
   record, diff_path, branch, head = _existing_fork_submission(tmp_path, monkeypatch)
   record["plan"]["body_draft"] = "Reviewed new description."
@@ -10120,10 +10122,12 @@ def _existing_description_edit(tmp_path, monkeypatch, *, timeouts=0):
   metadata = record["plan"]["pr_metadata"]
   github = SimpleNamespace(
     text=(metadata["old_title"], metadata["old_body"]), edits=[], timeouts=timeouts,
+    lost=lost,
   )
   def confirm(_repo, _upstream, _number, **kwargs):
     expected = (kwargs["expected_title"], kwargs["expected_body"])
-    if expected != (None, None) and expected != github.text:
+    accepted = {expected, kwargs.get("reviewed_text")}
+    if expected != (None, None) and github.text not in accepted:
       return None
     return "https://github.com/mobius-os/app-demo/pull/58", "draft"
   monkeypatch.setattr(github_contributions, "_confirm_existing_pr_update", confirm)
@@ -10136,6 +10140,9 @@ def _existing_description_edit(tmp_path, monkeypatch, *, timeouts=0):
       github.timeouts -= 1
       raise subprocess.TimeoutExpired("gh", 30)
     github.text = (args[5].removeprefix("title="), args[7].removeprefix("body="))
+    if github.lost:
+      github.lost -= 1
+      raise subprocess.TimeoutExpired("gh", 30)
     return _cp("{}")
   monkeypatch.setattr("app.github_contribution_git._gh", gh)
   events = []
@@ -10191,6 +10198,29 @@ def test_a_timed_out_description_edit_is_sent_again_while_the_old_text_shows(
   assert update.github.text == (
     update.record["plan"]["title"], "Reviewed new description.",
   )
+  assert update.events[-1] == ("complete", update.edit)
+
+
+def test_a_landed_edit_whose_response_was_lost_completes_on_retry(
+  tmp_path, monkeypatch,
+):
+  """GitHub already shows the reviewed text: Update PR accepts it, not refresh."""
+  update = _existing_description_edit(tmp_path, monkeypatch, lost=1)
+  with pytest.raises(ContributionSubmitError) as raised:
+    update.send()
+  assert raised.value.code == "update_unconfirmed"
+  reviewed = (update.record["plan"]["title"], "Reviewed new description.")
+  assert update.github.text == reviewed
+  assert github_contributions._assert_reviewed_existing_pr_metadata(
+    update.record, live_title=reviewed[0], live_body=reviewed[1],
+  ) == "desired"
+  update.send(
+    {**update.record, **raised.value.record_patch},
+    prior_attempt_phase="pr_ambiguous",
+    prior_attempt_receipt={"effective_request": update.edit},
+  )
+  # The resend is the same idempotent edit, a no-op on GitHub's text.
+  assert len(update.github.edits) == 2 and update.github.text == reviewed
   assert update.events[-1] == ("complete", update.edit)
 
 
@@ -11069,6 +11099,7 @@ def test_existing_pr_update_uses_its_verified_fork_destination(
     expected_base_sha,
     expected_title,
     expected_body,
+    reviewed_text=None,
   ):
     confirmations.append((
       upstream,

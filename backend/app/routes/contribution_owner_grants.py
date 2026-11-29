@@ -39,12 +39,15 @@ from app.config import get_settings
 from app.database import get_db
 from app.deps import Principal, get_agent_run_principal, get_principal, reject_cross_site
 from app.github_contributions import _validate_submit_app
-from app.manifest_identity import requested_manifest_source
+from app.manifest_identity import parse_root_manifest, requested_manifest_source
 from app.resource_access import get_active_chat_or_404
 from app.routes import contribution_reviews as routes
 from app.routes import github as publication
 
 router = APIRouter(prefix="/api/owner-grants", tags=["owner-grants"])
+
+# Where Contribute is published; GitHub compares owner/repo case-insensitively.
+_CONTRIBUTE_REPOSITORY = ("mobius-os", "app-contribute")
 
 MERGE_VERBS = {"squash": "Squash and merge", "merge": "Merge", "rebase": "Rebase and merge",
                None: "Add to the merge queue"}
@@ -298,9 +301,15 @@ async def deliver_respond_post(
     raise HTTPException(403, "Only the contributing app can deliver its response.")
   _validate_submit_app(app_id, principal, db)
   app = db.get(models.App, app_id)
-  # The installed package's manifest id names Contribute; a slug does not: a
-  # reinstall can take another one, and an unrelated app this one.
-  if requested_manifest_source(app.manifest_url or "")[1] != "contribute":
+  # Contribute is the package installed from its own repository. A slug can be
+  # retaken and any manifest can declare this id; only the install's source
+  # repository is the provenance. (Contribute declares no package_id, so it has
+  # no source_identity.) A fork install is refused until it is allowed here.
+  root = parse_root_manifest(app.manifest_url or "")
+  if (
+    requested_manifest_source(app.manifest_url or "")[1] != "contribute"
+    or root is None or root.repository != _CONTRIBUTE_REPOSITORY
+  ):
     raise HTTPException(403, "Only Contribute can deliver a prepared response.")
   helper = Path(app.source_dir) / "respond_result.py"
   chat = _respond_chat(db, app_id, body)

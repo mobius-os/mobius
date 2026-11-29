@@ -2675,6 +2675,9 @@ def _authoritative_public_reconciliation(
       number = 0
   if number and number > 0:
     reviewed_title, reviewed_body = reviewed_metadata or (None, None)
+    desired = (
+      _desired_public_text(record, record, branch) if reviewed_metadata else (None, None)
+    )
     confirmed = _confirm_existing_pr_update(
       repo,
       upstream_repo,
@@ -2685,6 +2688,7 @@ def _authoritative_public_reconciliation(
       base_branch=target_base,
       expected_title=reviewed_title,
       expected_body=reviewed_body,
+      reviewed_text=desired if desired[1] is not None else None,
     )
     if confirmed is not None:
       url, stage = confirmed
@@ -2778,8 +2782,12 @@ def _confirm_existing_pr_update(
   expected_base_sha: str | None = None,
   expected_title: str | None = None,
   expected_body: str | None = None,
+  reviewed_text: tuple[str, str | None] | None = None,
 ) -> tuple[str, str] | None:
   """Confirm one known PR after its reviewed branch was pushed.
+
+  ``reviewed_text`` also passes the text check: an edit whose response was lost
+  may already show it, and resending that idempotent edit is safe.
 
   Updates already carry an immutable PR number, so a branch-list search is the
   wrong proof: that index can lag even while the PR endpoint already exposes
@@ -2824,13 +2832,9 @@ def _confirm_existing_pr_update(
         and isinstance(url, str)
         and url == f"https://github.com/{upstream_repo}/pull/{number}"
       )
-      exact_metadata = (
-        expected_title is None
-        or (
-          live.get("title") == expected_title
-          and live.get("body") == expected_body
-        )
-      )
+      exact_metadata = expected_title is None or (
+        live.get("title"), live.get("body"),
+      ) in {(expected_title, expected_body), reviewed_text}
       if exact_identity and not exact_metadata:
         moved_reviewed_metadata = True
       exact_pr = exact_identity and exact_metadata
@@ -3253,6 +3257,12 @@ def _assert_reviewed_existing_pr_metadata(
   )
   if live == old:
     return "old"
+  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+  desired = _desired_public_text(
+    record, record, str(plan.get("branch") or record.get("branch") or ""),
+  )
+  if desired[1] is not None and live == desired:
+    return "desired"  # A lost edit landed; sending it again is a no-op.
   raise ContributionSubmitError(
     "This pull request's title or body does not match the reviewed update. "
     "Nothing was pushed. Ask the agent to refresh and review the current PR text.",
@@ -3267,12 +3277,11 @@ def _publish_reviewed_existing_pr_text(
   base_sha: str | None, url: str, desired_body: str, record_patch: dict,
   attempt_event: Callable[[str, dict, dict | None], None] | None,
 ) -> None:
-  """Send the reviewed title/body edit while GitHub still shows the old text.
+  """Send the reviewed title/body edit while GitHub shows the old or new text.
 
   The caller owns branch/base settlement. The PATCH is idempotent, so a retry
-  after a lost response is as safe as the first attempt: while the old text
-  shows it is sent again; once the reviewed text shows, observation settles
-  it; any other text is refused.
+  after a lost response is as safe as the first attempt, and a no-op once the
+  reviewed text already shows. Any other text is refused.
   """
   old = _reviewed_existing_pr_metadata(record)
   title, _draft = _exact_reviewed_pr_text(record)
@@ -3283,6 +3292,7 @@ def _publish_reviewed_existing_pr_text(
     expected_head_repository=head_repository, expected_head_sha=head_sha,
     branch=branch, base_branch=base_branch, expected_base_sha=base_sha,
     expected_title=old[0], expected_body=old[1],
+    reviewed_text=(title, desired_body),
   )
   if confirmed_old is None:
     raise ContributionSubmitError(
@@ -4923,6 +4933,7 @@ def _submit_prepared_pr(
           expected_base_sha=existing_base_sha,
           expected_title=reviewed_title,
           expected_body=reviewed_body,
+          reviewed_text=(title, body),
         )
       except ContributionSubmitError as exc:
         raise ContributionSubmitError(
@@ -5689,6 +5700,7 @@ def _advance_merged_parent_successor(
       expected_base_sha=expected_base_sha,
       expected_title=reviewed_title,
       expected_body=reviewed_body,
+      reviewed_text=(_exact_reviewed_pr_text(record)[0], body),
     )
 
   def confirm(base_branch: str, expected_base_sha: str | None):

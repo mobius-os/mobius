@@ -132,6 +132,15 @@ def test_respond_delivery_names_contribute_by_its_manifest_not_its_slug(desk, db
   assert len(respond.sent) == 1
 
 
+def test_a_foreign_package_declaring_contributes_id_is_refused(desk, db, respond):
+  """Any manifest can declare the id; only Contribute's own repository is Contribute."""
+  assert confirm(desk, "respond_post", RESPOND).status_code == 200
+  respond.app.manifest_url = "https://raw.githubusercontent.com/someone/app-contribute/main#manifest-id=contribute"
+  db.commit()
+  assert respond.deliver().status_code == 403
+  assert respond.sent == []
+
+
 def test_an_app_an_agent_and_a_helper_can_neither_preview_nor_mint(desk, db):
   owner = db.query(models.Owner).first()
   app_tokens = [auth_mod.create_app_token(app.id, owner.username, owner.token_epoch, app_nonce=app.token_nonce)
