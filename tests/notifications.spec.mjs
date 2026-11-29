@@ -5,6 +5,7 @@
  */
 import { test, expect } from '@playwright/test'
 import { emptyChatPage } from './_chatTestPrerequisites.mjs'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const CHAT_ID = '20000000-0000-4000-8000-000000000001'
@@ -120,11 +121,7 @@ async function setup(page, viewport = { width: 412, height: 915 }) {
   })
   await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, route => route.fulfill({ status: 204, body: '' }))
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(() => !!(
-    document.querySelector('.chat__empty-wrap')
-    || document.querySelector('.chat__scroll')
-    || document.querySelector('.chat__form')
-  ), undefined, { timeout: 10000 })
+  await waitForChatShell(page, { painted: false })
 }
 
 async function openPreview(page) {

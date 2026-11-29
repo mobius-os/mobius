@@ -14,7 +14,7 @@
  */
 import { test, expect } from '@playwright/test'
 import { attachCleanup } from './_chatTracker.mjs'
-import { createChat, sendMessage } from './_chatSession.mjs'
+import { createChat, sendMessage, waitForChatShell } from './_chatSession.mjs'
 import { mockPendingQuestionState } from './_mockPendingQuestion.mjs'
 import { mockDeliveryReady } from './_chatTestPrerequisites.mjs'
 import { disconnectDelivery } from './_connectivity.mjs'
@@ -64,13 +64,7 @@ async function setupWithStreamMock(
   // The readiness case registers its own /api/ready route over this one.
   await mockDeliveryReady(page)
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    undefined,
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page, { painted: false })
 }
 
 
@@ -763,12 +757,7 @@ test.describe('Q&A atomic write', () => {
 
     await page.setViewportSize({ width: 412, height: 915 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Ask')
     await expect(page.locator('[data-chat-surface="painted"] .qcard')).toBeVisible({ timeout: 5000 })
@@ -865,12 +854,7 @@ test.describe('Q&A atomic write', () => {
     pendingQuestion = await mockPendingQuestionState(page, 'q-viewport-anchor')
     await mockDeliveryReady(page)
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 },
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Ask the anchored question')
 
@@ -962,12 +946,7 @@ test.describe('Error block: persists across chat return', () => {
 
     await mockDeliveryReady(page)
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Try something')
 
@@ -1035,12 +1014,7 @@ test.describe('Error block: persists across chat return', () => {
 
     await mockDeliveryReady(page)
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Trigger error')
 

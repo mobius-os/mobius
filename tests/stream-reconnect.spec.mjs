@@ -18,7 +18,7 @@ import {
   QUICK_WAKE_HIDDEN_MS,
 } from '../frontend/src/components/ChatView/streamTiming.js'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
-import { waitForComposerSendable } from './_chatSession.mjs'
+import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { testChatAgentSettings, mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { mockLiveRuntime } from './_mockLiveRuntime.mjs'
 import { installControlledChatStream } from './_controlledChatStream.mjs'
@@ -43,13 +43,7 @@ async function setupChat(page) {
   await mockDeliveryReady(page)
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    undefined,
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page, { painted: false })
   const chat = await createTaggedChat(page, 'stream-reconnect')
   await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(chat.id)}`, {
     waitUntil: 'domcontentloaded',

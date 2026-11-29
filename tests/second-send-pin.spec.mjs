@@ -412,12 +412,7 @@ test('Second send pins and HOLDS through a thinking pause when the server ts dif
   })
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-          || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-          || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-    undefined,
-    { timeout: 10000 })
+  await waitForChatShell(page)
   await createChat(page, 'second-send-pin')
 
   await sendMessage(page, 'First user message')
