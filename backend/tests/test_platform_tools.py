@@ -57,7 +57,7 @@ def test_notify_owner_leaves_owner_input_cards_to_their_own_notification():
   description = control._TOOL_DEFINITIONS["notify_owner"]["description"]
   assert "question that needs them" not in description
   assert "not for anything recorded with owner_input" in description
-  assert "its card sends its own notification" in description
+  assert "showing it sends its own notification" in description
   assert "a finished long task" in description
 
 
@@ -1124,12 +1124,13 @@ def test_control_stdio_process_survives_tool_errors_and_keeps_serving():
   assert completed.stderr == ""
 
 
-def test_owner_input_option_schema_exposes_explicit_quiet_outcome():
+def test_owner_input_options_offer_no_quiet_close():
+  """Every answer to a request reaches the agent, so an option cannot close
+  it without a reply."""
   control = _control_module()
   schema = control._TOOL_DEFINITIONS[control.OWNER_INPUT_TOOL]["inputSchema"]
   option = schema["properties"]["options"]["items"]
-  assert option["properties"]["on_answer"]["enum"] == ["resume", "close"]
-  assert "on_answer" not in option["required"]
+  assert set(option["properties"]) == {"label", "description"}
 
 
 def test_owner_input_requires_only_the_operation():
@@ -1676,7 +1677,7 @@ def test_owner_input_description_holds_mechanics_and_leaves_policy_to_core():
   assert len(tool.split()) <= 160
   assert "adding an open key revises it, so a retry never duplicates" in tool
   assert "A refused call records nothing" in tool
-  assert "Only the owner settles approval, restart and secret requests, on the card" in tool
+  assert "Only the owner settles approval, restart and secret requests" in tool
   assert "withdrawing it releases the claim" in tool
   for policy in ("never ask again", "writes instead", "do not act on", "next_action"):
     assert policy not in tool, policy

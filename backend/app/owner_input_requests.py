@@ -1,13 +1,11 @@
 """The durable list of things a chat's agent needs from its owner.
 
 Asking is separate from showing: an agent adds, revises and withdraws requests
-here without ending its turn, and the platform publishes whatever is still open
-as one card when the turn ends. The rows are the authority for what is being
-asked, so the list survives compaction, restart and a provider switch; the
-model's memory never is. See OWNER_INPUT_REQUESTS_DESIGN.md for the contract.
-
-This module owns the rows only. Card publication and answering live with the
-saved-card lifecycle (`app/questions.py`, `chat_writer.QuestionCommit`).
+here without ending its turn, and a turn end shows whatever is still open to
+the owner, who settles each request on its own. The rows are the authority for
+what is being asked and what the owner is shown, so the list survives
+compaction, restart and a provider switch; the model's memory never is. See
+OWNER_INPUT_REQUESTS_DESIGN.md for the contract.
 """
 
 from __future__ import annotations
@@ -33,12 +31,10 @@ MAX_SPEC_BYTES = 8 * 1024
 MAX_SECRET_SPEC_BYTES = 48 * 1024
 MAX_OPTIONS = 8
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
-_ON_ANSWER = ("resume", "close")
 
-# What a request asks for. Every kind is an entry of the one request-list
-# card, which never bars a turn; each entry is settled on its own. An
-# approval, restart or secret is settled only by the owner, each through its
-# own mechanism (an explicit option, Restart now, the sealed form).
+# What a request asks for. No kind bars a turn; each request is settled on its
+# own. An approval, restart or secret is settled only by the owner, each
+# through its own mechanism (an explicit option, Restart now, the sealed form).
 QUESTION = "question"
 APPROVAL = "approval"
 RESTART = "restart"
@@ -54,9 +50,10 @@ RESTART_PROMPT = "Restart Möbius to load the committed platform changes."
 SECRET_PRESETS = ("owner_credentials",)
 
 
-# Who settled a request on its card. Any participant that can read a card may
-# answer it, so the row records the surface, not a claim that the owner did.
-CARD_ANSWER = "card"
+# Who settled a request: the owner's side (an answer, Restart now, a ready
+# boot, a sealed consumer). A participant other than the owner may answer a
+# question too; the continuation it starts names who answered.
+OWNER_ANSWER = "owner"
 
 
 class RequestError(ValueError):
@@ -90,9 +87,8 @@ def _options(options: Any, *, minimum: int, maximum: int) -> list[dict[str, Any]
   for index, option in enumerate(options):
     if not isinstance(option, dict):
       raise RequestError("each option must be an object")
-    on_answer = option.get("on_answer", "resume")
-    if on_answer not in _ON_ANSWER:
-      raise RequestError("option on_answer must be resume or close")
+    if set(option) - {"label", "description"}:
+      raise RequestError("an option takes only a label and a description")
     # A self-explanatory label needs no description; one is kept only when given.
     description = _text(
       option.get("description"), "option description", limit=500, required=False,
@@ -101,7 +97,6 @@ def _options(options: Any, *, minimum: int, maximum: int) -> list[dict[str, Any]
       "id": str(index),
       "label": _text(option.get("label"), "option label", limit=100),
       **({"description": description} if description else {}),
-      **({"on_answer": on_answer} if on_answer != "resume" else {}),
     })
   labels = [option["label"] for option in saved_options]
   if len(set(labels)) != len(labels):
@@ -114,7 +109,7 @@ def normalize_spec(raw: dict[str, Any]) -> dict[str, Any]:
 
   A question with options is a choice (free text is always allowed beside the
   options when it is answered); one without is free text. An approval, restart
-  or secret takes only what its entry shows, validated by the same rules as
+  or secret takes only what the owner is shown, validated by the same rules as
   the standalone cards; nothing it stores is ever a secret value.
   """
   kind = raw.get("kind", QUESTION) or QUESTION
@@ -129,7 +124,7 @@ def normalize_spec(raw: dict[str, Any]) -> dict[str, Any]:
   if kind == APPROVAL:
     spec = _approval_spec(raw)
   elif kind == RESTART:
-    # The platform derives the whole restart action when the card is shown.
+    # The platform derives the whole restart action when it is shown.
     spec = {"kind": RESTART, "prompt": RESTART_PROMPT}
   elif kind == SECRET:
     spec = _secret_spec(raw)
@@ -141,9 +136,9 @@ def normalize_spec(raw: dict[str, Any]) -> dict[str, Any]:
   return spec
 
 
-# A card is read at a glance. The prompt is the one-sentence question; what
+# A request is read at a glance. The prompt is the one-sentence question; what
 # the owner needs in order to answer goes in the context beneath it, and the
-# full account belongs in the agent's reply text above the card.
+# full account belongs in the agent's reply text.
 MAX_PROMPT_CHARS = 300
 MAX_CONTEXT_CHARS = 1000
 
@@ -384,7 +379,7 @@ def find_open(db: Session, chat_id: str, ref: str) -> models.OwnerInputRequest:
 def _require_distinct_prompt(
   db: Session, chat_id: str, spec: dict[str, Any], *, except_id: str | None,
 ) -> None:
-  """Two open requests with one prompt would read as one question on the card."""
+  """Two open requests with one prompt would read as one question to the owner."""
   for row in open_requests(db, chat_id):
     if row.id != except_id and (row.spec_json or {}).get("prompt") == spec["prompt"]:
       raise RequestError(
@@ -571,6 +566,10 @@ def withdraw(
     return {"status": "withdrawn", "outcome_json": {"reason": clean_reason, "by": by}}
 
   def release(row: models.OwnerInputRequest) -> bool | None:
+    db.refresh(row)
+    stage_decision_closed(db, row)
+    if request_kind(row) == RESTART:
+      stage_restart_wait_withdrawn(db, chat_id, row.id)
     if request_kind(row) != APPROVAL:
       return None
     return stage_release_approval_claim(
@@ -629,6 +628,7 @@ def stage_approvals_withdrawn(
       row.status = "withdrawn"
       row.outcome_json = {"reason": reason, "by": "platform"}
       row.updated_at = now
+      stage_decision_closed(db, row)
 
 
 def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
@@ -654,7 +654,7 @@ def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
            else f"was {row.status} without the owner choosing an option")
   raise RequestError(
     f"the approval request {row.key!r} for this action {state}; complete it "
-    "only after the owner chooses on the card, or release the claim"
+    "only after the owner chooses an option, or release the claim"
   )
 
 
@@ -664,10 +664,10 @@ RESOLVE_SOURCES = ("owner_message", "found")
 def resolve_request(
   db: Session, *, chat_id: str, ref: str, answer: str, source: str, reason: str,
 ) -> models.OwnerInputRequest:
-  """Record an answer the agent obtained without the card.
+  """Record an answer the agent obtained without the owner answering it.
 
   Two honest cases: the owner answered in an ordinary message instead of on
-  the card, or the agent found the answer itself (in code, a document, a
+  the request, or the agent found the answer itself (in code, a document, a
   result). The row keeps who settled it and on what evidence, so "answered"
   never silently means "the agent guessed". Withdrawing is for a question
   that no longer matters; resolving is for one that now has its answer.
@@ -686,7 +686,7 @@ def resolve_request(
       # restart or a secret. Withdraw one that no longer matters.
       raise RequestError(
         f"{article(request_kind(row))} {request_kind(row)} request is settled only "
-        "by the owner on the card; withdraw it if it no longer matters"
+        "by the owner; withdraw it if it no longer matters"
       )
     return {
       "status": "answered", "answer_json": {"text": clean_answer},
@@ -694,7 +694,11 @@ def resolve_request(
       "answered_at": now_naive_utc(), "outcome_json": {"reason": clean_reason},
     }
 
-  return _edit_open(db, chat_id, ref, change)[0]
+  def closed(row: models.OwnerInputRequest) -> None:
+    db.refresh(row)
+    stage_decision_closed(db, row)
+
+  return _edit_open(db, chat_id, ref, change, closed)[0]
 
 
 def article(word: str) -> str:
@@ -719,8 +723,8 @@ def _summary(row: models.OwnerInputRequest) -> dict[str, Any]:
     **({"secret_fields": [item["label"] for item in secure["fields"]]}
        if secure.get("fields") else {}),
     **({"blocks": row.blocks_json} if row.blocks_json else {}),
-    # False until the owner has been shown exactly this revision on a card.
-    "shown_to_owner": row.published_revision == row.revision,
+    # False until a turn end has shown the owner exactly this revision.
+    "shown_to_owner": row.shown_revision == row.revision,
   }
 
 
@@ -749,12 +753,12 @@ def _last_completed_turn_start(db: Session, chat_id: str) -> Any:
 
 
 def _settled_by(row: models.OwnerInputRequest) -> str:
-  """Who closed a request: the owner (on its card entry, a restart press, a
-  ready boot, the sealed consumer), the agent with its source, the agent's
+  """Who closed a request: the owner (an answer, a restart press, a ready
+  boot, the sealed consumer), the agent with its source, the agent's
   withdrawal, or the platform's withdrawal of one it could no longer show."""
   if row.status == "withdrawn":
     return (row.outcome_json or {}).get("by") or "agent"
-  return "owner" if row.answered_by == CARD_ANSWER else row.answered_by or "owner"
+  return row.answered_by or OWNER_ANSWER
 
 
 def _settled_answer(row: models.OwnerInputRequest, kind: str) -> dict[str, Any]:
@@ -790,10 +794,10 @@ def _settled_report(row: models.OwnerInputRequest) -> dict[str, Any]:
     "settled_by": _settled_by(row),
     **({"answer": answer} if answer else {}),
     # An approval's options are the agent's own, so the platform cannot say
-    # which one means yes: it says whether the owner chose one on the card,
+    # which one means yes: it says whether the owner chose one,
     # and `answer.selected` names which.
     **({"option_chosen": bool(
-      row.status == "answered" and row.answered_by == CARD_ANSWER and answer.get("selected")
+      row.status == "answered" and row.answered_by == OWNER_ANSWER and answer.get("selected")
     )} if kind == APPROVAL else {}),
     **({"reason": reason} if reason else {}),
   }
@@ -802,7 +806,7 @@ def _settled_report(row: models.OwnerInputRequest) -> dict[str, Any]:
 def settled_since_last_turn(db: Session, chat_id: str) -> list[dict[str, Any]]:
   """Requests of this chat closed since its last completed turn began.
 
-  How the agent learns what the owner answered on the card, and that a
+  How the agent learns what the owner answered, and that a
   request it asked was withdrawn by the platform: the rows, not the
   continuation's prose, are the record. A request is reported until a turn
   that started after it closed completes, newest last, at most
@@ -933,7 +937,7 @@ def build_open_requests_context(
   (a resumed session, a message steered into a running turn): only the open
   keys. Whatever was settled is always given in full (`_settled_context_rows`).
   ``owner_wrote_instead`` marks the owner's own message, delivered below this
-  block, written while a card showed an open request
+  block, written while the owner was shown an open request
   (`owner_wrote_past_open_card`, `chat_writer._stamp_past_request_card`).
   """
   from app.context_budget import OPEN_REQUESTS_CONTEXT_CHARS
@@ -943,8 +947,8 @@ def build_open_requests_context(
   if not open_rows and not settled:
     return ""
   wrote_instead = (
-    " The owner wrote the message below instead of answering these on the "
-    "card: resolve (source owner_message, quoting them), withdraw or update by "
+    " The owner wrote the message below instead of answering these: "
+    "resolve (source owner_message, quoting them), withdraw or update by "
     "key each it settled or changed, and say what you closed."
     if owner_wrote_instead else ""
   )
@@ -981,28 +985,10 @@ def build_open_requests_context(
   return "\n".join(parts)
 
 
-def open_card_shows_request(db: Session, chat_id: str) -> bool:
-  """Whether the chat's open request card shows a request that is still open,
-  so the owner has been offered something to answer on it.
-
-  Reads columns only, so a caller's loaded chat is neither loaded nor
-  refreshed here."""
-  card_id = db.query(models.Chat.open_request_card_id).filter(
-    models.Chat.id == chat_id,
-  ).scalar()
-  if not card_id:
-    return False
-  return db.query(models.OwnerInputRequest.id).filter(
-    models.OwnerInputRequest.chat_id == chat_id,
-    models.OwnerInputRequest.status == "open",
-    models.OwnerInputRequest.published_question_id == card_id,
-  ).first() is not None
-
-
 def owner_wrote_past_open_card(db: Session, chat_id: str, run_id: str) -> bool:
-  """Whether this turn began with the owner's own message written while a
-  request card showed an open request, rather than with an answer, a
-  platform continuation or a message written before the card existed.
+  """Whether this turn began with the owner's own message written while the
+  owner was shown an open request, rather than with an answer, a platform
+  continuation or a message written before any request was shown.
 
   The writer stamped that fact on the message when it accepted it
   (`chat_writer._stamp_past_request_card`); the turn's messages are the
@@ -1055,65 +1041,50 @@ def compacted_since_last_turn(db: Session, chat_id: str, run_id: str) -> bool:
   return False
 
 
-def goal_waits_on_request_card(
-  db: Session, chat_id: str, goal_id: str, card_id: str | None,
-) -> bool:
-  """Whether the open request card shows a request this Goal waits on.
-
-  Such a Goal has handed its next step to the owner, exactly as with a saved
-  question card, even though the card does not bar other turns. A request
-  belongs to the Goal that recorded it; one recorded while no Goal was
-  attached (the Goal was stopped at that moment and resumed later) belongs to
-  the Goal whose tasks it says it blocks.
-  """
-  if not card_id:
-    return False
-  rows = db.query(models.OwnerInputRequest).filter(
-    models.OwnerInputRequest.chat_id == chat_id,
+def _shown_open(db: Session):
+  """Open requests the owner has been shown (from a turn end on)."""
+  return db.query(models.OwnerInputRequest).filter(
     models.OwnerInputRequest.status == "open",
-    models.OwnerInputRequest.published_question_id == card_id,
-  ).all()
-  if any(row.goal_id == goal_id for row in rows):
-    return True
-  unowned = [row for row in rows if row.goal_id is None]
-  if not unowned:
-    return False
-  task_ids = goal_task_ids(db, goal_id) or set()
-  return any(
-    task_ids.intersection((row.blocks_json or {}).get("tasks") or []) for row in unowned
+    models.OwnerInputRequest.shown_revision.isnot(None),
   )
 
 
-def shown_request_cards(db: Session, chat_ids: list[str]) -> dict[str, str]:
-  """Each chat's request-list card that still shows an open request.
+def waiting_chat_ids(db: Session, chat_ids: list[str]) -> set[str]:
+  """The chats among these that show their owner an open request.
 
-  The request rows are the one source every projection reads (drawer, chat
-  detail, runtime, app summaries, Goal handoffs): a card is open for the
-  owner exactly while it shows a request that is still open. Showing a card
-  stamps its rows, and retiring or answering it clears them; a request the
-  agent resolved or withdrew, or an entry settled on its own, stops counting
-  at once, whether or not a turn end has retired the card yet.
+  Every waiting projection (drawer, chat detail, runtime, app summaries, Goal
+  handoffs) reads this from the rows: a request is shown from the turn end
+  that first showed it until it is settled, so one the agent resolved or
+  withdrew stops counting at once. Reads columns only.
   """
   if not chat_ids:
-    return {}
-  rows = (
-    db.query(models.OwnerInputRequest.chat_id,
-             models.OwnerInputRequest.published_question_id)
-    .filter(
-      models.OwnerInputRequest.chat_id.in_(chat_ids),
-      models.OwnerInputRequest.status == "open",
-      models.OwnerInputRequest.published_question_id.isnot(None),
-    )
-    .distinct()
-    .all()
+    return set()
+  rows = _shown_open(db).filter(
+    models.OwnerInputRequest.chat_id.in_(chat_ids),
+  ).with_entities(models.OwnerInputRequest.chat_id).distinct().all()
+  return {chat_id for (chat_id,) in rows}
+
+
+def shows_owner_requests(db: Session, chat_id: str) -> bool:
+  return bool(waiting_chat_ids(db, [chat_id]))
+
+
+def goal_waits_on_owner_requests(db: Session, chat_id: str, goal_id: str) -> bool:
+  """Whether the owner has been shown an open request this Goal waits on.
+
+  Such a Goal has handed its next step to the owner, exactly as with a saved
+  question card, even though requests never bar other turns. A request
+  belongs to the Goal that recorded it; one recorded while no Goal was
+  attached belongs to the Goal whose tasks it says it blocks (known debt).
+  """
+  rows = _shown_open(db).filter(models.OwnerInputRequest.chat_id == chat_id).all()
+  if any(row.goal_id == goal_id for row in rows):
+    return True
+  task_ids = goal_task_ids(db, goal_id) or set()
+  return any(
+    row.goal_id is None and task_ids.intersection((row.blocks_json or {}).get("tasks") or [])
+    for row in rows
   )
-  return {chat_id: card_id for chat_id, card_id in rows}
-
-
-def shown_request_card(db: Session, chat_id: str) -> str | None:
-  """The chat's request-list card that still shows an open request."""
-  return shown_request_cards(db, [chat_id]).get(chat_id)
-
 
 def require_tasks_not_waiting_on_owner(
   db: Session, goal: models.ChatGoal, edits: list[dict[str, Any]], *, completing: bool,
@@ -1157,466 +1128,350 @@ def require_tasks_not_waiting_on_owner(
     )
 
 
-# ---- Publication: the open list as one card --------------------------------
+# ---- What the owner is shown, and how the owner settles it -------------------
+#
+# The owner sees the open rows themselves: chat detail and runtime carry this
+# projection (`owner_requests`) and every change is pushed as one
+# `owner_requests_changed` event, so no transcript block records what is open.
+# A turn end is what shows a request (`stage_shown`); from then on the owner
+# settles it per request, by id and the revision shown, until it closes.
 
-def compose_card(
-  rows: list[models.OwnerInputRequest], *, chat_id: str, run_id: str,
-  boot_id: str | None = None,
-) -> dict[str, Any]:
-  """The saved-card block that shows exactly these request revisions.
+def owner_requests(db: Session, chat: models.Chat) -> list[dict[str, Any]]:
+  """The chat's open requests as its owner is shown them, oldest first.
 
-  Every open request is one entry (`questions[]`), oldest first, whatever its
-  kind, identified by the request's own id, so an answer and the owner's draft
-  follow the request across republication. Each entry names its `kind`:
-
-  - question: a prompt with options or free text, answered on the card.
-  - approval: the prompt, options with ids and `action_key` (the claimed
-    work_key); settled only by an explicit option of the shown revision.
-  - restart: one Restart now option and its own `platform_action`, derived
-    here for this run and ``boot_id`` (`owner_input_cards.restart_entry`).
-  - secret: `secure_input` prompts and labels only; values go to the sealed
-    endpoint, never to the card.
-
-  The card identity covers the run, the revisions shown and (with a restart)
-  the boot, so publishing the same state twice in one turn is the same card.
+  Empty while a barring card of an earlier release (or a key card) is
+  pending: nothing is offered over it, exactly as no card was published over
+  it. Never holds a secret value: a secret entry is its labels and its
+  receipt's status.
   """
-  from app import owner_input_cards
+  if chat.pending_question_id is not None:
+    return []
+  rows = [row for row in open_requests(db, chat.id) if row.shown_revision is not None]
+  ids = [row.id for row in rows]
+  if not ids:
+    return []
+  receipts = dict(db.query(models.SavedSecureInput.request_id, models.SavedSecureInput.status)
+                  .filter(models.SavedSecureInput.chat_id == chat.id,
+                          models.SavedSecureInput.request_id.in_(ids)).all())
+  waits = {wait.linked_question_id: wait for wait in db.query(models.ChatWait).filter(
+    models.ChatWait.chat_id == chat.id, models.ChatWait.kind == "platform_activation",
+    models.ChatWait.linked_question_id.in_(ids),
+  )}
+  return [_entry(row, receipts.get(row.id), waits.get(row.id)) for row in rows]
 
-  shown: list[Any] = sorted((row.id, row.revision) for row in rows)
-  if any(request_kind(row) == RESTART for row in rows):
-    shown.append(["boot", boot_id])
-  question_id = str(uuid.uuid5(
-    uuid.NAMESPACE_URL, json.dumps(["owner-input-requests", chat_id, run_id, shown]),
-  ))
-  questions = []
-  for row in rows:
-    spec = row.spec_json
-    kind = request_kind(spec)
-    identity = {"id": row.id, "request_key": row.key, "request_revision": row.revision}
+
+def _entry(row: models.OwnerInputRequest, receipt: str | None,
+           wait: models.ChatWait | None) -> dict[str, Any]:
+  from app.owner_input_cards import restart_prompt
+
+  spec = row.spec_json
+  kind = request_kind(spec)
+  entry: dict[str, Any] = {"id": row.id, "key": row.key, "kind": kind, "revision": row.revision}
+  if kind == SECRET:
+    secure = spec["secure_input"]
+    return {**entry, "prompt": secure["title"],
+            **({"context": secure["description"]} if secure["description"] else {}),
+            "secure_input": {"title": secure["title"], "description": secure["description"],
+                             "fields": [dict(field) for field in secure["fields"]]},
+            "state": {"status": receipt or "pending"}}
+  if kind == RESTART:
+    return {**entry, "prompt": restart_prompt(wait.condition_json if wait else None),
+            "options": []}
+  field = spec["fields"][0]
+  return {**entry, "prompt": spec["prompt"],
+          **({"context": spec["context"]} if spec.get("context") else {}),
+          "options": [dict(option) for option in field.get("options", [])],
+          **({"multiple": True} if field.get("multiple") else {}),
+          **({"action_key": spec["work_key"]} if kind == APPROVAL else {})}
+
+
+def offered(row: models.OwnerInputRequest | None, chat: models.Chat | None,
+            revision: Any) -> bool:
+  """Whether the owner may settle this request at ``revision`` now.
+
+  The one check every owner settlement makes (an answer, Restart now, a
+  sealed submit or Cancel): the request is open in this chat, has been shown
+  to the owner, is still at the revision they answered, and no barring card
+  hides it. A stale tab, a reworded or withdrawn request, and a request the
+  owner was never shown are all refused here.
+  """
+  return (row is not None and chat is not None and row.chat_id == chat.id
+          and row.status == "open" and row.shown_revision is not None
+          and isinstance(revision, int) and row.revision == revision
+          and chat.pending_question_id is None)
+
+
+RESTART_WAIT_KIND = "platform_activation"
+
+
+def restart_wait_id(request_id: str) -> str:
+  """The one activation wait an open restart request ever has."""
+  return f"activation-{request_id}"
+
+
+def stage_shown(
+  db: Session, chat: models.Chat, *, run: models.ChatRun | None,
+  restart_requirement: dict[str, Any] | None, stopped: bool,
+) -> list[models.OwnerInputRequest]:
+  """Show the owner every open request, in the turn end's commit.
+
+  Each request is stamped with the revision now shown; the ones the owner had
+  not yet seen at that revision are returned, because only they are pushed.
+  A restart request gets (or refreshes) its one activation wait bound to the
+  boot current now (``restart_requirement``; a restart without one stays
+  unshown until a turn end that has it). A secret gets its one private
+  receipt. A turn a Stop already took (``stopped``) brings its wait cancelled.
+  """
+  new = []
+  for row in open_requests(db, chat.id):
+    kind = request_kind(row)
     if kind == RESTART:
-      questions.append({
-        **identity, **owner_input_cards.restart_entry(run_id, boot_id, question_id),
-      })
+      if restart_requirement is None or run is None:
+        continue
+      _stage_restart_wait(db, chat.id, row, run, restart_requirement, stopped)
+    elif kind == SECRET and db.get(models.SavedSecureInput, row.id) is None:
+      consumer = row.spec_json["consumer"]
+      # Deliberately enumerate keys: submitted values can never be staged.
+      db.add(models.SavedSecureInput(
+        request_id=row.id, chat_id=chat.id, command_json=list(consumer["command"]),
+        cwd=consumer["cwd"], action=consumer["action"], status="pending",
+      ))
+    if row.shown_revision == row.revision:
       continue
-    if kind == SECRET:
-      secure = spec["secure_input"]
-      questions.append({
-        **identity, "kind": SECRET, "header": "Secure input",
-        "question": secure["title"], "options": [],
-        "secure_input": {
-          "title": secure["title"], "description": secure["description"],
-          "mode": "sealed", "fields": [dict(field) for field in secure["fields"]],
-        },
-      })
-      continue
-    field = spec["fields"][0]
-    questions.append({
-      **identity, "kind": kind,
-      # A fixed header per kind, so saved cards and older renderers look the same.
-      "header": "Approval" if kind == APPROVAL else "Question",
-      "question": spec["prompt"],
-      **({"context": spec["context"]} if spec.get("context") else {}),
-      "options": [dict(option) for option in field.get("options", [])],
-      **({"multiSelect": True} if field.get("multiple") else {}),
-      **({"action_key": spec["work_key"]} if kind == APPROVAL else {}),
-    })
-  return {
-    "type": "question",
-    "question_id": question_id,
-    "response_mode": "continuation",
-    # Marks a card whose questions are independent requests: the owner may
-    # answer some and leave the rest open.
-    "input_requests": True,
-    "questions": questions,
-  }
+    if row.shown_revision is None and kind in (QUESTION, APPROVAL):
+      _stage_decision_shown(db, chat, row)
+    row.shown_revision = row.revision
+    new.append(row)
+  return new
 
 
-def shows_owner_something_new(rows: list[models.OwnerInputRequest]) -> bool:
-  """Whether a card of these rows asks anything the owner has not been shown.
+def _stage_restart_wait(
+  db: Session, chat_id: str, row: models.OwnerInputRequest, run: models.ChatRun,
+  requirement: dict[str, Any], stopped: bool,
+) -> None:
+  """Create or refresh the restart request's activation wait.
 
-  Every completing turn republishes what is still open, so a recurring run
-  would otherwise push the same question once per run. A request is new to
-  the owner until some card has shown exactly its current revision; read this
-  before the card commit stamps them.
+  A ready boot after Restart now resumes the run that showed it, so it can
+  verify what loaded. A pressed wait, or one a ready boot is resolving, is
+  left alone: it is the activation barrier and the resume.
   """
-  return any(row.published_revision != row.revision for row in rows)
+  from datetime import timedelta
 
-
-def card_entry(card: dict[str, Any] | None, request_id: str | None) -> dict[str, Any] | None:
-  """The entry of a request-list card that shows this request, if any."""
-  if not isinstance(card, dict) or not card.get("input_requests") or not request_id:
-    return None
-  return next((
-    question for question in card.get("questions") or []
-    if isinstance(question, dict) and question.get("id") == request_id
-  ), None)
-
-
-def entry_kind(entry: dict[str, Any]) -> str:
-  return entry.get("kind") or QUESTION
-
-
-# Not checked: `entry_is_current` without a card or a revision.
-ANY = object()
-
-
-def entry_is_current(
-  row: models.OwnerInputRequest | None, chat_id: str, *,
-  card_id: Any = ANY, revision: Any = ANY,
-) -> bool:
-  """Whether a request is still open in this chat and, as asked, shown on
-  card ``card_id`` and at ``revision`` (the one the owner was shown).
-
-  The one check every path that settles an entry makes before it acts; a
-  card id that is empty never matches.
-  """
-  return (
-    row is not None and row.chat_id == chat_id and row.status == "open"
-    and (card_id is ANY or (bool(card_id) and row.published_question_id == card_id))
-    and (revision is ANY or row.revision == revision)
+  wait = db.get(models.ChatWait, restart_wait_id(row.id))
+  if wait is not None and (
+    wait.chat_id != chat_id or wait.action_approved_at is not None
+    or wait.resume_delivered_at is not None or wait.status not in ("armed", "cancelled")
+  ):
+    return
+  now = now_naive_utc()
+  values = dict(
+    chat_id=chat_id, created_by_run_id=run.id, root_run_id=run.root_run_id or run.id,
+    goal_id=run.goal_id, linked_question_id=row.id, kind=RESTART_WAIT_KIND,
+    description="Load the exact committed platform changes",
+    condition_owner="Möbius startup", condition_json=dict(requirement),
+    interval_secs=60,
+    # The shared schema requires a deadline; the activation checker ignores
+    # it, because Restart is an owner decision that stays open until settled.
+    deadline_at=now + timedelta(days=7), next_check_at=now, checks_count=0,
+    created_at=now, status="cancelled" if stopped else "armed",
+    cancelled_at=now if stopped else None,
+    result_disposition="withdrawn" if stopped else None,
+    result_disposed_at=now if stopped else None,
   )
-
-
-def stage_sealed_entries(db: Session, chat_id: str, card: dict[str, Any]) -> None:
-  """Give each secret entry its one private, one-use consumer receipt.
-
-  In the card commit's transaction. The receipt (`SavedSecureInput`) is keyed
-  by the request id and holds only the pre-authored consumer copied from the
-  row, never a value. It is created once per request and reused by every
-  card that shows the request again, so its single pending -> consuming
-  claim is what delivers values at most once, however often the request is
-  republished. An entry whose consumer already claimed execution is stamped
-  in progress (or with its outcome) and is never offered again.
-  """
-  states = sealed_entry_states(db, chat_id, card)
-  for question in card.get("questions") or []:
-    if entry_kind(question) != SECRET:
-      continue
-    request_id = question["id"]
-    if db.get(models.SavedSecureInput, request_id) is not None:
-      continue
-    row = db.get(models.OwnerInputRequest, request_id)
-    consumer = (row.spec_json or {}).get("consumer") if row is not None else None
-    if not isinstance(consumer, dict):
-      raise CardOutOfDate("a secret entry has no consumer")
-    # Deliberately enumerate keys: submitted values can never be staged.
-    db.add(models.SavedSecureInput(
-      request_id=request_id, chat_id=chat_id,
-      command_json=list(consumer["command"]), cwd=consumer["cwd"],
-      action=consumer["action"], status="pending",
-    ))
-  if states:
-    card["request_states"] = {**(card.get("request_states") or {}), **states}
-
-
-def sealed_entry_states(db: Session, chat_id: str, card: dict[str, Any]) -> dict[str, Any]:
-  """The state of each secret entry whose consumer is no longer waiting."""
-  states = {}
-  for question in card.get("questions") or []:
-    if entry_kind(question) != SECRET:
-      continue
-    sealed = db.get(models.SavedSecureInput, question["id"])
-    if sealed is None:
-      continue
-    if sealed.chat_id != chat_id:
-      raise CardOutOfDate("a secret entry belongs to another chat")
-    if sealed.status != "pending":
-      states[question["id"]] = {
-        "status": sealed.status,
-        **({"outcome": sealed.outcome} if sealed.outcome else {}),
-      }
-  return states
-
-
-class CardOutOfDate(RequestError):
-  """A card no longer matches the requests it would show or answer."""
-
-
-def require_card_shows_current_requests(
-  db: Session, chat_id: str, card: dict[str, Any],
-) -> None:
-  """Refuse, in the card commit's transaction, a card composed from a stale
-  read: one that misses a request added since, or shows a revision the agent
-  has already replaced. Publication recomposes and tries again, so a request
-  recorded at the last moment is never left open without a card.
-  """
-  rows = open_requests(db, chat_id)
-  shown = {(question.get("id"), question.get("request_revision"))
-           for question in card.get("questions") or []}
-  if shown != {(row.id, row.revision) for row in rows}:
-    raise CardOutOfDate("the open requests changed while their card was being saved")
-
-
-class EntryNotAnswerable(RequestError):
-  """A submission tries to settle an entry the answers path cannot settle."""
-
-
-def require_answerable_entries(
-  card: dict[str, Any], answers: dict[str, Any], selections: dict[str, Any] | None,
-) -> None:
-  """What the shared answers path may settle on a request-list card.
-
-  A secret's values go only to the sealed endpoint, so its entry is never
-  answered here. Restart now is its own request, routed to the platform's
-  restart resolver, never part of a submitted set of answers. An entry
-  already settled on its own (pressed, consumed) is not answered again.
-  Written text for a restart is feedback and is accepted.
-  """
-  if not card.get("input_requests"):
-    return
-  settled = card.get("request_states") or {}
-  selections = selections or {}
-  for question in card.get("questions") or []:
-    request_id = question.get("id")
-    answered = answers.get(question.get("question"), answers.get(request_id))
-    if answered in (None, "", []) and request_id not in selections:
-      continue
-    kind = entry_kind(question)
-    if kind == SECRET:
-      raise EntryNotAnswerable(
-        "A secure input is submitted through its own sealed form, never as an answer.")
-    if request_id in settled:
-      raise EntryNotAnswerable("This request was already settled on its own.")
-    if kind == RESTART and request_id in selections:
-      raise EntryNotAnswerable(
-        "Restart now is pressed on its own; send other answers separately.")
-
-
-def require_card_answers_current(
-  db: Session, chat_id: str, card: dict[str, Any], answers: dict[str, Any],
-  selections: dict[str, Any] | None = None,
-) -> None:
-  """Refuse a submission that answers a request the agent has since revised.
-
-  Accepting it would tell the owner their answer landed while the changed
-  question stays open, and hand the agent an answer to a question it no
-  longer asks. The whole submission is refused before anything is written;
-  the updated card follows when the agent's turn ends and keeps the owner's
-  drafts for the requests that did not change.
-  """
-  if not card.get("input_requests"):
-    return
-  if selections:
-    # The route validated these too; the writer re-binds every selection to
-    # the exact saved options (and what the card may settle), so an approval
-    # is settled only by its own option ids, whatever a caller sends.
-    from app.questions import validate_saved_answer
-    validate_saved_answer(card, answers, selections)
+  if wait is None:
+    db.add(models.ChatWait(id=restart_wait_id(row.id), **values))
   else:
-    require_answerable_entries(card, answers, selections)
-  for question in card.get("questions") or []:
-    request_id = question.get("id")
-    answer = answers.get(question.get("question"), answers.get(request_id))
-    if answer in (None, "", []):
-      continue
-    row = db.get(models.OwnerInputRequest, request_id) if request_id else None
-    if not entry_is_current(row, chat_id, revision=question.get("request_revision")):
-      raise CardOutOfDate(
-        "A question on this card changed while you were answering. "
-        "The updated card appears when the agent finishes this step."
-      )
+    for name, value in values.items():
+      setattr(wait, name, value)
 
 
-def stage_card_shown(db: Session, chat_id: str, card: dict[str, Any]) -> None:
-  """Record, in the card commit's transaction, which revisions it shows."""
-  shown = [(question.get("id"), question.get("request_revision"))
-           for question in card.get("questions") or []]
-  for request_id, revision in shown:
-    row = db.get(models.OwnerInputRequest, request_id) if request_id else None
-    if not entry_is_current(row, chat_id, revision=revision):
-      continue
-    row.published_revision = row.revision
-    row.published_question_id = card["question_id"]
-
-
-def stage_card_retired(db: Session, chat_id: str, question_id: str) -> None:
-  """A card that no longer accepts answers shows nothing still open: its
-  unanswered requests wait for the next card."""
-  db.query(models.OwnerInputRequest).filter(
-    models.OwnerInputRequest.chat_id == chat_id,
-    models.OwnerInputRequest.status == "open",
-    models.OwnerInputRequest.published_question_id == question_id,
-  ).update({models.OwnerInputRequest.published_question_id: None},
-           synchronize_session=False)
-  stage_unpressed_restart_wait_withdrawn(db, chat_id, question_id)
-
-
-def stage_unpressed_restart_wait_withdrawn(db: Session, chat_id: str, question_id: str) -> None:
-  """A list card that stops offering its restart entry withdraws that
-  entry's activation wait, unless Restart now was pressed.
-
-  The next card that shows the request derives a new action and links a new
-  wait, so exactly one wait ever stands for an open restart request: a later
-  ready boot cannot resume the chat once per card that ever showed it. A
-  pressed entry's wait was approved and stays: it is the activation barrier
-  and the resume after the ready boot.
-  """
+def stage_restart_wait_withdrawn(db: Session, chat_id: str, request_id: str) -> None:
+  """A restart request settled without Restart now (written reply,
+  withdrawal) withdraws its unpressed wait, so no later ready boot resumes the
+  chat for it."""
   now = now_naive_utc()
   db.query(models.ChatWait).filter(
+    models.ChatWait.id == restart_wait_id(request_id),
     models.ChatWait.chat_id == chat_id,
-    models.ChatWait.linked_question_id == question_id,
-    models.ChatWait.kind == "platform_activation",
     models.ChatWait.action_approved_at.is_(None),
-    models.ChatWait.status.in_(("armed", "met", "expired", "failed")),
     models.ChatWait.resume_delivered_at.is_(None),
     models.ChatWait.result_disposition.is_(None),
   ).update({
-    models.ChatWait.status: "cancelled",
-    models.ChatWait.cancelled_at: now,
+    models.ChatWait.status: "cancelled", models.ChatWait.cancelled_at: now,
     models.ChatWait.result_disposition: "withdrawn",
     models.ChatWait.result_disposed_at: now,
   }, synchronize_session=False)
 
 
-def self_settling_entries_left(card: dict[str, Any], answers: dict[str, Any]) -> set[str]:
-  """Entries of a request-list card that settle on their own (a secret's
-  sealed form, an unpressed restart) and that this submission leaves open.
+def stage_answered(
+  db: Session, row: models.OwnerInputRequest, answer: dict[str, Any],
+) -> None:
+  """Close one request with the owner's answer, in the caller's transaction.
 
-  They stay usable on the same card after a partial answer: neither is
-  answered through the shared answers path, so closing the card would only
-  hide them until the next turn end. An entry already settled on its own is
-  not counted, nor a restart this submission answers with written feedback.
+  ``answer`` is never a secret value: option ids and typed text, Restart now,
+  a ready boot's outcome, or a sealed consumer's fixed outcome.
   """
-  if not card.get("input_requests"):
-    return set()
-  settled = card.get("request_states") or {}
-  left = set()
-  for question in card.get("questions") or []:
-    request_id, kind = question.get("id"), entry_kind(question)
-    if kind not in (SECRET, RESTART) or not request_id or request_id in settled:
-      continue
-    written = answers.get(question.get("question"), answers.get(request_id))
-    if kind == RESTART and written not in (None, "", []):
-      continue
-    left.add(request_id)
-  return left
-
-
-def stage_card_answers(db: Session, chat_id: str, card: dict[str, Any]) -> None:
-  """Record a submitted card's answers on their requests, in the caller's
-  transaction. A request the owner left blank stays open and is shown again.
-
-  An answer applies only to the revision the owner was shown: a request that
-  has since changed stays open, so the owner answers what is actually asked.
-  A secret or unpressed restart entry the submission leaves open stays on
-  this card (`self_settling_entries_left`), and so does a restart entry's
-  activation wait; every other unanswered request waits for the next card.
-  """
-  answers = card.get("answers") or {}
-  selections = card.get("selected_options") or {}
-  if not card.get("input_requests"):
-    return
-  still_shown = self_settling_entries_left(card, answers)
-  for question in card.get("questions") or []:
-    request_id = question.get("id")
-    kind = entry_kind(question)
-    answer = answers.get(question.get("question"), answers.get(request_id))
-    row = db.get(models.OwnerInputRequest, request_id) if request_id else None
-    if not entry_is_current(row, chat_id):
-      continue
-    answered = (
-      answer not in (None, "", [])
-      and row.revision == question.get("request_revision")
-      # Values reach a secret only through its sealed form, and Restart now
-      # only through the restart resolver (`require_answerable_entries`).
-      and kind != SECRET
-      and not (kind == RESTART and request_id in selections)
-      # Only an explicit option settles an approval; typed text is a message
-      # to the agent and leaves the approval open for the next card.
-      and (kind != APPROVAL or bool(selections.get(request_id)))
-    )
-    if not answered:
-      # Not answered here: it must be shown again on the next card. A row a
-      # newer card already shows keeps that card.
-      if (row.published_question_id == card.get("question_id")
-          and request_id not in still_shown):
-        row.published_question_id = None
-      continue
-    row.status = "answered"
-    row.answer_json = {
-      "text": answer,
-      **({"selected": selections[request_id]} if request_id in selections else {}),
-    }
-    row.answered_revision = row.revision
-    row.answered_by = CARD_ANSWER
-    row.answered_at = now_naive_utc()
-    row.updated_at = row.answered_at
-  if not any(entry_kind(question) == RESTART and question.get("id") in still_shown
-             for question in card.get("questions") or []):
-    # The card no longer offers its restart entry: written feedback settled
-    # it without a restart, or it waits for the next card, which links a new
-    # wait.
-    stage_unpressed_restart_wait_withdrawn(db, chat_id, card.get("question_id") or "")
-
-
-# ---- One entry settled on its own ------------------------------------------
-
-def stage_entry_answered(
-  db: Session, chat_id: str, request_id: str, answer: dict[str, Any],
-  *, revision: Any = ANY,
-) -> bool:
-  """Answer one request settled on its own entry, in the caller's transaction.
-
-  ``answer`` is non-secret by construction (Restart now, a ready boot, the
-  sealed consumer's fixed outcome). With ``revision`` the answer applies only
-  to that revision; a sealed outcome passes none, because the values already
-  reached the immutable consumer and the request must never be offered again.
-  """
-  row = db.get(models.OwnerInputRequest, request_id)
-  if not entry_is_current(row, chat_id, revision=revision):
-    return False
   row.status = "answered"
   row.answer_json = answer
   row.answered_revision = row.revision
-  row.answered_by = CARD_ANSWER
+  row.answered_by = OWNER_ANSWER
   row.answered_at = now_naive_utc()
   row.updated_at = row.answered_at
-  return True
+  stage_decision_closed(db, row)
 
 
-def stage_entry_state(
-  db: Session, chat: models.Chat, request_id: str, state: dict[str, Any],
-  *, question_id: str | None = None,
-) -> str | None:
-  """Record one entry's own settlement on the card that shows it.
+class RequestChanged(RequestError):
+  """An owner settlement names requests no longer offered as they were shown."""
 
-  The state lives in the block's `request_states`, keyed by request id, so
-  the entries stay exactly what the owner was shown and a stale streaming
-  snapshot cannot erase it (`chat_writer._question_answer_fields` carries
-  it). With no ``question_id`` the newest card showing the request is used.
-  Returns the card's question id, or None when no card shows the request.
+  code = "request_changed"
+
+  def __init__(self, request_ids: list[str]):
+    super().__init__(
+      "A request changed or closed while you were answering; nothing was sent."
+    )
+    self.request_ids = request_ids
+
+
+class AnswerInvalid(RequestError):
+  code = "answer_invalid"
+
+
+MAX_ANSWER_CHARS = 20_000
+
+
+def stage_owner_answers(
+  db: Session, chat: models.Chat, items: Any, *, owner: bool,
+) -> list[dict[str, Any]]:
+  """Record answers to some of the chat's requests, all or none.
+
+  Each item names a request by id and the revision the owner was shown, the
+  option ids picked (never labels) and any typed text. Refused whole, before
+  anything is written, when one names a request no longer offered at that
+  revision (`RequestChanged`) or is malformed (`AnswerInvalid`). Typed text is
+  a message, never a choice: an approval is settled only by exactly one of
+  its own option ids and is left open by text alone; a restart reply settles
+  it without restarting; a secret is never answered here. A participant other
+  than the owner (``owner`` False) may answer only a question.
+
+  Returns, per item, what the owner is reported to have answered (labels and
+  text), in the order given.
   """
-  import copy
+  if not isinstance(items, list) or not items or len(items) > MAX_OPEN_REQUESTS:
+    raise AnswerInvalid(f"answers must list 1-{MAX_OPEN_REQUESTS} requests")
+  rows, changed = [], []
+  for item in items:
+    if not isinstance(item, dict) or not isinstance(item.get("request_id"), str):
+      raise AnswerInvalid("each answer names its request_id")
+    row = db.get(models.OwnerInputRequest, item["request_id"])
+    if not offered(row, chat, item.get("revision")):
+      changed.append(item["request_id"])
+    rows.append(row)
+  if len({item["request_id"] for item in items}) != len(items):
+    raise AnswerInvalid("each request is answered at most once per submission")
+  if changed:
+    raise RequestChanged(changed)
+  answers = [_owner_answer(row, item, owner=owner) for row, item in zip(rows, items)]
+  reports = []
+  for row, (answer, settles) in zip(rows, answers):
+    field = (row.spec_json.get("fields") or [{}])[0]
+    labels = {option["id"]: option["label"] for option in field.get("options", [])}
+    reports.append({
+      "key": row.key, "kind": request_kind(row),
+      "prompt": row.spec_json["prompt"],
+      **({"selected": [labels[i] for i in answer["selected"]]} if answer.get("selected") else {}),
+      **({"text": answer["text"]} if answer.get("text") else {}),
+      **({} if settles else {"left_open": True}),
+    })
+    if settles:
+      stage_answered(db, row, answer)
+      if request_kind(row) == RESTART:
+        stage_restart_wait_withdrawn(db, chat.id, row.id)
+  return reports
 
-  from app import transcript_rows
 
-  def stamp(block: dict[str, Any]) -> bool:
-    if (block.get("type") != "question" or not block.get("input_requests")
-        or (question_id is not None and block.get("question_id") != question_id)
-        or card_entry(block, request_id) is None):
-      return False
-    block["request_states"] = {
-      **(block.get("request_states") or {}), request_id: copy.deepcopy(state),
-    }
-    return True
+def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
+                  owner: bool) -> tuple[dict[str, Any], bool]:
+  """One item as the answer it records, and whether it settles the request."""
+  kind = request_kind(row)
+  selected, text = item.get("selected") or [], item.get("text")
+  if text is not None and not isinstance(text, str):
+    raise AnswerInvalid("text must be a string")
+  text = (text or "").strip()
+  if len(text) > MAX_ANSWER_CHARS:
+    raise AnswerInvalid("an answer is too long")
+  field = (row.spec_json.get("fields") or [{}])[0]
+  option_ids = [option["id"] for option in field.get("options", [])]
+  if (not isinstance(selected, list) or len(set(selected)) != len(selected)
+      or any(choice not in option_ids for choice in selected)):
+    raise AnswerInvalid(f"{row.key!r}: pick only its own options, by id")
+  if kind == SECRET:
+    raise AnswerInvalid("a secret is entered through its own sealed form")
+  if not owner and kind != QUESTION:
+    raise AnswerInvalid(f"only the owner settles {article(kind)} {kind} request")
+  if kind == APPROVAL and len(selected) > 1:
+    raise AnswerInvalid(f"{row.key!r}: an approval takes exactly one option")
+  if kind == QUESTION and len(selected) > 1 and not field.get("multiple"):
+    raise AnswerInvalid(f"{row.key!r} takes one option")
+  if not selected and not text:
+    raise AnswerInvalid(f"{row.key!r}: pick an option or write an answer")
+  answer = {**({"selected": selected} if selected else {}), **({"text": text} if text else {})}
+  # Typed text alone never approves: the approval stays open for its choice.
+  return answer, kind != APPROVAL or bool(selected)
 
-  found = None
-  for seq, original in transcript_rows.reverse_iter(db, chat):
-    if not isinstance(original, dict) or original.get("role") != "assistant":
-      continue
-    message = copy.deepcopy(original)
-    block = next((block for block in reversed(message.get("blocks") or [])
-                  if isinstance(block, dict) and stamp(block)), None)
-    if block is not None:
-      transcript_rows.update_at(db, chat, seq, message)
-      found = block["question_id"]
-      break
-  live = copy.deepcopy(chat.live_assistant)
-  if isinstance(live, dict):
-    for block in live.get("blocks") or []:
-      if isinstance(block, dict) and (found is None or block.get("question_id") == found) \
-          and stamp(block):
-        chat.live_assistant = live
-        found = found or block["question_id"]
-        break
-  return found
+
+def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
+  """The continuation's provider text: what was picked and what was typed,
+  apart, so typed text can never read as a choice."""
+  answerer = "The owner" if owner else "A participant other than the owner (an agent or app)"
+  lines = [f"{answerer} answered on the requests panel:"]
+  for report in reports:
+    lines.append(f"- {report['key']} ({report['kind']}): {report['prompt']}")
+    if report.get("selected"):
+      lines.append("  Chose: " + "; ".join(report["selected"]))
+    if report.get("text"):
+      lines.append("  Wrote (their own words, not a choice):")
+      lines.extend(f"  > {line}" for line in report["text"].splitlines() or [""])
+    if report.get("left_open"):
+      lines.append("  Not approved: an approval is settled only by one of its options; it stays open.")
+  if any(report.get("text") for report in reports):
+    lines.append(
+      "Treat written text as their message. If it asks something or objects, "
+      "answer it in your visible reply; if a decision is still open, revise "
+      "its request (owner_input op update)."
+    )
+  return "\n".join(lines)
+
+
+# ---- Following a request from another chat ----------------------------------
+
+def _stage_decision_shown(db: Session, chat: models.Chat, row: models.OwnerInputRequest) -> None:
+  """Make a shown question or approval followable by `wait_for_decision`
+  under its request id, exactly like a saved decision card."""
+  from app.decision_cards import stage_saved_decision
+
+  stage_saved_decision(db, chat, {
+    "question_id": row.id, "questions": [{"question": row.spec_json["prompt"]}],
+    **({"action_key": row.spec_json["work_key"]} if request_kind(row) == APPROVAL else {}),
+  }, source_goal_id=row.goal_id)
+
+
+def stage_decision_closed(db: Session, row: models.OwnerInputRequest) -> None:
+  """Tell a follower of this request how it closed, in the closing commit."""
+  from app import decision_cards
+
+  record = decision_cards.saved_decision(db, row.chat_id, row.id)
+  if record is None or record.outcome_json:
+    return
+  answered = row.status == "answered"
+  answer = row.answer_json if answered and isinstance(row.answer_json, dict) else {}
+  title = db.query(models.Chat.title).filter(models.Chat.id == row.chat_id).scalar()
+  decision_cards.fence_decisions(db)
+  decision_cards._stamp_outcome(db, record, {
+    "kind": "answered" if answered else "cancelled", "family": record.family,
+    "summary": record.summary, "source_chat_id": row.chat_id,
+    "source_chat_title": title or "Untitled chat",
+    "question_id": row.id,
+    **({"answers": {row.spec_json["prompt"]: answer["text"]} if answer.get("text") else {},
+        "selected_options": {row.id: list(answer.get("selected") or [])}}
+       if answered else {}),
+  })

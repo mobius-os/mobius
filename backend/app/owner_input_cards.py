@@ -1,42 +1,15 @@
-"""What a restart entry of the request-list card shows the owner.
+"""What a restart request shows the owner, derived only by the platform.
 
-Every open request is an entry of the one request-list card
-(`owner_input_requests.compose_card`); this module supplies the parts only
-the platform may derive: a restart entry's exact action, bound to the boot
-that is current when it is shown, and the activation wait its card commit
-links, plus why an open restart request can no longer be shown.
-
-Building an entry never grants anything: a restart entry's action is derived
-here, never supplied by the agent.
+A restart request's exact action is bound to the boot current at the turn end
+that shows it (`restart_requirement`, the requirement of its one activation
+wait, `owner_input_requests.stage_shown`), and its wording is derived from
+that requirement (`restart_prompt`). Building it never grants anything: the
+action is derived here, never supplied by the agent.
 """
 
 from __future__ import annotations
 
-from uuid import NAMESPACE_URL, uuid5
-
 from app import models
-
-
-class CardUnavailable(RuntimeError):
-  """The card cannot be shown now; the message says why, without secrets."""
-
-
-def activation_wait_for(question_id: str, run: models.ChatRun, requirement: dict) -> dict:
-  """The activation wait a restart entry's card commit creates, linked to that card.
-
-  A ready boot after the owner presses Restart now resumes the run that asked,
-  so it can verify what loaded.
-  """
-  return {
-    "id": f"activation-{question_id}",
-    "description": "Load the exact committed platform changes",
-    "condition_owner": "Möbius startup",
-    "condition_json": requirement,
-    "created_by_run_id": run.id,
-    "root_run_id": run.root_run_id or run.id,
-    "goal_id": run.goal_id,
-    "linked_question_id": question_id,
-  }
 
 
 def unshowable_reason(row: models.OwnerInputRequest) -> str | None:
@@ -54,15 +27,13 @@ def unshowable_reason(row: models.OwnerInputRequest) -> str | None:
   return None
 
 
-def restart_entry(run_id: str, source_boot_id: str, question_id: str) -> dict:
-  """A restart request's entry on the request-list card.
+def restart_requirement(run_id: str, source_boot_id: str) -> dict:
+  """The activation requirement of a restart shown by this run on this boot.
 
-  The caller supplies no command, commit or option identity: the requirement
-  names the boot current now and the paths a restart would load, the action
-  id binds the entry to this run and boot (`restart_condition_id`), and its
-  one option, Restart now, has a platform-derived id. The entry carries its
-  own `platform_action`, whose `wait_id` names the activation wait this
-  card's commit creates.
+  It names the boot current now and the paths a restart would load, and the
+  action id binds it to this run and boot (`restart_condition_id`).
+  ``unsaved_edits`` and ``paths`` are display-only, read once here because
+  they need git.
   """
   from app.platform_restart import (
     CONDITION_VERSION,
@@ -71,62 +42,30 @@ def restart_entry(run_id: str, source_boot_id: str, question_id: str) -> dict:
     uncommitted_restart_paths,
   )
 
-  if not source_boot_id:
-    raise CardUnavailable("Möbius is not running a restart-loadable platform boot.")
-  action_id = restart_condition_id(source_boot_id, run_id)
-  requirement = {
+  return {
     "version": CONDITION_VERSION,
     "source_boot_id": source_boot_id,
-    "action_id": action_id,
+    "action_id": restart_condition_id(source_boot_id, run_id),
     "paths": pending_restart_paths(),
+    "unsaved_edits": bool(uncommitted_restart_paths()),
   }
-  restart_now_id = str(uuid5(NAMESPACE_URL, f"{action_id}:restart-now"))
 
-  # The entry says what a restart does, not which files it loads: the list
-  # is noise to the owner. Unsaved edits are still disclosed, because they
-  # may be another chat's unfinished work going live.
+
+def restart_prompt(requirement: dict | None) -> str:
+  """What a restart request asks the owner.
+
+  It says what a restart does, not which files it loads: the list is noise to
+  the owner. Unsaved edits are still disclosed, because they may be another
+  chat's unfinished work going live.
+  """
+  requirement = requirement if isinstance(requirement, dict) else {}
   question = (
     "Restart Möbius to load platform changes?"
-    if requirement["paths"] else "Restart Möbius now?"
+    if requirement.get("paths") else "Restart Möbius now?"
   )
-  if uncommitted_restart_paths():
+  if requirement.get("unsaved_edits"):
     question += (
       " It also loads unsaved edits, which may be another chat's "
       "unfinished work."
     )
-  question += " This interrupts active turns for tens of seconds."
-  return {
-    "kind": "restart",
-    "header": "Restart Möbius",
-    "question": question,
-    "options": [{
-      "id": restart_now_id,
-      "label": "Restart now",
-      "on_answer": "close",
-      "description": "Finish active work, then restart once.",
-    }],
-    "platform_action": {
-      "version": 2,
-      "type": "restart",
-      "action_id": action_id,
-      "restart_option_id": restart_now_id,
-      "requirement": requirement,
-      "status": "awaiting_owner",
-      "wait_id": f"activation-{question_id}",
-    },
-  }
-
-
-def entry_activation_wait(card: dict | None, run: models.ChatRun | None) -> dict | None:
-  """The activation wait for the restart entry a request-list card shows."""
-  from app.owner_input_requests import RESTART, entry_kind
-
-  entry = next((
-    question for question in (card or {}).get("questions") or []
-    if entry_kind(question) == RESTART
-  ), None)
-  if entry is None:
-    return None
-  if run is None:
-    raise CardUnavailable("the publishing run is missing")
-  return activation_wait_for(card["question_id"], run, entry["platform_action"]["requirement"])
+  return question + " This interrupts active turns for tens of seconds."

@@ -119,19 +119,19 @@ async def _run_consumer(spec: dict, values: dict[str, str], chat_id: str) -> int
 async def _publish_and_start(chat_id: str, request_id: str, result: dict, db) -> None:
   if result.get("queued"):
     from app.chat_event_sink import get_active_sink
-    if result.get("entry"):
-      # One entry of a request-list card; the rest of the card stays open.
-      event = {"type": "input_request_settled", "question_id": result.get("question_id"),
-               "request_id": request_id, "kind": "secret", "state": result["state"]}
+    if result.get("request"):
+      # A secret request: the owner's panel drops it; the others stay open.
+      from app.chat import publish_owner_requests_changed
+      publish_owner_requests_changed(chat_id)
     else:
       event = {"type": "answers_applied", "question_id": request_id, "answers": result["answers"]}
-    sink = get_active_sink(chat_id)
-    bc = get_broadcast(chat_id)
-    if sink is not None:
-      sink.publish(event)
-    elif bc is not None:
-      bc.publish(event)
-    publish_owner_input_changed(chat_id, None, question_id=None)
+      sink = get_active_sink(chat_id)
+      bc = get_broadcast(chat_id)
+      if sink is not None:
+        sink.publish(event)
+      elif bc is not None:
+        bc.publish(event)
+      publish_owner_input_changed(chat_id, None, question_id=None)
   # Retry of a committed result may repair a lost wake, never a repeated
   # consumer. Ordinary pending-message admission is the sole scheduling owner.
   chat = db.get(models.Chat, chat_id, populate_existing=True)
@@ -145,11 +145,10 @@ async def _publish_and_start(chat_id: str, request_id: str, result: dict, db) ->
 async def finish(
   chat_id: str, request_id: str, status: str, outcome: str, *,
   generation: int | None = None, orphan_only: bool = False,
-  question_id: str | None = None, revision: int | None = None,
+  revision: int | None = None,
 ) -> dict:
-  """Settle one sealed operation. A secret entry's owner Cancel passes the
-  card ``question_id`` and entry ``revision`` it was shown, which the writer
-  requires to be current."""
+  """Settle one sealed operation. A secret request's owner Cancel passes the
+  ``revision`` it was shown, which the writer requires to be current."""
   from app.chat import current_run_generation
   async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
     if orphan_only and request_id in _tasks:
@@ -160,7 +159,7 @@ async def finish(
       return {"status": "cancelled"}
     result = await await_ack(get_writer().submit(SettleSecureInput(
       chat_id=chat_id, request_id=request_id, status=status, outcome=outcome,
-      question_id=question_id, revision=revision,
+      revision=revision,
     )))
     with SessionLocal() as db:
       await _publish_and_start(chat_id, request_id, result, db)
@@ -197,10 +196,10 @@ async def submit(
   """Return only after claim and backend task ownership; never wait for a human.
 
   ``generation`` fences a legacy barring card against a Stop racing the
-  submission. A secret entry of the request-list card passes None: turns run
-  around that card, so a new turn is not a Stop. Stop still cancels its
-  running consumer (`cancel_running`) and settles it as outcome unknown, and
-  the entry's single receipt claim fences every repeat.
+  submission. A secret request passes None: turns run around it, so a new
+  turn is not a Stop. Stop still cancels its running consumer
+  (`cancel_running`) and settles it as outcome unknown, and the request's
+  single receipt claim fences every repeat.
   """
   from app.chat import current_run_generation
   try:
@@ -220,13 +219,13 @@ async def submit(
         if _tasks.get(request_id, (None, None))[1] is done:
           _tasks.pop(request_id, None)
       task.add_done_callback(completed)
-      bc = get_broadcast(chat_id)
-      if bc is not None:
-        if claim.get("question_id"):
-          bc.publish({"type": "input_request_settled", "question_id": claim["question_id"],
-                      "request_id": request_id, "kind": "secret",
-                      "state": {"status": "consuming"}})
-        else:
+      if revision is not None:
+        # A secret request: the owner's panel shows it in progress.
+        from app.chat import publish_owner_requests_changed
+        publish_owner_requests_changed(chat_id)
+      else:
+        bc = get_broadcast(chat_id)
+        if bc is not None:
           bc.publish({"type": "secure_input_consuming", "request_id": request_id, "status": "consuming"})
       return {"status": "consuming"}
   except BaseException:

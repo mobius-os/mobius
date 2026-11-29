@@ -1,20 +1,19 @@
 """Approvals, restarts and secrets are asked through the request list.
 
-The agent records them without ending its turn, like any question. At turn
-end every open request, of every kind, is an entry of the one request-list
-card, oldest first; the card never bars a turn and each entry is settled on
-its own. The three guarantees hold per entry: a secret value never reaches
-the model, transcript, logs or the list, and goes once to its consumer; an
-approval authorises one exact, claimed action, granted only by an explicit
-option; a restart is derived and dispatched by the platform, at most once.
-More mixed-card cases are in test_owner_input_mixed_card.py.
+The agent records them without ending its turn, like any question. A turn end
+shows the owner every open request, of every kind, oldest first; none bars a
+turn and each is settled on its own. The three guarantees hold per request: a
+secret value never reaches the model, transcript, logs or the list, and goes
+once to its consumer; an approval authorises one exact, claimed action,
+granted only by an explicit option; a restart is derived and dispatched by
+the platform, at most once. The state table is in test_owner_input_states.py.
 """
 import json
 import uuid
 
 import pytest
 
-from app import models, owner_input_requests as requests
+from app import models, owner_input_requests as requests, transcript_rows
 from app.chat_writer import (
   FinishRun,
   PrepareChatStop,
@@ -51,7 +50,7 @@ def test_adding_an_approval_claims_its_action_without_ending_the_turn(
       work_key=APPROVAL["work_key"]).one()
     assert claim.owner_chat_id == chat.id and claim.released_at is None
     assert session.get(models.ChatRun, inputs.asking_run_id(chat)).status == "running"
-  assert inputs.markers(chat.id) == (None, None)
+  assert inputs.pending_card(chat.id) is None and inputs.shown(chat.id) == []
 
 
 def _other_chat(client, auth, db, title="Peer"):
@@ -168,7 +167,7 @@ def test_only_the_owner_can_settle_an_approval_restart_or_secret(
 
 
 @pytest.mark.asyncio
-async def test_an_approval_is_an_entry_of_the_one_card_beside_the_questions(
+async def test_an_approval_is_shown_beside_the_questions_and_bars_nothing(
   client, chat, db, run_auth, monkeypatch,
 ):
   inputs.edit(client, chat.id, run_auth, op="add", key="changelog-tone", **QUESTION)
@@ -176,24 +175,20 @@ async def test_an_approval_is_an_entry_of_the_one_card_beside_the_questions(
 
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
 
-  cards = inputs.cards(chat.id)
-  assert len(cards) == 1
-  card = cards[0]
-  assert card["input_requests"] is True and card["response_mode"] == "continuation"
-  assert [(q["request_key"], q["kind"]) for q in card["questions"]] == [
+  assert inputs.cards(chat.id) == []
+  view = inputs.shown(chat.id)
+  assert [(item["key"], item["kind"]) for item in view] == [
     ("changelog-tone", "question"), ("publish-notes", "approval")]
-  approval = inputs.entry(card, "publish-notes")
-  # The Approval card's content, now an entry: its action key and option ids.
-  assert approval["header"] == "Approval"
-  assert approval["question"] == APPROVAL["prompt"]
+  approval = inputs.entry(view, "publish-notes")
+  # What the owner decides on: the prompt, option ids and the exact action.
+  assert approval["prompt"] == APPROVAL["prompt"]
   assert [o["id"] for o in approval["options"]] == ["0", "1"]
   assert approval["action_key"] == APPROVAL["work_key"]
-  assert "action_key" not in card
   row = inputs.request_row("publish-notes")
-  assert approval["id"] == row.id and approval["request_revision"] == row.revision
-  assert row.published_question_id == card["question_id"]
+  assert approval["id"] == row.id and approval["revision"] == row.revision
+  assert row.shown_revision == row.revision
   # Shown, never barring: another turn starts while the approval is open.
-  assert inputs.markers(chat.id) == (None, card["question_id"])
+  assert inputs.pending_card(chat.id) is None
   assert inputs.start_turn(chat.id, "unbarred-turn") is True
 
 
@@ -203,21 +198,15 @@ async def test_declining_an_approval_answers_the_request_but_keeps_the_claim(
 ):
   inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  card = inputs.cards(chat.id)[0]
-  entry = inputs.entry(card, "publish-notes")
 
-  response = client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={
-    "content": f"- {APPROVAL['prompt']}: Not now", "hidden": True,
-    "answers": {APPROVAL["prompt"]: "Not now"}, "question_id": card["question_id"],
-    "selected_options": {entry["id"]: ["1"]},
-  })
+  response = inputs.answer(client, auth, chat.id, inputs.item("publish-notes", selected=["1"]))
 
   assert response.status_code == 202, response.text
   row = inputs.request_row("publish-notes")
   assert row.status == "answered"
-  assert row.answer_json == {"text": "Not now", "selected": ["1"]}
-  assert row.answered_revision == row.revision and row.answered_by == "card"
-  assert inputs.markers(chat.id) == (None, None)
+  assert row.answer_json == {"selected": ["1"]}
+  assert row.answered_revision == row.revision and row.answered_by == "owner"
+  assert response.json()["requests"] == []
   with SessionLocal() as session:
     # Declining is an answer, not a release: the agent settles its claim.
     claim = session.query(models.AgentWorkClaim).filter_by(
@@ -248,7 +237,7 @@ async def test_releasing_an_approvals_claim_withdraws_it_at_once(
   assert row.status == "withdrawn" and row.outcome_json["by"] == "platform"
   assert "released" in row.outcome_json["reason"]
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  assert inputs.cards(chat.id) == []
+  assert inputs.shown(chat.id) == []
 
 
 @pytest.mark.asyncio
@@ -259,8 +248,7 @@ async def test_a_peer_transfer_withdraws_the_approval_and_refuses_its_answer(
 
   inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  card = inputs.cards(chat.id)[0]
-  entry = inputs.entry(card, "publish-notes")
+  shown = inputs.item("publish-notes", selected=["0"])
   peer_id, _peer_auth = _other_chat(client, auth, db)
 
   claim_work(db, owner_id=db.query(models.Owner).first().id, chat_id=peer_id,
@@ -271,12 +259,12 @@ async def test_a_peer_transfer_withdraws_the_approval_and_refuses_its_answer(
   row = inputs.request_row("publish-notes")
   assert row.status == "withdrawn" and row.outcome_json["by"] == "platform"
   assert "transferred" in row.outcome_json["reason"]
-  response = client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={
-    "content": f"- {APPROVAL['prompt']}: Publish", "hidden": True,
-    "answers": {APPROVAL["prompt"]: "Publish"}, "question_id": card["question_id"],
-    "selected_options": {entry["id"]: ["0"]},
-  })
-  assert response.json()["detail"]["code"] == "card_out_of_date", response.text
+  assert inputs.shown(chat.id) == []
+  response = inputs.answer(client, auth, chat.id, shown)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"] == {
+    "code": "request_changed", "request_ids": [row.id],
+    "message": "A request changed or closed while you were answering; nothing was sent."}
   assert inputs.request_row("publish-notes").status == "withdrawn"
 
 
@@ -290,12 +278,13 @@ async def test_an_approved_action_completes_only_after_the_owner_chose(
     _finish_claim(db, chat.id, release=False)
 
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  card = inputs.cards(chat.id)[0]
-  chosen = client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={
-    "content": f"- {APPROVAL['prompt']}: Publish", "hidden": True,
-    "answers": {APPROVAL["prompt"]: "Publish"}, "question_id": card["question_id"],
-    "selected_options": {inputs.entry(card, "publish-notes")["id"]: ["0"]},
-  })
+  # Typed text alone is a message: the approval stays open, still unapproved.
+  typed = inputs.answer(client, auth, chat.id, inputs.item("publish-notes", text="Publish"))
+  assert typed.status_code == 202, typed.text
+  assert inputs.request_row("publish-notes").status == "open"
+  with pytest.raises(requests.RequestError, match="still open"):
+    _finish_claim(db, chat.id, release=False)
+  chosen = inputs.answer(client, auth, chat.id, inputs.item("publish-notes", selected=["0"]))
   assert chosen.status_code == 202, chosen.text
   assert _finish_claim(db, chat.id, release=False)["state"] == "completed"
 
@@ -311,29 +300,25 @@ def test_an_action_whose_approval_was_withdrawn_unanswered_cannot_complete(
       requests.require_approval_answered(session, chat.id, APPROVAL["work_key"])
 
 
-# ---- Every kind on one card, oldest first ----------------------------------
+# ---- Every kind shown together, oldest first ----------------------------------
 
 @pytest.mark.asyncio
-async def test_a_later_turn_end_republishes_every_kind_on_a_new_card_and_bars_nothing(
+async def test_a_later_turn_end_shows_what_it_added_beside_what_was_shown(
   client, chat, db, run_auth, monkeypatch,
 ):
   inputs.edit(client, chat.id, run_auth, op="add", key="changelog-tone", **QUESTION)
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  list_card = inputs.cards(chat.id)[-1]
-  assert inputs.markers(chat.id) == (None, list_card["question_id"])
+  assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone"]
 
   inputs.start_turn(chat.id, "approval-turn")
   inputs.edit(client, chat.id, inputs.agent_auth(db, chat.id, "approval-turn"), op="add",
               key="publish-notes", **APPROVAL)
+  # Recorded mid-turn: not shown until this turn ends.
+  assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone"]
   await inputs.complete_turn(chat.id, monkeypatch, "approval-turn")
 
-  card = inputs.cards(chat.id)[-1]
-  assert [q["request_key"] for q in card["questions"]] == ["changelog-tone", "publish-notes"]
-  assert inputs.markers(chat.id) == (None, card["question_id"])
-  with SessionLocal() as session:
-    outcome = session.get(models.SavedDecisionCard, (chat.id, list_card["question_id"]))
-    assert outcome.outcome_json["kind"] == "superseded"
-  assert inputs.request_row("changelog-tone").published_question_id == card["question_id"]
+  assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone", "publish-notes"]
+  assert inputs.cards(chat.id) == [] and inputs.pending_card(chat.id) is None
   assert inputs.start_turn(chat.id, "unbarred") is True
 
 
@@ -362,88 +347,91 @@ def test_a_restart_request_needs_a_restart_loadable_boot_and_takes_nothing_else(
 async def _published_restart(client, chat, run_auth, monkeypatch):
   monkeypatch.setattr("app.restart_ledger.current_boot_id", lambda: "boot-at-ask")
   inputs.edit(client, chat.id, run_auth, op="add", key="restart", kind="restart")
-  # The card binds to the boot that is current when the owner is shown it.
+  # The wait binds to the boot that is current when the owner is shown it.
   monkeypatch.setattr("app.restart_ledger.current_boot_id", lambda: "boot-at-show")
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  return inputs.cards(chat.id)[-1]
-
-
-def _restart_entry(card):
-  return inputs.entry(card, "restart")
+  return inputs.entry(inputs.shown(chat.id), "restart")
 
 
 @pytest.mark.asyncio
-async def test_a_restart_entry_binds_to_the_boot_current_when_it_is_shown(
+async def test_a_restart_request_binds_its_one_wait_to_the_boot_current_when_shown(
   client, chat, db, run_auth, monkeypatch,
 ):
-  card = await _published_restart(client, chat, run_auth, monkeypatch)
+  entry = await _published_restart(client, chat, run_auth, monkeypatch)
 
-  entry = _restart_entry(card)
-  action = entry["platform_action"]
-  assert action["requirement"]["source_boot_id"] == "boot-at-show"
-  assert action["type"] == "restart" and action["status"] == "awaiting_owner"
-  assert [o["label"] for o in entry["options"]] == ["Restart now"]
-  assert entry["options"][0]["id"] == action["restart_option_id"]
-  assert "platform_action" not in card
+  assert entry["kind"] == "restart" and entry["options"] == []
+  assert entry["prompt"].startswith("Restart Möbius now?")
+  row = inputs.request_row("restart")
+  wait = inputs.restart_wait()
+  assert wait.id == f"activation-{row.id}" and wait.linked_question_id == row.id
+  assert wait.condition_json["source_boot_id"] == "boot-at-show"
+  assert wait.status == "armed" and wait.action_approved_at is None
   # An unpressed restart bars nothing.
-  assert inputs.markers(chat.id) == (None, card["question_id"])
+  assert inputs.pending_card(chat.id) is None
   with SessionLocal() as session:
-    wait = session.get(models.ChatWait, action["wait_id"])
-    assert wait.linked_question_id == card["question_id"]
-    assert wait.condition_json["source_boot_id"] == "boot-at-show"
-    assert wait.status == "armed" and wait.action_approved_at is None
     from app.platform_restart import activation_barrier_wait_id
     assert activation_barrier_wait_id(session, chat.id) is None
   assert inputs.start_turn(chat.id, "unbarred") is True
+  # A later turn end refreshes the same wait for its own run and boot.
+  monkeypatch.setattr("app.restart_ledger.current_boot_id", lambda: "boot-later")
+  await inputs.complete_turn(chat.id, monkeypatch, "unbarred")
+  with SessionLocal() as session:
+    waits = session.query(models.ChatWait).filter_by(
+      chat_id=chat.id, kind="platform_activation").all()
+  assert [(w.id, w.status, w.condition_json["source_boot_id"], w.created_by_run_id)
+          for w in waits] == [(wait.id, "armed", "boot-later", "unbarred")]
 
 
 @pytest.mark.asyncio
 async def test_restart_now_dispatches_once_and_settles_the_request(
-  client, chat, db, run_auth, monkeypatch,
+  client, auth, chat, db, run_auth, monkeypatch,
 ):
-  card = await _published_restart(client, chat, run_auth, monkeypatch)
-  option = _restart_entry(card)["platform_action"]["restart_option_id"]
+  from app import restart_util
 
-  first = inputs.press_restart(chat.id, card)
+  dispatched = []
+
+  async def restart():
+    dispatched.append(True)
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", restart)
+  await _published_restart(client, chat, run_auth, monkeypatch)
+
+  first = inputs.press_restart(client, auth, chat.id)
   # A lost response or a second click repeats the same settled press.
-  retry = inputs.press_restart(chat.id, card)
+  retry = inputs.press_restart(client, auth, chat.id)
 
-  assert first["dispatch"] is True and retry["dispatch"] is False
-  assert retry["state"]["selected"] == [option]
+  assert first.status_code == retry.status_code == 202, (first.text, retry.text)
+  assert first.json()["status"] == retry.json()["status"] == "restart_requested"
+  assert dispatched == [True]
   row = inputs.request_row("restart")
   assert row.status == "answered"
-  assert row.answer_json == {"text": "Restart now", "selected": [option]}
-  with SessionLocal() as session:
-    wait = session.get(models.ChatWait, _restart_entry(card)["platform_action"]["wait_id"])
-    assert wait.action_approved_at is not None
-  # Settled, so a later turn end shows no second restart entry.
+  assert row.answer_json == {"text": "Restart now", "status": "restart_requested"}
+  assert inputs.restart_wait().action_approved_at is not None
+  # Settled, so a later turn end shows no restart and links no second wait.
   inputs.start_turn(chat.id, "after-restart")
   await inputs.complete_turn(chat.id, monkeypatch, "after-restart")
-  assert len([c for c in inputs.cards(chat.id)
-              if any(q.get("kind") == "restart" for q in c["questions"])]) == 1
+  assert inputs.shown(chat.id) == []
+  with SessionLocal() as session:
+    assert session.query(models.ChatWait).filter_by(
+      chat_id=chat.id, kind="platform_activation").count() == 1
 
 
 @pytest.mark.asyncio
 async def test_a_written_restart_reply_settles_the_request_without_restarting(
-  client, auth, chat, db, run_auth, monkeypatch,
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):
-  monkeypatch.setattr("app.routes.chats_stream._schedule_continuation",
-                      lambda **kw: None)
-  card = await _published_restart(client, chat, run_auth, monkeypatch)
-  entry = _restart_entry(card)
+  await _published_restart(client, chat, run_auth, monkeypatch)
 
-  response = client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={
-    "content": f"- {entry['question']}: Wait until tonight", "hidden": True,
-    "answers": {entry["question"]: "Wait until tonight"},
-    "question_id": card["question_id"],
-  })
+  response = inputs.answer(client, auth, chat.id, inputs.item("restart", text="Wait until tonight"))
+  # A restart is pressed only by its own button, never picked as an option.
+  picked = inputs.answer(client, auth, chat.id, inputs.item("restart", selected=["0"]))
 
   assert response.status_code == 202, response.text
+  assert picked.status_code == 409
   row = inputs.request_row("restart")
   assert row.status == "answered" and row.answer_json == {"text": "Wait until tonight"}
-  with SessionLocal() as session:
-    wait = session.get(models.ChatWait, entry["platform_action"]["wait_id"])
-    assert wait.status == "cancelled" and wait.action_approved_at is None
+  wait = inputs.restart_wait()
+  assert wait.status == "cancelled" and wait.action_approved_at is None
 
 
 @pytest.mark.asyncio
@@ -451,18 +439,14 @@ async def test_a_later_ready_boot_settles_an_open_restart_request(
   client, chat, db, run_auth, monkeypatch,
 ):
   from app.chat_writer import StartContinuation
+  from app.platform_restart import activation_notice
 
-  card = await _published_restart(client, chat, run_auth, monkeypatch)
-  wait_id = _restart_entry(card)["platform_action"]["wait_id"]
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  wait_id = inputs.restart_wait().id
   with SessionLocal() as session:
     wait = session.get(models.ChatWait, wait_id)
     wait.status, wait.met_at = "met", wait.created_at
     session.commit()
-
-  from app.platform_restart import activation_notice
-
-  with SessionLocal() as session:
-    wait = session.get(models.ChatWait, wait_id)
     root_id, source_id = wait.root_run_id, wait.created_by_run_id
     content = activation_notice(wait, "met")
   result = get_writer().submit(StartContinuation(
@@ -477,9 +461,7 @@ async def test_a_later_ready_boot_settles_an_open_restart_request(
   row = inputs.request_row("restart")
   assert row.status == "answered"
   assert row.answer_json == {"text": "Möbius restarted", "status": "activated"}
-  state = inputs.cards(chat.id)[-1]["request_states"][row.id]
-  assert state["status"] == "activated"
-  assert inputs.markers(chat.id)[0] is None
+  assert inputs.shown(chat.id) == [] and inputs.pending_card(chat.id) is None
 
 
 # ---- Secret -----------------------------------------------------------------
@@ -488,8 +470,8 @@ async def test_a_later_ready_boot_settles_an_open_restart_request(
 async def test_a_secret_is_asked_by_its_labels_and_its_receipt_names_the_consumer(
   client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer,
 ):
-  """What the agent and the card see of a secret; how its value stays out
-  of every record is in test_owner_input_mixed_card.py."""
+  """What the agent and the owner see of a secret; how its value stays out of
+  every record is in test_owner_input_states.py."""
   from app import saved_secure_inputs
 
   monkeypatch.setattr("app.routes.chats_stream._schedule_continuation",
@@ -505,11 +487,11 @@ async def test_a_secret_is_asked_by_its_labels_and_its_receipt_names_the_consume
   assert [(row["key"], row["secret_fields"]) for row in body] == [("mail-key", ["API key"])]
   assert "json.load" not in context and str(tmp_path) not in context
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  card = inputs.cards(chat.id)[-1]
-  entry = inputs.entry(card, "mail-key")
-  assert entry["kind"] == "secret"
+  entry = inputs.entry(inputs.shown(chat.id), "mail-key")
+  assert entry["kind"] == "secret" and entry["state"] == {"status": "pending"}
   assert entry["secure_input"]["fields"][0]["name"] == "api_key"
-  assert inputs.markers(chat.id) == (None, card["question_id"])
+  assert "command" not in json.dumps(entry) and str(tmp_path) not in json.dumps(entry)
+  assert inputs.pending_card(chat.id) is None
   with SessionLocal() as session:
     # One private receipt per request, keyed by the request id.
     private = session.get(models.SavedSecureInput, entry["id"])
@@ -523,6 +505,13 @@ async def test_a_secret_is_asked_by_its_labels_and_its_receipt_names_the_consume
   assert row.status == "answered"
   assert row.answer_json == {
     "text": saved_secure_inputs.SAFE_OUTCOMES["success"], "status": "completed"}
+  # Its outcome reaches the agent as one continuation and the owner's history.
+  with SessionLocal() as session:
+    pending = session.get(models.Chat, chat.id).pending_messages or []
+  [carried] = [m for m in pending if m.get("cid") == f"secure-input:{entry['id']}"]
+  assert carried["owner_answers"] == [{"key": "mail-key", "kind": "secret",
+                                       "prompt": entry["prompt"], "text": row.answer_json["text"]}]
+  assert SECRET_VALUE not in json.dumps(carried)
 
 
 def test_a_secret_request_is_refused_where_no_one_could_submit_it(
@@ -596,96 +585,83 @@ def test_a_secrets_consumer_never_changes_but_its_wording_may(client, chat, run_
 # ---- Stop, branch, replacement, deletion ------------------------------------
 
 @pytest.mark.asyncio
-async def test_stop_leaves_an_open_approval_on_the_card_for_the_next_turn_end(
+async def test_stop_leaves_an_open_approval_shown(
   client, chat, db, run_auth, monkeypatch,
 ):
   inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  first = inputs.cards(chat.id)[-1]
 
   get_writer().submit(PrepareChatStop(chat_id=chat.id)).result(timeout=5)
   get_writer().submit(FinishRun(chat_id=chat.id, terminal_status="stopped")).result(timeout=5)
 
-  # The card never held the chat, so Stop has nothing of it to release.
-  assert inputs.markers(chat.id) == (None, first["question_id"])
+  # It never held the chat, so Stop has nothing of it to release.
+  assert inputs.pending_card(chat.id) is None
   row = inputs.request_row("publish-notes")
-  assert row.status == "open" and row.published_question_id == first["question_id"]
-  inputs.start_turn(chat.id, "after-stop")
-  await inputs.complete_turn(chat.id, monkeypatch, "after-stop")
-  again = inputs.cards(chat.id)[-1]
-  assert again["question_id"] != first["question_id"]
-  assert inputs.entry(again, "publish-notes")["id"] == row.id
-  assert inputs.markers(chat.id) == (None, again["question_id"])
+  assert row.status == "open" and row.shown_revision == row.revision
+  assert [item["id"] for item in inputs.shown(chat.id)] == [row.id]
 
 
 @pytest.mark.asyncio
-async def test_stop_cancels_an_unpressed_restarts_wait_and_leaves_the_entry(
-  client, chat, db, run_auth, monkeypatch,
+async def test_stop_cancels_an_unpressed_restarts_wait_and_leaves_the_request(
+  client, auth, chat, db, run_auth, monkeypatch,
 ):
-  card = await _published_restart(client, chat, run_auth, monkeypatch)
-  wait_id = _restart_entry(card)["platform_action"]["wait_id"]
+  from app import restart_util
+  from app.platform_restart import activation_barrier_wait_id
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", lambda: _noop())
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  wait_id = inputs.restart_wait().id
 
   stopped = get_writer().submit(PrepareChatStop(chat_id=chat.id)).result(timeout=5)
 
   assert stopped.cancelled_activations == 1
-  assert inputs.markers(chat.id) == (None, card["question_id"])
   row = inputs.request_row("restart")
-  assert row.status == "open" and row.published_question_id == card["question_id"]
-  with SessionLocal() as session:
-    assert session.get(models.ChatWait, wait_id).status == "cancelled"
+  assert row.status == "open" and [item["id"] for item in inputs.shown(chat.id)] == [row.id]
+  assert inputs.wait_row(wait_id).status == "cancelled"
   # As on a saved Restart card, the offered button still restarts once, but
   # the stopped work is not resumed afterwards.
-  assert inputs.press_restart(chat.id, card)["dispatch"] is True
-  assert inputs.press_restart(chat.id, card)["dispatch"] is False
+  assert inputs.press_restart_in_writer(chat.id)["dispatch"] is True
+  assert inputs.press_restart_in_writer(chat.id)["dispatch"] is False
+  assert inputs.wait_row(wait_id).status == "cancelled"
   with SessionLocal() as session:
-    from app.platform_restart import activation_barrier_wait_id
-    assert session.get(models.ChatWait, wait_id).status == "cancelled"
     assert activation_barrier_wait_id(session, chat.id) is None
 
 
+async def _noop():
+  return None
+
+
 @pytest.mark.asyncio
-async def test_a_stop_while_the_card_is_saved_leaves_one_card_and_no_live_restart_wait(
+async def test_a_stop_during_the_turn_end_leaves_no_live_restart_wait(
   client, chat, db, run_auth, monkeypatch,
 ):
   """Stop takes the turn after its end began showing the open requests and
-  before the card commits. The card is saved whole (in production, whole or
-  not at all), and the restart entry's wait ends as a Stop after the card
-  would end it: the entry may still be pressed, but nothing the Stop ended
-  is resumed."""
-  from app import chat as chat_mod
-  from app.chat_event_sink import ChatEventSink
+  before their commit. The requests are shown, and the restart's wait ends
+  as a Stop after the commit would end it: the request may still be pressed,
+  but nothing the Stop ended is resumed."""
+  from app import chat as chat_mod, owner_input_cards
   from app.platform_restart import ACTIVATION_WAIT_KIND, activation_barrier_wait_id
 
   monkeypatch.setattr("app.restart_ledger.current_boot_id", lambda: "boot-stop-race")
   inputs.edit(client, chat.id, run_auth, op="add", key="changelog-tone", **QUESTION)
   inputs.edit(client, chat.id, run_auth, op="add", key="restart", kind="restart")
-  publish_question = ChatEventSink.publish_question
-  stops = []
+  derive = owner_input_cards.restart_requirement
 
-  async def stop_then_commit(self, event, **kwargs):
-    if event.get("input_requests") and not stops:
-      stops.append(await chat_mod.stop_chat_for(self.chat_id))
-    return await publish_question(self, event, **kwargs)
+  def stop_then_derive(*args):
+    chat_mod.bump_run_generation(chat.id)
+    return derive(*args)
 
-  monkeypatch.setattr(ChatEventSink, "publish_question", stop_then_commit)
+  monkeypatch.setattr(owner_input_cards, "restart_requirement", stop_then_derive)
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat),
                              run_gen=chat_mod.current_run_generation(chat.id))
 
-  assert len(stops) == 1 and stops[0].stopped
-  cards = inputs.cards(chat.id)
-  assert len(cards) == 1
-  card_id = cards[0]["question_id"]
-  assert inputs.markers(chat.id) == (None, card_id)
+  assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone", "restart"]
   with SessionLocal() as session:
-    rows = session.query(models.OwnerInputRequest).all()
-    assert {(row.key, row.status, row.published_question_id) for row in rows} == {
-      ("changelog-tone", "open", card_id), ("restart", "open", card_id)}
     waits = session.query(models.ChatWait).filter_by(
       chat_id=chat.id, kind=ACTIVATION_WAIT_KIND).all()
-    assert [(wait.linked_question_id, wait.status) for wait in waits] == [
-      (card_id, "cancelled")]
+    assert [wait.status for wait in waits] == ["cancelled"]
     assert activation_barrier_wait_id(session, chat.id) is None
-  assert inputs.press_restart(chat.id, cards[0])["dispatch"] is True
+  assert inputs.press_restart_in_writer(chat.id)["dispatch"] is True
   with SessionLocal() as session:
     assert session.get(models.ChatWait, waits[0].id).status == "cancelled"
     assert activation_barrier_wait_id(session, chat.id) is None
@@ -700,11 +676,12 @@ async def test_stop_during_a_sealed_consumer_settles_its_request_as_unknown(
 
   inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  entry = inputs.entry(inputs.cards(chat.id)[-1], "mail-key")
+  entry = inputs.entry(inputs.shown(chat.id), "mail-key")
   claim = get_writer().submit(ClaimSecureInput(
-    chat_id=chat.id, request_id=entry["id"], revision=entry["request_revision"],
+    chat_id=chat.id, request_id=entry["id"], revision=entry["revision"],
   )).result(timeout=5)
   assert claim["status"] == "claimed"
+  assert inputs.entry(inputs.shown(chat.id), "mail-key")["state"] == {"status": "consuming"}
 
   get_writer().submit(FinishRun(chat_id=chat.id, terminal_status="stopped")).result(timeout=5)
 
@@ -714,65 +691,368 @@ async def test_stop_during_a_sealed_consumer_settles_its_request_as_unknown(
   assert row.answer_json == {"text": SAFE_OUTCOMES["interrupted"], "status": "interrupted"}
   with SessionLocal() as session:
     assert session.get(models.SavedSecureInput, entry["id"]).status == "cancelled"
+  assert inputs.shown(chat.id) == []
 
 
 @pytest.mark.asyncio
-async def test_stop_leaves_a_waiting_secret_entry_waiting(
+async def test_stop_leaves_a_waiting_secret_waiting(
   client, chat, db, run_auth, monkeypatch, tmp_path,
 ):
   inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  entry = inputs.entry(inputs.cards(chat.id)[-1], "mail-key")
+  entry = inputs.entry(inputs.shown(chat.id), "mail-key")
 
   get_writer().submit(FinishRun(chat_id=chat.id, terminal_status="stopped")).result(timeout=5)
 
   with SessionLocal() as session:
     assert session.get(models.SavedSecureInput, entry["id"]).status == "pending"
   assert inputs.request_row("mail-key").status == "open"
+  assert inputs.entry(inputs.shown(chat.id), "mail-key")["state"] == {"status": "pending"}
 
 
 @pytest.mark.asyncio
-async def test_a_branch_inherits_neither_the_requests_nor_an_answerable_card(
+async def test_a_branch_inherits_none_of_the_requests(
   client, auth, chat, db, run_auth, monkeypatch,
 ):
   inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  card = inputs.cards(chat.id)[-1]
-  entry = inputs.entry(card, "publish-notes")
+  shown = inputs.item("publish-notes", selected=["0"])
 
-  # The card holds nothing, so the reply showing it can be branched through.
+  # Nothing in the transcript holds the request, so the reply can be branched.
   branched = client.post(f"/api/chats/{chat.id}/branch", headers=auth,
                          json={"through_id": inputs.asking_run_id(chat)})
 
   assert branched.status_code == 200, branched.text
   branch_id = branched.json()["id"]
-  refused = client.post(f"/api/chats/{branch_id}/messages", headers=auth, json={
-    "content": "- Publish", "hidden": True, "question_id": card["question_id"],
-    "answers": {APPROVAL["prompt"]: "Publish"}, "selected_options": {entry["id"]: ["0"]},
-  })
-  assert refused.status_code == 410, refused.text
-  assert inputs.markers(branch_id) == (None, None)
+  refused = inputs.answer(client, auth, branch_id, shown)
+  assert refused.status_code == 409, refused.text
+  assert inputs.shown(branch_id) == [] and inputs.pending_card(branch_id) is None
   with SessionLocal() as session:
     assert session.query(models.OwnerInputRequest).filter_by(chat_id=branch_id).count() == 0
   assert inputs.request_row("publish-notes").status == "open"
 
 
 @pytest.mark.asyncio
-async def test_deleting_the_chat_leaves_its_request_on_the_chats_own_card(
+async def test_deleting_the_chat_withdraws_its_approval_with_the_claim(
   client, auth, chat, db, run_auth, monkeypatch,
 ):
   inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  card_id = inputs.cards(chat.id)[-1]["question_id"]
 
   assert client.delete(f"/api/chats/{chat.id}", headers=auth).status_code == 204
 
   with SessionLocal() as session:
-    deleted = session.get(models.Chat, chat.id)
     row = session.query(models.OwnerInputRequest).filter_by(key="publish-notes").one()
-    # The row names the deleted chat's own card, which a restore brings back;
-    # its claim was released with the chat, which withdrew the approval, so a
-    # restored card never offers an action nobody holds.
-    assert row.published_question_id == deleted.open_request_card_id == card_id
+    # Its claim was released with the chat, which withdrew the approval, so a
+    # restored chat never offers an action nobody holds.
     assert session.query(models.AgentWorkClaim).one().released_at is not None
     assert (row.status, row.outcome_json["by"]) == ("withdrawn", "platform")
+
+
+
+
+# ---- Restart now: at most once, whatever else is happening -----------------
+
+@pytest.fixture
+def dispatched(monkeypatch):
+  from app import restart_util
+
+  calls = []
+
+  async def restart():
+    calls.append(True)
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", restart)
+  return calls
+
+
+@pytest.mark.asyncio
+async def test_a_press_while_another_turn_runs_or_on_an_archived_chat_is_accepted(
+  client, auth, chat, db, run_auth, monkeypatch, dispatched,
+):
+  from app.chat_archive import archive_chat
+
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  # A wake, helper result or owner message started a turn after it was shown.
+  assert inputs.start_turn(chat.id, "next-turn")
+  archive_chat(db, db.get(models.Chat, chat.id))
+
+  response = inputs.press_restart(client, auth, chat.id)
+
+  assert response.status_code == 202, response.text
+  assert dispatched == [True]
+  db.expire_all()
+  assert db.get(models.Chat, chat.id).archived_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_press_at_an_old_revision_or_by_another_participant_is_refused(
+  client, auth, chat, db, run_auth, monkeypatch, dispatched,
+):
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  agent = inputs.start_run(db, chat.id, "agent-turn")
+
+  stale = inputs.press_restart(client, auth, chat.id, revision=0)
+  by_agent = inputs.press_restart(client, agent, chat.id)
+
+  assert stale.status_code == 409 and stale.json()["detail"]["code"] == "request_changed"
+  assert by_agent.status_code == 403
+  assert dispatched == [] and inputs.request_row("restart").status == "open"
+
+
+@pytest.mark.asyncio
+async def test_a_press_whose_commit_never_landed_can_be_pressed_again_once(
+  client, chat, db, run_auth, monkeypatch,
+):
+  from app import chat_writer
+
+  await _published_restart(client, chat, run_auth, monkeypatch)
+
+  def lost(session):
+    session.rollback()
+    return False
+
+  # The process dies (or the commit drops) before the press is durable.
+  with monkeypatch.context() as patch:
+    patch.setattr(chat_writer, "_commit_or_rollback", lost)
+    with pytest.raises(chat_writer._PersistFailed, match="did not persist"):
+      inputs.press_restart_in_writer(chat.id)
+  assert inputs.request_row("restart").status == "open"
+  assert inputs.restart_wait().action_approved_at is None
+
+  assert inputs.press_restart_in_writer(chat.id)["dispatch"] is True
+  assert inputs.press_restart_in_writer(chat.id)["dispatch"] is False
+
+
+@pytest.mark.asyncio
+async def test_after_a_press_later_input_waits_for_the_ready_boot_which_resumes_the_agent(
+  client, chat, db, run_auth, monkeypatch,
+):
+  from datetime import timedelta
+
+  from app.chat_writer import PromotePending, PromotePendingBlocked, StartContinuation
+  from app.platform_restart import activation_notice, activation_wait_verdict
+  from app.timeutil import now_naive_utc
+
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  wait_id = inputs.restart_wait().id
+  with SessionLocal() as session:
+    session.get(models.Chat, chat.id).pending_messages = [
+      {"role": "user", "content": "B", "cid": "later-b", "ts": 50}]
+    session.commit()
+  # Unpressed, the restart holds nothing.
+  assert inputs.start_turn(chat.id, "unpressed-turn") is True
+  get_writer().submit(FinishRun(chat_id=chat.id, run_token="unpressed-turn",
+                                terminal_status="completed")).result(timeout=5)
+
+  assert inputs.press_restart_in_writer(chat.id)["dispatch"] is True
+  # Later input stays queued behind the approved restart.
+  blocked = get_writer().submit(PromotePending(
+    chat_id=chat.id, run_token="b-turn")).result(timeout=5)
+  assert isinstance(blocked, PromotePendingBlocked) and blocked.reason == "activation"
+  with SessionLocal() as session:
+    wait = session.get(models.ChatWait, wait_id)
+    assert activation_wait_verdict(session, wait)[0] == "pending"
+    session.add(models.PlatformBootSnapshot(
+      boot_id="boot-after", source_kind="test", loaded_files_json={},
+      service_ready=True, captured_at=now_naive_utc() + timedelta(seconds=1),
+    ))
+    session.commit()
+    assert activation_wait_verdict(session, wait)[0] == "met"
+    wait.status, wait.met_at = "met", now_naive_utc()
+    session.commit()
+    root_id, source_id = wait.root_run_id, wait.created_by_run_id
+    content = activation_notice(wait, "met")
+
+  resumed = get_writer().submit(StartContinuation(
+    chat_id=chat.id, run_token=f"activation-resume-{wait_id}",
+    root_run_id=root_id, content=content, cid=f"activation-result-{wait_id}",
+    reason="wait_result", message_kind="platform_activation_result",
+    source_work_id=source_id, hidden=True, activation_wait_id=wait_id,
+  )).result(timeout=5)
+
+  assert isinstance(resumed, dict)
+  with SessionLocal() as session:
+    assert [m["content"] for m in session.get(models.Chat, chat.id).pending_messages] == ["B"]
+  # The press keeps its answer.
+  assert inputs.request_row("restart").answer_json == {
+    "text": "Restart now", "status": "restart_requested"}
+
+
+# ---- Secrets: values go only to the consumer, once --------------------------
+
+@pytest.mark.asyncio
+async def test_a_secret_is_never_answered_in_plain_text(
+  client, auth, chat, db, run_auth, monkeypatch, tmp_path, no_wake,
+):
+  inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+
+  response = inputs.answer(client, auth, chat.id, inputs.item("mail-key", text=SECRET_VALUE))
+
+  assert response.status_code == 409, response.text
+  assert SECRET_VALUE not in response.text
+  assert inputs.request_row("mail-key").status == "open"
+  with SessionLocal() as session:
+    chat_row = session.get(models.Chat, chat.id)
+    assert SECRET_VALUE not in json.dumps([
+      list(transcript_rows.history(chat_row)), chat_row.pending_messages], default=str)
+
+
+@pytest.mark.asyncio
+async def test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_runs_once(
+  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer,
+):
+  from app.chat_writer import ClaimSecureInput, SettleSecureInput
+  from app.saved_secure_inputs import SAFE_OUTCOMES
+
+  inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
+  inputs.edit(client, chat.id, run_auth, op="add", key="changelog-tone", **QUESTION)
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  entry = inputs.entry(inputs.shown(chat.id), "mail-key")
+  claim = get_writer().submit(ClaimSecureInput(
+    chat_id=chat.id, request_id=entry["id"], revision=entry["revision"],
+  )).result(timeout=5)
+  assert claim["status"] == "claimed"
+
+  # Another turn ends while the consumer runs: the agent cannot withdraw it,
+  # and the owner sees it in progress rather than offered again.
+  turn_auth = inputs.start_run(db, chat.id, "while-consuming")
+  refused = inputs.edit(client, chat.id, turn_auth, op="withdraw", key="mail-key", reason="Moot.")
+  assert refused.status_code == 422 and "being consumed" in refused.text
+  await inputs.complete_turn(chat.id, monkeypatch, "while-consuming")
+  assert inputs.entry(inputs.shown(chat.id), "mail-key")["state"] == {"status": "consuming"}
+  resubmitted = inputs.submit_secret(client, auth, chat.id, entry["id"])
+  assert resubmitted.json() == {"status": "consuming"}
+  assert consumer["seen"] == []
+
+  settled = get_writer().submit(SettleSecureInput(
+    chat_id=chat.id, request_id=entry["id"], status="completed", outcome="success",
+  )).result(timeout=5)
+
+  assert settled["queued"] is True
+  assert inputs.request_row("mail-key").answer_json == {
+    "text": SAFE_OUTCOMES["success"], "status": "completed"}
+  # The question beside it is untouched and still answerable.
+  assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone"]
+
+
+# ---- Nothing is held; legacy cards still are ---------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["approval", "restart", "secret"])
+async def test_owner_turns_and_platform_wakes_start_while_each_kind_is_open(
+  client, chat, db, run_auth, monkeypatch, tmp_path, kind,
+):
+  from app.chat_writer import PromotePending, PromotePendingBlocked
+
+  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-unheld")
+  inputs.edit(client, chat.id, run_auth, op="add", key="needs-owner",
+              **inputs.request_body(kind, tmp_path))
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  assert [item["kind"] for item in inputs.shown(chat.id)] == [kind]
+
+  assert inputs.start_turn(chat.id, "owner-turn") is True
+  await inputs.complete_turn(chat.id, monkeypatch, "owner-turn")
+  with SessionLocal() as session:
+    session.get(models.Chat, chat.id).pending_messages = [{
+      "role": "user", "hidden": True, "kind": "continuation",
+      "continuation_reason": "wait_result", "cid": "wake",
+      "content": "The timer fired.", "ts": 90}]
+    session.commit()
+  promoted = get_writer().submit(PromotePending(
+    chat_id=chat.id, run_token="wake-turn")).result(timeout=5)
+
+  assert not isinstance(promoted, PromotePendingBlocked)
+  assert inputs.pending_card(chat.id) is None
+  assert inputs.request_row("needs-owner").status == "open"
+
+
+@pytest.mark.parametrize("kind", ["approval", "restart", "secret"])
+def test_a_barring_card_saved_by_an_earlier_release_still_bars_and_settles(
+  client, auth, chat, db, monkeypatch, tmp_path, no_wake, kind,
+):
+  from app.broadcast import create_broadcast, remove_broadcast
+  from app.chat_event_sink import ChatEventSink
+  from app.chat_writer import ResolvePlatformRestartCard
+
+  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-legacy")
+  headers = inputs.start_run(db, chat.id, "legacy-run")
+  # A request recorded meanwhile is not shown over the barring card.
+  assert inputs.add(client, chat.id, headers, "later", **QUESTION).status_code == 200
+  sink = ChatEventSink(create_broadcast(chat.id), chat.id, run_token="legacy-run")
+  try:
+    if kind == "approval":
+      qid = inputs.save_legacy_approval(sink, {
+        "question": APPROVAL["prompt"], "options": APPROVAL["options"],
+        "work_key": APPROVAL["work_key"]})
+    elif kind == "restart":
+      qid = inputs.save_legacy_restart(sink)
+    else:
+      qid = inputs.save_legacy_secret(sink, inputs.secret_body(tmp_path))
+    assert inputs.pending_card(chat.id) == qid
+    inputs.publish_now(sink)
+    assert inputs.last_card(chat.id)["question_id"] == qid
+    assert inputs.shown(chat.id) == []
+  finally:
+    remove_broadcast(chat.id)
+  get_writer().submit(FinishRun(chat_id=chat.id, run_token="legacy-run",
+                                terminal_status="completed")).result(timeout=5)
+  assert inputs.start_turn(chat.id, "blocked") is False
+
+  if kind == "approval":
+    response = client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={
+      "content": "- Not now", "hidden": True, "question_id": qid,
+      "answers": {APPROVAL["prompt"]: "Not now"}, "selected_options": {"approval": ["1"]}})
+    assert response.status_code == 202, response.text
+    assert inputs.last_card(chat.id)["answers"] == {APPROVAL["prompt"]: "Not now"}
+  elif kind == "restart":
+    option = inputs.last_card(chat.id)["platform_action"]["restart_option_id"]
+    result = get_writer().submit(ResolvePlatformRestartCard(
+      chat_id=chat.id, question_id=qid, selected_option_id=option)).result(timeout=5)
+    assert result["dispatch"] is True
+  else:
+    response = client.post(f"/api/secure-inputs/{chat.id}/{qid}/cancel", headers=auth)
+    assert response.status_code == 200, response.text
+    with SessionLocal() as session:
+      assert session.get(models.SavedSecureInput, qid).status == "cancelled"
+  assert inputs.pending_card(chat.id) is None
+  # Settling the card leaves the requests alone: the later one is still asked.
+  assert inputs.request_row("later").status == "open"
+
+
+REGIONS = {
+  "prompt": "Which regions?", "multiple": True,
+  "options": [{"label": "EU", "description": "Europe."}, {"label": "US", "description": "America."},
+              {"label": "Asia", "description": "Asia."}],
+}
+
+
+@pytest.mark.asyncio
+async def test_text_typed_beside_picks_is_kept_apart_from_them(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  """Picks travel as option ids and typed text as text, so typing a label
+  never picks it, and an approval takes one option and never text as a pick."""
+  inputs.edit(client, chat.id, run_auth, op="add", key="regions", **REGIONS)
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+
+  two_picks = inputs.answer(client, auth, chat.id, inputs.item("publish-notes", selected=["0", "1"]))
+  assert two_picks.status_code == 409
+  response = inputs.answer(client, auth, chat.id,
+                           inputs.item("regions", selected=["0"], text="Asia"),
+                           inputs.item("publish-notes", text="Publish"))
+  assert response.status_code == 202, response.text
+
+  row = inputs.request_row("regions")
+  assert row.status == "answered" and row.answer_json == {"selected": ["0"], "text": "Asia"}
+  assert requests._settled_answer(row, "question") == {
+    "selected": [{"id": "0", "label": "EU"}], "text": "Asia"}
+  # Typing an approval's label is a message: it stays open for its choice.
+  assert inputs.request_row("publish-notes").status == "open"
+  [carried] = [message for message in inputs.transcript(chat.id)[1] if message.get("owner_answers")]
+  assert carried["owner_answers"][1] == {
+    "key": "publish-notes", "kind": "approval", "prompt": APPROVAL["prompt"],
+    "text": "Publish", "left_open": True}
+  assert "Not approved: an approval is settled only by one of its options" in carried["content"]

@@ -100,7 +100,7 @@ def test_typed_reply_turn_answers_visibly_and_updates_a_request_still_open(
   note = typed_reply_context(db, chat, content, answered_by_owner=True)
   assert _wrote("Owner wrote", "why is option one safer?") in note
   assert "not in thinking" in note
-  assert "update its request (owner_input op update)" in note
+  assert "ask again with owner_input" in note
   # No card field the request tool does not have.
   assert "`message`" not in note
 

@@ -31,15 +31,16 @@ dataclass.
 Design note — two ways to pause. `AskUserQuestion` above is an IN-TURN wait:
 the turn's process stays alive, suspended on the future, and the wait is lost
 on restart. A saved owner-input card is instead a DURABLE wait — the card and
-its marker persist, the process is released, and the answer route resumes a
-fresh turn (restart-safe). An agent records what it needs with the
-`owner_input` control without ending its turn; the card is published only
-after the turn has ended by itself (`chat._publish_open_owner_requests`), so
-it is terminal by construction. A helper's recorded question to its parent
-does end its turn: Claude cuts generation there with a PostToolUse hook that
-refuses to continue the agent loop while the receipt is still inside the CLI
-(see `ActiveClaudeClient.claim_owner_card_end`). Codex, and a native child
-agent's receipt, end at the receipt instead — `ChatEventSink.publish` →
+`pending_question_id` persist, the process is released, and the answer route
+resumes a fresh turn (restart-safe). Only the key vault's `request_key` still
+saves such a card; cards saved by earlier releases keep this lifecycle. An
+agent's other requests (`owner_input`) never end its turn and are not cards:
+they are rows the owner answers per request (`owner_input_requests`). A key
+card or a helper's recorded question to its parent does end its turn: Claude
+cuts generation there with a PostToolUse hook that refuses to continue the
+agent loop while the receipt is still inside the CLI (see
+`ActiveClaudeClient.claim_owner_card_end`). Codex, and a native child agent's
+receipt, end at the receipt instead — `ChatEventSink.publish` →
 `begin_finish_after_owner_card` — which races generation already in flight.
 Anything that does arrive after it is still recorded and shown: Möbius never
 filters post-receipt events, so a leak stays visible rather than masked.
@@ -75,10 +76,6 @@ def accepts_saved_answer(
   continuation request, not a stale race. Position-independent; a later user
   turn (the decision was superseded) is not eligible.
   """
-  if question_id and question_id == chat.open_request_card_id:
-    # A request-list card is answerable exactly while it is the chat's open
-    # list card, including while another turn runs.
-    return True
   open_id = chat.pending_question_id
   if open_id is not None:
     return question_id is None or question_id == open_id
@@ -89,48 +86,25 @@ def accepts_saved_answer(
       continue
     if msg.get("role") != "assistant":
       return False
-    # A request-list card has no tail fallback: once its marker moved on, a
-    # newer card (or nothing) holds those requests, and a branch copy never
-    # owns the source chat's requests.
     return any(
       block.get("type") == "question"
       and block.get("question_id") == question_id
       and not block.get("answers")
-      and not block.get("input_requests")
       for block in (msg.get("blocks") or [])
     )
   return False
 
 
-def owner_waiting_card_id(
-  pending_question_id: str | None,
-  open_request_card_id: str | None,
-  *,
-  running: bool,
-) -> str | None:
-  """The card for which a chat is waiting on its owner, for projections only.
+def owner_waiting(pending_question_id: str | None, shows_requests: bool, *,
+                  running: bool) -> bool:
+  """Whether a chat waits on its owner, for projections only.
 
-  A barring card (`pending_question_id`) always means waiting. A request-list
-  card never bars a turn, so it means waiting only while no turn runs; pass
-  the card that still shows an open request
-  (`owner_input_requests.shown_request_card`), so a card whose requests were
-  all resolved or withdrawn never reads as waiting. Admission never reads
+  A barring card (`pending_question_id`) always means waiting. Open requests
+  the owner has been shown (`owner_input_requests.waiting_chat_ids`) never bar
+  a turn, so they mean waiting only while no turn runs. Admission never reads
   this: its guards read `pending_question_id` alone.
   """
-  if pending_question_id is not None:
-    return pending_question_id
-  return None if running else open_request_card_id
-
-
-class QuestionNoLongerOpen(Exception):
-  """The exact card an answer names is no longer accepting answers."""
-
-
-class QuestionCardChanged(QuestionNoLongerOpen):
-  """A request on the card changed while the owner was answering; the
-  updated card follows when the agent's turn ends."""
-
-  code = "card_out_of_date"
+  return pending_question_id is not None or (shows_requests and not running)
 
 
 def saved_question(chat, question_id: str | None) -> dict | None:
@@ -154,26 +128,6 @@ def has_quiet_options(card: dict) -> bool:
 
 class AnswerConflict(ValueError):
   """A saved answer needs an owner-visible correction, not an automatic retry."""
-
-
-def typed_after_picks(card: dict, question: dict, answer, picked: str) -> str | None:
-  """The text typed beside picks on a request-list card's multi-select question.
-
-  Such an answer records the picked options' ids, and its text is their labels
-  ("EU, US"), then ", ", then what the owner typed. The record is what keeps
-  the typed part apart from the picks: a typed "Asia" stays typed text, never
-  a pick of Asia. Only a question takes this form; an approval or restart is
-  decided by exactly one option, so typed text there is never a selection.
-  Returns the typed text, or None when the answer is not of this form.
-  """
-  if (not card.get("input_requests") or not question.get("multiSelect")
-      or (question.get("kind") or "question") != "question"
-      or not isinstance(answer, str) or not picked):
-    return None
-  prefix = f"{picked}, "
-  if not answer.startswith(prefix) or not answer[len(prefix):].strip():
-    return None
-  return answer[len(prefix):]
 
 
 def validate_saved_answer(
@@ -202,21 +156,11 @@ def validate_saved_answer(
     if key is None or key in matched:
       raise AnswerConflict("The answer does not match this question card.")
     matched[key] = answer
-  # A request-list card holds independent requests: answering some and
-  # leaving the rest open is a complete submission.
-  if set(matched) != set(specs) and not card.get("input_requests"):
+  if set(matched) != set(specs):
     raise AnswerConflict("The answer does not match this question card.")
-  if card.get("input_requests"):
-    from app.owner_input_requests import EntryNotAnswerable, require_answerable_entries
-    try:
-      require_answerable_entries(card, answers, selections)
-    except EntryNotAnswerable as exc:
-      raise AnswerConflict(str(exc)) from exc
   if not selections:
     return
-  # On a request-list card a selection is valid only for a request the
-  # submission also answers.
-  if not set(selections).issubset(matched):
+  if not set(selections).issubset(specs):
     raise AnswerConflict("The selected options do not belong to this question.")
   for key, selected in selections.items():
     spec = specs[key]
@@ -237,8 +181,7 @@ def validate_saved_answer(
         or any(identity not in options for identity in selected)):
       raise AnswerConflict("The selected option is no longer available.")
     expected = ", ".join(options[identity]["label"] for identity in selected)
-    if (matched[key] != expected
-        and typed_after_picks(card, spec, matched[key], expected) is None):
+    if matched[key] != expected:
       raise AnswerConflict("Your answer does not match the selected options.")
 
 
@@ -257,9 +200,6 @@ def closes_without_reply(card: dict, answers: dict, selections: dict | None) -> 
     spec = specs[key]
     options = {option.get("id"): option for option in spec.get("options", [])}
     quiet = quiet and all(options[identity].get("on_answer") == "close" for identity in selected)
-    # Text typed beside the picks is a message, so it always gets a reply.
-    answer = answers.get(spec.get("question"), answers.get(key))
-    quiet = quiet and answer == ", ".join(options[identity]["label"] for identity in selected)
   return quiet
 
 
@@ -271,12 +211,6 @@ def typed_replies(card: dict) -> list[tuple[str, str]]:
   options expects typed text, so it is never a typed reply. A client that
   predates option identities sends a pick as its label, and a multi-select
   pick as its labels joined with ", ", so those still count as picks.
-
-  A request-list card has no such clients: every pick names its option, so
-  text without a selection is typed even when it equals a label. Typing
-  "Approve" or "Restart now" grants and restarts nothing, and the agent must
-  not read it as the choice. Text typed beside picks on a multi-select
-  question (`typed_after_picks`) is a reply too: only that text, not the picks.
   """
   answers = card.get("answers") or {}
   picked = card.get("selected_options") or {}
@@ -285,20 +219,13 @@ def typed_replies(card: dict) -> list[tuple[str, str]]:
     options = question.get("options") or []
     prompt = question.get("question")
     answer = answers.get(prompt, answers.get(question.get("id")))
-    if options and isinstance(picked.get(question.get("id")), list):
-      labels_by_id = {option.get("id"): option.get("label") for option in options}
-      chosen = ", ".join(str(labels_by_id.get(identity)) for identity in picked[question["id"]])
-      typed = typed_after_picks(card, question, answer, chosen)
-      if typed is not None:
-        replies.append((prompt, typed))
-      continue
     if (not options or question.get("id") in picked
         or not isinstance(answer, str) or not answer.strip()):
       continue
     labels = {option.get("label") for option in options}
-    if not card.get("input_requests") and (answer in labels or (
+    if answer in labels or (
       question.get("multiSelect") and set(answer.split(", ")) <= labels
-    )):
+    ):
       continue
     replies.append((prompt, answer))
   return replies
@@ -397,8 +324,7 @@ def typed_reply_context(
       "Treat it as their message, not a choice. If it asks something, "
       "objects, or asks for an explanation, answer it in your visible reply, "
       "not in thinking: an answer kept in thinking or promised for later never "
-      "reaches them. If the decision is still open, also update its request "
-      "(owner_input op update); it is shown again after your reply."
+      "reaches them. If the decision is still open, ask again with owner_input."
     )
   return ""
 
@@ -409,9 +335,7 @@ def open_continuation_question(chat, question_id: str | None) -> dict | None:
   The durable marker is authoritative even while its publishing turn is still
   finishing. Native provider questions retain their existing future contract.
   """
-  if not question_id or question_id not in (
-    chat.pending_question_id, chat.open_request_card_id,
-  ):
+  if not question_id or chat.pending_question_id != question_id:
     return None
   for message in reversed(transcript_rows.history(chat)):
     for block in message.get("blocks") or []:
@@ -426,27 +350,18 @@ def open_continuation_question(chat, question_id: str | None) -> dict | None:
 def require_quiet_close_holds_no_claim(db, chat, question_id: str) -> None:
   """A card that claimed an exact action cannot be closed without a reply.
 
-  An approval request claims its action under the card's ``action_key`` (on
-  a request-list card, under its entry's). Only
+  ``request_approval`` claims its action under the card's ``action_key``. Only
   a reply reaches the agent that can complete or release that claim, so a
   quiet close would strand it with no one left to settle it.
   """
   from app import models
 
   card = saved_question(chat, question_id)
-  if not isinstance(card, dict):
-    return
-  # A request-list card names each approval's action on its own entry.
-  action_keys = {
-    key for key in [card.get("action_key")] + [
-      question.get("action_key") for question in card.get("questions") or []
-      if isinstance(question, dict)
-    ] if isinstance(key, str) and key
-  }
-  if not action_keys:
+  action_key = card.get("action_key") if isinstance(card, dict) else None
+  if not isinstance(action_key, str) or not action_key:
     return
   active_claim = db.query(models.AgentWorkClaim.id).filter(
-    models.AgentWorkClaim.work_key.in_(action_keys),
+    models.AgentWorkClaim.work_key == action_key,
     models.AgentWorkClaim.owner_chat_id == chat.id,
     models.AgentWorkClaim.completed_at.is_(None),
     models.AgentWorkClaim.released_at.is_(None),

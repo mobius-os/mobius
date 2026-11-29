@@ -242,7 +242,7 @@ def test_an_update_racing_another_update_keeps_both_changes(
 def _answer_on_the_card(session, chat_id):
   row = session.query(models.OwnerInputRequest).filter_by(
     chat_id=chat_id, key="release-target").one()
-  row.status, row.answer_json, row.answered_by = "answered", {"text": "Staging"}, "card"
+  row.status, row.answer_json, row.answered_by = "answered", {"text": "Staging"}, "owner"
   row.answered_revision, row.updated_at = row.revision, timeutil.now_naive_utc()
 
 

@@ -73,6 +73,17 @@ def edit_input_requests(
     raise HTTPException(status_code=409, detail="This agent turn is no longer current.")
   if body.op == "list":
     return requests.list_snapshot(db, chat_id)
+  result = _edit(db, chat, run, principal, body, spec)
+  # A shown request the agent revised, withdrew or resolved changes the
+  # owner's panel at once; a new one waits for the turn end.
+  from app.chat import publish_owner_requests_changed
+  publish_owner_requests_changed(chat_id)
+  return result
+
+
+def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Principal,
+          body: RequestEdit, spec: dict) -> dict:
+  chat_id = chat.id
   try:
     if body.op == "add":
       return _add(db, chat, run, principal, body, spec)

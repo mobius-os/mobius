@@ -1724,14 +1724,14 @@ _TOOL_DEFINITIONS = {
     "name": OWNER_INPUT_TOOL,
     "description": (
       "Record, revise or withdraw something you need from the owner without "
-      "ending your turn; whatever is open when your turn ends is shown on one "
-      "card that never holds the chat. add records a request under a short "
-      "stable key (adding an open key revises it, so a retry never "
-      "duplicates); update changes only the fields you pass; resolve records "
-      "an answer you have without the card; withdraw closes one with a "
-      "reason; list reads the open and settled requests. A refused call "
+      "ending your turn; whatever is open when your turn ends is shown to the "
+      "owner, who answers each request on its own, and never holds the chat. "
+      "add records a request under a short stable key (adding an open key "
+      "revises it, so a retry never duplicates); update changes only the "
+      "fields you pass; resolve records an answer you have without the owner "
+      "answering it; withdraw closes one with a reason; list reads the open and settled requests. A refused call "
       "records nothing. Only the owner settles approval, restart and secret "
-      "requests, on the card. An approval's add claims its work_key (do not "
+      "requests. An approval's add claims its work_key (do not "
       "call claim_agent_work first) and withdrawing it releases the claim; if "
       "another chat owns the action or it already completed, nothing is "
       "recorded and the result (held_by_peer or completed) says what to do."
@@ -1793,7 +1793,6 @@ _TOOL_DEFINITIONS = {
             "properties": {
               "label": {"type": "string", "minLength": 1, "maxLength": 100},
               "description": {"type": "string", "minLength": 1, "maxLength": 500},
-              "on_answer": {"type": "string", "enum": ["resume", "close"]},
             },
             "required": ["label"], "additionalProperties": False,
           },
@@ -2056,7 +2055,7 @@ _TOOL_DEFINITIONS = {
       "Send the owner a push notification for a meaningful event: a finished "
       "long task, an error that needs them outside a card, or when they asked "
       "to be told. Not for routine confirmations, and not for anything "
-      "recorded with owner_input: its card sends its own notification. "
+      "recorded with owner_input: showing it sends its own notification. "
       "target defaults to this chat's "
       "in-app link; use /shell/?app=ID for an app or /shell/?settings=SECTION "
       "for a Settings section. tag groups pushes about one "
@@ -2567,7 +2566,7 @@ def _unavailable_tool_message(name: Any) -> str:
       f"with owner_input (op add, kind {_RETIRED_CARD_TOOLS[name]}) instead. It "
       "does not end your turn: keep doing the work that does not depend on the "
       "answer, write your closing message, and end the turn normally; the "
-      "open requests are then shown to the owner on a card."
+      "open requests are then shown to the owner."
     )
   return "Tool is unavailable for this agent run."
 

@@ -1,11 +1,12 @@
 """Shared steps and fixtures for tests that ask the owner through the request list.
 
 An agent records a request with `owner_input` (POST input-requests) and keeps
-working; the card is shown when its turn ends. These helpers drive that real
-path: record, then publish exactly as the terminal path does, either without
-ending the run (`publish_now`, the moment between the card commit and the
-run's terminal transition) or by completing the turn (`finish_turn` for a
-sink the test holds, `complete_turn` for a run it only names).
+working; the owner is shown it when its turn ends. These helpers drive that
+real path: record, then show exactly as the terminal path does, either without
+ending the run (`publish_now`, the moment between the turn end's commit and
+the run's terminal transition) or by completing the turn (`finish_turn` for a
+sink the test holds, `complete_turn` for a run it only names); then answer
+through the owner's endpoints (`answer`, `press_restart`, `submit_secret`).
 
 A test module uses a fixture defined here by importing it by name.
 """
@@ -22,7 +23,7 @@ from uuid import NAMESPACE_URL, uuid5
 import pytest
 
 from app import auth as auth_mod, chat as chat_mod, models, transcript_rows
-from app.chat_writer import Barrier, ResolvePlatformRestartCard, StartTurn, get_writer
+from app.chat_writer import Barrier, PressRestartRequest, StartTurn, get_writer
 from app.database import SessionLocal
 
 
@@ -198,16 +199,24 @@ def cards(chat_id: str) -> list[dict]:
   return transcript(chat_id)[0]
 
 
-def entry(card: dict, key: str) -> dict:
-  return next(q for q in card["questions"] if q["request_key"] == key)
+def shown(chat_id: str) -> list[dict]:
+  """The owner's view of the chat's requests (`owner_requests`), as served."""
+  from app.owner_input_requests import owner_requests
 
-
-def markers(chat_id: str) -> tuple[str | None, str | None]:
-  """(barring card, request-list card) as committed."""
   get_writer().submit(Barrier()).result(timeout=5)
   with SessionLocal() as session:
-    row = session.get(models.Chat, chat_id)
-    return row.pending_question_id, row.open_request_card_id
+    return owner_requests(session, session.get(models.Chat, chat_id))
+
+
+def entry(view: list[dict], key: str) -> dict:
+  return next(item for item in view if item["key"] == key)
+
+
+def pending_card(chat_id: str) -> str | None:
+  """The barring card, as committed."""
+  get_writer().submit(Barrier()).result(timeout=5)
+  with SessionLocal() as session:
+    return session.get(models.Chat, chat_id).pending_question_id
 
 
 def request_row(key: str):
@@ -222,32 +231,58 @@ def request_row(key: str):
 def wait_row(wait_id: str):
   with SessionLocal() as session:
     row = session.get(models.ChatWait, wait_id)
-    session.expunge(row)
+    if row is not None:
+      session.expunge(row)
     return row
 
 
-def press_restart(chat_id: str, card: dict, option: str | None = None):
-  """Resolve the card's restart entry as its Restart now press does."""
-  restart = entry(card, "restart")
-  return get_writer().submit(ResolvePlatformRestartCard(
-    chat_id=chat_id, question_id=card["question_id"], request_id=restart["id"],
-    selected_option_id=option or restart["platform_action"]["restart_option_id"],
+def restart_wait(key: str = "restart"):
+  """The one activation wait of the restart request under ``key``."""
+  from app.owner_input_requests import restart_wait_id
+  return wait_row(restart_wait_id(request_row(key).id))
+
+
+def item(key: str, *, selected=None, text=None, revision=None) -> dict:
+  """One answer as the owner's panel sends it, at the request's current
+  revision unless ``revision`` names the one shown."""
+  row = request_row(key)
+  return {"request_id": row.id, "revision": row.revision if revision is None else revision,
+          **({"selected": list(selected)} if selected is not None else {}),
+          **({"text": text} if text is not None else {})}
+
+
+def answer(client, headers: dict, chat_id: str, *items: dict, **body):
+  return client.post(f"/api/chats/{chat_id}/input-requests/answers", headers=headers,
+                     json={"answers": list(items), **body})
+
+
+def press_restart(client, headers: dict, chat_id: str, key: str = "restart", *,
+                  revision=None):
+  """Restart now, as the owner's panel presses it."""
+  row = request_row(key)
+  return client.post(f"/api/chats/{chat_id}/input-requests/{row.id}/restart", headers=headers,
+                     json={"revision": row.revision if revision is None else revision})
+
+
+def press_restart_in_writer(chat_id: str, key: str = "restart", revision=None):
+  """The writer's half of Restart now, without dispatching the restart."""
+  row = request_row(key)
+  return get_writer().submit(PressRestartRequest(
+    chat_id=chat_id, request_id=row.id,
+    revision=row.revision if revision is None else revision,
   )).result(timeout=5)
 
 
 def submit_secret(client, headers: dict, chat_id: str, request_id: str,
-                  value: str = SECRET_VALUE, *, shown: dict | None = None):
-  """Submit a secret entry as the tab showing it does: naming its card and
-  revision, by default those of the newest card that shows the request."""
-  if shown is None:
-    card = next((card for card in reversed(cards(chat_id)) if any(
-      question.get("id") == request_id for question in card["questions"])), None)
-    question = next((question for question in card["questions"]
-                     if question.get("id") == request_id), {}) if card else {}
-    shown = {"question_id": card and card["question_id"],
-             "request_revision": question.get("request_revision")}
+                  value: str = SECRET_VALUE, *, revision=None):
+  """Submit a secret as the panel showing it does, naming the revision shown
+  (by default the request's current one)."""
+  if revision is None:
+    with SessionLocal() as session:
+      revision = session.get(models.OwnerInputRequest, request_id).revision
   return client.post(f"/api/secure-inputs/{chat_id}/{request_id}/submit",
-                     headers=headers, json={**shown, "fields": {"api_key": value}})
+                     headers=headers, json={"request_revision": revision,
+                                            "fields": {"api_key": value}})
 
 
 def wait_for_secret(request_id: str, timeout: float = 5.0) -> str:
@@ -291,7 +326,7 @@ def _ensure_reply(sink, text: str) -> None:
 def publish_now(sink, text: str = TURN_TEXT) -> None:
   """Show the open requests as this turn's end does, leaving the run running."""
   _ensure_reply(sink, text)
-  asyncio.run(chat_mod._publish_open_owner_requests(sink.chat_id, sink))
+  asyncio.run(chat_mod._show_open_owner_requests(sink.chat_id, sink))
 
 
 def finish_turn(sink, text: str = TURN_TEXT, *, provider="claude"):
@@ -327,7 +362,6 @@ def _save_released_card(
   The card has no request row behind it: it sets `pending_question_id` and
   settles through its own answer, restart or sealed path.
   """
-  from app import owner_input_cards as cards
   from app.owner_input import publish_owner_input_changed
 
   question_id = str(uuid5(NAMESPACE_URL, json.dumps(
@@ -341,7 +375,13 @@ def _save_released_card(
   if activation_requirement is not None:
     with SessionLocal() as db:
       run = db.get(models.ChatRun, sink.run_token)
-      activation_wait = cards.activation_wait_for(question_id, run, activation_requirement)
+      activation_wait = {
+        "id": f"activation-{question_id}",
+        "description": "Load the exact committed platform changes",
+        "condition_owner": "Möbius startup", "condition_json": activation_requirement,
+        "created_by_run_id": run.id, "root_run_id": run.root_run_id or run.id,
+        "goal_id": run.goal_id, "linked_question_id": question_id,
+      }
     payload["platform_action"]["wait_id"] = activation_wait["id"]
   event = {"type": "question", "question_id": question_id,
            "response_mode": "continuation", **payload}
@@ -357,9 +397,9 @@ def _save_released_card(
 def save_barring_question(sink, questions: list[dict]) -> str:
   """Save a barring Q&A card exactly as earlier releases did.
 
-  Ordinary questions are now shown on the non-barring request-list card, but
-  chats keep their saved barring Q&A cards and those stay answerable; this
-  saves one to exercise that answer lifecycle.
+  Ordinary questions are now open requests that bar nothing, but chats keep
+  their saved barring Q&A cards and those stay answerable; this saves one to
+  exercise that answer lifecycle.
   """
   grouped = len(questions) > 1
   payload = {"questions": [{
@@ -393,15 +433,22 @@ def save_legacy_approval(sink, prompt: dict) -> str:
 
 def save_legacy_restart(sink) -> str:
   """Save a barring Restart card as earlier releases did; its id."""
-  from app import owner_input_cards as cards, restart_ledger
+  from app import restart_ledger
+  from app.owner_input_cards import restart_requirement
 
-  entry = cards.restart_entry(sink.run_token, restart_ledger.current_boot_id(), "")
-  action = {name: value for name, value in entry["platform_action"].items() if name != "wait_id"}
-  requirement = action["requirement"]
+  requirement = {name: value for name, value in restart_requirement(
+    sink.run_token, restart_ledger.current_boot_id()).items() if name != "unsaved_edits"}
+  restart_now = str(uuid5(NAMESPACE_URL, f"{requirement['action_id']}:restart-now"))
   payload = {
-    "questions": [{"id": "restart", **{name: entry[name] for name in
-                                       ("header", "question", "options")}}],
-    "platform_action": action,
+    "questions": [{"id": "restart", "header": "Restart Möbius",
+                   "question": "Restart Möbius now? This interrupts active turns.",
+                   "options": [{"id": restart_now, "label": "Restart now",
+                                "on_answer": "close",
+                                "description": "Finish active work, then restart once."}]}],
+    "platform_action": {"version": 2, "type": "restart",
+                        "action_id": requirement["action_id"],
+                        "restart_option_id": restart_now, "requirement": requirement,
+                        "status": "awaiting_owner"},
   }
   _ensure_reply(sink, TURN_TEXT)
   return _save_released_card(

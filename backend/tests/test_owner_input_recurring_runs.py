@@ -13,6 +13,7 @@ from app.chat_writer import StartTurn, get_writer
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 from tests import owner_input_fixtures as inputs
+from tests.owner_input_fixtures import no_wake  # noqa: F401
 
 
 PROMPT = "Which environment should the nightly sync write to?"
@@ -100,17 +101,18 @@ async def _first_run_asks(client, chat, db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_recurring_wake_runs_past_an_open_request_card_and_shows_the_revision(
-  client, auth, chat, db, pushes, monkeypatch,
+async def test_a_recurring_wake_runs_past_an_open_request_and_shows_the_revision(
+  client, auth, chat, db, pushes, monkeypatch, no_wake,
 ):
   wait_id = await _first_run_asks(client, chat, db, monkeypatch)
-  [first], _ = inputs.transcript(chat.id)
+  [first] = inputs.shown(chat.id)
+  assert first["revision"] == 1
 
-  # The timer fires while the card is open: the wake runs, not queues.
+  # The timer fires while the request is open: the wake runs, not queues.
   wake_run = await _wake(chat.id, wait_id, monkeypatch)
   assert wake_run is not None
   # The background run revises the question through the same tool and
-  # re-arms its schedule; nothing about the open card stops either.
+  # re-arms its schedule; nothing about the open request stops either.
   response = client.post(
     f"/api/chats/{chat.id}/input-requests",
     json={"op": "update", "key": "sync-target", "prompt": REVISED},
@@ -120,26 +122,20 @@ async def test_a_recurring_wake_runs_past_an_open_request_card_and_shows_the_rev
   next_wait = _arm_and_fire_timer(chat.id, wake_run)
   await _complete(chat.id, wake_run, "Synced the read-only tables.", monkeypatch)
 
-  cards, history = inputs.transcript(chat.id)
-  latest = cards[-1]
-  assert len(cards) == 2 and latest["question_id"] != first["question_id"]
-  assert [q["question"] for q in latest["questions"]] == [REVISED]
-  assert latest["questions"][0]["request_revision"] == 2
-  # The revised card is the last thing the run shows, after all its output.
-  assert history[-1]["blocks"][0]["content"] == "Synced the read-only tables."
-  assert history[-1]["blocks"][-1]["question_id"] == latest["question_id"]
-  assert inputs.markers(chat.id) == (None, latest["question_id"])
-  # The old card stops accepting answers; the revision is what is asked.
-  stale = client.post(f"/api/chats/{chat.id}/messages", json={
-    "content": "- Staging", "hidden": True, "answers": {PROMPT: "Staging"},
-    "question_id": first["question_id"],
-  }, headers=auth)
-  assert stale.status_code == 410, stale.text
+  # The owner is shown the revision; nothing was added to the transcript.
+  [latest] = inputs.shown(chat.id)
+  assert (latest["prompt"], latest["revision"]) == (REVISED, 2)
+  assert inputs.cards(chat.id) == []
+  assert inputs.pending_card(chat.id) is None
+  # An answer to the revision shown before is refused; the revision is what is asked.
+  stale = inputs.answer(client, auth, chat.id, inputs.item("sync-target", text="Staging",
+                                                           revision=1))
+  assert stale.status_code == 409 and stale.json()["detail"]["code"] == "request_changed"
   with SessionLocal() as session:
     [row] = requests.open_requests(session, chat.id)
-    assert row.revision == 2 and row.published_question_id == latest["question_id"]
+    assert row.revision == 2 and row.shown_revision == 2
 
-  # The re-armed timer keeps firing on schedule past the open card.
+  # The re-armed timer keeps firing on schedule past the open request.
   assert await _wake(chat.id, next_wait, monkeypatch) is not None
 
 
@@ -154,9 +150,8 @@ async def test_an_unchanged_republish_does_not_push_again_but_a_revision_does(
   next_wait = _arm_and_fire_timer(chat.id, quiet_run)
   await _complete(chat.id, quiet_run, "Nothing new tonight.", monkeypatch)
 
-  # Republished as the run's last item, but the owner was already told.
-  cards, _ = inputs.transcript(chat.id)
-  assert len(cards) == 2 and inputs.markers(chat.id) == (None, cards[-1]["question_id"])
+  # Still shown, but the owner was already told.
+  assert [item["revision"] for item in inputs.shown(chat.id)] == [1]
   assert _card_notifications(chat.id) == 1 and len(pushes) == 1
 
   revising_run = await _wake(chat.id, next_wait, monkeypatch)

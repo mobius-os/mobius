@@ -277,16 +277,6 @@ class Chat(Base):
   # hides that it is still open. Every read surface — including the lightweight
   # /runtime poll that never loads the transcript — trusts this column.
   pending_question_id = Column(String(64), nullable=True, default=None)
-  # The open-request list card (owner_input_requests) the owner may answer, or
-  # NULL. Shown but never barring: unlike `pending_question_id`, no admission
-  # or recovery guard reads it, so other work keeps running around the card.
-  # Set by QuestionCommit for an `input_requests` card (replacing, and thereby
-  # superseding, the previous one) and cleared when that card is answered, a
-  # turn ends with nothing open, a barring card takes over, or the transcript
-  # is replaced. Waiting projections read the list card from the request rows
-  # instead (`owner_input_requests.shown_request_card`), so a card with
-  # nothing open never reads as waiting.
-  open_request_card_id = Column(String(64), nullable=True, default=None)
   # Rows marked `held` (a Stop kept them) wait for the owner's next send and
   # are not runnable: test `continuations.has_runnable_pending` when the
   # question is "is work waiting to run", not whether this list is empty.
@@ -1893,9 +1883,9 @@ class SavedDecisionCard(Base):
 class OwnerInputRequest(Base):
   """One thing an agent needs from the owner, independent of any card.
 
-  The row is the authority for what is being asked; a published card block is
-  the record of what the owner was shown. See OWNER_INPUT_REQUESTS_DESIGN.md.
-  Never holds secret values.
+  The row is the authority for what is being asked and for what the owner is
+  shown (`shown_revision`); the owner's panel is a projection of the open
+  rows. See OWNER_INPUT_REQUESTS_DESIGN.md. Never holds secret values.
   """
 
   __tablename__ = "owner_input_requests"
@@ -1927,8 +1917,10 @@ class OwnerInputRequest(Base):
   # Why it closed: {"reason"} for an agent's resolve; for a withdrawal also
   # "by", the agent or the platform.
   outcome_json = Column(JSON, nullable=True)
-  published_revision = Column(Integer, nullable=True)
-  published_question_id = Column(String(64), nullable=True)
+  # The revision a turn end last showed the owner (NULL: never shown). An
+  # open request is on the owner's panel from then on; a push goes out only
+  # for a revision not yet shown.
+  shown_revision = Column(Integer, nullable=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
 

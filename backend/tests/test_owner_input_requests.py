@@ -8,6 +8,7 @@ from app import models, owner_input_requests as requests
 from app.chat_writer import StartTurn, create_chat, get_writer
 from app.database import SessionLocal
 from tests import owner_input_fixtures as inputs
+from tests.owner_input_fixtures import no_wake  # noqa: F401
 
 
 CHOICE = {
@@ -184,8 +185,8 @@ def test_open_requests_are_capped_per_chat(chat, db):
    "at least two"),
   ({"prompt": "Pick", "options": [{"label": "A", "description": "a"},
                                   {"label": "A", "description": "b"}]}, "distinct"),
-  ({"prompt": "Pick", "options": [{"label": "A", "description": "a", "on_answer": "run"}]},
-   "on_answer"),
+  ({"prompt": "Pick", "options": [{"label": "A", "description": "a", "on_answer": "close"}]},
+   "only a label and a description"),
 ])
 def test_malformed_requests_are_refused_with_the_reason(spec, message):
   with pytest.raises(requests.RequestError, match=message):
@@ -216,17 +217,11 @@ def test_the_request_tool_is_offered_only_to_top_level_turns():
     top_level=False)
 
 
-# ---- Publication at turn end and answering ---------------------------------
+# ---- Showing at turn end, and answering ------------------------------------
 #
-# A request-list card is SHOWN but never BARS a turn: it lives in
-# `Chat.open_request_card_id`, never in `pending_question_id`, which every
-# admission and recovery guard reads.
-
-def _decision_outcome(chat_id, question_id):
-  with SessionLocal() as session:
-    row = session.get(models.SavedDecisionCard, (chat_id, question_id))
-    return (row.outcome_json or {}).get("kind") if row is not None else None
-
+# Requests are SHOWN at turn end but never BAR a turn: the owner's view is a
+# projection of the open rows (`owner_requests`), never `pending_question_id`,
+# which every admission and recovery guard reads.
 
 async def _end_turn(db, chat, monkeypatch, run_id, text="Tasks B and C are done."):
   """Finish the fixture's running turn. The terminal path closes ``db``; read
@@ -238,65 +233,43 @@ async def _end_turn(db, chat, monkeypatch, run_id, text="Tasks B and C are done.
 
 def _two_requests(db, chat, *, goal_id=None):
   requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=goal_id,
-                       key="release-target", spec=CHOICE, blocks={"work": "Task A"})
+                          key="release-target", spec=CHOICE, blocks={"work": "Task A"})
   requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=goal_id, key="tone",
-                       spec={"prompt": "How formal should the changelog be?"})
-
-
-def _answer(client, auth, chat_id, card, answers, **extra):
-  return client.post(f"/api/chats/{chat_id}/messages", json={
-    "content": "\n".join(f"- {q}: {a}" for q, a in answers.items()),
-    "hidden": True, "answers": answers, "question_id": card["question_id"], **extra,
-  }, headers=auth)
+                          spec={"prompt": "How formal should the changelog be?"})
 
 
 @pytest.mark.asyncio
-async def test_turn_end_shows_every_open_request_on_one_card_after_all_output(
+async def test_turn_end_shows_every_open_request_and_adds_nothing_to_the_transcript(
   chat, db, run_auth, monkeypatch,
 ):
   _two_requests(db, chat)
+  # Recorded, not yet shown.
+  assert inputs.shown(chat.id) == []
 
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
 
+  view = inputs.shown(chat_id)
+  assert [item["key"] for item in view] == ["release-target", "tone"]
+  assert view[0]["options"] == [{"id": "0", **CHOICE["options"][0]},
+                                {"id": "1", **CHOICE["options"][1]}]
   cards, history = inputs.transcript(chat_id)
-  assert len(cards) == 1
-  card = cards[0]
-  assert [q["request_key"] for q in card["questions"]] == ["release-target", "tone"]
-  assert card["response_mode"] == "continuation" and card["input_requests"] is True
-  # Nothing the agent said is lost, and nothing follows the card.
-  final_blocks = history[-1]["blocks"]
-  assert final_blocks[0]["content"] == "Tasks B and C are done."
-  assert final_blocks[-1]["type"] == "question"
-  # Shown, not barring: only the request-list marker names the card.
-  assert inputs.markers(chat_id) == (None, card["question_id"])
+  # Nothing the agent said is lost; the turn's text is its last item.
+  assert cards == []
+  assert [block["content"] for block in history[-1]["blocks"]] == ["Tasks B and C are done."]
+  assert inputs.pending_card(chat_id) is None
   with SessionLocal() as session:
-    shown = requests.open_requests(session, chat_id)
-    assert len(shown) == 2
-    assert all(row.published_revision == row.revision for row in shown)
-    assert all(row.published_question_id == card["question_id"] for row in shown)
+    assert all(row.shown_revision == row.revision
+               for row in requests.open_requests(session, chat_id))
 
 
 @pytest.mark.asyncio
-async def test_turn_end_with_nothing_open_shows_no_card(chat, db, run_auth, monkeypatch):
-  requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
-                       key="release-target", spec=CHOICE)
-  requests.withdraw(db, chat_id=chat.id, ref="release-target", reason="Settled.")
-
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-
-  assert inputs.transcript(chat_id)[0] == []
-  assert inputs.markers(chat_id) == (None, None)
-
-
-@pytest.mark.asyncio
-async def test_a_list_card_bars_neither_an_owner_turn_nor_a_platform_continuation(
+async def test_open_requests_bar_neither_an_owner_turn_nor_a_platform_continuation(
   chat, db, run_auth, monkeypatch,
 ):
   from app.chat_writer import PromotePending, PromotePendingBlocked
 
   _two_requests(db, chat)
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
 
   assert inputs.start_turn(chat_id, "owner-turn") is True
   await inputs.complete_turn(chat_id, monkeypatch, "owner-turn")
@@ -312,9 +285,7 @@ async def test_a_list_card_bars_neither_an_owner_turn_nor_a_platform_continuatio
 
   assert not isinstance(promoted, PromotePendingBlocked)
   assert promoted["promoted"] is not None
-  # The owner turn republished what is still open on a newer card.
-  assert inputs.markers(chat_id)[0] is None
-  assert inputs.markers(chat_id)[1] not in (None, card["question_id"])
+  assert inputs.pending_card(chat_id) is None and len(inputs.shown(chat_id)) == 2
 
 
 def test_an_ordinary_saved_card_still_bars_a_new_turn(chat, db):
@@ -331,7 +302,7 @@ def test_an_ordinary_saved_card_still_bars_a_new_turn(chat, db):
 
 
 @pytest.mark.asyncio
-async def test_an_owner_message_starts_a_turn_while_a_list_card_is_open(
+async def test_an_owner_message_starts_a_turn_while_requests_are_shown(
   client, auth, chat, db, run_auth, monkeypatch,
 ):
   async def _noop_run_chat(*args, **kwargs):
@@ -350,7 +321,7 @@ async def test_an_owner_message_starts_a_turn_while_a_list_card_is_open(
 
 
 @pytest.mark.asyncio
-async def test_an_owner_message_past_the_card_tells_the_agent_to_withdraw_what_it_settles(
+async def test_an_owner_message_past_shown_requests_tells_the_agent_to_withdraw_what_it_settles(
   chat, db, run_auth, monkeypatch,
 ):
   _two_requests(db, chat)
@@ -379,113 +350,47 @@ async def test_a_platform_continuation_is_not_framed_as_the_owner_writing(
 
 
 @pytest.mark.asyncio
-async def test_republishing_supersedes_the_previous_list_card_which_then_refuses_answers(
-  client, auth, chat, db, run_auth, monkeypatch,
+async def test_answering_some_requests_leaves_the_rest_answerable_now_and_again(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):
   _two_requests(db, chat)
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  first = inputs.transcript(chat_id)[0][0]
-  inputs.start_turn(chat_id, "second-turn")
-  await inputs.complete_turn(chat_id, monkeypatch, "second-turn", "Still waiting on you.")
 
-  cards = inputs.transcript(chat_id)[0]
-  assert len(cards) == 2
-  assert inputs.markers(chat_id) == (None, cards[-1]["question_id"])
-  assert _decision_outcome(chat_id, first["question_id"]) == "superseded"
-  stale = _answer(client, auth, chat_id, first, {CHOICE["prompt"]: "Staging"})
-  assert stale.status_code == 410, stale.text
-  # A superseded card is simply closed; only a changed request carries a code.
-  assert isinstance(stale.json()["detail"], str)
-  with SessionLocal() as session:
-    assert all(row.status == "open" for row in requests.open_requests(session, chat_id))
+  first = inputs.answer(client, auth, chat_id, inputs.item("release-target", selected=["0"]))
 
-
-@pytest.mark.asyncio
-async def test_an_answer_racing_a_republish_never_lands_on_the_superseded_card(
-  chat, db, run_auth, monkeypatch,
-):
-  from app import questions
-  from app.chat_writer import AppendPending
-
-  _two_requests(db, chat)
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
-  with SessionLocal() as session:
-    # The route accepted the answer; a turn end then showed a newer card.
-    session.get(models.Chat, chat_id).open_request_card_id = "newer-card"
-    session.commit()
-
-  with pytest.raises(questions.QuestionNoLongerOpen):
-    get_writer().submit(AppendPending(
-      chat_id=chat_id, question_id=card["question_id"],
-      answers={CHOICE["prompt"]: "Staging"}, require_answer_match=True, front=True,
-      user_msg={"role": "user", "hidden": True, "content": "- Staging"},
-    )).result(timeout=5)
-
-  assert inputs.transcript(chat_id)[0][0].get("answers") is None
-  with SessionLocal() as session:
-    assert len(requests.open_requests(session, chat_id)) == 2
-    assert session.get(models.Chat, chat_id).pending_messages in (None, [])
-
-
-@pytest.mark.asyncio
-async def test_a_turn_ending_with_nothing_open_retires_the_open_list_card(
-  chat, db, run_auth, monkeypatch,
-):
-  _two_requests(db, chat)
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
-  inputs.start_turn(chat_id, "settling-turn", "Staging, and keep the changelog casual")
-  with SessionLocal() as session:
-    for key in ("release-target", "tone"):
-      requests.withdraw(session, chat_id=chat_id, ref=key,
-                                reason="The owner's message settled it.")
-
-  await inputs.complete_turn(chat_id, monkeypatch, "settling-turn", "Done.")
-
-  assert inputs.markers(chat_id) == (None, None)
-  assert len(inputs.transcript(chat_id)[0]) == 1
-  assert _decision_outcome(chat_id, card["question_id"]) == "superseded"
-
-
-@pytest.mark.asyncio
-async def test_answering_part_of_a_card_keeps_the_rest_open_for_the_next_card(
-  chat, db, run_auth, monkeypatch,
-):
-  from app.chat_writer import AnswerQuestion
-
-  _two_requests(db, chat)
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
-  answers = {CHOICE["prompt"]: "Staging"}
-  target_id = card["questions"][0]["id"]
-
-  from app import questions
-  questions.validate_saved_answer(card, answers, {target_id: ["0"]})
-  get_writer().submit(AnswerQuestion(
-    chat_id=chat_id, question_id=card["question_id"], answers=answers,
-    selected_options={target_id: ["0"]}, require_exact_card=True,
-  )).result(timeout=5)
-
-  # A partial answer retires the card too: the rest is shown on the next one.
-  assert inputs.markers(chat_id) == (None, None)
+  assert first.status_code == 202, first.text
+  assert [item["key"] for item in first.json()["requests"]] == ["tone"]
   with SessionLocal() as session:
     answered = session.query(models.OwnerInputRequest).filter_by(key="release-target").one()
-    carried = session.query(models.OwnerInputRequest).filter_by(key="tone").one()
-    assert answered.status == "answered"
-    assert answered.answer_json == {"text": "Staging", "selected": ["0"]}
+    assert answered.status == "answered" and answered.answer_json == {"selected": ["0"]}
     assert answered.answered_revision == answered.revision
-    assert carried.status == "open" and carried.published_question_id is None
-    # The agent's next turn is told exactly what is still open, and what
-    # the owner chose for the request the card settled.
+    # The agent's next turn is told what is still open and what was chosen.
     context = requests.build_open_requests_context(session, chat_id)
-    open_part, settled_part = context.rsplit("<settled_owner_requests>", 1)
-    assert '"key":"tone"' in open_part and "release-target" not in open_part
-    assert json.loads(settled_part.split("</settled_owner_requests>")[0]) == [{
-      "key": "release-target", "id": answered.id, "kind": "question",
-      "status": "answered", "settled_by": "owner",
-      "answer": {"selected": [{"id": "0", "label": "Staging"}]},
-    }]
+  open_part, settled_part = context.rsplit("<settled_owner_requests>", 1)
+  assert '"key":"tone"' in open_part and "release-target" not in open_part
+  assert json.loads(settled_part.split("</settled_owner_requests>")[0]) == [{
+    "key": "release-target", "id": answered.id, "kind": "question",
+    "status": "answered", "settled_by": "owner",
+    "answer": {"selected": [{"id": "0", "label": "Staging"}]},
+  }]
+  # The rest stays answerable on the same view, without waiting for a turn end.
+  second = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Casual"))
+  assert second.status_code == 202, second.text
+  assert second.json()["requests"] == []
+  with SessionLocal() as session:
+    chat_row = session.get(models.Chat, chat_id)
+    carried = [message for message in [*inputs.transcript(chat_id)[1],
+                                       *(chat_row.pending_messages or [])]
+               if message.get("owner_answers")]
+  # Each settlement is one continuation that carries what was answered.
+  assert sorted((message["owner_answers"] for message in carried), key=str) == sorted([
+    [{"key": "tone", "kind": "question", "prompt": "How formal should the changelog be?",
+      "text": "Casual"}],
+    [{"key": "release-target", "kind": "question", "prompt": CHOICE["prompt"],
+      "selected": ["Staging"]}],
+  ], key=str)
+  typed = next(m for m in carried if m["owner_answers"][0]["key"] == "tone")
+  assert "Wrote (their own words, not a choice):\n  > Casual" in typed["content"]
 
 
 @pytest.mark.asyncio
@@ -499,19 +404,20 @@ async def test_a_full_answer_on_an_idle_chat_settles_every_request_and_starts_th
     scheduled.append(kw), chats_stream.discard_starting(kw["chat_id"])))
   _two_requests(db, chat)
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
 
-  response = _answer(client, auth, chat_id, card, {
-    CHOICE["prompt"]: "Production", "How formal should the changelog be?": "Casual",
-  })
+  response = inputs.answer(client, auth, chat_id, inputs.item("release-target", selected=["1"]),
+                           inputs.item("tone", text="Casual"), cid="answer-1")
+  retry = inputs.answer(client, auth, chat_id, inputs.item("release-target", selected=["1"]),
+                        inputs.item("tone", text="Casual"), cid="answer-1")
 
   assert response.status_code == 202, response.text
   assert response.json()["status"] == "started" and len(scheduled) == 1
-  assert inputs.markers(chat_id) == (None, None)
+  # A retry of the same submission is acknowledged, never a second answer.
+  assert retry.status_code == 202 and retry.json()["status"] == "duplicate", retry.text
   with SessionLocal() as session:
     assert requests.open_requests(session, chat_id) == []
     assert {row.status for row in session.query(models.OwnerInputRequest)} == {"answered"}
-  assert _decision_outcome(chat_id, card["question_id"]) == "answered"
+  assert len(scheduled) == 1
 
 
 @pytest.mark.asyncio
@@ -522,16 +428,14 @@ async def test_an_answer_while_another_turn_runs_queues_its_continuation(
 
   _two_requests(db, chat)
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
   inputs.start_turn(chat_id, "busy-turn")
   monkeypatch.setattr("app.routes.chats_stream.is_chat_running", lambda _id: True)
   monkeypatch.setattr(chat_mod, "is_chat_running", lambda _id: True)
 
-  response = _answer(client, auth, chat_id, card, {CHOICE["prompt"]: "Staging"})
+  response = inputs.answer(client, auth, chat_id, inputs.item("release-target", selected=["0"]))
 
   assert response.status_code == 202, response.text
   assert response.json()["status"] == "queued"
-  assert inputs.markers(chat_id) == (None, None)
   with SessionLocal() as session:
     row = session.get(models.Chat, chat_id)
     queued = list(row.pending_messages or [])
@@ -542,37 +446,83 @@ async def test_an_answer_while_another_turn_runs_queues_its_continuation(
 
 
 @pytest.mark.asyncio
-async def test_a_barring_card_takes_over_from_an_open_list_card(
-  chat, db, run_auth, monkeypatch,
+async def test_answering_a_request_revised_after_it_was_shown_is_refused_whole(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  _two_requests(db, chat)
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  stale = inputs.item("release-target", selected=["1"])
+  with SessionLocal() as session:
+    requests.revise_request(
+      session, chat_id=chat_id, ref="release-target",
+      spec={**CHOICE, "prompt": "Staging or production, given the freeze?"},
+    )
+
+  response = inputs.answer(client, auth, chat_id, stale, inputs.item("tone", text="Plain"))
+
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["request_ids"] == [inputs.request_row("release-target").id]
+  # Nothing landed: both requests are open, and the reword is what is shown.
+  with SessionLocal() as session:
+    assert {row.key for row in requests.open_requests(session, chat_id)} == {
+      "release-target", "tone"}
+    assert session.get(models.Chat, chat_id).pending_messages in (None, [])
+  target = inputs.entry(inputs.shown(chat_id), "release-target")
+  assert (target["prompt"], target["revision"]) == (
+    "Staging or production, given the freeze?", 2)
+
+
+@pytest.mark.parametrize("item, message", [
+  ({"selected": ["0", "1"]}, "takes one option"),
+  ({"selected": ["Staging"]}, "by id"),
+  ({}, "pick an option or write"),
+])
+@pytest.mark.asyncio
+async def test_a_malformed_answer_is_refused_and_writes_nothing(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake, item, message,
+):
+  _two_requests(db, chat)
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+
+  response = inputs.answer(client, auth, chat_id, {**inputs.item("release-target"), **item})
+
+  assert response.status_code == 409 and message in response.text, response.text
+  assert response.json()["detail"]["code"] == "answer_invalid"
+  assert inputs.request_row("release-target").status == "open"
+
+
+@pytest.mark.asyncio
+async def test_a_barring_card_hides_the_requests_until_it_settles(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):
   from app.broadcast import create_broadcast, remove_broadcast
   from app.chat_event_sink import ChatEventSink
 
   _two_requests(db, chat)
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
-  inputs.start_turn(chat_id, "approval-turn")
+  inputs.start_turn(chat_id, "barring-turn")
   broadcast = create_broadcast(chat_id)
   try:
-    sink = ChatEventSink(broadcast, chat_id, run_token="approval-turn")
-    sink.publish({"type": "text", "content": "I need your approval."})
+    sink = ChatEventSink(broadcast, chat_id, run_token="barring-turn")
+    sink.publish({"type": "text", "content": "One question first."})
     await sink.publish_question({
-      "type": "question", "question_id": "approval-card", "response_mode": "continuation",
+      "type": "question", "question_id": "barring-card", "response_mode": "continuation",
       "questions": [{"id": "q", "question": "Deploy now?", "options": []}],
     })
   finally:
     remove_broadcast(chat_id)
 
-  assert inputs.markers(chat_id) == ("approval-card", None)
-  assert _decision_outcome(chat_id, card["question_id"]) == "superseded"
+  assert inputs.pending_card(chat_id) == "barring-card"
+  # Still asked, not offered over the barring card.
+  assert inputs.shown(chat_id) == []
+  refused = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"))
+  assert refused.status_code == 409
   with SessionLocal() as session:
-    # Still asked, no longer shown: they return on the next list card.
-    rows = requests.open_requests(session, chat_id)
-    assert len(rows) == 2 and all(row.published_question_id is None for row in rows)
+    assert len(requests.open_requests(session, chat_id)) == 2
 
 
 @pytest.mark.asyncio
-async def test_a_goal_whose_requests_are_on_the_card_gets_no_settlement_pass(
+async def test_a_goal_waiting_on_its_shown_request_gets_no_settlement_pass(
   chat, db, monkeypatch,
 ):
   from app import chat_queue
@@ -599,67 +549,35 @@ async def test_a_goal_whose_requests_are_on_the_card_gets_no_settlement_pass(
 
   assert disposition is not chat_queue.TerminalDisposition.CONTINUATION_PROMOTED
   assert scheduled == []
-  assert inputs.markers(chat_id)[1] is not None
+  assert inputs.shown(chat_id)
   with SessionLocal() as session:
     assert [r.id for r in session.query(models.ChatRun).filter_by(chat_id=chat_id)] == [goal_run]
     assert session.get(models.ChatGoal, "goal-input").status == "open"
 
 
-def test_a_list_card_at_the_transcript_tail_never_rebuilds_the_barrier():
-  from app.chat_writer import _tail_open_question_state
-
-  messages = [
-    {"role": "user", "content": "go"},
-    {"role": "assistant", "id": "run-1", "blocks": [
-      {"type": "text", "content": "Done for now."},
-      {"type": "question", "question_id": "list-card", "input_requests": True,
-       "response_mode": "continuation", "questions": []},
-    ]},
-  ]
-
-  assert _tail_open_question_state(messages) == (None, None)
-
-
 @pytest.mark.asyncio
-async def test_a_branch_does_not_carry_an_answerable_card_for_its_sources_requests(
+async def test_shown_requests_read_as_waiting_for_the_owner_only_while_idle(
   client, auth, chat, db, run_auth, monkeypatch,
 ):
+  from app import questions
+
   _two_requests(db, chat)
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
-
-  branch = client.post(f"/api/chats/{chat_id}/branch",
-                       json={"through_id": f"input-{chat_id}"}, headers=auth)
-  assert branch.status_code == 200, branch.text
-  branch_id = branch.json()["id"]
-
-  assert inputs.markers(branch_id) == (None, None)
-  refused = _answer(client, auth, branch_id, card, {CHOICE["prompt"]: "Staging"})
-  assert refused.status_code == 410, refused.text
-  with SessionLocal() as session:
-    assert requests.open_requests(session, branch_id) == []
-    assert len(requests.open_requests(session, chat_id)) == 2
-  assert inputs.markers(chat_id) == (None, card["question_id"])
-
-
-@pytest.mark.asyncio
-async def test_an_idle_open_list_card_reads_as_waiting_for_the_owner(
-  client, auth, chat, db, run_auth, monkeypatch,
-):
-  _two_requests(db, chat)
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
 
   runtime = client.get(f"/api/chats/{chat_id}/runtime", headers=auth).json()
+  detail = client.get(f"/api/chats/{chat_id}", headers=auth).json()
   listed = next(row for row in client.get("/api/chats", headers=auth).json()
                 if row["id"] == chat_id)
 
   assert runtime["pending_question_id"] is None
-  assert runtime["open_request_card_id"] == card["question_id"]
+  assert [item["key"] for item in runtime["owner_requests"]] == ["release-target", "tone"]
+  assert detail["owner_requests"] == runtime["owner_requests"]
   assert runtime["handoff"]["kind"] == "owner_input"
-  assert listed["open_request_card_id"] == card["question_id"]
   assert listed["owner_input_kind"] == "question"
   assert listed["pending_question_id"] is None
+  assert questions.owner_waiting(None, True, running=False) is True
+  assert questions.owner_waiting(None, True, running=True) is False
+  assert questions.owner_waiting("barring", False, running=True) is True
 
 
 @pytest.mark.asyncio
@@ -667,15 +585,13 @@ async def test_an_idle_open_list_card_reads_as_waiting_for_the_owner(
 async def test_a_turn_ending_early_after_the_last_request_closed_leaves_nothing_waiting(
   client, auth, chat, db, run_auth, monkeypatch, terminal,
 ):
-  """Only a completed turn retires the list card; every view still agrees
-  that a card with nothing open on it is not waiting for the owner."""
+  """Whatever the turn's end, every view agrees at once that nothing is open."""
   from app.chat_writer import FinishRun
 
   requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
-                       key="release-target", spec=CHOICE)
+                          key="release-target", spec=CHOICE)
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card_id = inputs.markers(chat_id)[1]
-  assert card_id
+  assert inputs.shown(chat_id)
   run_id = f"second-{chat_id}"
   assert inputs.start_turn(chat_id, run_id)
   withdrawn = inputs.edit(client, chat_id, inputs.agent_auth(db, chat_id, run_id),
@@ -688,45 +604,11 @@ async def test_a_turn_ending_early_after_the_last_request_closed_leaves_nothing_
   runtime = client.get(f"/api/chats/{chat_id}/runtime", headers=auth).json()
   listed = next(row for row in client.get("/api/chats", headers=auth).json()
                 if row["id"] == chat_id)
+  for view in (detail, runtime):
+    assert view["owner_requests"] == []
   for view in (detail, runtime, listed):
-    assert view["open_request_card_id"] is None
     assert view["handoff"]["kind"] != "owner_input"
   assert listed["owner_input_kind"] is None
-
-
-def test_an_open_list_card_does_not_read_as_waiting_while_a_turn_runs():
-  from app import questions
-
-  assert questions.owner_waiting_card_id(None, "list", running=False) == "list"
-  assert questions.owner_waiting_card_id(None, "list", running=True) is None
-  assert questions.owner_waiting_card_id("barring", "list", running=True) == "barring"
-
-
-def test_an_ordinary_card_still_needs_every_question_answered():
-  from app import questions
-
-  card = {"questions": [
-    {"id": "a", "question": "First?", "options": []},
-    {"id": "b", "question": "Second?", "options": []},
-  ]}
-  with pytest.raises(questions.AnswerConflict):
-    questions.validate_saved_answer(card, {"First?": "Yes"}, None)
-  questions.validate_saved_answer({**card, "input_requests": True}, {"First?": "Yes"}, None)
-
-
-def test_an_answer_never_applies_to_a_request_revised_after_it_was_shown(chat, db):
-  row, _ = requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
-                             key="release-target", spec=CHOICE)
-  card = requests.compose_card([row], chat_id=chat.id, run_id="run")
-  requests.revise_request(db, chat_id=chat.id, ref="release-target",
-                          spec={**CHOICE, "prompt": "Staging or production, given the freeze?"})
-
-  requests.stage_card_answers(db, chat.id, {**card, "answers": {CHOICE["prompt"]: "Production"}})
-  db.commit()
-
-  db.expire_all()
-  current = db.get(models.OwnerInputRequest, row.id)
-  assert current.status == "open" and current.answer_json is None
 
 
 def test_two_open_requests_cannot_ask_the_same_prompt(chat, db):
@@ -735,32 +617,6 @@ def test_two_open_requests_cannot_ask_the_same_prompt(chat, db):
   with pytest.raises(requests.RequestError, match="already asks this"):
     requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
                          key="release-target-2", spec=CHOICE)
-
-
-@pytest.mark.parametrize("source", ["fresh", "schema-0013"])
-def test_the_request_card_marker_converges_on_fresh_and_upgraded_databases(tmp_path, source):
-  import sqlite3
-  from pathlib import Path
-
-  from sqlalchemy import create_engine, inspect
-
-  from app import schema_migrations as migrations
-
-  path = tmp_path / "upgrade.db"
-  if source == "schema-0013":
-    with sqlite3.connect(path) as conn:
-      conn.executescript((Path(__file__).parent / "fixtures/schema_0013.sql").read_text())
-  eng = create_engine(f"sqlite:///{path}")
-  try:
-    models.Base.metadata.create_all(eng)
-    migrations.run_migrations(eng)
-    migrations._add_chat_open_request_card(eng)  # Idempotent on a crash retry.
-    history = {row["version"] for row in migrations.schema_migration_history(eng)}
-    assert "0111_chat_open_request_card" in history
-    assert migrations.mapped_schema_gaps(eng) == []
-    assert "open_request_card_id" in {c["name"] for c in inspect(eng).get_columns("chats")}
-  finally:
-    eng.dispose()
 
 
 def test_agent_records_an_answer_the_owner_gave_in_chat_with_its_evidence(client, chat, db, run_auth):
@@ -787,6 +643,8 @@ def test_agent_records_an_answer_the_owner_gave_in_chat_with_its_evidence(client
   {"answer": "Staging", "source": "found"},
   {"source": "found", "reason": "Read deploy.yml."},
 ])
+
+
 def test_resolving_needs_an_answer_a_real_source_and_evidence(client, chat, run_auth, body):
   inputs.edit(client, chat.id, run_auth, op="add", key="release-target", **CHOICE)
 
@@ -797,7 +655,7 @@ def test_resolving_needs_an_answer_a_real_source_and_evidence(client, chat, run_
     "release-target"]
 
 
-# ---- Revisions, selections and races ---------------------------------------
+# ---- Revisions and races -----------------------------------------------------
 
 def test_re_adding_a_key_without_blocks_keeps_what_waits_on_it(client, chat, run_auth):
   inputs.edit(client, chat.id, run_auth, op="add", key="release-target", **CHOICE,
@@ -816,6 +674,8 @@ def test_re_adding_a_key_without_blocks_keeps_what_waits_on_it(client, chat, run
   (CHOICE["prompt"], 1),
   ("Staging or production for this release?", 2),
 ])
+
+
 def test_two_adds_racing_on_one_key_record_one_request(chat, db, monkeypatch, prompt, revision):
   """The other add commits between this one's check for an open row and its
   insert. The open-key index makes the loser revise the winner's row, and a
@@ -846,142 +706,28 @@ def test_two_adds_racing_on_one_key_record_one_request(chat, db, monkeypatch, pr
   assert stored.blocks_json == {"tasks": ["deploy"]}
 
 
-def test_a_selection_for_a_request_the_submission_does_not_answer_is_a_conflict():
-  from app import questions
-
-  card = {"input_requests": True, "questions": [
-    {"id": "a", "question": "First?", "options": [{"id": "0", "label": "Yes"}]},
-    {"id": "b", "question": "Second?", "options": [{"id": "0", "label": "No"}]},
-  ]}
-  with pytest.raises(questions.AnswerConflict):
-    questions.validate_saved_answer(card, {"First?": "Yes"}, {"a": ["0"], "b": ["0"]})
-
-
-@pytest.mark.asyncio
-async def test_answering_a_request_revised_after_its_card_is_refused_whole(
-  chat, db, run_auth, monkeypatch,
-):
-  from app import questions
-  from app.chat_writer import AnswerQuestion
-
-  _two_requests(db, chat)
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  card = inputs.transcript(chat_id)[0][0]
-  with SessionLocal() as session:
-    requests.revise_request(
-      session, chat_id=chat_id, ref="release-target",
-      spec={**CHOICE, "prompt": "Staging or production, given the freeze?"},
-    )
-
-  with pytest.raises(questions.QuestionNoLongerOpen, match="changed while you were answering"):
-    get_writer().submit(AnswerQuestion(
-      chat_id=chat_id, question_id=card["question_id"],
-      answers={CHOICE["prompt"]: "Production",
-               "How formal should the changelog be?": "Plain"},
-      require_exact_card=True,
-    )).result(timeout=5)
-
-  # Nothing landed: the card is unanswered and both requests are still open.
-  assert "answers" not in inputs.transcript(chat_id)[0][0]
-  with SessionLocal() as session:
-    assert {row.key for row in requests.open_requests(session, chat_id)} == {
-      "release-target", "tone"}
-
-
-@pytest.mark.asyncio
-async def test_a_request_recorded_while_its_card_is_being_saved_is_still_shown(
-  chat, db, run_auth, monkeypatch,
-):
-  """Publication recomposes when the open list moved under its first read."""
-  _two_requests(db, chat)
-  real_compose = requests.compose_card
-  raced = []
-
-  def compose_then_race(rows, **kwargs):
-    card = real_compose(rows, **kwargs)
-    if not raced:
-      raced.append(True)
-      with SessionLocal() as session:
-        requests.record_request(session, chat_id=kwargs["chat_id"], run_id=None, goal_id=None,
-                             key="late", spec={"prompt": "One more thing: ship today?"})
-    return card
-
-  monkeypatch.setattr(requests, "compose_card", compose_then_race)
-
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-
-  cards, history = inputs.transcript(chat_id)
-  assert len(cards) == 1
-  assert [q["request_key"] for q in cards[0]["questions"]] == ["release-target", "tone", "late"]
-  assert history[-1]["blocks"][-1]["type"] == "question"
-  with SessionLocal() as session:
-    assert all(row.published_question_id == cards[0]["question_id"]
-               for row in requests.open_requests(session, chat_id))
-
-
 @pytest.mark.asyncio
 async def test_a_failure_to_show_the_requests_still_saves_the_finished_turn(
   chat, db, run_auth, monkeypatch,
 ):
   _two_requests(db, chat)
 
-  def broken(rows):
+  def broken(*args, **kwargs):
     raise RuntimeError("could not read the open requests")
 
-  monkeypatch.setattr(requests, "shows_owner_something_new", broken)
+  monkeypatch.setattr(requests, "stage_shown", broken)
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
 
-  cards, history = inputs.transcript(chat_id)
-  assert cards == []
-  assert history[-1]["blocks"][0]["content"] == "Tasks B and C are done."
-  assert "could not be shown" in history[-1]["blocks"][-1]["message"]
+  _cards, history = inputs.transcript(chat_id)
+  assert [block["content"] for block in history[-1]["blocks"]] == ["Tasks B and C are done."]
   with SessionLocal() as session:
     assert session.get(models.ChatRun, f"input-{chat_id}").status == "completed"
-    assert all(row.published_question_id is None
-               for row in requests.open_requests(session, chat_id))
-
-
-@pytest.mark.asyncio
-async def test_a_failed_card_commit_is_not_retried(chat, db, run_auth, monkeypatch):
-  """A commit that fails other than for a stale composition is not retried:
-  the turn says the requests could not be shown."""
-  _two_requests(db, chat)
-  writer = get_writer()
-  attempts = []
-
-  def fail(*args, **kwargs):
-    attempts.append(True)
-    raise RuntimeError("the disk is full")
-
-  monkeypatch.setattr(writer, "_persist_question_required", fail)
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-
-  assert len(attempts) == 1
-  cards, history = inputs.transcript(chat_id)
-  assert cards == []
-  assert "could not be shown" in history[-1]["blocks"][-1]["message"]
-
-
-@pytest.mark.asyncio
-async def test_a_card_that_cannot_be_built_is_not_composed_again(
-  chat, db, run_auth, monkeypatch,
-):
-  from app import owner_input_cards
-
-  _two_requests(db, chat)
-  attempts = []
-
-  def unavailable(rows, **kwargs):
-    attempts.append(True)
-    raise owner_input_cards.CardUnavailable("the publishing run is missing")
-
-  monkeypatch.setattr(requests, "compose_card", unavailable)
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-
-  assert len(attempts) == 1
-  cards, history = inputs.transcript(chat_id)
-  assert cards == []
-  assert "could not be shown" in history[-1]["blocks"][-1]["message"]
+    assert all(row.shown_revision is None for row in requests.open_requests(session, chat_id))
+  # Still asked: the next turn end shows them.
+  inputs.start_turn(chat_id, "next-turn")
+  monkeypatch.undo()
+  await inputs.complete_turn(chat_id, monkeypatch, "next-turn")
+  assert len(inputs.shown(chat_id)) == 2
 
 
 # ---- Questions stay short; background goes beside them ---------------------
@@ -997,7 +743,7 @@ def test_a_long_prompt_is_refused_with_where_the_detail_belongs():
   assert spec["context"].startswith("Tests pass")
 
 
-def test_an_approval_carries_its_background_as_context_on_the_card(chat, db):
+def test_an_approval_carries_its_background_as_context(chat, db):
   row, _ = requests.record_request(
     db, chat_id=chat.id, run_id=None, goal_id=None, key="publish",
     spec={
@@ -1010,10 +756,11 @@ def test_an_approval_carries_its_background_as_context_on_the_card(chat, db):
       ],
     },
   )
-  card = requests.compose_card([row], chat_id=chat.id, run_id="run")
-  entry = card["questions"][0]
+  row.shown_revision = row.revision
+  db.commit()
+  [entry] = requests.owner_requests(db, db.get(models.Chat, chat.id))
   assert entry["kind"] == "approval"
-  assert entry["question"] == "Publish the release notes?"
+  assert entry["prompt"] == "Publish the release notes?"
   assert entry["context"].startswith("They go to the public site")
 
 
@@ -1032,10 +779,11 @@ def test_a_request_recorded_without_a_goal_belongs_to_the_goal_whose_task_it_blo
     db, chat_id=chat.id, run_id=None, goal_id=None, key="release-target",
     spec=CHOICE, blocks={"tasks": ["deploy"]},
   )
-  row.published_question_id = "card-1"
+  # Not shown yet: nothing is handed to the owner.
+  assert requests.goal_waits_on_owner_requests(db, chat.id, "goal-resumed") is False
+  row.shown_revision = row.revision
   db.commit()
 
-  assert requests.goal_waits_on_request_card(db, chat.id, "goal-resumed", "card-1") is True
+  assert requests.goal_waits_on_owner_requests(db, chat.id, "goal-resumed") is True
   # Naming another Goal's task hands nothing to that Goal.
-  assert requests.goal_waits_on_request_card(db, chat.id, "goal-other", "card-1") is False
-  assert requests.goal_waits_on_request_card(db, chat.id, "goal-resumed", "card-2") is False
+  assert requests.goal_waits_on_owner_requests(db, chat.id, "goal-other") is False

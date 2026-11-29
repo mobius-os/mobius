@@ -93,8 +93,7 @@ def _record_sensitive(client, chat, db, tmp_path, card):
   return source, sink, key
 
 
-# Every request is now an entry of the non-barring request-list card, which
-# holds no wake by design.
+# An open request bars nothing, so it holds no wake by design.
 @pytest.mark.parametrize("card", ["approval", "secure"])
 def test_a_wait_result_starts_while_an_approval_or_secret_entry_is_open(
   client, chat, db, tmp_path, monkeypatch, card,
@@ -106,7 +105,7 @@ def test_a_wait_result_starts_while_an_approval_or_secret_entry_is_open(
     inputs.finish_turn(sink)
     db.expire_all()
     assert db.get(models.Chat, chat.id).pending_question_id is None
-    assert db.get(models.Chat, chat.id).open_request_card_id
+    assert inputs.shown(chat.id)
     row = _finished_wait(db, chat.id, source)
     assert chat_mod.programmatic_start_blocker(db, chat.id) is None
     assert chat_waits.serialize_wait(row, db=db)["resume_blocker"] is None

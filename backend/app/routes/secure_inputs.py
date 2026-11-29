@@ -35,26 +35,15 @@ def _saved_request(db: Session, chat_id: str, request_id: str):
   return row if row is not None and row.chat_id == chat_id else None
 
 
-def _sealed_entry(db: Session, chat: models.Chat, request_id: str):
-  """The open secret request a request-list card shows, and that entry.
+def _secret_request(db: Session, chat: models.Chat, request_id: str):
+  """The chat's secret request with this id, or None for a legacy card.
 
-  A secret entry is addressed by its request id. It is offered only while the
-  chat's current request-list card shows it; a card republished later shows
-  the same request, with the same receipt, under the same id.
+  A secret request is addressed by its request id; its receipt shares the id.
+  Whether the owner may still fill or cancel it is `offered` at the revision
+  they were shown.
   """
-  from app import owner_input_requests as requests
-  from app.questions import saved_question
-
   row = db.get(models.OwnerInputRequest, request_id)
-  if row is None or row.chat_id != chat.id:
-    return None, None, None
-  card_id = chat.open_request_card_id
-  if not requests.entry_is_current(row, chat.id, card_id=card_id):
-    return row, None, None
-  entry = requests.card_entry(saved_question(chat, card_id), request_id)
-  if entry is None or requests.entry_kind(entry) != requests.SECRET:
-    return row, None, None
-  return row, card_id, entry
+  return row if row is not None and row.chat_id == chat.id else None
 
 
 @router.get("/{chat_id}/{request_id}/saved-state")
@@ -66,11 +55,9 @@ async def saved_secure_input_state(
   row = _saved_request(db, chat_id, request_id)
   if row is None:
     raise HTTPException(404, detail="Secure input request not found.")
-  request_row, card_id, _entry = _sealed_entry(db, chat, request_id)
-  if request_row is not None:
-    # A secret entry: waiting, in progress or settled, and the card that
-    # offers it now (None while no current card shows it).
-    return {"status": row.status, "outcome": row.outcome, "question_id": card_id}
+  if _secret_request(db, chat, request_id) is not None:
+    # A secret request: waiting, in progress or settled.
+    return {"status": row.status, "outcome": row.outcome}
   if row.status in {"pending", "consuming"} and chat.pending_question_id != request_id:
     return {"status": "cancelled", "outcome": "Secure input was cancelled."}
   return {"status": row.status, "outcome": row.outcome}
@@ -179,10 +166,9 @@ async def submit_secure_input(
     from app.chat import current_run_generation
     from types import SimpleNamespace
     generation = current_run_generation(chat_id)
-    request_row, card_id, entry = _sealed_entry(db, chat, request_id)
-    if request_row is not None:
-      return await _submit_sealed_entry(
-        request, chat_id, request_id, saved, card_id, entry)
+    secret = _secret_request(db, chat, request_id)
+    if secret is not None:
+      return await _submit_secret_request(request, chat, saved, secret)
     if chat.pending_question_id != request_id:
       if saved.status in {"completed", "failed", "interrupted"}:
         return {"status": saved.status}
@@ -242,34 +228,31 @@ async def submit_secure_input(
   return {"status": "filled"}
 
 
-async def _submit_sealed_entry(
-  request: Request, chat_id: str, request_id: str, saved, card_id, entry,
-):
-  """Hand one secret entry's values to its consumer, at most once.
+async def _submit_secret_request(request: Request, chat: models.Chat, saved, secret):
+  """Hand one secret request's values to its consumer, at most once.
 
-  The values are validated against the labels the entry showed and travel
+  The values are validated against the labels the owner was shown and travel
   only in memory to the consumer; nothing here logs, stores or echoes them.
-  Like Cancel, a submission names the card (`question_id`) and the entry's
-  `request_revision` it was shown on; a tab showing an older one is refused.
+  Like Cancel, a submission names the `request_revision` it was shown; a tab
+  showing an older one is refused.
   """
   from app import saved_secure_inputs
+  from app.owner_input_requests import offered
   from types import SimpleNamespace
 
   if saved.status != "pending":
     return {"status": saved.status}
-  if entry is None:
-    raise HTTPException(410, detail="Secure input request is no longer open.")
   payload = await _json_object(request)
   values_payload = payload.pop("fields", None)
-  shown_card, shown_revision = payload.get("question_id"), payload.get("request_revision")
+  shown_revision = payload.get("request_revision")
   payload.clear()
-  if shown_card != card_id or shown_revision != entry.get("request_revision"):
+  if not offered(secret, chat, shown_revision):
     if isinstance(values_payload, dict):
       values_payload.clear()
     raise HTTPException(410, detail="Secure input request is no longer open.")
   try:
     values = secure_inputs.validate_submitted_values(
-      SimpleNamespace(fields=entry["secure_input"]["fields"]), values_payload)
+      SimpleNamespace(fields=secret.spec_json["secure_input"]["fields"]), values_payload)
   except ValueError as exc:
     raise HTTPException(400, detail=str(exc)) from exc
   finally:
@@ -277,7 +260,7 @@ async def _submit_sealed_entry(
       values_payload.clear()
   try:
     result = await saved_secure_inputs.submit(
-      chat_id, request_id, values, None, revision=shown_revision)
+      chat.id, secret.id, values, None, revision=shown_revision)
   except Exception as exc:
     values.clear()
     raise HTTPException(503, detail=_NOT_ACCEPTED) from exc
@@ -303,9 +286,9 @@ async def cancel_secure_input(
   The capability-based cancel is for the local helper on exit; if that process
   dies the card would otherwise sit in the chat's one-per-chat slot with no way
   for a participant to clear it. Authenticated chat access stands in for the
-  capability here. A secret entry's Cancel names the card (`question_id`) and
-  the entry's `request_revision` it was shown on; a tab showing an older card
-  or revision is refused like a stale submission.
+  capability here. A secret request's Cancel names the `request_revision` it
+  was shown; a tab showing an older revision is refused like a stale
+  submission.
   """
   require_chat_embed_operation(principal, "chat:send")
   require_active_chat_access(db, chat_id, principal)
@@ -314,19 +297,17 @@ async def cancel_secure_input(
   if saved is not None:
     from app import saved_secure_inputs
     from app.chat import current_run_generation
-    request_row, card_id, entry = _sealed_entry(db, chat, request_id)
-    if request_row is not None:
-      payload = await _json_object(request)
-      shown_card, shown_revision = payload.get("question_id"), payload.get("request_revision")
+    secret = _secret_request(db, chat, request_id)
+    if secret is not None:
+      from app.owner_input_requests import offered
+      shown_revision = (await _json_object(request)).get("request_revision")
       if saved.status != "pending":
         raise HTTPException(409, detail="Secure input request is no longer open.")
-      if (entry is None or shown_card != card_id
-          or shown_revision != entry.get("request_revision")):
+      if not offered(secret, chat, shown_revision):
         raise HTTPException(410, detail="Secure input request is no longer open.")
-      # The writer re-checks both against the card that shows the entry now.
+      # The writer re-checks it against the request as it stands then.
       result = await saved_secure_inputs.finish(
-        chat_id, request_id, "cancelled", "cancelled",
-        question_id=shown_card, revision=shown_revision,
+        chat_id, request_id, "cancelled", "cancelled", revision=shown_revision,
       )
       if result["status"] == "closed":
         raise HTTPException(410, detail="Secure input request is no longer open.")

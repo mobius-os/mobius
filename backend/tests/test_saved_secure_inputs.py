@@ -48,8 +48,8 @@ def _record(client, chat, sealed_run, tmp_path):
 
 def _create(client, chat, sealed_run, tmp_path):
   """Save a barring Secure input card, as chats keep from earlier releases;
-  its id. The request-list entry form is covered in
-  test_owner_input_mixed_card.py."""
+  its id. The secret request form is covered in
+  test_owner_input_sensitive_requests.py."""
   return inputs.save_legacy_secret(sealed_run[0], _spec(tmp_path))
 
 
@@ -269,20 +269,22 @@ def test_failed_settlement_stays_nonrepeatable_and_retry_queues_once(client, cha
   assert len(_state(chat.id, qid)[3]) == 1
 
 
-def test_failed_question_commit_does_not_leave_a_private_request(client, chat, sealed_run, tmp_path, monkeypatch):
+def test_a_failed_turn_end_commit_does_not_leave_a_private_request(client, chat, sealed_run, tmp_path, monkeypatch):
   from app import chat_writer
-  def fail(*args, **kwargs):
-    raise RuntimeError("test-save-failure")
+  def fail(db):
+    db.rollback()
+    return False
   _record(client, chat, sealed_run, tmp_path)
-  monkeypatch.setattr(get_writer(), "_persist_question_required", fail)
-  inputs.publish_now(sealed_run[0])
+  monkeypatch.setattr(chat_writer, "_commit_or_rollback", fail)
+  with pytest.raises(Exception, match="ShowOwnerRequests did not persist"):
+    inputs.publish_now(sealed_run[0])
+  monkeypatch.undo()
   with SessionLocal() as db:
     assert db.query(models.SavedSecureInput).filter_by(chat_id=chat.id).count() == 0
     row = db.query(models.OwnerInputRequest).filter_by(chat_id=chat.id).one()
     # Still asked, not shown: the next turn end shows it.
-    assert row.status == "open" and row.published_question_id is None
+    assert row.status == "open" and row.shown_revision is None
     assert db.get(models.Chat, chat.id).pending_question_id is None
-  assert "test-save-failure" not in json.dumps(sealed_run[0].assistant_blocks)
 
 
 def test_pending_secure_card_blocks_plain_send(client, chat, auth, sealed_run, tmp_path):

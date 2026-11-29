@@ -9,10 +9,10 @@ import json
 import pytest
 
 from app import models, owner_input_requests as requests
-from app.chat_writer import AnswerQuestion, get_writer
+from app.chat_writer import get_writer
 from app.database import SessionLocal
 from tests import owner_input_fixtures as inputs
-from tests.owner_input_fixtures import isolated_restart_source, run_auth  # noqa: F401
+from tests.owner_input_fixtures import isolated_restart_source, no_wake, run_auth  # noqa: F401
 
 
 QUESTION = {"prompt": "How formal should the changelog be?"}
@@ -28,25 +28,16 @@ def _context(chat_id: str) -> str:
     return requests.build_open_requests_context(session, chat_id)
 
 
-def _answer_approval(chat_id: str, card: dict) -> None:
-  approval = inputs.entry(card, "publish")
-  get_writer().submit(AnswerQuestion(
-    chat_id=chat_id, question_id=card["question_id"],
-    answers={approval["question"]: "Publish"},
-    selected_options={approval["id"]: ["0"]}, require_exact_card=True,
-  )).result(timeout=5)
-
-
 @pytest.mark.asyncio
-async def test_an_answer_on_the_card_reaches_the_next_turn_until_a_turn_completes(
-  client, chat, db, run_auth, monkeypatch,
+async def test_an_owner_answer_reaches_the_next_turn_until_a_turn_completes(
+  client, chat, db, auth, run_auth, monkeypatch, no_wake,
 ):
   inputs.add(client, chat.id, run_auth, "publish", **inputs.APPROVAL)
   inputs.add(client, chat.id, run_auth, "tone", **QUESTION)
   await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
-  card = inputs.cards(chat.id)[-1]
-  _answer_approval(chat.id, card)
-  approval_id = inputs.entry(card, "publish")["id"]
+  answered = inputs.answer(client, auth, chat.id, inputs.item("publish", selected=["0"]))
+  assert answered.status_code == 202, answered.text
+  approval_id = inputs.request_row("publish").id
   expected = {
     "key": "publish", "id": approval_id, "kind": "approval", "status": "answered",
     "settled_by": "owner", "answer": {"selected": [{"id": "0", "label": "Publish"}]},

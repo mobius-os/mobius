@@ -1089,7 +1089,22 @@ def _save_restart_card(client, chat, db, *, objective=None) -> str:
     return block["questions"][0]["question"]
 
 
-def test_restart_card_reports_proved_served_boot_debt(
+def _restart_request_prompt(client, chat, db) -> str:
+  """What a restart request asks the owner once a turn end shows it."""
+  run_id = f"request-disclosure-{chat.id}"
+  _submit(chat_writer.StartTurn(
+    chat_id=chat.id, run_token=run_id,
+    user_msg={"role": "user", "content": "Prepare", "ts": 1},
+  ))
+  sink = ChatEventSink(create_broadcast(chat.id), chat.id, run_token=run_id)
+  added = inputs.add(client, chat.id, inputs.agent_auth(db, chat.id, run_id), "restart",
+                     kind="restart")
+  assert added.status_code == 200, added.text
+  inputs.publish_now(sink)
+  return inputs.entry(inputs.shown(chat.id), "restart")["prompt"]
+
+
+def test_restart_request_reports_proved_served_boot_debt(
   client, chat, db, monkeypatch, tmp_path,
 ):
   import subprocess
@@ -1113,12 +1128,12 @@ def test_restart_card_reports_proved_served_boot_debt(
 
   assert platform_restart.pending_restart_paths() == [path]
   # The card says there are changes to load; the paths stay in its requirement.
-  assert _save_restart_card(client, chat, db).startswith(
+  assert _restart_request_prompt(client, chat, db).startswith(
     "Restart Möbius to load platform changes?"
   )
 
 
-def test_restart_card_discloses_unsaved_edits_the_restart_would_also_load(
+def test_restart_request_discloses_unsaved_edits_the_restart_would_also_load(
   client, chat, db, monkeypatch,
 ):
   # A restart serves the whole tree, so another chat's unfinished edit goes
@@ -1133,7 +1148,7 @@ def test_restart_card_discloses_unsaved_edits_the_restart_would_also_load(
     lambda: ["backend/app/models.py", "backend/app/system_prompts.py"],
   )
 
-  question = _save_restart_card(client, chat, db)
+  question = _restart_request_prompt(client, chat, db)
 
   assert question.startswith("Restart Möbius to load platform changes?")
   assert "also loads unsaved edits" in question
@@ -1143,7 +1158,7 @@ def test_restart_card_discloses_unsaved_edits_the_restart_would_also_load(
   assert question.endswith("for tens of seconds.")
 
 
-def test_restart_card_stays_plain_when_the_tree_is_clean(
+def test_restart_request_stays_plain_when_the_tree_is_clean(
   client, chat, db, monkeypatch,
 ):
   monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-clean")
@@ -1152,7 +1167,7 @@ def test_restart_card_stays_plain_when_the_tree_is_clean(
     "app.platform_restart.uncommitted_restart_paths", lambda: [],
   )
 
-  question = _save_restart_card(client, chat, db)
+  question = _restart_request_prompt(client, chat, db)
 
   assert question.startswith("Restart Möbius now?")
   assert "unsaved" not in question

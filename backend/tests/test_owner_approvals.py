@@ -72,12 +72,6 @@ def _row(chat_id):
     return row.pending_question_id, list(transcript_rows.history(row)), row.pending_messages
 
 
-def _list_card_id(chat_id):
-  get_writer().submit(Barrier()).result(timeout=5)
-  with SessionLocal() as db:
-    return db.get(models.Chat, chat_id).open_request_card_id
-
-
 def _record(client, chat, approval_run, prompt=None, key="approval"):
   return inputs.add(client, chat.id, approval_run[1], key,
                     **inputs.approval_body(prompt or PROMPT))
@@ -555,37 +549,35 @@ def test_native_question_keeps_recording_post_card_prose(chat, approval_run):
   assert [b["type"] for b in sink.assistant_blocks] == ["question", "text"]
 
 
-# ---- Approval requests and their saved card ---------------------------------
+# ---- Approval requests and what the owner is shown ---------------------------------
 
-def test_approval_card_is_saved_at_turn_end_without_a_waiting_future(
+def test_an_approval_is_shown_at_turn_end_without_a_card_or_a_waiting_future(
   client, chat, approval_run,
 ):
   recorded = _record(client, chat, approval_run)
   assert recorded.status_code == 200, recorded.text
-  # Asking is not showing: nothing bars the chat until the turn ends.
-  assert _row(chat.id)[0] is None
+  # Asking is not showing: the owner sees nothing until the turn ends.
+  assert inputs.shown(chat.id) == []
   assert "answers" not in json.dumps(recorded.json()["open"])
 
   _finish(chat, approval_run[0])
 
   marker, messages, pending = _row(chat.id)
-  block = messages[-1]["blocks"][-1]
-  # An entry of the request-list card, which never bars the chat.
-  assert marker is None and _list_card_id(chat.id) == block["question_id"]
-  assert pending == []
+  # Shown to the owner, never a transcript card, and it bars nothing.
+  assert marker is None and pending == []
   assert questions.get(chat.id) is None
-  assert block["response_mode"] == "continuation" and block["input_requests"] is True
-  entry = block["questions"][0]
+  assert not any(block["type"] == "question" for message in messages
+                 for block in message.get("blocks") or [])
+  [entry] = inputs.shown(chat.id)
   assert entry["kind"] == "approval" and entry["action_key"] == PROMPT["work_key"]
-  assert block["questions"][0]["options"] == [
+  assert entry["options"] == [
     {**option, "id": str(index)} for index, option in enumerate(PROMPT["options"])
   ]
-  assert "answers" not in block
-  # The turn's closing text is committed with its card, before it.
-  assert messages[-1]["blocks"][0]["type"] == "text"
+  # The turn's closing text is the turn's last item.
+  assert messages[-1]["blocks"][-1]["type"] == "text"
 
 
-def test_identical_retry_records_one_request_and_a_second_approval_is_a_second_entry(
+def test_identical_retry_records_one_request_and_a_second_approval_is_a_second_request(
   client, chat, approval_run,
 ):
   first = _record(client, chat, approval_run)
@@ -598,11 +590,9 @@ def test_identical_retry_records_one_request_and_a_second_approval_is_a_second_e
 
   _finish(chat, approval_run[0])
 
-  cards = [b for m in _row(chat.id)[1] for b in m.get("blocks", []) if b["type"] == "question"]
-  # Every open request is an entry of the one card, oldest first.
-  assert len(cards) == 1
-  assert [(entry["kind"], entry["question"], entry["action_key"])
-          for entry in cards[0]["questions"]] == [
+  # Every open request is shown, oldest first.
+  assert [(entry["kind"], entry["prompt"], entry["action_key"])
+          for entry in inputs.shown(chat.id)] == [
     ("approval", PROMPT["question"], PROMPT["work_key"]),
     ("approval", "Different action?", "platform:test-revision:other"),
   ]
@@ -669,12 +659,12 @@ def test_losing_approval_request_follows_the_owner_without_a_request(
   assert db.query(models.AgentWorkClaim).count() == 1
   assert db.query(models.GoalDependency).one().waiting_chat_id == other.id
   inputs.finish_turn(sink)
-  assert _row(other.id)[0] is None
+  assert _row(other.id)[0] is None and inputs.shown(other.id) == []
 
   from app.agent_work_claims import finish_work
   # The owner chose an option, so the action may complete.
   asked = db.query(models.OwnerInputRequest).filter_by(chat_id=chat.id, status="open").one()
-  asked.status, asked.answered_by, asked.answer_json = "answered", "card", {
+  asked.status, asked.answered_by, asked.answer_json = "answered", "owner", {
     "text": "Approve", "selected": ["0"]}
   db.commit()
   finish_work(db, owner_id=db.query(models.Owner).first().id, chat_id=chat.id,
@@ -737,29 +727,29 @@ def test_approval_without_action_identity_is_rejected_before_any_claim(
   assert db.query(models.OwnerInputRequest).count() == 0
 
 
-def test_unsaved_card_keeps_its_claim_and_request_for_the_next_turn_end(
+def test_a_failed_turn_end_keeps_the_claim_and_request_for_the_next_turn_end(
   client, chat, approval_run, monkeypatch, db,
 ):
-  writer = get_writer()
-  original = writer._persist_question_required
+  from app import chat_writer
 
-  def fail(*args, **kwargs):
-    raise RuntimeError("test write failed")
+  def fail(session):
+    session.rollback()
+    return False
 
   assert _record(client, chat, approval_run).status_code == 200
-  monkeypatch.setattr(writer, "_persist_question_required", fail)
-  inputs.publish_now(approval_run[0])
-  assert _row(chat.id)[0] is None
-  assert not any(b["type"] == "question" for b in approval_run[0].assistant_blocks)
+  with monkeypatch.context() as patch:
+    patch.setattr(chat_writer, "_commit_or_rollback", fail)
+    with pytest.raises(Exception, match="ShowOwnerRequests did not persist"):
+      inputs.publish_now(approval_run[0])
+  assert inputs.shown(chat.id) == []
   # Asking succeeded, so exact-action ownership stays reserved, and the
   # request stays open and unshown for the next turn end.
   claim = db.query(models.AgentWorkClaim).one()
   assert (claim.owner_chat_id, claim.released_at) == (chat.id, None)
   row = db.query(models.OwnerInputRequest).one()
-  assert row.status == "open" and row.published_question_id is None
-  monkeypatch.setattr(writer, "_persist_question_required", original)
+  assert row.status == "open" and row.shown_revision is None
   inputs.publish_now(approval_run[0])
-  assert _list_card_id(chat.id) == inputs.last_card(chat.id)["question_id"]
+  assert [entry["key"] for entry in inputs.shown(chat.id)] == ["approval"]
 
 
 def test_approval_requires_exact_agent_run_not_plain_owner_or_foreign_chat(
@@ -783,28 +773,6 @@ def test_approval_rejects_a_run_that_is_no_longer_current(
   )).result(timeout=5)
   assert _record(client, chat, approval_run).status_code == 401
   assert db.query(models.AgentWorkClaim).count() == 0
-
-
-def test_lost_broadcast_after_commit_keeps_the_saved_card_last(client, chat, approval_run, monkeypatch):
-  sink = approval_run[0]
-  original = sink.bc.publish
-
-  def fail(event):
-    if event.get("type") == "question":
-      raise RuntimeError("connection lost after commit")
-    original(event)
-
-  assert _record(client, chat, approval_run).status_code == 200
-  monkeypatch.setattr(sink.bc, "publish", fail)
-  inputs.publish_now(sink)
-  qid = _list_card_id(chat.id)
-  assert qid
-  # The committed card is shown on reload and stays the turn's last item; no
-  # "could not be shown" error is appended after it.
-  assert sink.assistant_blocks[-1]["question_id"] == qid
-  monkeypatch.setattr(sink.bc, "publish", original)
-  _finish(chat, sink)
-  assert _row(chat.id)[1][-1]["blocks"][-1]["question_id"] == qid
 
 
 def _control_against(client, monkeypatch, chat_id, run_token, headers):

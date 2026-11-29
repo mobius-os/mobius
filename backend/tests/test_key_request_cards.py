@@ -145,41 +145,31 @@ def test_a_new_key_ask_saves_a_waiting_key_card_in_the_agents_chat(client, chat,
 
 
 @pytest.mark.asyncio
-async def test_a_key_card_retires_the_open_list_card_until_it_is_answered(
+async def test_a_key_card_hides_the_open_requests_until_it_is_answered(
   client, chat, db, auth, start_agent_run, vault, no_wake, monkeypatch,
 ):
-  """The key card bars the chat: saving it retires the open request-list
-  card (and tells every shell so), no list card is shown while it waits, and
-  the next turn's end after the answer shows the requests again."""
+  """The key card bars the chat: while it waits the owner is offered no
+  request (and answers to them are refused), the turn that saved it shows
+  none, and once it is answered the requests are offered again, unchanged."""
   from app import owner_input_requests as requests
-  from app.routes import key_requests
 
   chat_id = chat.id
   for key, prompt in (("target", "Which release target?"), ("tone", "How formal?")):
     requests.record_request(db, chat_id=chat_id, run_id=None, goal_id=None, key=key,
-                         spec={"prompt": prompt})
+                            spec={"prompt": prompt})
   start_agent_run(chat)
   await inputs.complete_turn(chat_id, monkeypatch, f"key-{chat_id}-0", db=db)
-  [list_card] = inputs.cards(chat_id)
-  assert inputs.markers(chat_id) == (None, list_card["question_id"])
+  assert [item["key"] for item in inputs.shown(chat_id)] == ["target", "tone"]
 
-  changes = []
-  real_publish = key_requests.publish_owner_input_changed
-  monkeypatch.setattr(key_requests, "publish_owner_input_changed",
-                      lambda *args, **kwargs: (changes.append((args, kwargs)),
-                                               real_publish(*args, **kwargs)))
   asked = client.post(f"/api/chats/{chat_id}/key-request", headers=start_agent_run(chat), json=ASK)
   assert asked.status_code == 200, asked.text
   key_id = asked.json()["question_id"]
-  assert inputs.markers(chat_id) == (key_id, None)
-  assert changes == [((chat_id, "question"), {"question_id": key_id, "request_card_id": None})]
-  with SessionLocal() as session:
-    outcome = session.get(models.SavedDecisionCard, (chat_id, list_card["question_id"])).outcome_json
-    rows = requests.open_requests(session, chat_id)
-  assert outcome["kind"] == "superseded"
-  assert len(rows) == 2 and all(row.published_question_id is None for row in rows)
+  assert inputs.pending_card(chat_id) == key_id
+  assert inputs.shown(chat_id) == []
+  refused = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Casual"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "request_changed"
 
-  # The turn that saved the key card ends without a list card.
+  # The turn that saved the key card ends showing nothing over it.
   from app import chat as chat_mod
   from app.chat_event_sink import get_active_sink
 
@@ -192,21 +182,15 @@ async def test_a_key_card_retires_the_open_list_card_until_it_is_answered(
       bc=sink.bc, sink=sink, db=session, chat_id=chat_id, run_gen=None,
       provider_id="claude", cost_usd=0, close_browser=False,
     )
-  assert [card["question_id"] for card in inputs.cards(chat_id)] == [list_card["question_id"], key_id]
-  assert inputs.markers(chat_id) == (key_id, None)
+  assert [card["question_id"] for card in inputs.cards(chat_id)] == [key_id]
+  assert inputs.shown(chat_id) == []
 
   [request] = client.get("/api/keys", headers=auth).json()["requests"]
   denied = client.post("/api/keys/requests/agent-nasa/deny", headers=auth, json={"ticket": request["ticket"]})
   assert denied.status_code == 200, denied.text
   assert _answer(client, chat, auth, key_id, "deny").status_code == 202
-  assert inputs.markers(chat_id) == (None, None)
-
-  assert inputs.start_turn(chat_id, "after-key", owner_input=False)
-  await inputs.complete_turn(chat_id, monkeypatch, "after-key")
-  shown = inputs.cards(chat_id)[-1]
-  assert shown["input_requests"] is True and shown["question_id"] != list_card["question_id"]
-  assert [entry["request_key"] for entry in shown["questions"]] == ["target", "tone"]
-  assert inputs.markers(chat_id) == (None, shown["question_id"])
+  assert inputs.pending_card(chat_id) is None
+  assert [item["key"] for item in inputs.shown(chat_id)] == ["target", "tone"]
 
 
 def test_allow_is_recorded_only_after_the_owner_allowed_it_in_the_vault(client, chat, auth, agent_run, vault):

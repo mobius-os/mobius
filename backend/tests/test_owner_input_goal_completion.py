@@ -177,7 +177,7 @@ def test_an_approval_named_as_finished_completes_with_its_goal(client, owner_tok
   assert refused.status_code == 422 and "still open" in refused.text, refused.text
   with SessionLocal() as session:
     row = requests.open_request_by_key(session, chat_id, "publish")
-    row.status, row.answered_by, row.answer_json = "answered", "card", {
+    row.status, row.answered_by, row.answer_json = "answered", "owner", {
       "text": "Publish", "selected": ["0"]}
     session.commit()
   completed = _update(client, db, chat_id, finish)

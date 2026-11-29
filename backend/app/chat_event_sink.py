@@ -1576,7 +1576,6 @@ class ChatEventSink:
     *,
     secure_request: dict | None = None,
     activation_wait: dict | None = None,
-    notify_owner: bool = True,
   ) -> None:
     """Save-before-broadcast for an AskUserQuestion card.
 
@@ -1655,22 +1654,17 @@ class ChatEventSink:
     # The saved card owns its owner notification. Start it from the commit,
     # not the broadcast, so a lost live publish cannot drop it, and keep the
     # remote push off this save path (callers may hold the chat locks).
-    # ``notify_owner`` is False only for a request-list card that re-shows
-    # revisions the owner has already been shown.
-    if notify_owner:
-      from app.owner_input import notify_owner_input_card
-      self._start_side_task(
-        notify_owner_input_card(
-          self.chat_id, event["question_id"], event.get("questions") or [],
-        ),
-        failure_message="owner-input notification failed chat_id=%s",
-        warn=True,
-      )
+    from app.owner_input import notify_owner_input_card
+    self._start_side_task(
+      notify_owner_input_card(
+        self.chat_id, event["question_id"], event.get("questions") or [],
+      ),
+      failure_message="owner-input notification failed chat_id=%s",
+      warn=True,
+    )
     # Committed durably — now (and only now) show the card.
     self._publish_activity_frontier()
     self.bc.publish(event)
-    # A request-list card is saved only after the turn has ended by itself
-    # (`chat._publish_open_owner_requests`), so it is terminal by construction.
     # A key card (routes/key_requests.py) is saved inside the provider's tool
     # call: ending the turn here would reject that in-flight call before its
     # receipt reaches the tool. The turn ends at the next boundary instead —

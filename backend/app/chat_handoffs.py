@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class GoalCardHandoff:
   question_id: str
-  kind: str  # saved, in_turn or request_list
+  kind: str  # saved, in_turn or owner_requests
 
 
 @dataclass(frozen=True)
@@ -147,12 +147,11 @@ def native_handoffs(db: Session, chat_id: str, *, goal_id: str | None,
     elif pending is not None and pending.run_token == latest.id:
       card = GoalCardHandoff(question_id=pending.question_id, kind="in_turn")
   if card is None and goal_id is not None:
-    # A request-list card bars nothing, but a Goal whose own request it shows
-    # has handed its next step to the owner, whichever turn published it.
-    from app.owner_input_requests import goal_waits_on_request_card, shown_request_card
-    request_card_id = shown_request_card(db, chat_id)
-    if goal_waits_on_request_card(db, chat_id, goal_id, request_card_id):
-      card = GoalCardHandoff(question_id=request_card_id, kind="request_list")
+    # Open requests bar nothing, but a Goal shown waiting on its own request
+    # has handed its next step to the owner, whichever turn showed it.
+    from app.owner_input_requests import goal_waits_on_owner_requests
+    if goal_waits_on_owner_requests(db, chat_id, goal_id):
+      card = GoalCardHandoff(question_id="", kind="owner_requests")
   wait_query = _goal_waits(db, chat_id, goal_id).filter(
     (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
   )

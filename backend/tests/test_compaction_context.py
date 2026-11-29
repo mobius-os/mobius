@@ -253,11 +253,10 @@ async def test_codex_compaction_hook_returns_the_fresh_open_requests(chat):
 # Steering --------------------------------------------------------------------
 
 
-def _show_on_card(chat_id, key, card_id="shown-card"):
+def _show_to_owner(chat_id, key):
   with SessionLocal() as session:
     row = session.query(models.OwnerInputRequest).filter_by(chat_id=chat_id, key=key).one()
-    row.published_question_id = card_id
-    session.get(models.Chat, chat_id).open_request_card_id = card_id
+    row.shown_revision = row.revision
     session.commit()
 
 
@@ -287,7 +286,7 @@ def test_an_owner_steer_while_requests_are_open_says_to_settle_what_it_answers(
   create_broadcast(chat_id)
   _add(chat_id, "tone", "How formal should the changelog be?")
   if shown:
-    _show_on_card(chat_id, "tone")
+    _show_to_owner(chat_id, "tone")
 
   res = client.post(f"/api/chats/{chat_id}/messages",
                     json={"content": "Keep it casual"}, headers=auth)
@@ -295,7 +294,7 @@ def test_an_owner_steer_while_requests_are_open_says_to_settle_what_it_answers(
   assert res.status_code == 202 and res.json()["status"] == "steered", res.text
   text = (delivered[0] if provider == "codex"
           else steer_harness._claude_attempts(handle)[0].text)
-  # Only a request already on a card was passed over; one recorded in this
+  # Only a request already shown was passed over; one recorded in this
   # turn has not been shown, so the message is not written instead of it.
   assert ("owner_message" in text) is shown
   # The running context holds what it asked: the open keys, not the list.

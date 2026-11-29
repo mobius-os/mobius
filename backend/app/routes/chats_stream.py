@@ -40,6 +40,7 @@ from app.chat_writer import (
   cid_of,
   ensure_user_cid,
   get_writer,
+  PressRestartRequest,
   RestartCardActionConflict,
   ResolvePlatformRestartCard,
   RestartCardStateChanged,
@@ -382,7 +383,8 @@ _KEEPALIVE_INTERVAL = 30  # seconds
 # identity, or a durable transcript boundary that tells the client to refresh.
 _SNAPSHOT_REPLAY_EVENT_TYPES = frozenset({
   "answers_applied",
-  "input_request_settled",
+  # The whole current projection; the newest is the state.
+  "owner_requests_changed",
   "app_updated",
   "build_phase",
   # A complete current reading; the log keeps only the newest.
@@ -565,18 +567,6 @@ async def _append_restart_feedback_to_pending(
   )
 
 
-def _no_longer_open(exc: Exception) -> HTTPException:
-  """The 410 for an answer the card no longer accepts.
-
-  A card whose request changed while the owner answered carries a code the
-  client can act on (`{"code": "card_out_of_date", "message": ...}`).
-  """
-  message = str(exc) or "The question is no longer accepting answers."
-  if isinstance(exc, questions.QuestionCardChanged):
-    return HTTPException(status_code=410, detail={"code": exc.code, "message": message})
-  return HTTPException(status_code=410, detail=message)
-
-
 async def _submit_pending_message(
   chat: models.Chat, db: Session, command: AppendPending,
 ) -> dict:
@@ -586,134 +576,12 @@ async def _submit_pending_message(
     result = await await_ack(ack)
   except (RestartCardStateChanged, RestartCardActionConflict, ScopedStartRefused):
     raise
-  except questions.QuestionNoLongerOpen as exc:
-    # A newer request-list card took over after the route's own check, or a
-    # request on it changed.
-    raise _no_longer_open(exc) from exc
-  except questions.AnswerConflict as exc:
-    # The writer refused what this submission tried to settle on the card.
-    raise HTTPException(status_code=409, detail=str(exc)) from exc
   except Exception as exc:
     raise _message_persist_unavailable(exc, chat_id=chat.id) from exc
   # Reflect the committed state on the request's session so a later
   # `db.refresh(chat)` in this handler sees the actor's write.
   db.expire(chat)
   return result
-
-
-def _log_refused_card_selection(
-  chat_id: str, body: schemas.SendMessage, exc: HTTPException,
-) -> None:
-  """One INFO line for a refused send that selects options on a card (a
-  Restart now press included): the entries it selected, the status, code and
-  reason; never answers or content."""
-  detail = exc.detail if isinstance(exc.detail, dict) else {"message": exc.detail}
-  log.info(
-    "Card selection refused chat_id=%s question_id=%s entries=%s status=%s code=%s reason=%s",
-    chat_id, body.question_id, ",".join(sorted(body.selected_options)), exc.status_code,
-    detail.get("code") or "-", str(detail.get("message") or "")[:200],
-  )
-
-
-def _restart_entry_press(
-  chat: models.Chat, body: schemas.SendMessage,
-) -> tuple[str, str] | None:
-  """(request id, option id) when this send presses Restart now on a restart
-  entry of a request-list card; None for anything else.
-
-  A selection naming a restart entry is the press. It must stand alone: no
-  other selection, no answer but that entry's own label, and no files.
-  """
-  from app.owner_input_requests import RESTART, entry_kind
-
-  selections = body.selected_options
-  card = questions.saved_question(chat, body.question_id) if selections else None
-  if not isinstance(card, dict) or not card.get("input_requests"):
-    return None
-  restart_ids = {
-    question.get("id") for question in card.get("questions") or []
-    if isinstance(question, dict) and entry_kind(question) == RESTART
-  }
-  pressed = restart_ids.intersection(selections)
-  if not pressed:
-    return None
-  request_id = next(iter(pressed))
-  entry = next(q for q in card["questions"] if q.get("id") == request_id)
-  chosen = selections[request_id]
-  allowed_answers = ({}, {entry.get("question"): "Restart now"}, {request_id: "Restart now"})
-  if (len(selections) != 1 or not isinstance(chosen, list) or len(chosen) != 1
-      or not isinstance(chosen[0], str) or (body.answers or {}) not in allowed_answers):
-    raise HTTPException(
-      status_code=409,
-      detail="Restart now is pressed on its own; send other answers separately.",
-    )
-  if body.attachments:
-    raise HTTPException(409, detail="A Restart card can't take files. Remove the attachment to continue.")
-  return request_id, chosen[0]
-
-
-async def _press_restart_entry(
-  chat: models.Chat, body: schemas.SendMessage, request_id: str, option_id: str,
-  *, restore_archived: bool,
-) -> JSONResponse:
-  """Settle Restart now for one entry and dispatch the restart at most once.
-
-  The writer re-matches the card, entry, option and wait and answers the
-  request in the same commit that approves the restart; only a first press
-  dispatches. The rest of the card stays open and answerable.
-  """
-  chat_id = chat.id
-  async with chat_queue.get_transition_lock(chat_id):
-    async with chat_queue.get_lock(chat_id):
-      try:
-        result = await await_ack(get_writer().submit(ResolvePlatformRestartCard(
-          chat_id=chat_id, run_token="", question_id=body.question_id or "",
-          selected_option_id=option_id, request_id=request_id,
-          restore_archived=restore_archived,
-        )))
-      except RestartCardStateChanged as exc:
-        raise HTTPException(status_code=410, detail={
-          "code": "question_state_changed",
-          "message": "This restart is no longer offered on this card.",
-        }) from exc
-      except RestartCardActionConflict as exc:
-        raise HTTPException(status_code=409, detail={
-          "code": "restart_action_conflict", "message": str(exc),
-        }) from exc
-      except Exception as exc:
-        log.exception("Restart entry press failed chat_id=%s question_id=%s",
-                      chat_id, body.question_id)
-        raise HTTPException(
-          status_code=503,
-          detail="Möbius could not save that Restart choice. Please try again.",
-        ) from exc
-  event = {
-    "type": "input_request_settled", "question_id": body.question_id,
-    "request_id": request_id, "kind": "restart", "state": result["state"],
-  }
-  from app.chat_event_sink import get_active_sink
-  sink = get_active_sink(chat_id)
-  bc = get_broadcast(chat_id)
-  if sink is not None:
-    sink.publish(event)
-  elif bc is not None:
-    bc.publish(event)
-  background = None
-  if result["dispatch"]:
-    async def execute_restart() -> None:
-      from app.restart_util import restart_this_worker
-      await restart_this_worker()
-    background = BackgroundTask(execute_restart)
-  return JSONResponse(status_code=202, content={
-    "status": result["status"],
-    "answer_turn": "none",
-    "running": is_chat_running(chat_id),
-    "question_id": body.question_id,
-    "request_id": request_id,
-    "state": result["state"],
-    "platform_action": result["platform_action"],
-    "action_id": result["action_id"],
-  }, background=background)
 
 
 def _answer_delivered_response(chat_id: str) -> JSONResponse:
@@ -874,16 +742,6 @@ def _confine_agent_card_answer(
     selected_options=body.selected_options,
     question_id=body.question_id,
   )
-
-
-def _answer_selections(body: schemas.SendMessage) -> dict:
-  """The option picks an `answers_applied` event carries, as the card saved them.
-
-  A live card reads its picks from this record, not from label text, so text
-  the owner typed (even text equal to a label) shows as typed in every tab.
-  """
-  return ({"selected_options": body.selected_options}
-          if body.selected_options is not None else {})
 
 
 def _is_exact_agent_card_retry(
@@ -1059,12 +917,6 @@ async def send_message(
   )
   try:
     return await _send_message_impl(body, chat_id, principal, db, restore)
-  except HTTPException as exc:
-    # A refused card selection, a Restart now press included, leaves one
-    # INFO line.
-    if body.selected_options and body.question_id:
-      _log_refused_card_selection(chat_id, body, exc)
-    raise
   finally:
     if was_archived:
       db.rollback()  # See the writer's committed row, including on a later 410.
@@ -1132,20 +984,6 @@ async def _send_message_impl(
     body = _confine_agent_card_answer(body, exact_card)
     if exact_retry:
       agent_exact_retry = _is_exact_agent_card_retry(body, exact_card)
-
-  # Restart now on a restart entry of the request-list card is its own
-  # platform action, routed to the restart resolver for that entry; written
-  # feedback for it is an ordinary card answer below.
-  # It is recognised before every check meant for ordinary sends (queueing, a
-  # running turn, the resource floors, model admission): none of them guards
-  # anything a restart press needs. What still applies is above (the caller's
-  # authority over this chat) and inside the writer (current card, revision,
-  # option, and at most one dispatch).
-  entry_press = _restart_entry_press(chat, body)
-  if entry_press is not None:
-    return await _press_restart_entry(
-      chat, body, *entry_press, restore_archived=restore_archived,
-    )
 
   # A typed Restart card is a platform action, not a prose continuation. The
   # writer re-matches the exact card and option identity inside its mutation;
@@ -1462,8 +1300,6 @@ async def _send_message_impl(
           )))
       except questions.AnswerConflict as exc:
         raise HTTPException(409, detail=str(exc)) from exc
-      except questions.QuestionNoLongerOpen as exc:
-        raise _no_longer_open(exc) from exc
       except Exception as exc:
         log.warning("Quiet answer did not persist chat_id=%s: %s", chat_id, exc)
         raise HTTPException(503, detail="Could not save your answer; please try again.") from exc
@@ -1474,7 +1310,7 @@ async def _send_message_impl(
         schedule_claim_settlement(chat_id)
         from app.chat_event_sink import get_active_sink
         event = {"type": "answers_applied", "question_id": body.question_id,
-                 "answers": body.answers, "answer_turn": "none", **_answer_selections(body)}
+                 "answers": body.answers, "answer_turn": "none"}
         sink = get_active_sink(chat_id)
         bc = get_broadcast(chat_id)
         if sink is not None:
@@ -1518,7 +1354,7 @@ async def _send_message_impl(
 
         event = {
           "type": "answers_applied", "question_id": body.question_id,
-          "answers": body.answers, **_answer_selections(body),
+          "answers": body.answers,
           "attachments": body.attachments or [],
         }
         sink = get_active_sink(chat_id)
@@ -1603,7 +1439,7 @@ async def _send_message_impl(
         event = {
           "type": "answers_applied",
           "question_id": body.question_id or pending.question_id,
-          "answers": body.answers, **_answer_selections(body),
+          "answers": body.answers,
         }
         sink = get_active_sink(chat_id)
         bc = get_broadcast(chat_id)
@@ -1664,7 +1500,7 @@ async def _send_message_impl(
           bc.publish({
             "type": "answers_applied",
             "question_id": body.question_id,
-            "answers": body.answers, **_answer_selections(body),
+            "answers": body.answers,
             "attachments": body.attachments or [],
           })
       except chat_queue.PendingAdmissionBlocksPromotion as exc:
@@ -1948,9 +1784,9 @@ async def _send_message_locked(
         # key. The running context holds the requests it asked, so the keys are
         # enough. Read now, so they are the ones this message lands beside; only
         # the provider's copy is framed. The message is written instead of
-        # answering only when the writer found a card showing an open request as
-        # it accepted the message (`_past_request_card`); one recorded earlier
-        # in this turn has not been shown yet. A helper chat records no
+        # answering only when the writer found an open request shown to the
+        # owner as it accepted the message (`_past_request_card`); one recorded
+        # earlier in this turn has not been shown yet. A helper chat records no
         # requests, so it never gets this list.
         from app.owner_input_requests import build_open_requests_context
         requests_text = build_open_requests_context(
@@ -2245,6 +2081,156 @@ async def _send_message_locked(
       **({} if manual_resume else {"message": user_msg}),
     },
   )
+
+
+# ---- Answering the owner's requests -------------------------------------------
+
+def _request_changed(exc) -> HTTPException:
+  return HTTPException(status_code=409, detail={
+    "code": exc.code, "message": str(exc),
+    **({"request_ids": exc.request_ids} if hasattr(exc, "request_ids") else {}),
+  })
+
+
+def _owner_requests_now(db: Session, chat_id: str) -> list[dict]:
+  from app.owner_input_requests import owner_requests
+
+  db.expire_all()
+  chat = db.get(models.Chat, chat_id)
+  return owner_requests(db, chat) if chat is not None else []
+
+
+@router.post(
+  "/{chat_id}/input-requests/answers",
+  status_code=202,
+  dependencies=[Depends(reject_cross_site)],
+)
+async def answer_owner_requests(
+  body: schemas.OwnerRequestAnswers,
+  chat_id: str,
+  principal: Principal = Depends(get_chat_view_principal),
+  db: Session = Depends(get_db),
+):
+  """Answer some or all of the chat's open requests, by id and revision.
+
+  The answers and the one hidden continuation that carries them to the agent
+  commit together (`AppendPending.owner_answers`); the continuation starts a
+  turn now, or waits behind the running one. Refused whole, with nothing
+  written, when any item names a request no longer offered at that revision.
+  Any participant that can read the chat may answer a question; only the
+  owner settles an approval or a restart. A retry with the same ``cid`` is
+  acknowledged without a second answer.
+  """
+  require_chat_embed_operation(principal, "chat:send")
+  owner = is_owner_input_principal(principal)
+  restore = principal.scope == "owner" and owner
+  chat = get_active_chat_for_principal(db, chat_id, principal)
+  was_archived = bool(restore and chat.archived_at)
+  attachments = _canonical_question_attachments(chat, body.attachments, None)
+  user_msg = {
+    "role": "user", "hidden": True, "kind": "continuation",
+    "continuation_reason": "question_answer",
+    "content": _content_with_uploads(chat, "", attachments),
+    "ts": int(time.time() * 1000),
+    **({"cid": body.cid} if body.cid else {}),
+    **({"attachments": attachments} if attachments else {}),
+  }
+  ensure_user_cid(user_msg)
+  from app.owner_input_requests import RequestError
+  try:
+    async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
+      if not is_chat_running(chat_id) and not await _model_available_for_queued_start(chat):
+        raise _model_selection_required_conflict()
+      try:
+        result = await await_ack(get_writer().submit(AppendPending(
+          chat_id=chat_id, run_token="", user_msg=user_msg, front=True,
+          owner_answers=[item.model_dump() for item in body.answers],
+          initiated_by_app_id=principal.app_id,
+          browser_grant_id=principal.browser_grant_id,
+          owner_input=owner, restore_archived=restore,
+        )))
+      except RequestError as exc:
+        raise _request_changed(exc) from exc
+      except Exception as exc:
+        raise _message_persist_unavailable(exc, chat_id=chat_id) from exc
+      started = None
+      if not result.get("duplicate") and not is_chat_running(chat_id):
+        try:
+          started = await start_queued_owner_continuation(chat_id, db)
+        except chat_queue.PendingAdmissionBlocksPromotion:
+          # Durable and queued; the blocking admission (a restart, a
+          # barrier) releases it as it would any queued message.
+          started = None
+  finally:
+    if was_archived:
+      db.rollback()
+      chat = get_active_chat_for_principal(db, chat_id, principal)
+      if chat.archived_at is None:
+        chat_archive.publish_archive_changed(chat)
+  from app.chat import publish_owner_requests_changed
+  publish_owner_requests_changed(chat_id)
+  return JSONResponse(status_code=202, content={
+    "status": "duplicate" if result.get("duplicate") else "started" if started else "queued",
+    "answer_turn": "none" if result.get("duplicate") else "new" if started else "queued",
+    "message": started or result["stored"],
+    "requests": _owner_requests_now(db, chat_id),
+  })
+
+
+@router.post(
+  "/{chat_id}/input-requests/{request_id}/restart",
+  status_code=202,
+  dependencies=[Depends(reject_cross_site)],
+)
+async def press_restart_request(
+  body: schemas.RestartRequestPress,
+  chat_id: str,
+  request_id: str,
+  principal: Principal = Depends(get_chat_view_principal),
+  db: Session = Depends(get_db),
+):
+  """Restart now on an open restart request, dispatched at most once.
+
+  Only the owner presses it. The writer approves the request's activation
+  wait and answers it in one commit and dispatches only on that commit; a
+  repeat finds the recorded press. It is not a message: no ordinary send
+  check (queueing, a running turn, model admission) guards anything it needs.
+  """
+  require_chat_embed_operation(principal, "chat:send")
+  if not is_owner_input_principal(principal):
+    raise HTTPException(403, detail="Only the owner can restart Möbius.")
+  chat = get_active_chat_for_principal(db, chat_id, principal)
+  async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
+    try:
+      result = await await_ack(get_writer().submit(PressRestartRequest(
+        chat_id=chat_id, request_id=request_id, revision=body.revision,
+        restore_archived=principal.scope == "owner" and bool(chat.archived_at),
+      )))
+    except RestartCardStateChanged as exc:
+      raise HTTPException(status_code=409, detail={
+        "code": "request_changed", "message": "This restart is no longer offered.",
+        "request_ids": [request_id],
+      }) from exc
+    except RestartCardActionConflict as exc:
+      raise HTTPException(status_code=409, detail={
+        "code": "restart_unavailable", "message": str(exc),
+      }) from exc
+    except Exception as exc:
+      log.exception("Restart press failed chat_id=%s request_id=%s", chat_id, request_id)
+      raise HTTPException(
+        status_code=503, detail="Möbius could not save that Restart choice. Please try again.",
+      ) from exc
+  from app.chat import publish_owner_requests_changed
+  publish_owner_requests_changed(chat_id)
+  background = None
+  if result["dispatch"]:
+    async def execute_restart() -> None:
+      from app.restart_util import restart_this_worker
+      await restart_this_worker()
+    background = BackgroundTask(execute_restart)
+  return JSONResponse(status_code=202, content={
+    "status": result["status"], "requests": _owner_requests_now(db, chat_id),
+  }, background=background)
 
 
 @router.delete(
