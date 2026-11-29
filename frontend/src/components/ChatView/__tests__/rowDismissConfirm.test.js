@@ -72,16 +72,27 @@ test('a wait that fires while armed disarms, so one tap never withdraws its foll
   assert.equal(cancelled, 1)
 })
 
-test('a held Enter confirms nothing: a repeated keydown cancels its click', () => {
+test('a held Enter confirms nothing: a repeated Enter keydown cancels its click', () => {
   const view = mount(h(RowDismissButton, props({ onConfirm() {} })))
   const button = view.container.querySelector('button')
-  const prevented = repeat => {
+  const prevented = (key, repeat) => {
     let called = false
-    fire(button, 'onKeyDown', { key: 'Enter', repeat, preventDefault() { called = true } })
+    fire(button, 'onKeyDown', { key, repeat, preventDefault() { called = true } })
     return called
   }
-  assert.equal(prevented(true), true)
-  assert.equal(prevented(false), false)
+  assert.equal(prevented('Enter', true), true)
+  assert.equal(prevented('Enter', false), false)
+  assert.equal(prevented('Tab', true), false, 'a held Tab still moves past the ×')
+})
+
+test('keyboard focus keeps Confirm armed, and leaving the button disarms it', () => {
+  const view = mount(h(RowDismissButton, props({ onConfirm() {} })))
+  const button = view.container.querySelector('button')
+  fire(button, 'onFocus', { currentTarget: { matches: () => true } })
+  click(button)
+  assert.equal(button.hasAttribute('data-armed'), true)
+  fire(button, 'onBlur')
+  assert.equal(button.hasAttribute('data-armed'), false)
 })
 
 test('arming is announced politely, since a focused button may not re-read its label', () => {

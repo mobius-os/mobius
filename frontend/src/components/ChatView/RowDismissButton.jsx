@@ -29,7 +29,7 @@ export function RowDismissButton({
         onPointerDown={keepComposerFocus}
         // Each repeat of a held Enter would click again, arming and then
         // confirming; cancelling a repeat's default cancels its click.
-        onKeyDown={e => { if (e.repeat) e.preventDefault() }}
+        onKeyDown={e => { if (e.repeat && e.key === 'Enter') e.preventDefault() }}
         onClick={tap}
         onFocus={onFocus}
         onBlur={onBlur}
