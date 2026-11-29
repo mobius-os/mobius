@@ -7,7 +7,6 @@ import { useDisclosureState } from './disclosureState.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { effectiveToolName, toolActivityIcon, toolCallLabel } from './toolActivityLabel.js'
 
-const KIND_LABELS = { approval: 'Approval', restart: 'Restart Möbius', secret: 'Secure input' }
 
 /**
  * Rendered by ToolBlock for an `owner_input` call, in the generic tool row's
@@ -22,7 +21,8 @@ export default function OwnerInputActivity({ t, asked, chatId, compact = false, 
   const detailId = useId()
   const label = toolCallLabel(t)
   const iconKind = toolActivityIcon(effectiveToolName(t))
-  const facts = [asked.op, asked.key, asked.kind && (KIND_LABELS[asked.kind] || asked.kind)].filter(Boolean).join(' · ')
+  // Only an approval's kind adds meaning; the op name and key never show.
+  const facts = asked.kind === 'approval' ? 'Approval' : ''
   return (
     <div className={`chat__tool chat__tool--${t.status === 'running' ? 'running' : 'done'}${compact ? ' chat__tool--compact' : ''}`}>
       <button

@@ -27,7 +27,8 @@ const vite = await createSsrRenderServer({
 after(() => vite.close())
 const { OwnerAnswersItem } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
-const { ownerInputAsked } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
+const { ownerInputAsked, toolCallLabel } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
+const { toolGroupPastSummary } = await vite.ssrLoadModule('/src/components/ChatView/groupBlocks.js')
 const { _resetDisclosureStateForTests, persistDisclosureOpen } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
 
 beforeEach(() => { values.clear(); _resetDisclosureStateForTests() })
@@ -68,6 +69,31 @@ test('a file sent with an answer shows under that answer in its history row', ()
   assert.doesNotMatch(regions, /chat__attachments/)
 })
 
+test('an owner_input row says what was asked, by kind, and a stretch counts them', () => {
+  const call = (input, status = 'done') => ({ type: 'tool', tool: 'mcp__mobius_control__owner_input', input: JSON.stringify(input), status })
+  const cases = [
+    [{ op: 'add', key: 'tone', prompt: 'How formal?' }, 'Asked a question', 'Asking a question'],
+    [{ op: 'add', key: 'p', kind: 'approval', prompt: 'Publish?' }, 'Asked for approval', 'Asking for approval'],
+    [{ op: 'add', key: 'r', kind: 'restart' }, 'Asked for a restart', 'Asking for a restart'],
+    [{ op: 'add', key: 's', kind: 'secret', title: 'Mail key' }, 'Asked for a secure input', 'Asking for a secure input'],
+    [{ op: 'update', key: 'tone', prompt: 'How formal now?' }, 'Updated a question', 'Updating a question'],
+    [{ op: 'update', key: 'p', kind: 'approval' }, 'Updated an approval request', 'Updating an approval request'],
+    [{ op: 'withdraw', key: 'tone', reason: 'Moot' }, 'Withdrew a question', 'Withdrawing a question'],
+    [{ op: 'resolve', key: 'tone', answer: 'Plain' }, 'Marked a question answered', 'Marking a question answered'],
+    [{ op: 'list' }, 'Checked open questions', 'Checking open questions'],
+  ]
+  for (const [input, past, present] of cases) {
+    assert.equal(toolCallLabel(call(input)), past)
+    assert.equal(toolCallLabel(call(input, 'running')), present)
+  }
+  const stretch = [
+    call({ op: 'add', key: 'a', prompt: 'A?' }), call({ op: 'add', key: 'b', prompt: 'B?' }),
+    call({ op: 'add', key: 'p', kind: 'approval', prompt: 'P?' }), { type: 'tool', tool: 'Bash', input: 'ls', status: 'done' },
+  ]
+  assert.equal(toolGroupPastSummary(stretch), 'Asked 2 questions, asked for approval, ran a command')
+  assert.equal(toolGroupPastSummary([call({ op: 'add', key: 'a', prompt: 'A?' })]), 'Asked a question')
+})
+
 const askJson = JSON.stringify({
   op: 'add', key: 'publish', kind: 'approval', prompt: 'Publish the notes?', context: 'They are reviewed.',
   options: [{ label: 'Publish', description: 'Post them now.' }, { label: 'Not now' }],
@@ -87,11 +113,12 @@ test('the owner_input tool row expands to what the agent asked', () => {
   const t = { type: 'tool', tool: 'mcp__mobius_control__owner_input', tool_use_id: 'ask-1', input: askJson, status: 'done' }
   const render = () => renderToStaticMarkup(createElement(ToolBlock, { t, chatId: 'chat-1', disclosureKey: 'reply:tool:ask-1' }))
   const folded = render()
-  assert.match(folded, /aria-expanded="false"[^>]*>[\s\S]*Noted what I need from you/)
+  assert.match(folded, /aria-expanded="false"[^>]*>[\s\S]*Asked for approval/)
   assert.doesNotMatch(folded, /Publish the notes\?/, 'folded until opened')
   persistDisclosureOpen('chat-1', 'reply:tool:ask-1', true)
   const opened = render()
-  assert.match(opened, /add · publish · Approval/)
+  assert.match(opened, /Approval/)
+  assert.doesNotMatch(opened, /\badd\b|\bpublish\b · /, 'never the op name or the request key')
   assert.match(opened, /Publish the notes\?/)
   assert.match(opened, /They are reviewed\./)
   assert.match(opened, /Publish[\s\S]*Post them now\.[\s\S]*Not now/)
