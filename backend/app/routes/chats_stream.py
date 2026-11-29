@@ -362,7 +362,10 @@ async def send_owner_message_to_helper(
       # The writer accepted a message that becomes a new helper run, so its
       # result is the parent's to receive on its wake path, like
       # message_agent's follow-up. A steer leaves the running turn's routing
-      # as it was. Nothing can run the message before this commits.
+      # as it was. Nothing can run the message before this commits. A steer
+      # the turn accepted but ended before consuming becomes a new turn with
+      # the flag unchanged, so a parent that claimed the result inline is not
+      # woken for that turn.
       db.rollback()
       row.notify_parent_on_complete = True
       db.commit()
