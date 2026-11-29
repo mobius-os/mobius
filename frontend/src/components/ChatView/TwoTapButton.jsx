@@ -1,6 +1,8 @@
 /* The one button for actions that end something (clear a Goal, stop a wait):
    the first tap arms it and shows its `armed` face; a second tap within
-   TWO_TAP_WINDOW_MS acts; otherwise it returns to its resting face. */
+   TWO_TAP_WINDOW_MS acts; otherwise it returns to its resting face. A screen
+   reader hears the arming through a polite status beside the button, since a
+   focused button's changed label is often not re-read. */
 import { Check, X } from '@openai/apps-sdk-ui/components/Icon'
 import useTwoTapConfirm from './hooks/useTwoTapConfirm.js'
 
@@ -8,23 +10,29 @@ export default function TwoTapButton({
   onConfirm, resetKey, label, confirmLabel, armed: armedFace, children,
   className, armedClassName, disabled = false, busy = false, onPointerDown,
 }) {
-  const { armed, tap } = useTwoTapConfirm(onConfirm, { resetKey })
-  const showArmed = armed && !disabled
+  const { armed: showArmed, tap, onFocus, onBlur } = useTwoTapConfirm(onConfirm, { resetKey, disabled })
   const accessibleLabel = showArmed ? confirmLabel : label
   return (
-    <button
-      type="button"
-      className={`${className}${showArmed && armedClassName ? ` ${armedClassName}` : ''}`}
-      data-armed={showArmed || undefined}
-      disabled={disabled}
-      aria-busy={busy || undefined}
-      aria-label={accessibleLabel}
-      title={accessibleLabel}
-      onPointerDown={onPointerDown}
-      onClick={tap}
-    >
-      {showArmed ? armedFace : children}
-    </button>
+    <>
+      <button
+        type="button"
+        className={`${className}${showArmed && armedClassName ? ` ${armedClassName}` : ''}`}
+        data-armed={showArmed || undefined}
+        disabled={disabled}
+        aria-busy={busy || undefined}
+        aria-label={accessibleLabel}
+        title={accessibleLabel}
+        onPointerDown={onPointerDown}
+        onClick={tap}
+        onFocus={onFocus}
+        onBlur={onBlur}
+      >
+        {showArmed ? armedFace : children}
+      </button>
+      <span className="chat__sr-only" role="status" aria-live="polite">
+        {showArmed ? 'Press again to confirm.' : ''}
+      </span>
+    </>
   )
 }
 

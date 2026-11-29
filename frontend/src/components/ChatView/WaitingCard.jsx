@@ -27,6 +27,7 @@ export default function WaitingCard({
           busy={dismiss.pending}
           disabled={dismiss.disabled}
           onConfirm={dismiss.onConfirm}
+          resetKey={dismiss.resetKey}
         />}
       </div>
       {action && <div className="chat__wait-action">

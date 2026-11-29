@@ -53,6 +53,47 @@ test('a new target disarms the control, so an arming never carries to another Go
   })
 })
 
+test('an arming belongs to its target: a key that comes back does not re-arm', () => {
+  withClock(() => {
+    let acted = 0
+    const { result, rerender } = renderHook(key => useTwoTapConfirm(() => { acted += 1 }, { resetKey: key }), 'wait:Stop waiting')
+    result.current.tap()
+    rerender('wait:Stop follow-up')
+    rerender('wait:Stop waiting')
+    assert.equal(result.current.armed, false)
+    result.current.tap()
+    assert.equal(acted, 0)
+  })
+})
+
+test('focus pauses the window and blur disarms', () => {
+  withClock(() => {
+    let acted = 0
+    const { result } = renderHook(() => useTwoTapConfirm(() => { acted += 1 }))
+    result.current.onFocus()
+    result.current.tap()
+    mock.timers.tick(TWO_TAP_WINDOW_MS * 3)
+    assert.equal(result.current.armed, true)
+    result.current.onBlur()
+    assert.equal(result.current.armed, false)
+    result.current.tap()
+    mock.timers.tick(TWO_TAP_WINDOW_MS)
+    assert.equal(result.current.armed, false, 'unfocused, the window applies again')
+    assert.equal(acted, 0)
+  })
+})
+
+test('a disabled control is never armed', () => {
+  withClock(() => {
+    const { result, rerender } = renderHook(disabled => useTwoTapConfirm(() => {}, { disabled }), false)
+    result.current.tap()
+    rerender(true)
+    assert.equal(result.current.armed, false)
+    rerender(false)
+    assert.equal(result.current.armed, false)
+  })
+})
+
 test('the window is about three seconds', () => {
   assert.equal(TWO_TAP_WINDOW_MS, 3000)
 })

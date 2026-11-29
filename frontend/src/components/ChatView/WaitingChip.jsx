@@ -85,6 +85,9 @@ export function WaitCard({
         disabled: wait.can_withdraw === false,
         error: stop.error,
         onConfirm: onCancel,
+        // A wait that fires while armed turns Stop waiting into Stop
+        // follow-up; the new action needs its own two taps.
+        resetKey: `${wait.id}:${stopLabel}`,
       } : null}
       rows={[
         { label: 'Waiting for', value: presentation.condition, primary: true },
