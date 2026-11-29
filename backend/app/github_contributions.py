@@ -3022,14 +3022,15 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
     return unavailable("The complete receipt omitted the PR number.")
   try:
     title, body = _desired_public_text(candidate, patch, branch)
-    if action == "pr_update":
-      _reviewed_existing_pr_metadata(candidate)
+    old_text = (
+      _reviewed_existing_pr_metadata(candidate) if action == "pr_update" else None
+    )
   except ContributionSubmitError:
     return changed("The exact reviewed PR text witness is incomplete.")
   if body is None:
     return unavailable("The signed screenshot publication witness is incomplete.")
   if action == "pr_update" and effect == "update_pr" and (
-    (title, body) != _reviewed_existing_pr_metadata(candidate)
+    (title, body) != old_text
   ) and (
     request.get("title") != title
     or request.get("body") != body
@@ -3111,10 +3112,13 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
   url = f"https://github.com/{repo_name}/pull/{raw_number}"
   if (live.get("number") != raw_number or live.get("html_url") != url
       or remote_repo.get("full_name") != head_repo or head.get("ref") != branch
-      or head.get("sha") != head_sha or base_repo.get("full_name") != repo_name
-      # An update still showing its old text is resent by Update PR, not here.
-      or live.get("title") != title or live.get("body") != body):
-    return changed("The public PR identity or text differs from the signed review.")
+      or head.get("sha") != head_sha or base_repo.get("full_name") != repo_name):
+    return changed("The public PR identity differs from the signed review.")
+  if (live.get("title"), live.get("body")) != (title, body):
+    # The old text means the edit has not landed; sending it again is safe.
+    if (live.get("title"), live.get("body")) == old_text:
+      return pending("GitHub still shows the old PR text. Send the update again.")
+    return changed("The public PR text differs from the signed review.")
   if remote_base.get("ref") != base:
     # Only a successor's signed retarget can still be on its way; any other
     # base is a positive conflict with the reviewed target.
