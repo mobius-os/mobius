@@ -1,13 +1,12 @@
 /* ProgressRail renders the shared compact status sequence above the composer. */
 
 import { useEffect, useState } from 'react'
-import { Check, ChevronRight, X } from '@openai/apps-sdk-ui/components/Icon'
+import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
+import { RowDismissButton } from './TwoTapButton.jsx'
 
 function ProgressStep({ item, detailsExpanded, onDetailsToggle, onClear, onAction }) {
   const [labelExpanded, setLabelExpanded] = useState(false)
-  const [clearConfirmed, setClearConfirmed] = useState(false)
   useEffect(() => setLabelExpanded(false), [item.label])
-  useEffect(() => setClearConfirmed(false), [item.clearConfirmationKey])
 
   const hasDetails = !!item.details
   const expanded = hasDetails ? detailsExpanded : labelExpanded
@@ -83,29 +82,13 @@ function ProgressStep({ item, detailsExpanded, onDetailsToggle, onClear, onActio
         </button>
       )}
       {clearable && (
-        <button
-          type="button"
-          className={`chat__progress-clear${clearConfirmed
-            ? ' chat__progress-clear--confirm'
-            : ''}`}
-          // Keep composer focus (and the soft keyboard) put when clearing.
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={() => {
-            if (clearConfirmed) onClear(item)
-            else setClearConfirmed(true)
-          }}
+        <RowDismissButton
           // Label text is item-supplied so the shared rail stays domain-neutral.
-          aria-label={clearConfirmed
-            ? (item.clearConfirmLabel || 'Confirm clear')
-            : (item.clearLabel || 'Clear')}
-          title={clearConfirmed
-            ? (item.clearConfirmLabel || 'Confirm clear')
-            : (item.clearLabel || 'Clear')}
-        >
-          {clearConfirmed
-            ? <Check width={14} height={14} aria-hidden="true" />
-            : <X width={14} height={14} aria-hidden="true" />}
-        </button>
+          label={item.clearLabel || 'Clear'}
+          confirmLabel={item.clearConfirmLabel || 'Confirm clear'}
+          resetKey={item.clearConfirmationKey}
+          onConfirm={() => onClear(item)}
+        />
       )}
     </span>
   )
