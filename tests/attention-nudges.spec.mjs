@@ -12,6 +12,7 @@
 import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -59,13 +60,7 @@ for (const scenario of SCENARIOS) {
   test(`${scenario.name} nudge clears the composer and lands at the physical tail`, async ({ page }) => {
     await page.setViewportSize({ width: 1512, height: 861 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-        || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-        || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 },
-    )
+    await waitForChatShell(page)
 
     const chat = await createTaggedChat(page, scenario.label)
     expect(chat?.id).toBeTruthy()
@@ -241,13 +236,7 @@ for (const scenario of SCENARIOS) {
 test('jump-to-latest appears only away from the physical tail and resumes follow', async ({ page }) => {
   await page.setViewportSize({ width: 1512, height: 861 })
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-      || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-      || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-    undefined,
-    { timeout: 10000 },
-  )
+  await waitForChatShell(page)
 
   const chat = await createTaggedChat(page, 'jump-to-latest-tail')
   expect(chat?.id).toBeTruthy()

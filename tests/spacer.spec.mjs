@@ -234,13 +234,7 @@ async function setupWithSSE(page, events, viewport = { width: 412, height: 915 }
   })
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-          || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-          || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-    undefined,
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page)
 }
 
 // ---------------------------------------------------------------------------
