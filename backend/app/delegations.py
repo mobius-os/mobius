@@ -2594,6 +2594,7 @@ def serialize_background_helpers(
     row.id: {
       "id": row.id, "task_key": row.task_key, "title": titles[row.id],
       "provider": row.provider, "status": visible_statuses.get(row.id, status),
+      "child_chat_id": row.child_chat_id,
     }
     for row, status in rows
   }

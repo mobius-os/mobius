@@ -1286,7 +1286,7 @@ def test_completed_helper_delivery_is_bounded_and_drains_in_batches(db):
 def test_background_helper_projection_owns_waiting_until_parent_wake(
   client, owner_token, db,
 ):
-  parent_id, _child_id, delegation_id = _seed_delegation(
+  parent_id, child_id, delegation_id = _seed_delegation(
     db, suffix="waiting-owner", child_status="running",
   )
   _seed_delegation(
@@ -1308,6 +1308,8 @@ def test_background_helper_projection_owns_waiting_until_parent_wake(
       "title": "Child",
       "provider": "claude",
       "status": "running",
+      # The owner previews the helper's own chat from its row.
+      "child_chat_id": child_id,
     }],
   }
 

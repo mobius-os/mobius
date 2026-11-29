@@ -2,8 +2,7 @@ import { useEffect, useState } from 'react'
 import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import './SubagentChips.css'
 import { toolActivityLabel } from './toolActivityLabel.js'
-import HelperConversation from './HelperConversation.jsx'
-import { useHelperPreview } from './helperPreviewSlot.jsx'
+import { subagentPreviewTarget, useHelperPanel } from './helperPanelContext.js'
 import { agentHelperEntries, elapsedLabel } from './toolTasks.js'
 
 // Helper ROWS for a delegating turn's background subagents, rendered inside an
@@ -70,7 +69,7 @@ function StatusDot({ status }) {
   return <span className={`chat__subagent-dot ${cls}`} aria-hidden="true" />
 }
 
-export default function SubagentChips({ subagent, chatId, onInternalNav }) {
+export default function SubagentChips({ subagent, chatId }) {
   // Only agent helpers are rows; a shell task is its command's own row.
   const helpers = agentHelperEntries({ subagent })
   const anyRunning = helpers.some(([, h]) => h.status === 'running')
@@ -86,22 +85,31 @@ export default function SubagentChips({ subagent, chatId, onInternalNav }) {
     return () => clearInterval(id)
   }, [anyRunning])
 
-  // { taskId, host, opener }: the open helper, the chat pane it belongs to and
-  // the row that opened it.
-  const [opened, setOpened] = useHelperPreview()
+  // The chat's one preview lives above this list (HelperPanelHost), so it
+  // stays open after these rows settle or regroup; the open one follows them.
+  const panel = useHelperPanel()
+  const sync = panel?.sync
+  const targets = chatId ? helpers.map(([taskId, helper]) => subagentPreviewTarget({
+    chatId, taskId, title: helperName(helper.description), status: helper.status,
+  })) : []
+  const targetsKey = targets.map(target => `${target.key}:${target.status}:${target.title}`).join('|')
+  useEffect(() => {
+    if (sync) targets.forEach(sync)
+    // targetsKey is the content identity of `targets`, rebuilt every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sync, targetsKey])
 
   if (helpers.length === 0) return null
-  const openHelper = opened && helpers.find(([taskId]) => taskId === opened.taskId)?.[1]
 
   return (
     <div className="chat__subagents-list">
-      {helpers.map(([taskId, helper]) => {
+      {helpers.map(([taskId, helper], index) => {
         const name = helperName(helper.description)
         const sub = subLine(helper)
         const isRunning = helper.status === 'running'
         const ms = elapsedMs(helper, now)
         const elapsed = ms != null ? elapsedLabel(ms) : null
-        const openable = !!chatId
+        const openable = !!(panel && chatId)
         const Row = openable ? 'button' : 'div'
         return (
           <Row
@@ -110,7 +118,7 @@ export default function SubagentChips({ subagent, chatId, onInternalNav }) {
               type: 'button',
               'aria-label': `Open ${name} conversation`,
               'aria-haspopup': 'dialog',
-              onClick: event => setOpened({ taskId, host: event.currentTarget.closest('.chat'), opener: event.currentTarget }),
+              onClick: event => panel.open(targets[index], event.currentTarget),
             })}
             className={
               'chat__subagent'
@@ -141,21 +149,6 @@ export default function SubagentChips({ subagent, chatId, onInternalNav }) {
           </Row>
         )
       })}
-      {openHelper && (
-        // Keyed per helper: switching helpers starts a fresh preview, never the
-        // previous helper's transcript, read state or return target.
-        <HelperConversation
-          key={opened.taskId}
-          chatId={chatId}
-          taskId={opened.taskId}
-          name={helperName(openHelper.description)}
-          status={openHelper.status}
-          host={opened.host}
-          opener={opened.opener}
-          onClose={() => setOpened(null)}
-          onInternalNav={onInternalNav}
-        />
-      )}
     </div>
   )
 }

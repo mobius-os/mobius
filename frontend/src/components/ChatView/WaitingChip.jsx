@@ -3,8 +3,7 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import { ChevronRight, Clock } from '@openai/apps-sdk-ui/components/Icon'
 import WaitingCard from './WaitingCard.jsx'
-import { HelperEventConversation, HelperRowLine } from './HelperResultCard.jsx'
-import { useHelperPreview } from './helperPreviewSlot.jsx'
+import { HelperRowLine } from './HelperResultCard.jsx'
 import { useCountdownNow } from './countdownClock.js'
 import { useDisclosureState } from './disclosureState.js'
 import {
@@ -106,12 +105,11 @@ export function WaitCard({
 // One row per helper, the same row the transcript shows at its launch, so a
 // tap opens that helper's conversation. Status only: the live step and clock
 // are not in this projection yet.
-function HelperListRows({ helpers, chatId, onOpenHelper, label = 'Helpers', unlistedHelpers = 0, automatic = false }) {
+function HelperListRows({ helpers, chatId, label = 'Helpers', unlistedHelpers = 0, automatic = false }) {
   return (
     <section className="chat__wait-card chat__helper-list" aria-label={label}>
       {helpers.map(helper => (
-        <HelperRowLine key={helper.delegation_id} event={helper} chatId={chatId}
-          onOpen={event => onOpenHelper({ helper, chatId, host: event.currentTarget.closest('.chat'), opener: event.currentTarget })} />
+        <HelperRowLine key={helper.delegation_id} event={helper} chatId={chatId} />
       ))}
       <HandoffNotes unlistedHelpers={unlistedHelpers} automatic={automatic} />
     </section>
@@ -128,7 +126,6 @@ const sameHelperRows = (before, after) => before.length === after.length && befo
 })
 const HelperList = memo(HelperListRows, (before, after) => (
   before.chatId === after.chatId
-  && before.onOpenHelper === after.onOpenHelper
   && before.label === after.label
   && before.unlistedHelpers === after.unlistedHelpers
   && before.automatic === after.automatic
@@ -216,26 +213,18 @@ export default function WaitingChip({
   chatId,
   onCancel,
   onRevealRecovery,
-  onInternalNav,
 }) {
   // Rows move to a new parent when the stack folds into its summary or a row
   // changes group, and React remounts a row whose parent changed. So what the
   // reader opened lives here, keyed by each row's own id: the expanded card
-  // (with its revealed command, which collapsing hides), each wait's Stop
-  // request, and the helper whose conversation is open.
+  // (with its revealed command, which collapsing hides) and each wait's Stop
+  // request. The open helper preview lives above the stack, with the chat
+  // (HelperPanelHost), so it also outlives its row leaving the stack.
   const [expanded, setExpanded] = useState({ key: null, command: false })
   const [stops, stopWait] = useWaitStops(onCancel)
-  const [openHelper, setOpenHelper] = useHelperPreview()
   const [listOpen, setListOpen] = useDisclosureState(chatId, HANDOFF_LIST_DISCLOSURE)
-  // The reader owns the preview lifetime, not the transient list membership.
-  // Keep the latest row snapshot; the conversation endpoint owns live status
-  // after its row leaves. A different parent chat must never inherit it.
-  const latestHelper = openHelper && helpers.find(helper => helper.delegation_id === openHelper.helper.delegation_id)
-  if (openHelper && openHelper.chatId !== chatId) setOpenHelper(null)
-  else if (latestHelper && latestHelper !== openHelper.helper) setOpenHelper({ ...openHelper, helper: latestHelper })
-  const conversationHelper = openHelper && openHelper.chatId === chatId ? latestHelper || openHelper.helper : null
   const hasHelpers = helpers.length > 0 || unlistedHelpers > 0
-  if (!waits.length && !hasHelpers && !resourcePause && !conversationHelper) return null
+  if (hidden || (!waits.length && !hasHelpers && !resourcePause)) return null
 
   const toggle = key => setExpanded(current => ({ key: current.key === key ? null : key, command: false }))
   const automatic = handoff?.kind === 'automatic'
@@ -255,7 +244,7 @@ export default function WaitingChip({
   const summarized = shouldSummarizeHandoffs({ helpers, waits, unlistedHelpers })
   const groups = summarized ? handoffGroups({ helpers, waits }) : []
   return <>
-    {!hidden && (waits.length > 0 || hasHelpers || resourcePause) && <section className={`chat__waits chat__handoffs${summarized && listOpen ? ' chat__handoffs--open' : ''}`} aria-label="Handoffs">
+    <section className={`chat__waits chat__handoffs${summarized && listOpen ? ' chat__handoffs--open' : ''}`} aria-label="Handoffs">
       {resourcePause && (
         <ResourceCard
           resourcePause={resourcePause}
@@ -275,7 +264,7 @@ export default function WaitingChip({
           <div key={group.key} className="chat__handoff-group" role="group" aria-label={`${group.label}: ${group.count}`}>
             {groups.length > 1 && <p className="chat__handoff-group-label" aria-hidden="true">{group.label}</p>}
             {group.helpers.length > 0 && (
-              <HelperList helpers={group.helpers} chatId={chatId} onOpenHelper={setOpenHelper} label={`${group.label} helpers`} />
+              <HelperList helpers={group.helpers} chatId={chatId} label={`${group.label} helpers`} />
             )}
             {group.waits.map(waitCard)}
           </div>
@@ -287,22 +276,11 @@ export default function WaitingChip({
         )}
       </> : <>
         {hasHelpers && (
-          <HelperList helpers={helpers} chatId={chatId} onOpenHelper={setOpenHelper}
+          <HelperList helpers={helpers} chatId={chatId}
             unlistedHelpers={unlistedHelpers} automatic={automatic} />
         )}
         {waits.map(waitCard)}
       </>}
-    </section>}
-    {/* Keyed per helper: switching helpers starts a fresh preview, never the
-        previous helper's transcript, read state or return target. */}
-    {conversationHelper && <HelperEventConversation
-      key={conversationHelper.delegation_id}
-      event={conversationHelper}
-      chatId={chatId}
-      host={openHelper.host}
-      opener={openHelper.opener}
-      onClose={() => setOpenHelper(null)}
-      onInternalNav={onInternalNav}
-    />}
+    </section>
   </>
 }
