@@ -1,8 +1,8 @@
 /* Two taps for a control that ends something: clearing a Goal, stopping a
-   wait or a helper. The first tap arms it; a second tap inside the window
-   acts. With no second tap it disarms by itself, so a stray tap never leaves
-   a control one touch away from acting. Every such control uses this one
-   window, so they all behave alike.
+   wait. The first tap arms it; a second tap inside the window acts. With no
+   second tap it disarms by itself, so a stray tap never leaves a control one
+   touch away from acting. Every such control uses this one window, so they
+   all behave alike.
 
    An arming belongs to one target: it holds only while `resetKey` is the key
    it was armed for, so a wait that fires into a follow-up, or a Goal that
@@ -34,10 +34,9 @@ export default function useTwoTapConfirm(onConfirm, { resetKey, disabled = false
   // Derived, not synced: the render that brings a new target is already
   // disarmed, with no frame in which a tap could confirm it.
   const armed = !disabled && armedFor !== null && Object.is(armedFor.key, resetKey)
-  useEffect(() => {
-    // Drop a stale arming, so a key that comes back does not re-arm.
-    if (armedFor !== null && !armed) setArmedFor(null)
-  }, [armedFor, armed])
+  // Drop a stale arming while rendering, so a key that comes back does not
+  // re-arm. React re-renders at once; the next pass finds nothing to drop.
+  if (armedFor !== null && !armed) setArmedFor(null)
   useEffect(() => {
     // A disabled button loses focus without a dependable blur.
     if (disabled) setFocused(false)

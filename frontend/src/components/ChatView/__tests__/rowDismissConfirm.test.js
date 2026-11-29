@@ -1,43 +1,33 @@
 /* The × that ends a foot row (Goal Clear, Stop waiting): a tap turns it into a
    compact ✓ (Confirm) in the same place, a tap on that acts, and left alone it
    goes back to × after the window. It never grows into a wide "Tap again"
-   label; only a running Stop says "Stopping…". */
-import { after, afterEach, mock, test } from 'node:test'
+   label; only a running Stop says "Stopping…". These tests hold what the
+   button shows; the window and arming rules are useTwoTapConfirm's tests. */
+import { after, afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { act } from 'react'
-import { click, h, mount, unmountAll } from './mountedRender.js'
+import { click, fire, h, mount, unmountAll } from './mountedRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 after(() => vite.close())
-const { RowDismissButton } = await vite.ssrLoadModule('/src/components/ChatView/TwoTapButton.jsx')
+const { RowDismissButton } = await vite.ssrLoadModule('/src/components/ChatView/RowDismissButton.jsx')
 const { WaitCard } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
-const { TWO_TAP_WINDOW_MS } = await vite.ssrLoadModule('/src/components/ChatView/hooks/useTwoTapConfirm.js')
-afterEach(() => { unmountAll(); mock.timers.reset() })
+afterEach(unmountAll)
 
-// Run one of the element's React focus handlers, as the browser would. The
-// stand-in DOM has no :focus-visible, so `keyboard` says how focus arrived.
-const fire = (element, handler, { keyboard = true } = {}) => {
-  const propsKey = Object.keys(element).find(key => key.startsWith('__reactProps$'))
-  const target = { matches: selector => selector === ':focus-visible' && keyboard }
-  act(() => { element[propsKey][handler]({ currentTarget: target, target }) })
-}
 const status = view => view.container.querySelector('[role="status"]')
 const glyph = el => el.querySelector('path')?.getAttribute('d') || ''
 const props = extra => ({
   label: 'Clear goal: Ship it', confirmLabel: 'Confirm clear goal: Ship it', resetKey: 'goal-1', ...extra,
 })
 
-test('× turns into a compact Confirm, and a tap on Confirm acts once', () => {
-  let acted = 0
-  const view = mount(h(RowDismissButton, props({ onConfirm: () => { acted += 1 } })))
+test('× turns into a compact Confirm in the same footprint, and back to × once it acts', () => {
+  const view = mount(h(RowDismissButton, props({ onConfirm() {} })))
   const button = view.container.querySelector('button')
   const resting = glyph(button)
   assert.equal(button.getAttribute('aria-label'), 'Clear goal: Ship it')
   assert.equal(button.className, 'chat__row-dismiss')
 
   click(button)
-  assert.equal(acted, 0, 'the first tap only arms')
   assert.equal(button.getAttribute('aria-label'), 'Confirm clear goal: Ship it')
   assert.equal(button.className, 'chat__row-dismiss chat__row-dismiss--armed')
   assert.equal(button.hasAttribute('data-armed'), true)
@@ -46,26 +36,8 @@ test('× turns into a compact Confirm, and a tap on Confirm acts once', () => {
   assert.doesNotMatch(view.container.textContent, /Tap again/)
 
   click(button)
-  assert.equal(acted, 1)
   assert.equal(button.getAttribute('aria-label'), 'Clear goal: Ship it', 'acting returns it to ×')
   assert.equal(glyph(button), resting)
-})
-
-test('Confirm left alone goes back to × after the window and does not act', () => {
-  mock.timers.enable({ apis: ['setTimeout'] })
-  let acted = 0
-  const view = mount(h(RowDismissButton, props({ onConfirm: () => { acted += 1 } })))
-  const button = view.container.querySelector('button')
-  const resting = glyph(button)
-  click(button)
-  act(() => mock.timers.tick(TWO_TAP_WINDOW_MS - 1))
-  assert.equal(button.hasAttribute('data-armed'), true, 'still Confirm just before the window ends')
-  act(() => mock.timers.tick(1))
-  assert.equal(button.hasAttribute('data-armed'), false)
-  assert.equal(glyph(button), resting)
-  click(button)
-  assert.equal(acted, 0, 'the next tap only arms again')
-  assert.equal(TWO_TAP_WINDOW_MS, 3000)
 })
 
 test('a running Stop says Stopping… and cannot be armed', () => {
@@ -100,58 +72,26 @@ test('a wait that fires while armed disarms, so one tap never withdraws its foll
   assert.equal(cancelled, 1)
 })
 
-test('a Goal that changes while armed disarms in the same render', () => {
-  let acted = 0
-  const view = mount(h(RowDismissButton, props({ onConfirm: () => { acted += 1 } })))
-  const button = view.container.querySelector('button')
-  click(button)
-  view.rerender(h(RowDismissButton, props({
-    label: 'Clear goal: Next', confirmLabel: 'Confirm clear goal: Next', resetKey: 'goal-2', onConfirm: () => { acted += 1 },
-  })))
-  assert.equal(button.hasAttribute('data-armed'), false)
-  click(button)
-  assert.equal(acted, 0)
-})
-
-test('a control disabled while armed comes back at rest', () => {
-  let acted = 0
-  const view = mount(h(RowDismissButton, props({ onConfirm: () => { acted += 1 } })))
-  const button = view.container.querySelector('button')
-  click(button)
-  view.rerender(h(RowDismissButton, props({ disabled: true, onConfirm: () => { acted += 1 } })))
-  view.rerender(h(RowDismissButton, props({ onConfirm: () => { acted += 1 } })))
-  assert.equal(button.hasAttribute('data-armed'), false)
-  click(button)
-  assert.equal(acted, 0)
-})
-
-test('with keyboard focus the Confirm waits for the reader, and leaving it disarms', () => {
-  mock.timers.enable({ apis: ['setTimeout'] })
-  let acted = 0
-  const view = mount(h(RowDismissButton, props({ onConfirm: () => { acted += 1 } })))
-  const button = view.container.querySelector('button')
-  fire(button, 'onFocus')
-  click(button)
-  act(() => mock.timers.tick(TWO_TAP_WINDOW_MS * 5))
-  assert.equal(button.hasAttribute('data-armed'), true, 'no timeout while focused')
-  fire(button, 'onBlur')
-  assert.equal(button.hasAttribute('data-armed'), false, 'moving focus away disarms')
-  assert.equal(acted, 0)
-
-  fire(button, 'onFocus')
-  click(button)
-  act(() => mock.timers.tick(TWO_TAP_WINDOW_MS * 5))
-  click(button)
-  assert.equal(acted, 1, 'the second press still confirms')
-})
-
-test('focus from a tap keeps the window, so touch disarms by itself either way', () => {
-  mock.timers.enable({ apis: ['setTimeout'] })
+test('a held Enter confirms nothing: a repeated Enter keydown cancels its click', () => {
   const view = mount(h(RowDismissButton, props({ onConfirm() {} })))
   const button = view.container.querySelector('button')
-  fire(button, 'onFocus', { keyboard: false })
+  const prevented = (key, repeat) => {
+    let called = false
+    fire(button, 'onKeyDown', { key, repeat, preventDefault() { called = true } })
+    return called
+  }
+  assert.equal(prevented('Enter', true), true)
+  assert.equal(prevented('Enter', false), false)
+  assert.equal(prevented('Tab', true), false, 'a held Tab still moves past the ×')
+})
+
+test('keyboard focus keeps Confirm armed, and leaving the button disarms it', () => {
+  const view = mount(h(RowDismissButton, props({ onConfirm() {} })))
+  const button = view.container.querySelector('button')
+  fire(button, 'onFocus', { currentTarget: { matches: () => true } })
   click(button)
-  act(() => mock.timers.tick(TWO_TAP_WINDOW_MS))
+  assert.equal(button.hasAttribute('data-armed'), true)
+  fire(button, 'onBlur')
   assert.equal(button.hasAttribute('data-armed'), false)
 })
 
