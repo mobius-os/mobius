@@ -3230,7 +3230,7 @@ def _published_pr_body(plan: dict, body: str, patch: dict, branch: str) -> str |
     return contribution_screenshots.resolve_body(
       body, entries,
       assets_repo=_git_ops._validate_repo_slug(witness.get("repo")),
-      commit=commit, branch=branch,
+      commit=commit, branch=branch, private=witness.get("private") is True,
     )
   except (ContributionSubmitError, KeyError, TypeError):
     return None
@@ -4030,7 +4030,10 @@ def _check_screenshot_body(
   branch: str,
   record_patch: dict,
 ) -> None:
-  """Refuse, before any upload, a description its pinned links make too big."""
+  """Refuse, before any upload, a description its pinned links make too big.
+
+  Bounded with public raw links, which are longer than a private
+  repository's blob links, so the bound holds for either."""
   owner, name = upstream_repo.split("/", 1)
   # A fork normally shares the target's name, and the placeholder is the
   # longest commit id.
@@ -4100,6 +4103,12 @@ def _publish_reviewed_screenshots(
   the owner owns it, otherwise the owner's fork, never a shared repository
   the owner can merely push to. Returns the pinned body, the record patch and
   the repository that hosts the images.
+
+  GitHub shows a private repository's images only to viewers who can read
+  it. Everyone who can see a PR can read its base repository, so the owner's
+  own private target hosts them, linked for its readers. A fork of a private
+  target is private and inherits only team access, so the PR's other readers
+  could not see its images: that is refused here, before any fork or upload.
   """
   try:
     # The entries come from the app-writable record: check their shape and
@@ -4113,6 +4122,22 @@ def _publish_reviewed_screenshots(
   )
   owns_target = upstream_repo.split("/", 1)[0].casefold() == login.casefold()
   try:
+    private = _git_ops.repository_private(repo, upstream_repo)
+    if private is None:
+      raise ContributionSubmitError(
+        f"Could not read whether {upstream_repo} is private, which decides "
+        "how its screenshots are linked. Nothing was sent; try Send again.",
+        code="screenshot_upload_failed",
+      )
+    if private and not owns_target:
+      raise ContributionSubmitError(
+        f"{upstream_repo} is private, so its screenshots would be hosted in "
+        "your private fork, and GitHub shows a private fork's images only to "
+        "people who can read that fork, not to everyone who can see the PR. "
+        "Ask the agent to prepare this PR without screenshots and to say why "
+        "in the description. Nothing was sent.",
+        code="screenshot_private_fork",
+      )
     try:
       assets_repo = (
         upstream_repo if owns_target
@@ -4134,9 +4159,11 @@ def _publish_reviewed_screenshots(
         str(prior.get("commit") or "") or None
         if prior.get("repo") == assets_repo else None
       ),
+      private=private,
     )
     resolved = contribution_screenshots.resolve_body(
       body, screenshots, assets_repo=assets_repo, commit=commit, branch=branch,
+      private=private,
     )
     # The early check guessed the fork's name; a renamed fork links longer.
     if len(resolved) > GITHUB_BODY_MAX_CHARS:
@@ -4148,8 +4175,11 @@ def _publish_reviewed_screenshots(
       )
   except ContributionSubmitError as exc:
     raise _git_ops._merge_error_patch(exc, record_patch) from exc
+  witness = {"repo": assets_repo, "commit": commit}
+  if private:
+    witness["private"] = True
   record_patch = _git_ops._record_patch_with(record_patch, {
-    "last_submit_screenshots": {"repo": assets_repo, "commit": commit},
+    "last_submit_screenshots": witness,
   })
   return resolved, record_patch, assets_repo
 
