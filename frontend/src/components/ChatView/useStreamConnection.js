@@ -1351,7 +1351,7 @@ export default function useStreamConnection(chatId, {
               await finishTextReveal()
               if (!isCurrent()) return
             }
-            onOwnerRequestsRef.current?.(Array.isArray(event.requests) ? event.requests : [])
+            onOwnerRequestsRef.current?.(Array.isArray(event.requests) ? event.requests : [], Boolean(event.hidden))
           } else if (event.type === 'answers_applied') {
             // The question was answered (by this tab, another tab, or the
             // in-process answer delivery). Patch the in-flight card to

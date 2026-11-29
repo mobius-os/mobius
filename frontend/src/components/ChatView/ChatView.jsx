@@ -783,6 +783,8 @@ export default function ChatView({
   // the transcript's tail. Detail, runtime, cache and the stream event all
   // replace it whole; unlike pending_question_id it never bars the composer.
   const [ownerRequests, setOwnerRequests] = useState(() => ownerRequestsOf(cached))
+  // True while the list is empty only because a barring card hides it.
+  const [ownerRequestsHidden, setOwnerRequestsHidden] = useState(() => Boolean(cached?.pending_question_id))
   // Acceptance and response activity may commit in either order. One explicit
   // reducer owns that handshake so neither boundary can move the card alone.
   const [questionFollowHandoff, dispatchQuestionFollowHandoff] = useReducer(
@@ -1544,6 +1546,7 @@ export default function ChatView({
       }
       setLiveQuestionId(data.pending_question_id || null)
       setOwnerRequests(ownerRequestsOf(data))
+      setOwnerRequestsHidden(Boolean(data.pending_question_id))
       if (Array.isArray(data.waits)) setArmedWaits(data.waits)
       setServerHandoff(data.handoff || null)
       if (!staleSnapshot) setChatCompacting(chatId, data.compacting || null)
@@ -1752,6 +1755,7 @@ export default function ChatView({
       const pendingQuestionId = runtime.pendingQuestionId
       setLiveQuestionId(pendingQuestionId)
       setOwnerRequests(ownerRequestsOf(data))
+      setOwnerRequestsHidden(Boolean(pendingQuestionId))
       if (Array.isArray(data.waits)) setArmedWaits(data.waits)
       setServerHandoff(data.handoff || null)
       setChatCompacting(chatId, data.compacting || null)
@@ -2033,8 +2037,9 @@ export default function ChatView({
       forgetSendIntent({ cidList: consumedCids })
     },
     onLiveQuestion: setLiveQuestionId,
-    onOwnerRequests: (requests) => {
+    onOwnerRequests: (requests, hidden) => {
       setOwnerRequests(requests)
+      setOwnerRequestsHidden(hidden)
       updateChatRuntimeCache(queryClient, chatMessagesQueryKey(chatId), { owner_requests: requests })
     },
     onQuestionResponseStart: handleQuestionResponseStart,
@@ -2679,6 +2684,7 @@ export default function ChatView({
       hadMessagesRef.current = visibleMessages.length > 0
       setLiveQuestionId(runtime.pending_question_id || null)
       setOwnerRequests(ownerRequestsOf(runtime))
+      setOwnerRequestsHidden(Boolean(runtime.pending_question_id))
       setArmedWaits(Array.isArray(runtime.waits) ? runtime.waits : [])
       setServerHandoff(runtime.handoff || null)
       setBackgroundHelpers(normalizeBackgroundHelpers(runtime.background_helpers))
@@ -4222,7 +4228,10 @@ export default function ChatView({
   const readOwnerRequests = useCallback(async () => {
     const data = await jsonOrThrow(await api.chats.runtime(chatId, { timeoutMs: CHAT_FETCH_TIMEOUT_MS }), 'Runtime refresh failed')
     const requests = ownerRequestsOf(data)
-    if (!chatIdStaleRef.current) setOwnerRequests(requests)
+    if (!chatIdStaleRef.current) {
+      setOwnerRequests(requests)
+      setOwnerRequestsHidden(Boolean(data.pending_question_id))
+    }
     return requests
   }, [chatId])
 
@@ -6544,6 +6553,8 @@ export default function ChatView({
             key={chatId}
             chatId={chatId}
             requests={ownerRequests}
+            hidden={ownerRequestsHidden}
+            ownerControls={!embedded}
             turnActive={turnActive}
             onSubmitAnswers={submitOwnerAnswers}
             onPressRestart={pressOwnerRestart}

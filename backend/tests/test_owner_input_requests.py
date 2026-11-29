@@ -519,6 +519,17 @@ async def test_a_barring_card_hides_the_requests_until_it_settles(
   assert refused.status_code == 409
   with SessionLocal() as session:
     assert len(requests.open_requests(session, chat_id)) == 2
+  # The owner's view is told the list is hidden, not closed, so it keeps its
+  # drafts for when the card settles.
+  from app import chat as chat_mod
+  told = []
+  broadcast = create_broadcast(chat_id)
+  try:
+    monkeypatch.setattr(broadcast, "publish", told.append)
+    chat_mod.publish_owner_requests_changed(chat_id)
+  finally:
+    remove_broadcast(chat_id)
+  assert told == [{"type": "owner_requests_changed", "requests": [], "hidden": True}]
 
 
 @pytest.mark.asyncio

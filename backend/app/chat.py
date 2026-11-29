@@ -3216,7 +3216,9 @@ def publish_owner_requests_changed(chat_id: str) -> None:
     asyncio.get_running_loop()
   except RuntimeError:
     return
-  event = {"type": "owner_requests_changed", "requests": requests}
+  # `hidden`: the list is empty only because a barring card is pending, so a
+  # view keeps what it holds for those requests until they return.
+  event = {"type": "owner_requests_changed", "requests": requests, "hidden": pending is not None}
   sink = get_active_sink(chat_id)
   if sink is not None:
     sink.publish(event)

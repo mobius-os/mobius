@@ -173,8 +173,12 @@ labels and its receipt's status (`pending`, `consuming`). It is served on chat
 detail and `/runtime`, pushed whole as `owner_requests_changed` on the chat
 stream after every change that commits on the event loop, and invalidated on
 the shell channel (`chat_wait_changed`, `chat_owner_input_changed`) from any
-thread. The interface renders it as the transcript's virtual tail, never
-saved.
+thread. It is empty while a barring card is pending; the event says so
+(`hidden`), as detail and `/runtime` do with `pending_question_id`, so a view
+keeps its drafts and files for those requests and drops them only for a
+request that left the list. The interface renders it as the transcript's
+virtual tail, never saved. Where the viewer cannot settle an approval or a
+restart (an embedded chat) the panel shows them without their controls.
 
 Requests never bar a turn: every admission and recovery guard still reads
 `pending_question_id` alone. Projections of "waiting for the owner" (drawer,

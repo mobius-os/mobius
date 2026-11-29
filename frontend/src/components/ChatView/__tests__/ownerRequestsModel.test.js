@@ -220,4 +220,5 @@ test('a failed press is judged by the chat read once after it', () => {
   assert.equal(restartPressOutcome([restart], restart, {}), 'offered')
   assert.equal(restartPressOutcome([restart], restart, error), 'unavailable')
   assert.equal(restartPressOutcome([{ ...restart, revision: 2 }], restart, {}), 'gone')
+  assert.equal(restartPressOutcome([restart], restart, { status: 403 }), 'forbidden', 'a refusal by permission is final')
 })

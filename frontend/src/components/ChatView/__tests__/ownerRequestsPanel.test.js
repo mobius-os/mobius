@@ -295,7 +295,7 @@ test('an entry answered by a pick alone keeps its reply box, read-only, so nothi
   } finally { view.panel.unmount() }
 })
 
-test('files of a request no longer shown are kept for its return and never block new ones', async () => {
+test('a hidden request keeps its draft and files; one that closed elsewhere drops them, never deleting uploads', async () => {
   const server = uploadServer()
   server.release()
   const deleted = []
@@ -306,19 +306,68 @@ test('files of a request no longer shown are kept for its return and never block
   }
   const view = mount([tone, regions])
   try {
+    type(view, 'How formal?', 'Casual')
     editor(view.tree(), 'How formal?').props.onPasteFiles(
       Array.from({ length: 20 }, (_, i) => new File(['abc'], `page-${i}.pdf`, { type: 'application/pdf' })))
     await tick(); await tick()
-    // Hidden while a barring card is pending, then shown again.
-    view.show({ requests: [] })
+    // Hidden while a barring card is pending, then shown again: all kept.
+    view.show({ requests: [], hidden: true })
+    view.show({ requests: [tone, regions], hidden: false })
+    assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    // Answered in another tab: its draft and chips go, and new files fit.
     view.show({ requests: [regions] })
+    await tick()
+    view.show({ requests: [tone, regions] })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, '', 'its draft is gone')
+    assert.deepEqual(filesOf(view, 'r-tone').props.files, [])
     editor(view.tree(), 'Which regions?').props.onPasteFiles([new File(['x'], 'map.pdf', { type: 'application/pdf' })])
     await tick(); await tick()
     assert.deepEqual(filesOf(view, 'r-regions').props.files.map(file => file.name), ['map.pdf'])
-    view.show({ requests: [tone, regions] })
-    assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
-    assert.deepEqual(deleted, [])
+    assert.deepEqual(deleted, [], 'dropped locally; the server discards unsent uploads itself')
   } finally { view.panel.unmount(); server.restore() }
+})
+
+test('in an embedded chat an approval and a restart are shown, not offered', async () => {
+  const props = {
+    chatId: 'panel-chat', requests: [tone, publish, restart], turnActive: false, ownerControls: false,
+    onSubmitAnswers: async () => ({ status: 'started' }), onPressRestart: async () => { throw new Error('never') },
+  }
+  const panel = renderHook(OwnerRequestsPanel, props)
+  try {
+    const tree = () => panel.result.current
+    assert.equal(elements(tree()).find(node => node.props?.['data-request-id'] === 'r-publish').props['data-state'], 'owner_only')
+    assert.equal(option(tree(), 'Publish').props['aria-disabled'], true)
+    assert.equal(option(tree(), 'Restart now').props['aria-disabled'], true)
+    assert.match(text(tree()), /Only the owner can approve this/)
+    assert.match(text(tree()), /Only the owner can restart Möbius/)
+    assert.equal(byClass(tree(), 'qcard__attach').length, 0, 'only the owner attaches')
+    editor(tree(), 'How formal?').props.onChange('Plain')
+    assert.equal(submit(tree()).props.children, 'Submit', 'one answerable entry, and it is filled')
+  } finally { panel.unmount() }
+})
+
+test('a permission refusal never invites another try', async () => {
+  const forbidden = Object.assign(new Error('no'), { status: 403 })
+  const view = mount([tone], { answer: () => { throw forbidden } })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    assert.match(text(view.tree()), /Only the owner can send these answers/)
+    assert.doesNotMatch(text(view.tree()), /Try again|again/)
+  } finally { view.panel.unmount() }
+})
+
+test('an answer marked Updated is named by Submit instead of silently left out', () => {
+  const view = mount([tone])
+  try {
+    type(view, 'How formal?', 'Casual')
+    view.show({ requests: [{ ...tone, revision: 2, prompt: 'How formal, for customers?' }] })
+    assert.match(text(entryNode(view, 'r-tone')), /Updated · edit to send/)
+    assert.equal(submit(view.tree()).props.children, 'Edit the updated answer to send it')
+    assert.equal(submit(view.tree()).props.disabled, true)
+  } finally { view.panel.unmount() }
 })
 
 test('a Restart now picked beside answers is pressed only once those answers are accepted', async () => {
