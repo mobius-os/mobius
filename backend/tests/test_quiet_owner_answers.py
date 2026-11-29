@@ -21,7 +21,7 @@ QUIET['options'][0]['on_answer'] = 'close'
 
 def _ask_quiet(client, chat, approval_run, prompt=None):
   """Save a barring Q&A card (as chats from earlier releases hold) and return
-  its id; ordinary questions are now asked on the request-list card."""
+  its id; ordinary questions are now open requests, which take no quiet close."""
   prompt = prompt or QUIET
   return inputs.save_barring_question(approval_run[0], [{
     'id': 'approval', 'header': 'Approval', **prompt,

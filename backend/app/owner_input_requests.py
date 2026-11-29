@@ -623,12 +623,24 @@ def stage_approvals_withdrawn(
   if not work_keys:
     return
   now = now_naive_utc()
+  withdrawn = False
   for row in open_requests(db, chat_id):
     if request_kind(row) == APPROVAL and row.spec_json.get("work_key") in work_keys:
       row.status = "withdrawn"
       row.outcome_json = {"reason": reason, "by": "platform"}
       row.updated_at = now
       stage_decision_closed(db, row)
+      withdrawn = True
+  if withdrawn:
+    # Whoever settled the claim (another chat, a Goal, finish_work) commits
+    # it; the owner's view hears of the withdrawal after that commit.
+    from sqlalchemy import event
+
+    def publish(_session):
+      from app.chat import publish_owner_requests_changed
+      publish_owner_requests_changed(chat_id)
+
+    event.listen(db, "after_commit", publish, once=True)
 
 
 def require_approval_answered(db: Session, chat_id: str, work_key: str) -> None:
@@ -938,7 +950,7 @@ def build_open_requests_context(
   keys. Whatever was settled is always given in full (`_settled_context_rows`).
   ``owner_wrote_instead`` marks the owner's own message, delivered below this
   block, written while the owner was shown an open request
-  (`owner_wrote_past_open_card`, `chat_writer._stamp_past_request_card`).
+  (`owner_wrote_past_open_card`, `chat_writer._stamp_past_owner_requests`).
   """
   from app.context_budget import OPEN_REQUESTS_CONTEXT_CHARS
 
@@ -991,7 +1003,7 @@ def owner_wrote_past_open_card(db: Session, chat_id: str, run_id: str) -> bool:
   continuation or a message written before any request was shown.
 
   The writer stamped that fact on the message when it accepted it
-  (`chat_writer._stamp_past_request_card`); the turn's messages are the
+  (`chat_writer._stamp_past_owner_requests`); the turn's messages are the
   transcript's trailing user rows.
   """
   from app import transcript_rows
@@ -1304,20 +1316,37 @@ def stage_restart_wait_withdrawn(db: Session, chat_id: str, request_id: str) -> 
 
 
 def stage_answered(
-  db: Session, row: models.OwnerInputRequest, answer: dict[str, Any],
-) -> None:
+  db: Session, row: models.OwnerInputRequest, answer: dict[str, Any], *,
+  revision: int | None = None,
+) -> bool:
   """Close one request with the owner's answer, in the caller's transaction.
 
-  ``answer`` is never a secret value: option ids and typed text, Restart now,
-  a ready boot's outcome, or a sealed consumer's fixed outcome.
+  Conditional on the row being open and, with ``revision``, still at the
+  revision the owner answered: agent edits commit on their own sessions, so
+  a reword landing after the caller's read is never answered by the older
+  answer. False when the row moved (the caller refuses or skips). ``answer``
+  is never a secret value: option ids and typed text, Restart now, a ready
+  boot's outcome, or a sealed consumer's fixed outcome.
   """
-  row.status = "answered"
-  row.answer_json = answer
-  row.answered_revision = row.revision
-  row.answered_by = OWNER_ANSWER
-  row.answered_at = now_naive_utc()
-  row.updated_at = row.answered_at
+  now = now_naive_utc()
+  query = db.query(models.OwnerInputRequest).filter(
+    models.OwnerInputRequest.id == row.id, models.OwnerInputRequest.status == "open",
+  )
+  if revision is not None:
+    query = query.filter(models.OwnerInputRequest.revision == revision)
+  written = query.update({
+    models.OwnerInputRequest.status: "answered",
+    models.OwnerInputRequest.answer_json: answer,
+    models.OwnerInputRequest.answered_revision: models.OwnerInputRequest.revision,
+    models.OwnerInputRequest.answered_by: OWNER_ANSWER,
+    models.OwnerInputRequest.answered_at: now,
+    models.OwnerInputRequest.updated_at: now,
+  }, synchronize_session=False)
+  db.refresh(row)
+  if written != 1:
+    return False
   stage_decision_closed(db, row)
+  return True
 
 
 class RequestChanged(RequestError):
@@ -1383,7 +1412,10 @@ def stage_owner_answers(
       **({} if settles else {"left_open": True}),
     })
     if settles:
-      stage_answered(db, row, answer)
+      if not stage_answered(db, row, answer, revision=row.revision):
+        # Reworded or closed after it was read: the writer rolls back the
+        # whole submission.
+        raise RequestChanged([row.id])
       if request_kind(row) == RESTART:
         stage_restart_wait_withdrawn(db, chat.id, row.id)
   return reports

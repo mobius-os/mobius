@@ -1,7 +1,8 @@
-// Approval, Restart and Secure input cards saved before request-list cards
-// existed still render as decisions the owner can make, and settle through
-// the same handlers with the payload their routes accept (the backend side:
-// test_owner_input_mixed_card.py, a barring card saved by an earlier release).
+// Approval, Restart and Secure input cards saved by earlier releases still
+// render as decisions the owner can make, and settle through the same
+// handlers with the payload their routes accept (the backend side:
+// test_owner_input_sensitive_requests.py, a barring card saved by an earlier
+// release).
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement } from 'react'

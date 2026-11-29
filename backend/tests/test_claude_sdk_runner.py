@@ -789,7 +789,7 @@ async def test_a_saved_key_card_ends_the_turn_at_its_receipt(monkeypatch, tool_n
       )}]},
     ),
     # A saved card's receipt this turn's sink does not own as a key card
-    # (a request-list card is shown only after the turn ends).
+    # (open requests are shown only after the turn ends, never as a card).
     (
       "owner_card_receipt",
       {"tool_name": "Bash", "tool_response": {"stdout": json.dumps({

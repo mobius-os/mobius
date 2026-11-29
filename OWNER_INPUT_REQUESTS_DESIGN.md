@@ -194,8 +194,10 @@ card hides it.
   commit (`AppendPending.owner_answers`); it starts a turn or waits behind the
   running one. A submission naming a request no longer offered at that
   revision is refused whole (409 `request_changed` with the ids), before
-  anything is written; a malformed one is 409 `answer_invalid`. A retry with
-  the same `cid` is acknowledged without a second answer.
+  anything is written; a malformed one is 409 `answer_invalid`. The writer's
+  own write is conditional on the revision too, so an agent's reword that
+  commits in between refuses the submission the same way. A retry with the
+  same `cid` is acknowledged (`status: duplicate`) without a second answer.
 - Picks and typed text never mix: a pick is an option id, typed text is text.
   An approval is settled only by exactly one of its own option ids; typed
   text alone reaches the agent as a message and leaves it open. A restart
@@ -233,7 +235,8 @@ its `work_key` is claimed; losing the claim to a peer, or finding the action
 completed, records nothing and returns the follower result. The claim layer
 owns "an open approval exists only while this chat holds its claim": releasing,
 completing or transferring a claim (deleting the chat included) withdraws its
-approval in the same transaction (a platform withdrawal), and completion
+approval in the same transaction (a platform withdrawal,
+pushed to the owner's view after that commit), and completion
 (`finish_agent_work` or `finished_claims`) is refused while the approval is
 open or was closed without the owner choosing an option (any option: they are
 the agent's own, so which one approves is the agent's to read). A completing
@@ -272,7 +275,7 @@ one table, `owner_input_requests`; no existing column changes.
 
 | Guarantee | Mechanism | Test |
 | - | - | - |
-| Nothing is settled at a revision the owner was not shown | `offered` on every settlement path | `test_state_transition_table`, `test_stale_batch_refuses_whole_and_still_waits` |
+| Nothing is settled at a revision the owner was not shown | `offered` on every settlement path; the settling write is conditional on that revision | `test_state_transition_table`, `test_stale_batch_refuses_whole_and_still_waits`, `test_an_answer_never_lands_on_a_reword_committed_after_its_check` |
 | Answering some requests leaves the rest answerable on the same panel | answers per request id, no card to retire | `test_answering_some_requests_leaves_the_rest_answerable_now_and_again`, `test_partial_answers_leave_secret_and_restart_offered` |
 | Two requests are told apart even with one prompt | answers keyed by request id | `test_duplicate_prompts_from_concurrent_edits_answer_by_id` |
 | An approval is granted only by an explicit option | option ids and text apart; one id of its own options | `test_an_approved_action_completes_only_after_the_owner_chose`, `test_text_typed_beside_picks_is_kept_apart_from_them` |
@@ -291,9 +294,12 @@ one table, `owner_input_requests`; no existing column changes.
   between the rows' commit and a turn end shows nothing at boot. Both are
   shown at the next completed turn. An app that opens a chat per run gets a
   fresh list per run. A legacy barring card in a recurring or app chat bars its
-  later runs until settled. A claim settled from another chat withdraws its
-  approval at once, but an open panel learns it at its next refresh (an
-  answer to it is refused as changed). A restart press gets no "You answered"
+  later runs until settled. A change committed off the event loop (an agent's
+  edit, a claim settled elsewhere) reaches open views through the shell's
+  reconcile signal and their next runtime read, not the chat stream. A
+  secret's sealed submit and Cancel accept any participant that can read the
+  chat, as legacy sealed cards did (so an agent can submit a value it holds).
+  A restart press gets no "You answered"
   item: it starts no turn, and the activation continuation after the ready
   boot reports it. Rolling back across this change while secret requests are
   open is unsupported.

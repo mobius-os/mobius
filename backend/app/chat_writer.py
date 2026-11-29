@@ -5084,7 +5084,11 @@ class ChatWriterActor:
       raise RestartCardActionConflict(str(exc)) from exc
     now = now_naive_utc()
     wait.action_approved_at = now
-    requests.stage_answered(db, row, {"text": "Restart now", "status": "restart_requested"})
+    if not requests.stage_answered(
+      db, row, {"text": "Restart now", "status": "restart_requested"}, revision=cmd.revision,
+    ):
+      # Reworded or withdrawn after the read above: the writer rolls back.
+      raise RestartCardStateChanged("Restart request: changed while it was pressed")
     chat.activity_at = now
     chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
     if not _commit_or_rollback(db):
@@ -7582,7 +7586,9 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
 
   reports = stage_owner_answers(db, chat, cmd.owner_answers, owner=cmd.owner_input)
   rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
-  new_msg["owner_answers"] = reports
+  # The history row names a participant other than the owner as such.
+  new_msg["owner_answers"] = reports if cmd.owner_input else [
+    {**report, "by": "participant"} for report in reports]
   new_msg["content"] = "\n\n".join(part for part in (
     answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
   ) if part)

@@ -1056,3 +1056,94 @@ async def test_text_typed_beside_picks_is_kept_apart_from_them(
     "key": "publish-notes", "kind": "approval", "prompt": APPROVAL["prompt"],
     "text": "Publish", "left_open": True}
   assert "Not approved: an approval is settled only by one of its options" in carried["content"]
+
+
+# ---- An edit racing the owner's settlement -----------------------------------
+
+def _reword_after_the_offer_check(monkeypatch, chat_id, key, spec):
+  """The agent's reword commits right after the writer checked the request
+  was offered at the owner's revision, before the writer's own write."""
+  real_offered = requests.offered
+  raced = []
+
+  def offered_then_reworded(row, chat, revision):
+    result = real_offered(row, chat, revision)
+    if result and not raced and row is not None and row.key == key:
+      raced.append(True)
+      with SessionLocal() as other:
+        requests.revise_request(other, chat_id=chat_id, ref=key, spec=spec)
+    return result
+
+  monkeypatch.setattr(requests, "offered", offered_then_reworded)
+  return raced
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["question", "approval"])
+async def test_an_answer_never_lands_on_a_reword_committed_after_its_check(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake, kind,
+):
+  body = QUESTION if kind == "question" else APPROVAL
+  inputs.edit(client, chat.id, run_auth, op="add", key="target", **body)
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  answer = inputs.item("target", selected=["0"] if kind == "approval" else None,
+                       text="Casual" if kind == "question" else None)
+  raced = _reword_after_the_offer_check(monkeypatch, chat.id, "target",
+                                        {"prompt": "Publish and email every customer?"})
+
+  response = inputs.answer(client, auth, chat.id, answer)
+
+  assert raced == [True]
+  assert response.status_code == 409 and response.json()["detail"]["code"] == "request_changed"
+  row = inputs.request_row("target")
+  assert (row.status, row.revision, row.answer_json) == ("open", 2, None)
+  with SessionLocal() as session:
+    assert session.get(models.Chat, chat.id).pending_messages in (None, [])
+
+
+@pytest.mark.asyncio
+async def test_a_press_never_lands_on_a_restart_withdrawn_after_its_check(
+  client, auth, chat, db, run_auth, monkeypatch,
+):
+  from app import restart_util
+
+  dispatched = []
+
+  async def restart():
+    dispatched.append(True)
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", restart)
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  real_offered = requests.offered
+
+  def offered_then_withdrawn(row, chat_row, revision):
+    result = real_offered(row, chat_row, revision)
+    if result and not dispatched and row.status == "open":
+      with SessionLocal() as other:
+        requests.withdraw(other, chat_id=chat.id, ref="restart", reason="Not needed.")
+    return result
+
+  monkeypatch.setattr(requests, "offered", offered_then_withdrawn)
+  response = inputs.press_restart(client, auth, chat.id)
+
+  assert response.status_code == 409, response.text
+  assert dispatched == []
+  assert inputs.request_row("restart").status == "withdrawn"
+  assert inputs.restart_wait().action_approved_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_claim_settled_elsewhere_tells_the_owners_view(
+  client, chat, db, run_auth, monkeypatch,
+):
+  from app import chat as chat_mod
+
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  told = []
+  monkeypatch.setattr(chat_mod, "publish_owner_requests_changed", told.append)
+
+  _finish_claim(db, chat.id, release=True, outcome="Not needed after all.")
+
+  assert told == [chat.id]
+  assert inputs.shown(chat.id) == []

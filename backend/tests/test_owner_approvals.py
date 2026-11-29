@@ -1,8 +1,8 @@
 """Owner approval travels through real saved cards and the ordinary answer queue.
 
 An approval is recorded with `owner_input` (kind approval) without ending the
-turn, which claims its exact action; the turn's end shows it as an entry of
-the request-list card. Tests that save a card directly cover barring Approval
+turn, which claims its exact action; the turn's end shows it to the owner
+beside every open request. Tests that save a card directly cover barring Approval
 cards saved by earlier releases. A helper's recorded question is the one
 result that still ends a turn, so the turn-end rendezvous contracts are
 exercised with its receipt.
