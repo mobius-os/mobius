@@ -2145,11 +2145,11 @@ class ChatWriterActor:
           # serving.  For a coalesced `_SnapshotReady`, `cmd.ack` is the
           # marker's None ack — the ack a caller awaits is the popped
           # snapshot's (`_inflight_ack`), so fail that too.
-          from app.owner_input_requests import RequestError
+          from app.owner_input_requests import RequestChanged
           if isinstance(exc, ScopedStartRefused):
             # An expected outcome the caller maps, not a writer failure.
             log.info("chat writer refused a scoped start: %s", exc)
-          elif isinstance(exc, (RequestError, RestartCardStateChanged)):
+          elif isinstance(exc, (RequestChanged, RestartCardStateChanged)):
             # An owner request that changed since it was read: refused, mapped.
             log.info("chat writer refused %s: %s", type(cmd).__name__, exc)
           else:

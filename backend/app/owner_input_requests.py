@@ -489,6 +489,7 @@ def revise_request(
     _require_same_binding(row, spec)
     values: dict[str, Any] = {}
     if spec != row.spec_json:
+      _require_not_consuming(db, row, chat_id)
       _require_distinct_prompt(db, row.chat_id, spec, except_id=row.id)
       values.update(spec_json=spec, revision=row.revision + 1)
     if blocks is not None:
@@ -499,6 +500,20 @@ def revise_request(
 
   row, changed, _ = _edit_open(db, chat_id, ref, change)
   return row, REVISED if changed else UNCHANGED
+
+
+def _require_not_consuming(db: Session, row: models.OwnerInputRequest, chat_id: str) -> None:
+  """Refuse to reword or withdraw a secret whose values are already with its
+  consumer: only the consumer's fixed outcome may settle it, at the revision
+  the owner filled in, so the outcome is never lost."""
+  if request_kind(row) != SECRET:
+    return
+  sealed = db.get(models.SavedSecureInput, row.id)
+  if sealed is not None and sealed.chat_id == chat_id and sealed.status == "consuming":
+    raise RequestError(
+      f"{row.key!r} is being consumed now; its outcome arrives when the "
+      "consumer finishes"
+    )
 
 
 _EDIT_ATTEMPTS = 2
@@ -558,15 +573,7 @@ def withdraw(
   clean_reason = _text(reason, "reason", limit=500)
 
   def change(row: models.OwnerInputRequest) -> dict[str, Any]:
-    if request_kind(row) == SECRET:
-      sealed = db.get(models.SavedSecureInput, row.id)
-      if sealed is not None and sealed.chat_id == chat_id and sealed.status == "consuming":
-        # Its values are already with the consumer; only the consumer's fixed
-        # outcome may settle it, so the outcome is never lost.
-        raise RequestError(
-          f"{row.key!r} is being consumed now; its outcome arrives when the "
-          "consumer finishes"
-        )
+    _require_not_consuming(db, row, chat_id)
     return {"status": "withdrawn", "outcome_json": {"reason": clean_reason, "by": by}}
 
   def release(row: models.OwnerInputRequest) -> bool | None:

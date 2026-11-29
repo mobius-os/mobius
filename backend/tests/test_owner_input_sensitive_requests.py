@@ -915,11 +915,14 @@ async def test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_run
   )).result(timeout=5)
   assert claim["status"] == "claimed"
 
-  # Another turn ends while the consumer runs: the agent cannot withdraw it,
-  # and the owner sees it in progress rather than offered again.
+  # Another turn ends while the consumer runs: the agent can neither withdraw
+  # nor reword it, and the owner sees it in progress rather than offered again.
   turn_auth = inputs.start_run(db, chat.id, "while-consuming")
   refused = inputs.edit(client, chat.id, turn_auth, op="withdraw", key="mail-key", reason="Moot.")
   assert refused.status_code == 422 and "being consumed" in refused.text
+  reworded = inputs.edit(client, chat.id, turn_auth, op="update", key="mail-key",
+                         title="A different connector key")
+  assert reworded.status_code == 422 and "being consumed" in reworded.text
   await inputs.complete_turn(chat.id, monkeypatch, "while-consuming")
   assert inputs.entry(inputs.shown(chat.id), "mail-key")["state"] == {"status": "consuming"}
   resubmitted = inputs.submit_secret(client, auth, chat.id, entry["id"])
@@ -931,8 +934,9 @@ async def test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_run
   )).result(timeout=5)
 
   assert settled["queued"] is True
-  assert inputs.request_row("mail-key").answer_json == {
-    "text": SAFE_OUTCOMES["success"], "status": "completed"}
+  row = inputs.request_row("mail-key")
+  assert row.answer_json == {"text": SAFE_OUTCOMES["success"], "status": "completed"}
+  assert row.answered_revision == entry["revision"], "settled at the revision filled in"
   # The question beside it is untouched and still answerable.
   assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone"]
 
