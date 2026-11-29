@@ -901,6 +901,7 @@ test.describe('Scroll position', () => {
     await page.goto(`${BASE}/shell/?chat=${chatId}`, { waitUntil: 'domcontentloaded' })
     await page.waitForFunction(
       () => document.querySelector('[data-key="history-cid-44"]'),
+      null,
       { timeout: 10000 },
     )
     // Older pages now prefetch from the reader's near-top gesture instead of
@@ -914,6 +915,7 @@ test.describe('Scroll position', () => {
     })
     await page.waitForFunction(
       () => document.querySelector('[data-key="history-cid-10"]'),
+      null,
       { timeout: 5000 },
     )
     // The prepend and its viewport compensation complete in one task. Wait for
@@ -951,6 +953,7 @@ test.describe('Scroll position', () => {
         const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         return !!el && getComputedStyle(el).visibility !== 'hidden'
       },
+      null,
       { timeout: 10000 },
     )
     await page.evaluate(() => new Promise(resolve =>
