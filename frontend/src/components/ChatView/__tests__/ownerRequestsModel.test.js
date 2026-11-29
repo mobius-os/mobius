@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   answerItems, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
-  restartPressOutcome,
+  isRestartPress, restartPressOutcome,
 } from '../ownerRequests.js'
 
 // The owner-requests panel's pure model: every entry has one named state, and
@@ -42,7 +42,7 @@ const table = [
   ['editing an updated draft drafts it again', [{ ...tone, revision: 2 }], [{ type: 'type', request: tone, text: 'Casual' }, { type: 'type', request: { ...tone, revision: 2 }, text: 'Formal' }], tone.id, 'drafted'],
   ['an approval option drafts it', all, [{ type: 'pick', request: publish, optionId: '0' }], publish.id, 'drafted'],
   ['a restart reply drafts it', all, [{ type: 'type', request: restart, text: 'Not yet' }], restart.id, 'drafted'],
-  ['a restart has no option to pick', all, [{ type: 'pick', request: restart, optionId: '0' }], restart.id, 'offered'],
+  ['picking Restart now drafts the press', all, [{ type: 'pick', request: restart, optionId: 'restart' }], restart.id, 'drafted'],
   ['a pending secret is open', all, [], secret.id, 'secret_open'],
   ['a consuming secret shows progress', [{ ...secret, state: { status: 'consuming' } }], [], secret.id, 'secret_consuming'],
   ['a secret this tab entered stays as entered', [], [{ type: 'secret_done', entry: { id: secret.id, request: secret, index: 0 }, status: 'filled' }], secret.id, 'secret_done'],
@@ -160,6 +160,19 @@ test('answer items carry option ids and typed text, never labels, and a restart 
     { request_id: publish.id, revision: 1, text: 'Publish' },
     { request_id: restart.id, revision: 1, text: 'Tonight' },
   ])
+})
+
+test('Restart now and a reply instead are alternatives, and only the reply is an answer item', () => {
+  const picked = run([{ type: 'type', request: restart, text: 'Tonight' }, { type: 'pick', request: restart, optionId: 'restart' }])
+  assert.deepEqual(picked.drafts[restart.id], { selected: ['restart'], text: '', revision: 1 })
+  const entry = view(all, picked).entries.find(item => item.id === restart.id)
+  assert.equal(isRestartPress(entry), true, 'sent as a press, through its own endpoint')
+  const typed = reduce(picked, { type: 'type', request: restart, text: 'Tomorrow' })
+  assert.deepEqual(typed.drafts[restart.id].selected, [])
+  assert.equal(isRestartPress(view(all, typed).entries.find(item => item.id === restart.id)), false)
+  // A confirmed press leaves no draft to press again.
+  const pressed = reduce(reduce(picked, { type: 'press', entry }), { type: 'press_ok', id: restart.id })
+  assert.equal(pressed.drafts[restart.id], undefined)
 })
 
 test('an approval is decided by one option at a time', () => {

@@ -27,14 +27,18 @@ export function initialOwnerRequestsLocal(drafts = {}, files = []) {
   return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null, turnActive: false }
 }
 
+// A restart's one option: picked, the shared Submit sends it as a press of
+// Restart now (its own endpoint), never as an answer.
+export const RESTART_OPTION = { id: 'restart', label: 'Restart now', description: 'Finish active work, then restart once.' }
+export const isRestartPress = entry => entry.request.kind === 'restart' && (entry.answer?.selected || []).length > 0
+
 // Files go with a question's or an approval's answer, never a restart's.
 export const takesFiles = request => request.kind === 'question' || request.kind === 'approval'
 const ownFiles = (local, request) => (takesFiles(request) ? local.files.filter(file => file.group === request.id) : [])
 
 function filled(request, draft) {
   if (!draft) return false
-  if (String(draft.text || '').trim()) return true
-  return request.kind !== 'restart' && (draft.selected || []).length > 0
+  return Boolean(String(draft.text || '').trim()) || (draft.selected || []).length > 0
 }
 
 function openState(request, local) {
@@ -104,7 +108,8 @@ export function ownerRequestsView(requests, local) {
   }
 }
 
-/** The answers endpoint's items for the entries a submission carries. */
+/** The answers endpoint's items for the entries a submission carries (a
+ * restart's press is not one). */
 export function answerItems(entries) {
   return entries.map(({ request, answer }) => {
     const text = String(answer?.text || '')
@@ -156,6 +161,8 @@ export function ownerRequestsReducer(state, action) {
       const { request, optionId } = action
       return edited(state, request, draft => {
         const on = draft.selected.includes(optionId)
+        // Restart now or a reply instead: picking it clears the reply.
+        if (request.kind === 'restart') return { selected: on ? [] : [optionId], text: '' }
         if (request.kind === 'question' && request.multiple) {
           return { selected: on ? draft.selected.filter(id => id !== optionId) : [...draft.selected, optionId] }
         }
@@ -163,7 +170,9 @@ export function ownerRequestsReducer(state, action) {
       })
     }
     case 'type':
-      return edited(state, action.request, () => ({ text: action.text }))
+      return edited(state, action.request, () => ({
+        text: action.text, ...(action.request.kind === 'restart' ? { selected: [] } : {}),
+      }))
     case 'files':
       // The upload chips as they are now; a changed set is a new submission.
       return { ...state, files: action.files, error: '', cid: state.submitting ? state.cid : null }
@@ -207,15 +216,17 @@ export function ownerRequestsReducer(state, action) {
       return {
         ...state,
         notes,
-        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, turnSeen: state.turnActive } },
+        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, answer: action.entry.answer, turnSeen: state.turnActive } },
       }
     }
-    case 'press_ok':
-      return withHeld(state, action.id, { status: RESTART_REQUESTED })
+    case 'press_ok': {
+      const { [action.id]: _sent, ...drafts } = state.drafts
+      return { ...withHeld(state, action.id, { status: RESTART_REQUESTED }), drafts }
+    }
     case 'press_failed':
       // The chat was read once after the failure: either the press was
       // recorded, or the entry is shown again with what that read said.
-      if (action.outcome === 'recorded') return withHeld(state, action.id, { status: RESTART_REQUESTED })
+      if (action.outcome === 'recorded') return ownerRequestsReducer(state, { type: 'press_ok', id: action.id })
       return { ...state, held: withoutHeld(state, [action.id]), notes: { ...state.notes, [action.id]: action.outcome } }
     case 'secret_done':
       return {

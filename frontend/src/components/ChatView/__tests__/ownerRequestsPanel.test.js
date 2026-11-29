@@ -42,7 +42,9 @@ function mount(requests, { answer = () => ({ status: 'started' }), press = () =>
 }
 const type = (view, prompt, value) => editor(view.tree(), prompt).props.onChange(value)
 const entryNode = (view, id) => elements(view.tree()).find(node => node.props?.['data-request-id'] === id)
-const restartButton = view => byClass(view.tree(), 'owner-requests__restart')[0]
+// Restart now is the restart entry's one option; the shared Submit presses it.
+const restartOption = view => option(view.tree(), 'Restart now')
+const pressRestart = view => { click(restartOption(view)); click(submit(view.tree())) }
 
 test('answering some leaves the rest answerable on the same panel, again and again', async () => {
   const view = mount([tone, regions, publish])
@@ -139,16 +141,17 @@ test('Restart now and a secret stay usable after a partial answer', async () => 
     click(submit(view.tree()))
     await tick()
     view.show({ requests: [restart, secret] })
-    assert.equal(restartButton(view).props.disabled, false)
+    assert.equal(restartOption(view).props['aria-disabled'], undefined)
     const secretEntry = elements(view.tree()).find(node => node.props?.entry?.id === 'r-secret')
     assert.equal(secretEntry.props.entry.state, 'secret_open')
-    click(restartButton(view))
+    pressRestart(view)
     await tick()
     assert.deepEqual(view.presses, ['r-restart'])
+    assert.deepEqual(view.sent.length, 1, 'a press is not an answer')
     view.show({ requests: [secret] })
     assert.equal(entryNode(view, 'r-restart').props['data-state'], 'restart_requested')
-    assert.match(text(entryNode(view, 'r-restart')), /Restart requested/)
-    assert.equal(restartButton(view), undefined, 'nothing left to press')
+    assert.match(text(entryNode(view, 'r-restart')), /Requested. Restarts once work finishes/)
+    assert.equal(restartOption(view).props['aria-checked'], true, 'shown as chosen, in place')
 
     // The secret's own form sends its values to the secure endpoint only,
     // bound to the revision shown, and clears them before the request.
@@ -182,13 +185,13 @@ for (const [outcome, says] of [
     const failure = Object.assign(new Error('lost'), { pressOutcome: outcome })
     const view = mount([restart], { press: () => { throw failure } })
     try {
-      click(restartButton(view))
-      assert.equal(restartButton(view).props.children, 'Restarting…')
+      pressRestart(view)
+      assert.match(text(entryNode(view, 'r-restart')), /Requesting the restart/)
       await tick()
       await tick()
       assert.deepEqual(view.presses, ['r-restart'], 'one press, no retry')
       assert.match(text(entryNode(view, 'r-restart')), says)
-      assert.equal(restartButton(view).props.disabled, false, 'a deliberate press is still possible')
+      assert.equal(submit(view.tree()).props.disabled, false, 'a deliberate press is still possible')
     } finally { view.panel.unmount() }
   })
 }
@@ -196,7 +199,7 @@ for (const [outcome, says] of [
 test('a failed press the chat recorded reads as requested', async () => {
   const view = mount([restart], { press: () => { throw Object.assign(new Error('lost'), { pressOutcome: 'recorded' }) } })
   try {
-    click(restartButton(view))
+    pressRestart(view)
     await tick()
     view.show({ requests: [] })
     assert.equal(entryNode(view, 'r-restart').props['data-state'], 'restart_requested')
@@ -273,4 +276,21 @@ test('attached files survive the panel going away and coming back', async () => 
     assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['brief.pdf'])
     assert.equal(entryNode(view, 'r-tone').props['data-state'], 'drafted')
   } finally { view.panel.unmount(); server.restore() }
+})
+
+test('an entry answered by a pick alone keeps its reply box, read-only, so nothing below moves', async () => {
+  const view = mount([regions, restart])
+  try {
+    click(option(view.tree(), 'US'))
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [restart] })
+    const box = editor(view.tree(), 'Which regions?')
+    assert.ok(box, 'the box stays')
+    assert.equal(box.props.answered, true)
+    pressRestart(view)
+    await tick()
+    view.show({ requests: [] })
+    assert.ok(editor(view.tree(), 'Restart Möbius now?'), 'a pressed restart keeps its box too')
+  } finally { view.panel.unmount() }
 })

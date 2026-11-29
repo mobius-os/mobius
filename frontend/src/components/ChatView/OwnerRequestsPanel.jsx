@@ -13,9 +13,9 @@ import { optionRow } from './optionRow.jsx'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
-  CHANGED, DRAFTED, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, UPDATED,
-  answerAttachments, answerItems, initialOwnerRequestsLocal, isEditable, ownerRequestsReducer,
-  ownerRequestsView, takesFiles,
+  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN,
+  UPDATED, answerAttachments, answerItems, initialOwnerRequestsLocal, isEditable, isRestartPress,
+  ownerRequestsReducer, ownerRequestsView, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -97,7 +97,11 @@ export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSub
 
   async function submitAnswers() {
     if (!submit.ready) return
-    const sending = entries.filter(entry => entry.state === DRAFTED)
+    const drafted = entries.filter(entry => entry.state === DRAFTED)
+    // A picked Restart now is pressed through its own endpoint, once.
+    for (const entry of drafted.filter(isRestartPress)) void pressRestart(entry)
+    const sending = drafted.filter(entry => !isRestartPress(entry))
+    if (!sending.length) return
     const cid = local.cid || newCid()
     dispatch({ type: 'submit', entries: sending, cid })
     try {
@@ -135,7 +139,6 @@ export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSub
                   textId: `${panelId}-${entry.index}`,
                   selectionRef,
                   dispatch,
-                  onPress: () => pressRestart(entry),
                   onSubmitShortcut: submitAnswers,
                   canSubmit: submit.ready,
                   onInternalNav,
@@ -170,7 +173,8 @@ export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSub
 }
 
 function entryHead(entry) {
-  const label = { approval: 'Approval', restart: 'Restart Möbius' }[entry.request.kind]
+  // Only an approval is labelled: its choice is an authority, not an answer.
+  const label = entry.request.kind === 'approval' ? 'Approval' : ''
   const tag = entry.state === UPDATED ? 'Updated' : entry.state === CHANGED ? 'This question changed' : ''
   if (!label && !tag) return null
   return (
@@ -182,11 +186,12 @@ function entryHead(entry) {
 }
 
 /**
- * A question, approval or restart: its options or Restart now, and one reply
- * box. A plain render function, so the panel's own tree holds the controls.
+ * A question, approval or restart: its options (a restart's is Restart now),
+ * and one reply box, which stays, read-only, once sent. A plain render
+ * function, so the panel's own tree holds the controls.
  */
 function answerEntry({
-  entry, textId, selectionRef, dispatch, onPress, onSubmitShortcut, canSubmit, onInternalNav,
+  entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav,
   chatId, locked, onAttach, onPasteFiles, onRemoveFile,
 }) {
   const { request, state, answer, files } = entry
@@ -194,11 +199,14 @@ function answerEntry({
   const withFiles = takesFiles(request)
   // A draft for an older revision keeps its text; its picks answered other options.
   const picked = state === UPDATED ? [] : (answer?.selected || [])
-  const options = request.kind === 'restart' ? [] : (request.options || [])
+  // A pressed restart says so in its option's place, so nothing moves.
+  const restartOption = {
+    ...RESTART_OPTION,
+    ...(state === RESTART_PRESSING ? { description: 'Requesting the restart…' } : {}),
+    ...(state === RESTART_REQUESTED ? { description: 'Requested. Restarts once work finishes.' } : {}),
+  }
+  const options = request.kind === 'restart' ? [restartOption] : (request.options || [])
   const role = request.kind === 'question' && request.multiple ? 'checkbox' : 'radio'
-  const restartStatus = state === RESTART_REQUESTED
-    ? 'Restart requested. Möbius finishes active work, then restarts once.'
-    : entry.note ? PRESS_NOTES[entry.note] : ''
   return (
     <>
       {entryHead(entry)}
@@ -221,49 +229,40 @@ function answerEntry({
           }))}
         </div>
       )}
-      {request.kind === 'restart' && (
-        <>
-          {restartStatus && <div className="qcard__action-status" role="status">{restartStatus}</div>}
-          {(editable || state === RESTART_PRESSING) && (
-            <button type="button" className="qcard__submit qcard__submit--entry owner-requests__restart" disabled={!editable} onClick={onPress}>
-              {state === RESTART_PRESSING ? 'Restarting…' : 'Restart now'}
-            </button>
-          )}
-        </>
+      {request.kind === 'restart' && entry.note && (
+        <div className="qcard__action-status" role="status">{PRESS_NOTES[entry.note]}</div>
       )}
-      {(editable || answer?.text || files.length > 0) && state !== RESTART_REQUESTED && state !== RESTART_PRESSING && (
-        <div className="qcard__answer-row">
-          {/* The paperclip stays once sent, inert, so the box never moves. */}
+      <div className="qcard__answer-row">
+        {/* The paperclip stays once sent, inert, so the box never moves. */}
+        {withFiles && (
+          <button type="button" className="qcard__attach" aria-label="Attach a photo or file to your answer to:"
+            aria-labelledby={`${textId}-attach ${textId}`} id={`${textId}-attach`}
+            title="Attach a photo or file" disabled={!editable || locked} onClick={onAttach}>
+            <Paperclip width={18} height={18} aria-hidden="true" />
+          </button>
+        )}
+        <div className={`qcard__composer${answer?.text ? ' qcard__composer--active' : ''}`}>
           {withFiles && (
-            <button type="button" className="qcard__attach" aria-label="Attach a photo or file to your answer to:"
-              aria-labelledby={`${textId}-attach ${textId}`} id={`${textId}-attach`}
-              title="Attach a photo or file" disabled={!editable || locked} onClick={onAttach}>
-              <Paperclip width={18} height={18} aria-hidden="true" />
-            </button>
+            <div className="qcard__answer-files" role="group" aria-label="Files for this answer">
+              {editable
+                ? <FileChips files={files} onRemove={onRemoveFile} chatId={chatId} disabled={locked} />
+                : <Attachments attachments={files} chatId={chatId} />}
+            </div>
           )}
-          <div className={`qcard__composer${answer?.text ? ' qcard__composer--active' : ''}`}>
-            {withFiles && (
-              <div className="qcard__answer-files" role="group" aria-label="Files for this answer">
-                {editable
-                  ? <FileChips files={files} onRemove={onRemoveFile} chatId={chatId} disabled={locked} />
-                  : <Attachments attachments={files} chatId={chatId} />}
-              </div>
-            )}
-            <CustomAnswerArea
-              answered={!editable}
-              canSubmit={canSubmit}
-              placeholder={request.kind === 'restart' ? 'Or tell me what you’d like to do instead…'
-                : request.kind === 'approval' ? 'Or reply without deciding…'
-                  : options.length ? undefined : 'Type your answer…'}
-              onChange={text => dispatch({ type: 'type', request, text })}
-              onPasteFiles={withFiles && editable && !locked ? onPasteFiles : undefined}
-              onSubmitShortcut={onSubmitShortcut}
-              questionTextId={textId}
-              value={answer?.text || ''}
-            />
-          </div>
+          <CustomAnswerArea
+            answered={!editable}
+            canSubmit={canSubmit}
+            placeholder={request.kind === 'restart' ? 'Or tell me what you’d like to do instead…'
+              : request.kind === 'approval' ? 'Or reply without deciding…'
+                : options.length ? undefined : 'Type your answer…'}
+            onChange={text => dispatch({ type: 'type', request, text })}
+            onPasteFiles={withFiles && editable && !locked ? onPasteFiles : undefined}
+            onSubmitShortcut={onSubmitShortcut}
+            questionTextId={textId}
+            value={answer?.text || ''}
+          />
         </div>
-      )}
+      </div>
     </>
   )
 }

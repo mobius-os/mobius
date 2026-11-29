@@ -32,12 +32,6 @@
   color: var(--green-text, var(--green));
 }
 
-/* Restart now acts on its own entry, never through the shared Submit. */
-.qcard--grouped .qcard__submit.owner-requests__restart {
-  width: 100%;
-  margin: 0 0 10px;
-}
-
 /* A refusal follows the shared Submit, so the button just pressed stays put. */
 .qcard--grouped .owner-requests__error {
   margin: -8px 16px 16px;
