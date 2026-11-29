@@ -87,32 +87,56 @@ export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSub
   const panelId = useId()
   useEffect(() => { dispatch({ type: 'turn', active: Boolean(turnActive) }) }, [turnActive])
   useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
+  // Files of a request this panel showed and that then closed elsewhere
+  // (withdrawn, resolved, answered in another tab) are discarded, so they
+  // neither linger in the draft nor count against new attachments.
+  const shownIdsRef = useRef(new Set())
+  useEffect(() => {
+    const open = new Set((requests || []).map(request => request?.id))
+    for (const id of open) shownIdsRef.current.add(id)
+    for (const file of filesRef.current) {
+      if (shownIdsRef.current.has(file.group) && !open.has(file.group) && !local.held[file.group]) removeFile(file.id)
+    }
+  }, [requests, local.held, removeFile])
   const { entries, submit } = ownerRequestsView(requests, local)
   if (!entries.length) return null
 
-  function attach(list, requestId) {
-    const room = MAX_ANSWER_FILES - filesRef.current.length
-    if (room > 0) void addFiles(list.slice(0, room), requestId)
+  function attach(list, request) {
+    // The server bounds one submission's files: count those of open entries.
+    const open = new Set(entries.filter(entry => isEditable(entry.state)).map(entry => entry.id))
+    const room = MAX_ANSWER_FILES - filesRef.current.filter(file => open.has(file.group)).length
+    if (room <= 0) return
+    // Files belong to the wording they were attached to, like typed text.
+    dispatch({ type: 'attach', request })
+    void addFiles(list.slice(0, room), request.id)
   }
 
   async function submitAnswers() {
     if (!submit.ready) return
     const drafted = entries.filter(entry => entry.state === DRAFTED)
-    // A picked Restart now is pressed through its own endpoint, once.
-    for (const entry of drafted.filter(isRestartPress)) void pressRestart(entry)
+    const presses = drafted.filter(isRestartPress)
     const sending = drafted.filter(entry => !isRestartPress(entry))
-    if (!sending.length) return
+    if (sending.length && !await sendAnswers(sending)) return
+    // A picked Restart now is pressed through its own endpoint, once, and
+    // only after the answers sent with it were accepted.
+    for (const entry of presses) void pressRestart(entry)
+  }
+
+  async function sendAnswers(sending) {
     const cid = local.cid || newCid()
     dispatch({ type: 'submit', entries: sending, cid })
     try {
       await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid })
-      // Sent files now belong to their answers; the panel holds no chip of them.
-      const sent = new Set(sending.flatMap(entry => entry.files.map(file => file.id)))
+      // Sent files now belong to their answers; the panel holds no chip of
+      // them. A failed upload was not sent and keeps its chip.
+      const sent = new Set(sending.flatMap(entry => entry.files.filter(file => file.status === 'done').map(file => file.id)))
       releaseFiles(filesRef.current.filter(file => sent.has(file.id)))
       restoreFiles(filesRef.current.filter(file => !sent.has(file.id)))
       dispatch({ type: 'submit_ok' })
+      return true
     } catch (error) {
       dispatch({ type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids })
+      return false
     }
   }
 
@@ -145,7 +169,7 @@ export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSub
                   chatId,
                   locked: local.submitting,
                   onAttach: () => { attachTargetRef.current = entry.id; fileInputRef.current?.click() },
-                  onPasteFiles: list => attach(list, entry.id),
+                  onPasteFiles: list => attach(list, entry.request),
                   onRemoveFile: removeFile,
                 })}
           </div>
@@ -156,7 +180,8 @@ export default function OwnerRequestsPanel({ chatId, requests, turnActive, onSub
           onChange={event => {
             const list = Array.from(event.target.files || [])
             event.target.value = ''
-            if (attachTargetRef.current) attach(list, attachTargetRef.current)
+            const target = entries.find(entry => entry.id === attachTargetRef.current)
+            if (target) attach(list, target.request)
           }} />
       )}
       {submit.visible && (

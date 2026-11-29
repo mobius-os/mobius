@@ -100,6 +100,16 @@ test('an answer whose turn ended while it was in flight leaves when it is accept
   assert.equal(stateOf([], local, tone.id), undefined)
 })
 
+test('a file alone answers a question at the wording it was attached to', () => {
+  const file = { id: 'f1', name: 'brief.pdf', status: 'done', group: tone.id }
+  const local = run([{ type: 'attach', request: tone }, { type: 'files', files: [file] }])
+  assert.equal(stateOf(all, local, tone.id), 'drafted')
+  const reworded = all.map(request => request === tone ? { ...tone, revision: 2, prompt: 'How formal, given the audience?' } : request)
+  assert.equal(stateOf(reworded, local, tone.id), 'updated', 'never sent at the new wording unconfirmed')
+  const uploading = run([{ type: 'attach', request: tone }, { type: 'files', files: [{ ...file, status: 'uploading' }] }])
+  assert.equal(stateOf(all, uploading, tone.id), 'offered', 'an upload in flight answers nothing yet')
+})
+
 test('a restart requested stays after a turn ends', () => {
   const local = run([
     { type: 'press', entry: { id: restart.id, request: restart, index: 0 } }, { type: 'press_ok', id: restart.id },

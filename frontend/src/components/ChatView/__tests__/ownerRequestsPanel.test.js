@@ -294,3 +294,44 @@ test('an entry answered by a pick alone keeps its reply box, read-only, so nothi
     assert.ok(editor(view.tree(), 'Restart Möbius now?'), 'a pressed restart keeps its box too')
   } finally { view.panel.unmount() }
 })
+
+test('files of a request that closed elsewhere are discarded, and never block new ones', async () => {
+  const server = uploadServer()
+  server.release()
+  const deleted = []
+  const fetchUpload = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'DELETE') { deleted.push(decodeURIComponent(String(url).split('/').pop())); return { ok: true } }
+    return fetchUpload(url, init)
+  }
+  const view = mount([tone, regions])
+  try {
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick(); await tick()
+    // Withdrawn by the agent, or answered in another tab.
+    view.show({ requests: [regions] })
+    await tick()
+    assert.deepEqual(deleted, ['brief.pdf'])
+    editor(view.tree(), 'Which regions?').props.onPasteFiles([new File(['x'], 'map.pdf', { type: 'application/pdf' })])
+    await tick(); await tick()
+    assert.deepEqual(filesOf(view, 'r-regions').props.files.map(file => file.name), ['map.pdf'])
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('a Restart now picked beside answers is pressed only once those answers are accepted', async () => {
+  const refused = Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-tone'] } })
+  let refuse = true
+  const view = mount([tone, restart], { answer: () => { if (refuse) throw refused; return { status: 'started' } } })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(restartOption(view))
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.presses, [], 'refused answers press nothing')
+    refuse = false
+    type(view, 'How formal?', 'Casual again')
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.presses, ['r-restart'])
+  } finally { view.panel.unmount() }
+})

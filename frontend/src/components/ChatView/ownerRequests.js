@@ -47,9 +47,10 @@ function openState(request, local) {
   }
   const draft = local.drafts[request.id]
   if (local.changed[request.id] === request.revision) return CHANGED
-  // A file alone answers, like typed text; it belongs to no one revision.
-  if (!filled(request, draft)) return ownFiles(local, request).some(file => file.status === 'done') ? DRAFTED : OFFERED
-  return draft.revision === request.revision ? DRAFTED : UPDATED
+  // A file alone answers, like typed text, and like it belongs to the
+  // revision it was attached to (`attach` stamps the draft).
+  if (!filled(request, draft) && !ownFiles(local, request).some(file => file.status === 'done')) return OFFERED
+  return draft?.revision === request.revision ? DRAFTED : UPDATED
 }
 
 /**
@@ -173,6 +174,8 @@ export function ownerRequestsReducer(state, action) {
       return edited(state, action.request, () => ({
         text: action.text, ...(action.request.kind === 'restart' ? { selected: [] } : {}),
       }))
+    case 'attach':
+      return edited(state, action.request, () => ({}))
     case 'files':
       // The upload chips as they are now; a changed set is a new submission.
       return { ...state, files: action.files, error: '', cid: state.submitting ? state.cid : null }
