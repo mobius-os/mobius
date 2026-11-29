@@ -221,6 +221,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
     releaseSteer()
     await page.waitForFunction(
       () => document.querySelectorAll('[data-chat-surface="painted"] .queued__row').length === 0,
+      undefined,
       { timeout: 5000 },
     )
     expect(await page.locator('[data-chat-surface="painted"] .queued__row').count()).toBe(0)
@@ -426,6 +427,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
     // Wait for both rows queued + both server-confirmed (steer button shows).
     await page.waitForFunction(
       () => document.querySelectorAll('[data-chat-surface="painted"] .queued__row').length === 2,
+      undefined,
       { timeout: 5000 },
     )
     const steerBtn = page.getByRole('button', { name: 'Send queued message now' })

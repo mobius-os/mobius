@@ -113,6 +113,7 @@ setup('authenticate', async ({ page, request }) => {
       () => !!(document.querySelector('.chat__empty-wrap')
             || document.querySelector('.chat__scroll')
             || document.querySelector('.chat__form')),
+      undefined,
       { timeout: 15000 }
     )
   }
