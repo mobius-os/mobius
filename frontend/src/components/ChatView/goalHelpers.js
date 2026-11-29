@@ -29,6 +29,8 @@ export function trayHelpers(backgroundHelpers, goal) {
     title: item.title || null,
     provider: item.provider || null,
     status: item.status || null,
+    // A helper with its own chat previews that chat (HelperPanelHost).
+    child_chat_id: item.child_chat_id || null,
   }))
   return { rows, unlistedHelpers: Math.max(0, (projected?.count || 0) - rows.length) }
 }

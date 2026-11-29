@@ -22,7 +22,7 @@ import { useThinkingTrace } from './useThinkingTrace.js'
 import { useDisclosureState } from './disclosureState.js'
 import { mergePositionedActivityEntries } from './activityPosition.js'
 import { restartCardActivityEntries } from './streamReducers.js'
-import HelperResultCard, { HelperRow } from './HelperResultCard.jsx'
+import HelperResultCard from './HelperResultCard.jsx'
 import { isWorkingHelper } from './workingHelper.js'
 import { helperLaunches } from './helperLaunches.js'
 
@@ -153,7 +153,7 @@ function SingleActivity({
     )
   }
   if (item.type === 'helper_result') {
-    return <HelperResultCard event={item} chatId={chatId} onInternalNav={onInternalNav} />
+    return <HelperResultCard event={item} chatId={chatId} />
   }
   return (
     <ToolBlock
@@ -434,11 +434,10 @@ function GroupedActivityStretch({
           const launched = launches.rowAt.get(item)
           if (launched) {
             return (
-              <HelperRow
+              <HelperResultCard
                 key={assistantBlockKey(item, idx)}
                 event={launched}
                 chatId={chatId}
-                onInternalNav={onInternalNav}
               />
             )
           }
@@ -450,7 +449,6 @@ function GroupedActivityStretch({
                 key={assistantBlockKey(item, idx)}
                 subagent={item.subagent}
                 chatId={chatId}
-                onInternalNav={onInternalNav}
               />
             )
           }
@@ -460,7 +458,6 @@ function GroupedActivityStretch({
                 key={item.activityId || item.id || idx}
                 event={item}
                 chatId={chatId}
-                onInternalNav={onInternalNav}
               />
             )
           }

@@ -241,17 +241,23 @@ def _owner_chat_above(db: Session, chat_id: str, parent_chat_id: str) -> str | N
 
 
 def helper_chat_ref(db: Session, chat_id: str) -> dict | None:
-  """A helper chat's delegation and the nearest chat the owner can write in.
+  """A helper chat's delegation, its status and the nearest owner chat above.
 
   Recovery retries that exact delegation; every other action belongs to the
-  parent, which the card links exactly as the send refusal does.
+  parent, which the card links exactly as the send refusal does. The status is
+  the one the parent's helper read reports, so a preview of this chat learns
+  how the helper ended after the parent's rows for it are gone.
   """
+  from app.delegations import derived_status
+
   row = _managing_delegation(db, chat_id)
   if row is None:
     return None
+  delegation = db.get(models.Delegation, row.id)
   return {
     "delegation_id": row.id,
     "parent_chat_id": _owner_chat_above(db, chat_id, row.parent_chat_id),
+    "status": derived_status(db, delegation)[0] if delegation is not None else None,
   }
 
 

@@ -173,14 +173,16 @@ test('helper, condition and resource handoffs all use the established bordered W
 
 test('helpers are one openable row each, never a "Waiting on N helpers" count', async () => {
   const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
-  const html = renderWithModels(h(WaitingChip, {
+  const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
+  // Rows open only under a chat's preview owner (HelperPanelHost).
+  const html = renderWithModels(h(HelperPanelContext.Provider, { value: { open() {}, sync() {} } }, h(WaitingChip, {
     chatId: 'parent-chat',
     helpers: [
       { delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' },
       { delegation_id: 'del-b', task_key: 'verify-build', provider: 'codex', status: 'needs_input' },
     ],
     handoff: { kind: 'automatic', reason: 'helpers' },
-  }))
+  })))
   assert.match(html, /class="chat__wait-card chat__helper-list"/)
   assert.equal((html.match(/chat__helper-row/g) || []).length, 2)
   // Status only: the projection has no live step or start time to tick from.

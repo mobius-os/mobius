@@ -110,7 +110,7 @@ import useFootReveal from './hooks/useFootReveal.js'
 import GoalPlanDetails from './GoalPlanDetails.jsx'
 import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
-import { HelperPreviewProvider } from './helperPreviewSlot.jsx'
+import HelperPanelHost from './HelperPanelHost.jsx'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
 import AssistantReply from './AssistantReply.jsx'
 import ArchivedChatNotice from './ArchivedChatNotice.jsx'
@@ -6579,7 +6579,6 @@ export default function ChatView({
             chatId={chatId}
             onCancel={handleCancelWait}
             onRevealRecovery={resumeCardEl ? () => revealPendingQuestion(resumeCardEl) : undefined}
-            onInternalNav={internalNav}
           />
         </div>
         {draftGoal !== null && <GoalDraftChip objective={draftGoal} />}
@@ -6745,6 +6744,8 @@ export default function ChatView({
       </div>
     </div>
   )
-  // One helper preview per pane: opening another helper replaces the open one.
-  return <HelperPreviewProvider>{pane}</HelperPreviewProvider>
+  // One helper preview per chat pane, docked beside it or a sheet over it:
+  // opening another helper replaces the open one.
+  return <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
+    onInternalNav={internalNav}>{pane}</HelperPanelHost>
 }
