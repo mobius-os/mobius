@@ -30,6 +30,7 @@ test('the first thinking event becomes interactive without moving the row', asyn
     () => !!(document.querySelector('.chat__empty-wrap')
       || document.querySelector('.chat__scroll')
       || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 },
   )
   const chat = await createTaggedChat(page, 'thinking-handoff')
@@ -97,6 +98,7 @@ test('cold historical activity reveals once at its final height', async ({ page 
     () => !!(document.querySelector('.chat__empty-wrap')
       || document.querySelector('.chat__scroll')
       || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 },
   )
   const chat = await createTaggedChat(page, 'atomic-activity-detail')
@@ -252,6 +254,7 @@ test('a lone activity is direct and sources render as safe compact pills', async
     () => !!(document.querySelector('.chat__empty-wrap')
       || document.querySelector('.chat__scroll')
       || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 },
   )
   const chat = await createTaggedChat(page, 'direct-activity-sources')
@@ -378,6 +381,7 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
     () => !!(document.querySelector('.chat__empty-wrap')
       || document.querySelector('.chat__scroll')
       || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 },
   )
   const chat = await createTaggedChat(page, 'lazy-activity')

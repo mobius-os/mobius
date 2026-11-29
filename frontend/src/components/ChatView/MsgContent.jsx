@@ -503,7 +503,6 @@ function MsgContentInner({
             <HelperResultCard
               event={block}
               chatId={chatId}
-              onInternalNav={onInternalNav}
             />
           </div>
         )

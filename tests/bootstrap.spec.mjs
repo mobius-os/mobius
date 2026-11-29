@@ -228,6 +228,7 @@ async function waitForShell(page) {
     () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
           || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
           || document.querySelector('[data-chat-surface="painted"] .chat__form')),
+    undefined,
     { timeout: 10000 }
   )
 }

@@ -68,6 +68,7 @@ async function setupWithStreamMock(
     () => !!(document.querySelector('.chat__empty-wrap')
           || document.querySelector('.chat__scroll')
           || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 }
   )
 }
@@ -765,6 +766,7 @@ test.describe('Q&A atomic write', () => {
     await page.waitForFunction(
       () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
             || document.querySelector('[data-chat-surface="painted"] .chat__form')),
+      undefined,
       { timeout: 10000 }
     )
     await createChat(page)
@@ -866,6 +868,7 @@ test.describe('Q&A atomic write', () => {
     await page.waitForFunction(
       () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
             || document.querySelector('[data-chat-surface="painted"] .chat__form')),
+      undefined,
       { timeout: 10000 },
     )
     await createChat(page)
@@ -962,6 +965,7 @@ test.describe('Error block: persists across chat return', () => {
     await page.waitForFunction(
       () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
             || document.querySelector('[data-chat-surface="painted"] .chat__form')),
+      undefined,
       { timeout: 10000 }
     )
     await createChat(page)
@@ -986,6 +990,7 @@ test.describe('Error block: persists across chat return', () => {
     // to null and disappears here.
     await page.waitForFunction(
       () => !document.querySelector('[data-chat-surface="painted"] .chat__stop'),
+      undefined,
       { timeout: 5000 },
     )
     // The Stop button is gone; the streaming `<li>` (which
@@ -1033,6 +1038,7 @@ test.describe('Error block: persists across chat return', () => {
     await page.waitForFunction(
       () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
             || document.querySelector('[data-chat-surface="painted"] .chat__form')),
+      undefined,
       { timeout: 10000 }
     )
     await createChat(page)

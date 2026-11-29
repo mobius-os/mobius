@@ -150,6 +150,7 @@ async function openSettings(page, width = 900) {
     () => !!(document.querySelector('.chat__empty-wrap')
       || document.querySelector('.chat__scroll')
       || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 },
   )
 
@@ -328,6 +329,7 @@ test('a staged update can review another release before one restart', async ({ p
     () => !!(document.querySelector('.chat__empty-wrap')
       || document.querySelector('.chat__scroll')
       || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 },
   )
   const navigationToggle = page.getByLabel('Toggle navigation')
@@ -368,6 +370,7 @@ test('staged-update actions stack without overflow in a narrow settings pane', a
     () => !!(document.querySelector('.chat__empty-wrap')
       || document.querySelector('.chat__scroll')
       || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 },
   )
   const navigationToggle = page.getByLabel('Toggle navigation')

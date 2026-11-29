@@ -39,6 +39,7 @@ async function setup(page, viewport = { width: 412, height: 915 }) {
     () => !!(document.querySelector('.chat__empty-wrap')
           || document.querySelector('.chat__scroll')
           || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 }
   )
 }
@@ -146,6 +147,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
       () => !!(document.querySelector('.chat__empty-wrap')
             || document.querySelector('.chat__scroll')
             || document.querySelector('.chat__form')),
+      undefined,
       { timeout: 10000 }
     )
 
@@ -162,6 +164,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
       () => !!(document.querySelector('.chat__empty-wrap')
             || document.querySelector('.chat__scroll')
             || document.querySelector('.chat__form')),
+      undefined,
       { timeout: 10000 }
     )
     // The shell (composer) mounts before chat A's detail read answers, and
@@ -175,6 +178,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
       () => !!(document.querySelector('.chat__empty-wrap')
             || document.querySelector('.chat__scroll')
             || document.querySelector('.chat__form')),
+      undefined,
       { timeout: 10000 }
     )
 
@@ -195,6 +199,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
       () => !!(document.querySelector('.chat__empty-wrap')
             || document.querySelector('.chat__scroll')
             || document.querySelector('.chat__form')),
+      undefined,
       { timeout: 10000 }
     )
 
@@ -241,6 +246,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
       () => !!(document.querySelector('.chat__empty-wrap')
             || document.querySelector('.chat__scroll')
             || document.querySelector('.chat__form')),
+      undefined,
       { timeout: 10000 }
     )
     // The persister throttles writes (1000ms). Wait long enough.

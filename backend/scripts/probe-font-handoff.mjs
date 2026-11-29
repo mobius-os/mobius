@@ -270,7 +270,7 @@ async function main() {
       return document.querySelector('.shell')
         && document.querySelector('iframe[src*="/frame"]')
         && hidden(splash) && !cover
-    }, { timeout: 15_000 })
+    }, undefined, { timeout: 15_000 })
     await page.waitForTimeout(options.settleMs)
   } finally {
     await context.close()

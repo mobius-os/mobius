@@ -1779,6 +1779,42 @@ def send_owner_scope_message(
   )
 
 
+OWNER_HELPER_NOTE_RUN_PREFIX = "owner-message:"
+
+
+def note_owner_message_to_parent(
+  db: Session,
+  *,
+  owner_id: int,
+  helper_chat_id: str,
+  parent_chat_id: str,
+  body: str,
+  send_id: str,
+) -> list[dict[str, Any]]:
+  """Tell a parent agent, quietly, that the owner messaged its helper.
+
+  Direct mail from the helper's chat with next-turn delivery: the parent's
+  next turn reads it in <agent_coordination> and nothing wakes or steers the
+  parent for it. The sender run id marks it as the owner's action, and
+  ``send_id`` makes a retried send one note.
+  """
+  network = CoordinationScope(
+    kind="workspace", id=str(owner_id), root_chat_id=helper_chat_id,
+  )
+  return _persist_send(
+    db,
+    network,
+    sender_chat_id=helper_chat_id,
+    sender_run_id=f"{OWNER_HELPER_NOTE_RUN_PREFIX}{helper_chat_id}",
+    recipients=[parent_chat_id],
+    broadcast=False,
+    kind="note",
+    delivery=DELIVERY_NEXT_TURN,
+    body=body,
+    send_id=send_id,
+  )
+
+
 def send_agent_message(
   *,
   owner_id: int,

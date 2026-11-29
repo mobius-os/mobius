@@ -221,6 +221,7 @@ async function setup(
     () => !!(document.querySelector('.chat__empty-wrap')
           || document.querySelector('.chat__scroll')
           || document.querySelector('.chat__form')),
+    undefined,
     { timeout: 10000 }
   )
 }
@@ -350,6 +351,7 @@ async function navigateToChat(page, index = 0) {
       && !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
         || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         || document.querySelector('[data-chat-surface="painted"] .chat__form')),
+    undefined,
     { timeout: 8000 }
   )
 }
@@ -454,7 +456,7 @@ async function traverseHistory(page, direction) {
     if (dir === 'back') history.back()
     else history.forward()
   }, direction)
-  await page.waitForFunction(() => window.__navPopstateSeen === true, { timeout: 5000 })
+  await page.waitForFunction(() => window.__navPopstateSeen === true, undefined, { timeout: 5000 })
   await page.evaluate(() => new Promise(r =>
     requestAnimationFrame(() => requestAnimationFrame(r))
   ))

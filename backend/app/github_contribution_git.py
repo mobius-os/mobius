@@ -838,6 +838,16 @@ def upstream_push_permission(repo: Path, upstream_repo: str) -> bool | None:
   return value == "true"
 
 
+def repository_private(repo: Path, slug: str) -> bool | None:
+  """Whether GitHub says ``slug`` is private, read with the connected
+  account; ``None`` if unreadable."""
+  proc = _gh(repo, "api", f"repos/{slug}", "--jq", ".private", check=False)
+  value = (proc.stdout or "").strip().lower()
+  if proc.returncode != 0 or value not in ("true", "false"):
+    return None
+  return value == "true"
+
+
 def _has_upstream_push_permission(repo: Path, upstream_repo: str) -> bool:
   return upstream_push_permission(repo, upstream_repo) is True
 
