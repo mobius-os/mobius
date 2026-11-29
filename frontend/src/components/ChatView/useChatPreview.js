@@ -3,25 +3,17 @@
    older reads stay pinned as the tail grows. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../../api/client.js'
-import { isTerminalHelperStatus } from './workingHelper.js'
+import { subscribeChatRun } from '../../lib/chatRunEvents.js'
 
 const HEAD_LIMIT = 20
 const PAGE_LIMIT = 100
-const ACTIVE_REFRESH_MS = 3000
-const IDLE_REFRESH_MS = 15000
+const RUNNING_REFRESH_MS = 3000
 
 async function readWindow(chatId, limit, before, signal) {
   const cursor = before == null ? '' : `&before=${before}`
   const response = await apiFetch(`/chats/${encodeURIComponent(chatId)}?limit=${limit}&compact=1${cursor}`, { signal })
   if (!response.ok) throw Object.assign(new Error('Could not load this conversation.'), { status: response.status })
   return response.json()
-}
-
-// The next refresh, in ms, after reading `detail`; null once a helper chat has
-// settled. A settled helper wakes the reader again through `wake`.
-export function previewRefreshDelay(detail) {
-  if (detail?.running) return ACTIVE_REFRESH_MS
-  return isTerminalHelperStatus(detail?.helper_status) ? null : IDLE_REFRESH_MS
 }
 
 const sameMessage = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b)
@@ -44,27 +36,32 @@ export function mergePreviewWindow(current, page, { head = false } = {}) {
   return { detail: head ? page : current.detail, start, messages, total: head ? page.total : current.total }
 }
 
-// Finish the bridge before publishing a new head: a busy helper may append
-// more than HEAD_LIMIT messages between refreshes. Never drop the old tail.
-export async function readPreviewHead(chatId, current, signal, read = readWindow) {
-  const head = await read(chatId, HEAD_LIMIT, null, signal)
-  if (!current || head.total < current.total) return mergePreviewWindow(null, head, { head: true })
+// The newest page, then older pages back to `current`'s tail: a busy helper
+// may append more than HEAD_LIMIT messages between refreshes. A shorter
+// conversation needs no bridge, since its window starts over.
+export async function readPreviewHead(chatId, current, signal) {
+  const head = await readWindow(chatId, HEAD_LIMIT, null, signal)
   const pages = [head]
+  if (!current || head.total < current.total) return pages
   let before = head.offset
   while (before > current.total) {
-    const page = await read(chatId, PAGE_LIMIT, before, signal)
+    const page = await readWindow(chatId, PAGE_LIMIT, before, signal)
     if (page.offset >= before || !(page.messages || []).length) throw new Error('Could not bridge preview history.')
     pages.push(page)
     before = page.offset
   }
-  let next = current
-  for (const page of pages.reverse()) next = mergePreviewWindow(next, page, { head: page === head })
-  return next
+  return pages
 }
 
-/* A change of `wake` refreshes at once, which also restarts reading a settled
-   helper that has resumed. */
-export function useChatPreview(chatId, { read = readWindow, wake = null } = {}) {
+// Fold a head read into the window shown now, oldest page first, so the old
+// tail is never dropped and an older page loaded meanwhile is kept.
+export const foldPreviewHead = (current, pages) => pages.reduceRight(
+  (window, page) => mergePreviewWindow(window, page, { head: page === pages[0] }), current)
+
+/* The tail refreshes while the chat runs. A run starting or finishing, or the
+   system stream reopening, refreshes it at once, so a helper that resumes is
+   followed again with no row having to report it. */
+export function useChatPreview(chatId) {
   const [snapshot, setSnapshot] = useState(null)
   const [error, setError] = useState(null)
   // The chat is gone (404): final, nothing more to read.
@@ -85,27 +82,26 @@ export function useChatPreview(chatId, { read = readWindow, wake = null } = {}) 
     if (unavailable) return undefined
     let closed = false
     let timer
+    // A run event during a read reads again after it: that read may predate it.
+    let reading = false
+    let again = false
     const controller = new AbortController()
     const refresh = async () => {
-      let next
+      clearTimeout(timer)
+      if (reading) { again = true; return }
+      reading = true
       try {
-        next = await readPreviewHead(chatId, snapshotRef.current, controller.signal, read)
+        const pages = await readPreviewHead(chatId, snapshotRef.current, controller.signal)
         if (closed) return
-        // An older page may have arrived during this read. Merge the indexed
-        // windows rather than replacing the user's loaded history.
         const latest = snapshotRef.current
-        if (latest && next.total < latest.total) {
+        if (latest && pages[0].total < latest.total) {
           // A page read from the old transcript must not repopulate a reset window.
           const earlier = earlierControllerRef.current
           earlierControllerRef.current = null
           earlier?.abort()
           setFetchingEarlier(false)
         }
-        if (latest && next.total >= latest.total && next.start > latest.start) {
-          const older = { offset: latest.start, messages: latest.messages.slice(0, next.start - latest.start) }
-          next = mergePreviewWindow(next, older)
-        }
-        commit(next)
+        commit(foldPreviewHead(latest, pages))
         setError(null)
       } catch (cause) {
         if (closed || cause.name === 'AbortError') return
@@ -113,20 +109,26 @@ export function useChatPreview(chatId, { read = readWindow, wake = null } = {}) 
           setUnavailable(true)
           return
         }
-        // A failed refresh keeps what is on screen and tries again later.
+        // A failed refresh keeps what is on screen; the next one tries again.
         setError(cause)
+      } finally {
+        reading = false
       }
       if (closed) return
-      const delay = previewRefreshDelay((next || snapshotRef.current)?.detail)
-      if (delay != null) timer = setTimeout(refresh, delay)
+      if (again) {
+        again = false
+        refresh()
+      } else if (snapshotRef.current?.detail?.running) timer = setTimeout(refresh, RUNNING_REFRESH_MS)
     }
     refresh()
+    const unsubscribe = subscribeChatRun(chatId, refresh)
     return () => {
       closed = true
+      unsubscribe()
       clearTimeout(timer)
       controller.abort()
     }
-  }, [chatId, retry, commit, read, wake, unavailable])
+  }, [chatId, retry, commit, unavailable])
 
   const fetchNextPage = useCallback(async () => {
     if (earlierControllerRef.current || !snapshotRef.current?.start) return
@@ -135,7 +137,7 @@ export function useChatPreview(chatId, { read = readWindow, wake = null } = {}) 
     setFetchingEarlier(true)
     setEarlierFailed(false)
     try {
-      const page = await read(chatId, PAGE_LIMIT, snapshotRef.current.start, controller.signal)
+      const page = await readWindow(chatId, PAGE_LIMIT, snapshotRef.current.start, controller.signal)
       if (!controller.signal.aborted && earlierControllerRef.current === controller) {
         commit(mergePreviewWindow(snapshotRef.current, page))
       }
@@ -148,7 +150,7 @@ export function useChatPreview(chatId, { read = readWindow, wake = null } = {}) 
         if (!controller.signal.aborted) setFetchingEarlier(false)
       }
     }
-  }, [chatId, commit, read])
+  }, [chatId, commit])
 
   return {
     data: snapshot,

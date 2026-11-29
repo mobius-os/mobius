@@ -206,8 +206,8 @@ async def _send_queue(
   })
 
 
-def _managing_delegation(db: Session, chat_id: str):
-  """The delegation (``id``, ``parent_chat_id``) that owns this chat, if any.
+def _managing_delegation(db: Session, chat_id: str) -> models.Delegation | None:
+  """The delegation that owns this chat, if any.
 
   Keep the send gate beside the route that enforces it. Delegation policy
   loading is intentionally a separate concern and may evolve independently;
@@ -215,9 +215,7 @@ def _managing_delegation(db: Session, chat_id: str):
   the request session. The chat detail reads the same row, so a helper's
   recovery card and its send refusal can never disagree about ownership.
   """
-  return db.query(
-    models.Delegation.id, models.Delegation.parent_chat_id,
-  ).filter(
+  return db.query(models.Delegation).filter(
     models.Delegation.child_chat_id == chat_id,
   ).limit(1).first()
 
@@ -251,23 +249,18 @@ def _owner_chat_above(db: Session, chat_id: str, parent_chat_id: str) -> str | N
 
 
 def helper_chat_ref(db: Session, chat_id: str) -> dict | None:
-  """A helper chat's delegation, its status and the nearest owner chat above.
+  """A helper chat's delegation and the nearest chat the owner can write in.
 
   Recovery retries that exact delegation; every other action belongs to the
-  parent, which the card links exactly as the send refusal does. The status is
-  the one the parent's helper read reports, so a preview of this chat learns
-  how the helper ended after the parent's rows for it are gone.
+  parent, which the card links exactly as the send refusal does.
   """
-  from app.delegations import derived_status
-
   row = _managing_delegation(db, chat_id)
   if row is None:
     return None
-  delegation = db.get(models.Delegation, row.id)
   return {
+    "delegation": row,
     "delegation_id": row.id,
     "parent_chat_id": _owner_chat_above(db, chat_id, row.parent_chat_id),
-    "status": derived_status(db, delegation)[0] if delegation is not None else None,
   }
 
 

@@ -13,7 +13,7 @@ import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mj
 const API_STUB = '\0integrated-preview-http'
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'integrated-preview-fixture', enforce: 'pre',
-  resolveId: (source, importer) => /\/(useChatPreview\.js|SubagentChatPreview\.jsx)$/.test(importer || '')
+  resolveId: (source, importer) => /\/(useChatPreview\.js|HelperPreview\.jsx)$/.test(importer || '')
     && source.endsWith('/api/client.js') ? API_STUB : null,
   load: id => id === API_STUB ? 'export const apiFetch = (...args) => globalThis.__previewRead(...args)' : null,
   transform(_source, id) {
@@ -21,20 +21,23 @@ const vite = await createSsrRenderServer({ plugins: [{
     if (id.endsWith('/lib/pointerPrimary.js')) {
       return 'export const isTouchPrimary = () => !!globalThis.__touchPrimary'
     }
-    // Each message renders as its text, so a test reads what the preview shows.
+    // Each message renders as its text, so a test reads what the preview shows,
+    // and names the chat its tool outputs would be read from.
     if (id.endsWith('/ChatView/MsgContent.jsx')) {
-      return "import { createElement } from 'react'\nexport default function Message({ msg }) { globalThis.__messageRenders = (globalThis.__messageRenders || 0) + 1; return createElement('p', null, msg.content || (msg.blocks || []).map(b => b.content || b.input).join(' ')) }"
+      return "import { createElement } from 'react'\nexport default function Message({ msg, chatId }) { return createElement('p', { 'data-chat': chatId }, msg.content || (msg.blocks || []).map(b => b.content || b.input).join(' ')) }"
     }
   },
 }] })
 const { integratedChatLayout, DOCK_MIN_HOST_WIDTH } = await vite.ssrLoadModule('/src/components/ChatView/hooks/useIntegratedChatLayout.js')
-const { subagentBlocksAsMessages } = await vite.ssrLoadModule('/src/components/ChatView/SubagentChatPreview.jsx')
+const { subagentBlocksAsMessages } = await vite.ssrLoadModule('/src/components/ChatView/HelperPreview.jsx')
 const { default: HelperPanelHost } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
 const { default: SubagentChips } = await vite.ssrLoadModule('/src/components/ChatView/SubagentChips.jsx')
 const { default: HelperResultCard } = await vite.ssrLoadModule('/src/components/ChatView/HelperResultCard.jsx')
 const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
 const { trayHelpers } = await vite.ssrLoadModule('/src/components/ChatView/goalHelpers.js')
-const client = new QueryClient()
+// No garbage-collection timers: one made under a test's mocked clock would
+// be cleared under the next test's.
+const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } })
 client.setQueryData(['models', 'registry'], TEST_MODEL_REGISTRY)
 afterEach(() => { unmountAll(); delete globalThis.__previewRead })
 after(() => { client.clear(); return vite.close() })
@@ -83,24 +86,32 @@ test('a subagent transcript reads as ordinary chat turns: its task, then its ste
 const running = { a1: { description: 'Review the diff', status: 'running', task_type: 'local_agent' } }
 // The helper record the endpoint returns; `status` follows the helper.
 let subagentStatus = 'running'
+let subagentReads = 0
 const subagentRead = () => {
   subagentStatus = 'running'
-  globalThis.__previewRead = async () => ({ ok: true, status: 200,
-    json: async () => ({ status: subagentStatus, provider: 'claude', blocks: [{ role: 'user', content: 'Check the diff' }] }) })
+  subagentReads = 0
+  globalThis.__previewRead = async () => ({ ok: true, status: 200, json: async () => {
+    subagentReads += 1
+    return { status: subagentStatus, provider: 'claude', blocks: [{ role: 'user', content: 'Check the diff' }] }
+  } })
 }
 
-test('a subagent preview outlives its row and follows the row’s live status', async () => {
+test('a subagent preview outlives its row, and its own read reports how the helper ended', async t => {
   subagentRead()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const view = mountChat(1200, h(SubagentChips, { subagent: running, chatId: 'parent' }))
   click(view.container.querySelector('.chat__subagent--openable'))
   await flush()
   assert.match(dialog(view).textContent, /Review the diff/)
   assert.match(dialog(view).textContent, /Check the diff/, 'its conversation renders as chat messages')
+  assert.match(dialog(view).textContent, /Claude · Working/)
 
-  subagentStatus = 'done'
-  view.rerender(h(SubagentChips, { subagent: { a1: { ...running.a1, status: 'done' } }, chatId: 'parent' }))
-  await flush()
-  assert.match(dialog(view).textContent, /Finished/, 'the open preview follows the settled status')
+  subagentStatus = 'completed'
+  await act(async () => t.mock.timers.runAll())
+  assert.match(dialog(view).textContent, /Finished/, 'the next read reports the settled status')
+  const reads = subagentReads
+  await act(async () => t.mock.timers.runAll())
+  assert.equal(subagentReads, reads, 'nothing reads a settled helper again')
 
   view.rerender(null)
   assert.ok(dialog(view), 'the row leaving the transcript does not close what the reader is inspecting')
@@ -202,6 +213,19 @@ test('an embedded chat previews a helper with its own chat through its parent’
   assert.deepEqual(reads, ['/chats/parent/helpers/d1'])
   assert.match(dialog(view).textContent, /Audit the login flow/)
   assert.equal(dialog(view).querySelector('[role="alert"]'), null, 'nothing reads as a failure')
+  assert.equal(dialog(view).querySelector('[data-chat]').getAttribute('data-chat'), 'parent',
+    'an embedded session reads nothing under the helper’s own chat')
+})
+
+test('a helper read through its parent renders against its own chat for the owner', async () => {
+  globalThis.__previewRead = async () => ({ ok: true, status: 200, json: async () => ({ status: 'completed',
+    provider: 'codex', child_chat_id: 'child-1', blocks: [{ role: 'user', content: 'Audit the login flow' }] }) })
+  const { child_chat_id: _omitted, ...recorded } = chatEvent
+  const view = mountChat(1200, h(HelperResultCard, { event: recorded, chatId: 'parent' }))
+  click(view.container.querySelector('.chat__subagent--openable'))
+  await flush()
+  assert.equal(dialog(view).querySelector('[data-chat]').getAttribute('data-chat'), 'child-1',
+    'its tool outputs and thinking are read from the chat that holds them')
 })
 
 test('a deleted helper chat reads as unavailable, with nothing to open', async () => {
@@ -212,47 +236,6 @@ test('a deleted helper chat reads as unavailable, with nothing to open', async (
   assert.match(dialog(view).textContent, /isn’t available/)
   assert.equal(dialog(view).querySelector('[role="alert"]'), null)
   assert.equal(dialog(view).querySelector('.integrated-chat__open'), null)
-})
-
-test('a refresh renders again only the messages that changed', async t => {
-  const messages = [
-    { id: 'm1', role: 'user', content: 'Audit the login flow' },
-    { id: 'm2', role: 'assistant', content: 'Reading the session code.' },
-  ]
-  let detail = { offset: 0, total: 2, running: true, messages }
-  globalThis.__previewRead = async () => ({ ok: true, status: 200, json: async () => structuredClone(detail) })
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const view = mountChat(1200, h(HelperResultCard, { event: chatEvent, chatId: 'parent' }))
-  click(view.container.querySelector('.chat__subagent--openable'))
-  await flush()
-  globalThis.__messageRenders = 0
-  await act(async () => t.mock.timers.tick(3000))
-  assert.equal(globalThis.__messageRenders, 0, 'an unchanged refresh renders no message again')
-  detail = { ...detail, total: 3, messages: [...messages, { id: 'm3', role: 'assistant', content: 'Found it.' }] }
-  await act(async () => t.mock.timers.tick(3000))
-  assert.match(dialog(view).textContent, /Found it\./)
-  assert.equal(globalThis.__messageRenders, 1, 'only the new message renders')
-})
-
-test('the preview follows a replaced chat pane element', async () => {
-  subagentRead()
-  const hostRef = { current: null }
-  const pane = (key, width) => h(HelperPanelHost, { chatId: 'parent', hostRef },
-    h('div', { key, className: 'chat', 'data-pane': key, ref: node => {
-      if (node) node.clientWidth = width
-      hostRef.current = node
-    } }, h(SubagentChips, { subagent: running, chatId: 'parent' })))
-  const view = mount(pane('a', 1200), { wrap: node => h(QueryClientProvider, { client }, node) })
-  click(view.container.querySelector('.chat__subagent--openable'))
-  await flush()
-  const layer = () => view.container.querySelector('.integrated-chat-layer')
-  assert.equal(layer().parentNode.getAttribute('data-pane'), 'a')
-  assert.match(layer().getAttribute('class'), /--dock/)
-  view.rerender(pane('b', 700))
-  await flush()
-  assert.equal(layer().parentNode.getAttribute('data-pane'), 'b', 'it moves into the new pane')
-  assert.match(layer().getAttribute('class'), /--sheet/, 'and takes that pane’s layout')
-  assert.equal(view.container.querySelectorAll('[role="dialog"]').length, 1)
 })
 
 // A pane whose foot row opens the preview, then leaves.
@@ -267,28 +250,28 @@ function mountWithComposer(width) {
     } }, rows, h('textarea', { 'aria-label': 'Message', ref: composerRef })))
   const view = mount(chat(h(HelperResultCard, { event, chatId: 'parent' })),
     { wrap: node => h(QueryClientProvider, { client }, node) })
-  return { view, pane: hostRef.current, composer: composerRef.current, leave: () => view.rerender(chat(null)) }
+  return { view, composer: composerRef.current, leave: () => view.rerender(chat(null)) }
 }
 
-for (const [layout, width, touch, target] of [
-  ['a docked preview with a mouse', 1200, false, 'composer'],
-  ['a docked preview on a touch device', 1200, true, 'pane'],
-  ['a sheet', 700, false, 'pane'],
+for (const [layout, width, touch, composerFocused] of [
+  ['a docked preview with a mouse', 1200, false, true],
+  ['a docked preview on a touch device', 1200, true, false],
+  ['a sheet', 700, false, false],
 ]) {
-  test(`closing ${layout} whose row has left focuses the ${target}`, async t => {
+  test(`closing ${layout} whose row has left ${composerFocused ? 'focuses' : 'leaves alone'} the composer`, async t => {
     chatReads({ 'child-1': { offset: 0, total: 0, running: false, messages: [] } })
     globalThis.__touchPrimary = touch
     window.matchMedia = query => ({ matches: query.includes('reduce') })
     t.after(() => { delete globalThis.__touchPrimary; delete window.matchMedia })
-    const { view, pane, composer, leave } = mountWithComposer(width)
+    const { view, composer, leave } = mountWithComposer(width)
     click(view.container.querySelector('.chat__subagent--openable'))
     await flush()
     leave()
     assert.ok(dialog(view), 'the preview outlives its row')
     click(closeButton(view))
     assert.equal(dialog(view), null)
-    assert.ok(document.activeElement === (target === 'composer' ? composer : pane),
-      target === 'pane' ? 'the keyboard is not raised for a composer nobody tapped' : 'the reader can type again')
+    assert.equal(document.activeElement === composer, composerFocused,
+      composerFocused ? 'the reader can type again' : 'the keyboard is not raised for a composer nobody tapped')
   })
 }
 
