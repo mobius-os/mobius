@@ -16,7 +16,7 @@ folded away. Three shapes leave the owner without what the turn was for:
   page linked above") without ever writing it in visible text.
 
 `reason` checks these where a turn hands control back. When the agent ends its
-turn, all three count; owner-input requests are shown on a card only after
+turn, all three count; owner-input requests are shown to the owner only after
 that check. Just before the key vault saves its `request_key` card, the one
 card saved mid-turn, only images and links count: a later check could never
 reopen a saved card. A key request may carry a closing message but is never
