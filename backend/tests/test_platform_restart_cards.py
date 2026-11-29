@@ -1270,6 +1270,7 @@ def test_each_chat_saves_its_own_restart_decision_without_a_shared_claim(
       assert read.get(models.Chat, chat_id).pending_question_id == qid
 
 
+@pytest.mark.real_in_process_restart
 @pytest.mark.parametrize("selected", ["first", "second"])
 @pytest.mark.parametrize("also_click_other", [False, True])
 def test_any_restart_card_wakes_all_registered_chats_once_without_bypassing_input(

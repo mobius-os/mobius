@@ -56,6 +56,19 @@ CASES = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def restarts(monkeypatch):
+  """Restart now dispatches here, never a real restart of this process."""
+  from app import restart_util
+  calls = []
+
+  async def restart():
+    calls.append(True)
+
+  monkeypatch.setattr(restart_util, 'restart_this_worker', restart)
+  return calls
+
+
 def _show(chat, run):
   sink = ChatEventSink(create_broadcast(chat.id), chat.id, run_token=run)
   try:
@@ -84,7 +97,7 @@ def _status(response):
 @pytest.mark.parametrize('kind,state,event,expected', CASES,
                          ids=[f'{k}-{s}-{e}' for k, s, e, _ in CASES])
 def test_state_transition_table(client, auth, chat, db, run_auth, tmp_path,
-                                monkeypatch, consumer, boot, no_wake,
+                                monkeypatch, consumer, boot, no_wake, restarts,
                                 kind, state, event, expected):
   # The same real route/turn path constructs every cell; rows are never
   # stamped with test-only state names.
@@ -176,6 +189,7 @@ def test_state_transition_table(client, auth, chat, db, run_auth, tmp_path,
       assert wait is not None
       assert (wait.action_approved_at is not None if event == 'press'
               else wait.status == 'cancelled')
+      assert restarts == ([True] if event == 'press' else [])
     if kind == 'secret' and event in ('submit', 'cancel'):
       with SessionLocal() as s:
         receipt = s.get(models.SavedSecureInput, row.id)
@@ -255,14 +269,8 @@ def test_duplicate_prompts_from_concurrent_edits_answer_by_id(client, auth, chat
 
 
 def test_restart_dispatches_once(client, auth, chat, db, run_auth, tmp_path,
-                                 monkeypatch, boot):
-  from app import restart_util
-  calls = []
-
-  async def restart():
-    calls.append(True)
-
-  monkeypatch.setattr(restart_util, 'restart_this_worker', restart)
+                                 monkeypatch, boot, restarts):
+  calls = restarts
   _add(client, chat, run_auth, 'restart', tmp_path)
   _show(chat, f.asking_run_id(chat))
   assert f.press_restart(client, auth, chat.id, 'target').status_code == 202
