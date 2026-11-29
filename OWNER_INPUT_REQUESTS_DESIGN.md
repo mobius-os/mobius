@@ -252,7 +252,9 @@ Goal detaches an open approval's claim, held for the answer unless in
 `activation-<request id>`, created at the turn end that first shows it and
 refreshed in place by later turn ends (that run, the boot current then, the
 paths a restart would load, whether unsaved edits would load too) until it is
-pressed. `POST /api/chats/{chat}/input-requests/{id}/restart {revision}`
+pressed. The panel draws it as one option, Restart now, beside a reply box;
+the shared Submit sends a picked Restart now as a press, never as an answer.
+`POST /api/chats/{chat}/input-requests/{id}/restart {revision}`
 (owner only) approves the wait and answers the request in one commit and
 dispatches only on that commit; a repeat finds the recorded press. Written
 text settles it without restarting and withdraws the wait; so does a
