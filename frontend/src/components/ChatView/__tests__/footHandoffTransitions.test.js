@@ -141,8 +141,12 @@ test('a wait being stopped stays stopping, and a refused stop keeps its reason, 
   let settle
   const onCancel = () => new Promise(resolve => { settle = resolve })
   const view = mountTray({ helpers: [helper(0)], waits: [commandWait], onCancel })
-  click(waitToggle(view.container))
-  click(button(view.container, 'Stop waiting'))
+  // Stop is the row's two-tap ×: the first tap arms it, the second stops.
+  const stopX = view.container.querySelectorAll('button')
+    .find(el => el.getAttribute('aria-label')?.startsWith('Stop waiting'))
+  click(stopX)
+  assert.equal(button(view.container, 'Stopping…'), undefined, 'the first tap only arms')
+  click(stopX)
   assert.equal(button(view.container, 'Stopping…')?.hasAttribute('disabled'), true)
 
   view.rerender({ helpers: [0, 1, 2].map(i => helper(i)), onCancel })

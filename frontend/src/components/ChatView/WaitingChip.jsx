@@ -25,8 +25,8 @@ const HANDOFF_LIST_DISCLOSURE = 'foot-handoffs'
 function WaitCommand({ command, shown, onToggle }) {
   const textRef = useRef(null)
   // Above the composer the handoff stack scrolls inside itself; bring the
-  // revealed command and the card's Stop action below it into view, never
-  // past the command's first line. Only the stack moves, never the transcript.
+  // revealed command and the rest of its card into view, never past the
+  // command's first line. Only the stack moves, never the transcript.
   useEffect(() => {
     const text = textRef.current
     const stack = text?.closest('.chat__waits')
@@ -62,6 +62,7 @@ export function WaitCard({
   const cancellable = wait.kind !== 'platform_activation' && !wait.result_disposition
     && (wait.delivery_pending || !wait.status || wait.status === 'armed')
     && (wait.can_withdraw !== false || !!stop.error)
+  const stopLabel = wait.delivery_pending ? 'Stop follow-up' : 'Stop waiting'
   const recoveryAction = needsRecovery && onRevealRecovery
     ? { label: 'View recovery', onClick: onRevealRecovery } : null
   return (
@@ -73,12 +74,20 @@ export function WaitCard({
       text={presentation.condition}
       meta={presentation.summary}
       stateLabel={waitNeedsOwner(wait) ? 'Needs you' : 'Waiting'}
-      // Recovery needs the owner, so it stays on the collapsed line; stopping
-      // is a deliberate choice made from the details.
+      // Recovery needs the owner, so it stays on the collapsed line. Stopping
+      // is the row's ×, which acts only on a second tap.
       action={recoveryAction}
-      detailAction={cancellable && onCancel ? {
-        label: stop.pending ? 'Stopping…' : wait.delivery_pending ? 'Stop follow-up' : 'Stop waiting',
-        onClick: onCancel, disabled: stop.pending || wait.can_withdraw === false, error: stop.error,
+      dismiss={cancellable && onCancel ? {
+        label: `${stopLabel}: ${presentation.condition}`,
+        confirmLabel: `Confirm ${stopLabel.toLowerCase()}: ${presentation.condition}`,
+        pendingText: 'Stopping…',
+        pending: stop.pending,
+        disabled: wait.can_withdraw === false,
+        error: stop.error,
+        onConfirm: onCancel,
+        // A wait that fires while armed turns Stop waiting into Stop
+        // follow-up; the new action needs its own two taps.
+        resetKey: `${wait.id}:${stopLabel}`,
       } : null}
       rows={[
         { label: 'Waiting for', value: presentation.condition, primary: true },
