@@ -6541,6 +6541,7 @@ export default function ChatView({
           {/* The chat's open requests: one standing panel after everything
               else, never part of the saved transcript. */}
           <OwnerRequestsPanel
+            key={chatId}
             chatId={chatId}
             requests={ownerRequests}
             turnActive={turnActive}

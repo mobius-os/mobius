@@ -266,11 +266,13 @@ export function SecretEntry({ chatId, entry, onDone }) {
   )
 }
 
-/** The transcript row a hidden answer continuation leaves: what the owner answered. */
+/** The transcript row a hidden answer continuation leaves: what was answered,
+ * and by whom when it was not the owner. */
 export function OwnerAnswersItem({ answers }) {
+  const byParticipant = answers.some(item => item.by === 'participant')
   return (
     <div className="owner-answers">
-      <div className="owner-answers__title">You answered</div>
+      <div className="owner-answers__title">{byParticipant ? 'An agent or app answered' : 'You answered'}</div>
       {answers.map((item, index) => (
         <div key={item.key || index} className="owner-answers__item">
           <span className="owner-answers__prompt">{item.prompt}</span>

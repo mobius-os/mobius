@@ -22,7 +22,7 @@ export const isEditable = state => ANSWERABLE.has(state)
 const LEAVES_AFTER_TURN = new Set([SENT, SECRET_DONE])
 
 export function initialOwnerRequestsLocal(drafts = {}) {
-  return { drafts, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null }
+  return { drafts, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null, turnActive: false }
 }
 
 function filled(request, draft) {
@@ -148,7 +148,7 @@ export function ownerRequestsReducer(state, action) {
     case 'submit': {
       const held = { ...state.held }
       for (const entry of action.entries) {
-        held[entry.id] = { request: entry.request, index: entry.index, status: SENDING, answer: entry.answer, turnSeen: false }
+        held[entry.id] = { request: entry.request, index: entry.index, status: SENDING, answer: entry.answer, turnSeen: state.turnActive }
       }
       return { ...state, held, submitting: true, error: '', cid: action.cid }
     }
@@ -182,7 +182,7 @@ export function ownerRequestsReducer(state, action) {
       return {
         ...state,
         notes,
-        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, turnSeen: false } },
+        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, turnSeen: state.turnActive } },
       }
     }
     case 'press_ok':
@@ -195,15 +195,16 @@ export function ownerRequestsReducer(state, action) {
     case 'secret_done':
       return {
         ...state,
-        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: SECRET_DONE, secretStatus: action.status, turnSeen: false } },
+        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: SECRET_DONE, secretStatus: action.status, turnSeen: state.turnActive } },
       }
     case 'turn': {
+      // An entry sent while a turn already runs leaves when that turn ends.
       const held = {}
       for (const [id, entry] of Object.entries(state.held)) {
         if (action.active) held[id] = { ...entry, turnSeen: true }
         else if (!(entry.turnSeen && LEAVES_AFTER_TURN.has(entry.status))) held[id] = entry
       }
-      return { ...state, held }
+      return { ...state, held, turnActive: Boolean(action.active) }
     }
     default:
       return state

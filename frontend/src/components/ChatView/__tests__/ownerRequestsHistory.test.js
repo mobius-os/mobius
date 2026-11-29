@@ -45,6 +45,14 @@ test('an answer continuation reads back as one "You answered" row', () => {
   assert.doesNotMatch(html, /<textarea|<input|<button/, 'history, nothing to act on')
 })
 
+test('an answer another participant gave is not credited to the owner', () => {
+  const html = renderToStaticMarkup(createElement(OwnerAnswersItem, { answers: [
+    { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Plain', by: 'participant' },
+  ] }))
+  assert.match(html, /An agent or app answered/)
+  assert.doesNotMatch(html, /You answered/)
+})
+
 const askJson = JSON.stringify({
   op: 'add', key: 'publish', kind: 'approval', prompt: 'Publish the notes?', context: 'They are reviewed.',
   options: [{ label: 'Publish', description: 'Post them now.' }, { label: 'Not now' }],
