@@ -5981,6 +5981,26 @@ async def _refuse_delegated_write_replay(
   )
 
 
+def _frame_owner_helper_turn(owner_run, user_message: str) -> str:
+  """Frame a helper turn the owner started, not a generated continuation.
+
+  Queued owner rows may be combined into one provider prompt, so comparing the
+  prompt with the final individual transcript row would discard their owner
+  provenance. Writer admission stamps `owner_input_at` on fresh and promoted
+  owner turns; its two inheritance paths also stamp `continuation_json`.
+  A helper's first turn and its parent's follow-ups are programmatic and
+  carry no `owner_input_at`.
+  """
+  if (
+    owner_run is not None
+    and owner_run.owner_input_at is not None
+    and not owner_run.continuation_json
+  ):
+    from app.delegations import owner_message_for_helper
+    return owner_message_for_helper(user_message)
+  return user_message
+
+
 async def _refuse_room_provider(
   bc, chat_id: str, run_token: str | None, run_gen: int | None, db, *,
   provider_name: str,
@@ -6334,6 +6354,10 @@ async def _run_chat_impl_with_db(
       typed_reply = ""
     if typed_reply:
       user_message = f"{typed_reply}\n\n{user_message}"
+
+  if run_policy is not None and run_token:
+    owner_run = db.get(models.ChatRun, run_token)
+    user_message = _frame_owner_helper_turn(owner_run, user_message)
 
   goal_brief_refresh = None
   if chat_id:

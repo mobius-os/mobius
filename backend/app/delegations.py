@@ -162,6 +162,88 @@ def helper_titles(db: Session, rows) -> dict[str, str]:
   }
 
 
+# Leads the provider's copy of a message the owner typed into a helper's own
+# chat, never the stored or displayed text. The child's runs record
+# owner_input_at, which is what selects this framing (chat.run_chat and the
+# steer path).
+OWNER_HELPER_MESSAGE_FRAME = (
+  "<owner_message>The owner typed the message below to you directly in "
+  "Möbius. It is the owner's own input, not your parent agent's: follow it "
+  "within your bounded task, and keep returning your result to your parent "
+  "agent as usual.</owner_message>"
+)
+OWNER_HELPER_NOTE_EXCERPT_CHARS = 600
+
+
+def owner_message_for_helper(content: str) -> str:
+  """The provider's copy of an owner message to a helper."""
+  return f"{OWNER_HELPER_MESSAGE_FRAME}\n\n{content}"
+
+
+class OwnerHelperMessageRefused(Exception):
+  """Why the owner cannot message this helper now; nothing was saved."""
+
+  def __init__(self, reason: str, message: str):
+    super().__init__(message)
+    self.reason = reason
+    self.message = message
+
+
+def admit_owner_helper_message(db: Session, row: models.Delegation) -> str:
+  """Decide how an owner message reaches this helper: ``running`` or ``settled``.
+
+  A running helper takes the message as owner input into its live chat (a
+  steer after its current step, else its next queued turn), so its current
+  run, and the result its parent is owed, stay the same. A settled helper
+  gets a follow-up turn whose result returns to its parent, with the same
+  admission rules as the parent's own follow-up (``message_agent``). Only a
+  core helper (no app, no source work) reaches here, and the caller holds the
+  Goal owner's and the parent's transition locks, like that route.
+  """
+  status, run, _ = derived_status(db, row, load_result=False)
+  if status == "cancelled" or row.cancelled_at is not None:
+    raise OwnerHelperMessageRefused(
+      "helper_stopped", "This helper was stopped. Ask its parent chat to start a new one.",
+    )
+  if status == "interrupted" or row.scope != "write" or row.interrupted_at is not None:
+    raise OwnerHelperMessageRefused(
+      "helper_cannot_resume", "This helper can't continue. Ask its parent chat to start a new one.",
+    )
+  if open_questions(db, [(row, run)]).get(row.id) is not None:
+    raise OwnerHelperMessageRefused(
+      "helper_awaiting_parent",
+      "This helper is waiting for its parent chat to answer a question. "
+      "Message it once that is answered, or stop it.",
+    )
+  if status in ACTIVE_DELEGATION_STATUSES:
+    return "running"
+  source_work_id = delegation_source_work_id(row)
+  source_root = _parent_wake_continuation_root(db, row.parent_chat_id, source_work_id)
+  blocker, _ = parent_wake_blocker(db, row.parent_chat_id, source_work_id, source_root)
+  if blocker is not None or source_root is None:
+    raise OwnerHelperMessageRefused(
+      "followup_owner_unavailable",
+      "This helper's original work has ended, so a new result would have "
+      "nowhere to go. Ask its parent chat to start a new helper.",
+    )
+  if not row.notify_parent_on_complete:
+    row.notify_parent_on_complete = True
+    db.commit()
+  return "settled"
+
+
+def owner_message_parent_note(db: Session, row: models.Delegation, content: str) -> str:
+  """The parent's quiet note body for one owner message to its helper."""
+  text = " ".join(content.split())
+  if len(text) > OWNER_HELPER_NOTE_EXCERPT_CHARS:
+    text = text[:OWNER_HELPER_NOTE_EXCERPT_CHARS - 1].rstrip() + "…"
+  return (
+    f"The owner messaged your helper {helper_titles(db, [row])[row.id]} "
+    f"(helper_id {row.id}) directly: “{text}”. It reached the helper as owner "
+    "input; its result still returns to you."
+  )
+
+
 def delegation_ownership_match(
   parent_chat_id: str, parent_root_run_id: str, goal_id: str | None,
   task_key: str, *, row: models.Delegation | None = None,

@@ -8,8 +8,10 @@ export function isModelSelectionRequiredFailure(error) {
     && error?.code === 'model_selection_required'
 }
 
-// A helper's chat belongs to the parent agent that started it, so the server
-// refuses every direct owner send there. Retrying can never succeed.
+// A helper's chat belongs to the parent agent that started it. The server
+// refuses a send there that the helper cannot take directly: one not from the
+// owner, to an app's helper, or to a helper that was stopped, waits on its
+// parent, or has nowhere to return a result. Retrying can never succeed.
 export function isHelperChatSendFailure(error) {
   return Number(error?.status) === 409
     && error?.code === 'delegation_managed'
