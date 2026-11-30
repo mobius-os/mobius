@@ -90,7 +90,7 @@ import {
   applyMode,
   contentHoldModeFromScroll,
   entryHoldAfterRemoval,
-  focusAnchorModeFromScroll,
+  entryHoldOnWork,
   isQuestionSubmissionMode,
   modeForInlineEditorGrowth,
   modeForInlineEditorReveal,
@@ -1717,16 +1717,13 @@ export default function useScrollMode({
     // entries) holds the reader's place on that entry, so text streamed above
     // the panel and entries added, reworded or settled around it never move
     // it on screen (focusAnchorModeFromScroll). An ordinary hold is rebased in
-    // place, and so is following: the panel is the transcript's tail, so
-    // following showed the same view, but moved the entry up whenever the
-    // panel grew below it. A send pin and a question submission keep theirs.
+    // place. Following stays following: the panel is the transcript's tail,
+    // so text streamed above it does not move it either, and the reply the
+    // answers start is followed. A send pin and a question submission keep
+    // theirs.
     const holdWorkedEntry = (event) => {
-      const mode = modeRef.current
-      if ((mode?.kind !== 'ANCHOR_AT' && mode?.kind !== 'FOLLOW_BOTTOM')
-          || isQuestionSubmissionMode(mode)) return
-      const hold = focusAnchorModeFromScroll(scrollEl, event.target)
-      if (!hold || (hold.key === mode.key && hold.targetKey === mode.targetKey
-          && Math.abs(hold.offset - mode.offset) <= 0.5)) return
+      const hold = entryHoldOnWork(scrollEl, modeRef.current, event.target)
+      if (!hold) return
       transitionMode(hold, 'reader:hold-worked-entry')
       rememberAppliedMode(scrollEl)
     }

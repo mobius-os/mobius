@@ -310,6 +310,20 @@ export function focusAnchorModeFromScroll(
 }
 
 
+/** The mode a press or focus on `target` leads to while the reader holds
+ * `mode`: an ordinary hold is rebased onto the owner-requests entry worked
+ * in; following, a send pin and a question submission keep theirs (following
+ * at the tail already keeps the panel in place while text streams above it,
+ * and goes on to follow the reply). Null when nothing changes. */
+export function entryHoldOnWork(scrollEl, mode, target) {
+  if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
+  const hold = focusAnchorModeFromScroll(scrollEl, target)
+  if (!hold || (hold.key === mode.key && hold.targetKey === mode.targetKey
+      && Math.abs(hold.offset - mode.offset) <= 0.5)) return null
+  return hold
+}
+
+
 /** Snapshot one exact rendered element as an ANCHOR_AT. The element must live
  * inside a keyed message row so the ordinary row + nested-part resolver can
  * follow it across the active/durable assistant surface handoff. */
@@ -382,6 +396,25 @@ export function modeForInlineEditorReveal({
     Math.max(0, scrollEl.scrollTop + layoutDelta),
   )
   if (Math.abs(targetScrollTop - scrollEl.scrollTop) <= 0.5) return null
+  return _editorHoldAt(scrollEl, editor, targetScrollTop)
+}
+
+
+/** The hold for a focused editor's view at `targetScrollTop`: on its entry
+ * when it is in a row of entries (the owner-requests panel), so a reply
+ * streamed above the panel after the keyboard opened does not push it down;
+ * otherwise on the topmost row in view. */
+function _editorHoldAt(scrollEl, editor, targetScrollTop) {
+  const entry = editor?.closest?.('[data-anchor-entries] [data-scroll-anchor-key]')
+  const mode = entry && scrollEl.contains?.(entry) ? anchorModeForElement(scrollEl, entry) : null
+  if (mode) {
+    const shift = scrollEl.scrollTop - targetScrollTop
+    return {
+      ...mode,
+      offset: mode.offset + shift,
+      ...(mode.neighbours ? { neighbours: mode.neighbours.map(n => ({ ...n, offset: n.offset + shift })) } : {}),
+    }
+  }
   return _anchorModeForRow(
     scrollEl,
     _topmostVisibleMsg(scrollEl, targetScrollTop),
@@ -448,11 +481,7 @@ export function modeForInlineEditorGrowth({
     Math.max(0, scrollEl.scrollTop + layoutDelta),
   )
   if (Math.abs(targetScrollTop - scrollEl.scrollTop) <= 0.5) return null
-  return _anchorModeForRow(
-    scrollEl,
-    _topmostVisibleMsg(scrollEl, targetScrollTop),
-    targetScrollTop,
-  )
+  return _editorHoldAt(scrollEl, editor, targetScrollTop)
 }
 
 

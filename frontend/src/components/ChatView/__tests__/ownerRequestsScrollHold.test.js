@@ -12,7 +12,9 @@ import {
   anchorModeFromScroll,
   applyMode,
   entryHoldAfterRemoval,
+  entryHoldOnWork,
   focusAnchorModeFromScroll,
+  modeForInlineEditorReveal,
 } from '../scroll/geometry.js'
 
 class Box {
@@ -179,4 +181,47 @@ test('the panel is never the tail fallback nor a stored reading position', async
   assert.equal(bottomAnchorModeFromScroll(scrollEl).key, 'a-live', 'the tail is the last conversation row')
   const hold = focusAnchorModeFromScroll(scrollEl, entries.tone)
   assert.equal(_validateSavedMode(hold, [], scrollEl).key, 'a-live', 'an entry hold is stored as the tail')
+})
+
+test('the entry holding focus is the place even when another entry is first in view', () => {
+  const { scrollEl, entries } = transcript()
+  scrollEl.scrollTop = 1400
+  const previous = globalThis.document
+  globalThis.document = { activeElement: entries.title.children[2] }
+  try {
+    const hold = anchorModeFromScroll(scrollEl)
+    assert.equal(hold.targetKey, 'request:title', 'focus wins over the first entry in view (regions)')
+  } finally { globalThis.document = previous }
+})
+
+test('the keyboard reveal of an entry\'s box holds that entry, so a reply streamed after it does not push it down', () => {
+  const { scrollEl, reply, entries } = transcript()
+  scrollEl.scrollTop = 1100
+  const box = entries.title.children[2]
+  // The keyboard covers the lower part of the view: the box must rise above it.
+  const hold = modeForInlineEditorReveal({ scrollEl, editor: box, visibleTop: 0, visibleBottom: 450 })
+  assert.equal(hold.key, 'owner-requests')
+  assert.equal(hold.targetKey, 'request:title', 'not the topmost row above the panel')
+  applyMode(scrollEl, hold)
+  const revealed = clientTop(box)
+  assert.ok(revealed + 40 <= 450, 'the box is above the keyboard')
+  restreamed(reply, 300)
+  applyMode(scrollEl, hold)
+  assert.equal(clientTop(box), revealed, 'the box stays where the keyboard left it')
+})
+
+test('a press on an entry rebases an ordinary hold onto it, and leaves following and submissions alone', () => {
+  const { scrollEl, entries } = transcript()
+  scrollEl.scrollTop = 1200
+  const box = entries.title.children[2]
+  const rowHold = { kind: 'ANCHOR_AT', key: 'a1', offset: -300 }
+  const hold = entryHoldOnWork(scrollEl, rowHold, box)
+  assert.equal(hold.targetKey, 'request:title')
+  assert.equal(entryHoldOnWork(scrollEl, hold, box), null, 'already held there')
+  // Following at the tail keeps the panel in place as text streams above it,
+  // and goes on to follow the reply the answers start.
+  assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, box), null)
+  assert.equal(entryHoldOnWork(scrollEl, { ...rowHold, questionSubmitBaseMode: null }, box), null)
+  assert.equal(entryHoldOnWork(scrollEl, rowHold, entries.title.parentElement.parentElement.parentElement.childList[0]), null,
+    'a press outside the panel')
 })

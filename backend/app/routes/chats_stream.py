@@ -1931,6 +1931,9 @@ async def _send_message_locked(
         user_msgs = [reserved]
         consume_cids = [reserved_cid] if reserved_cid is not None else []
         steer_content = reserved.get("content", "")
+      if body._helper_owner_message:
+        # The provider's copy puts the owner's words in the owner block.
+        steer_content = owner_message_for_helper(steer_content)
       if is_owner_input_principal(principal) and not body.hidden:
         # The owner wrote into a running turn while requests are open, as a new
         # turn's start says too: the agent settles what the message answers, by
@@ -1948,9 +1951,6 @@ async def _send_message_locked(
         )
         if requests_text:
           steer_content = f"{requests_text}\n\n{steer_content}"
-      if body._helper_owner_message:
-        # The provider's copy puts the owner's words in the owner block.
-        steer_content = owner_message_for_helper(steer_content)
       if questions.is_waiting(chat_id):
         # A new-message steer awaits AppendPending above. A question can
         # register during that actor round-trip even though the entry gate was
