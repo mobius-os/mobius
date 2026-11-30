@@ -14,6 +14,16 @@ from app import gemini_google_cloud as cloud
 from app import providers
 
 PROJECTS = [{"project_id": "my-proj-123", "name": "My project"}]
+GOOGLE_CHECK = cloud._check_project
+
+
+@pytest.fixture(autouse=True)
+def _project_check_passes(monkeypatch):
+  """Choosing a project calls Google once; tests that are not about that call pass it."""
+  async def passes(*_args):
+    return None
+
+  monkeypatch.setattr(cloud, "_check_project", passes)
 
 
 def _sign_in(monkeypatch, data_dir, tokens=None):
@@ -165,6 +175,82 @@ def test_the_chosen_projects_name_is_kept_for_settings(tmp_path, monkeypatch):
   asyncio.run(cloud.choose_project(data_dir, "my-proj-123", "My project"))
   assert cloud.project_label(data_dir) == {"id": "my-proj-123", "name": "My project"}
   assert cloud.project_label(str(tmp_path / "other")) is None
+
+
+def _google_answers(monkeypatch, outcome):
+  """Make the project check real, answering with a status or raising an error; returns the requests."""
+  seen = []
+
+  async def request(method, url, **kwargs):
+    seen.append((method, url, kwargs))
+    if isinstance(outcome, Exception):
+      raise outcome
+    return outcome, {}, {}
+
+  monkeypatch.setattr(cloud, "_check_project", GOOGLE_CHECK)
+  monkeypatch.setattr(oauth, "oauth_json_request", request)
+  return seen
+
+
+def test_a_project_is_proven_with_one_gemini_call_before_it_replaces_the_connection(tmp_path, monkeypatch):
+  data_dir = str(tmp_path)
+  _sign_in(monkeypatch, data_dir)
+  asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
+  _sign_in(monkeypatch, data_dir, {"access_token": "access-9", "refresh_token": "refresh-9", "expires_in": 3600})
+
+  seen = _google_answers(monkeypatch, 200)
+  asyncio.run(cloud.choose_project(data_dir, "other-proj-456"))
+  (method, url, kwargs), (_, revoke_url, _) = seen
+  assert revoke_url == "https://oauth2.googleapis.com/revoke", "the replaced grant is revoked only after the check"
+  assert method == "POST"
+  assert url == ("https://aiplatform.googleapis.com/v1/projects/other-proj-456/locations/global"
+                 "/publishers/google/models/gemini-3.6-flash:countTokens")
+  assert kwargs["headers"] == {"Authorization": "Bearer access-9", "x-goog-user-project": "other-proj-456"}
+  assert cloud.project(data_dir) == "other-proj-456"
+
+
+@pytest.mark.parametrize("outcome, message", [
+  (403, "did not accept typo-proj-999"),
+  (400, "did not accept typo-proj-999"),
+  (401, "did not accept typo-proj-999"),
+  (429, "Could not check"),
+  (503, "Could not check"),
+  (core.ConnectorError("down", transient=True), "Could not check"),
+])
+def test_a_project_google_refuses_or_cannot_check_changes_nothing(tmp_path, monkeypatch, outcome, message):
+  data_dir = str(tmp_path)
+  _sign_in(monkeypatch, data_dir)
+  asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
+  _sign_in(monkeypatch, data_dir, {"access_token": "access-9", "refresh_token": "refresh-9", "expires_in": 3600})
+  before = (tmp_path / "cli-auth" / "gemini" / "google-cloud.json").read_text()
+
+  _google_answers(monkeypatch, outcome)
+  with pytest.raises(cloud.GoogleCloudSignInError, match=message):
+    asyncio.run(cloud.choose_project(data_dir, "typo-proj-999"))
+  assert (tmp_path / "cli-auth" / "gemini" / "google-cloud.json").read_text() == before
+  assert cloud.project(data_dir) == "my-proj-123"
+  assert cloud.access_token(data_dir) == "access-1", "the working sign-in is still the one in use"
+
+  monkeypatch.setattr(cloud, "_check_project", lambda *_: _ok())
+  asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
+  assert cloud.access_token(data_dir) == "access-9", "the pending sign-in survived, so Try again works"
+
+
+async def _ok():
+  return None
+
+
+def test_an_expired_pending_sign_in_asks_to_start_again_without_calling_google(tmp_path, monkeypatch):
+  data_dir = str(tmp_path)
+  _sign_in(monkeypatch, data_dir)
+  path = tmp_path / "cli-auth" / "gemini" / "google-cloud.json"
+  record = json.loads(path.read_text())
+  record["pending"]["expires_at"] = time.time() - 1
+  path.write_text(json.dumps(record))
+  seen = _google_answers(monkeypatch, 200)
+  with pytest.raises(cloud.GoogleCloudSignInError, match="expired"):
+    asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
+  assert seen == []
 
 
 def test_a_slow_token_refresh_does_not_freeze_the_event_loop(tmp_path, monkeypatch):

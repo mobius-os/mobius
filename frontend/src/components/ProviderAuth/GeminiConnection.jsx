@@ -42,31 +42,52 @@ export function geminiKeyRecord(connection, value) {
   }
 }
 
-/** True when Google accepts the key, false when it refuses it, null when the vault could not ask. */
-async function keyWorks(connection) {
-  const response = await api.keys.use(connection.key, connection.check.destination, connection.check.init)
-  if (response.headers.get('X-Vault-Denied')) return null
-  return response.ok
+/** Statuses Google answers for a key it will not serve; anything else says nothing about the key. */
+const REFUSED = new Set([400, 401, 403])
+
+/** 'works' when Google accepts the key, 'refused' when it refuses it, 'unknown' when no verdict came back. */
+async function keyVerdict(keys, name, connection) {
+  try {
+    const response = await keys.use(name, connection.check.destination, connection.check.init)
+    if (response.headers.get('X-Vault-Denied')) return 'unknown'
+    if (response.ok) return 'works'
+    return REFUSED.has(response.status) ? 'refused' : 'unknown'
+  } catch {
+    return 'unknown'
+  }
 }
 
-/** Save and check one connection's key; the other connection's key is removed only once this one works. */
-async function connectWith(connection, value) {
-  const saved = await api.keys.put(connection.key, geminiKeyRecord(connection, value))
+/**
+ * Check one connection's key, then save it; the other connection's key and the
+ * Google Cloud sign-in are removed only once it works. The key is checked under
+ * a staging name first, so a mistyped key, or a check Google could not answer,
+ * never touches the key already saved under the connection's own name.
+ */
+export async function connectWith(connection, value, { keys = api.keys, forgetCloud = api.auth.provider.geminiGoogleCloud.forget } = {}) {
+  const staging = `${connection.key}-checking`
+  const record = geminiKeyRecord(connection, value)
+  const saved = await keys.put(staging, record)
   if (!saved.ok) {
     const data = await saved.json().catch(() => ({}))
     throw new Error(detailToMessage(data.detail, 'Could not save the key.'))
   }
-  const works = await keyWorks(connection)
-  if (works !== true) {
-    await api.keys.revoke(connection.key)
-    throw new Error(works === null
-      ? 'Möbius could not check the key with Google. Please try again.'
-      : 'Google did not accept this key. Check it and try again.')
+  const verdict = await keyVerdict(keys, staging, connection)
+  if (verdict !== 'works') {
+    await keys.revoke(staging).catch(() => null)
+    throw new Error(verdict === 'refused'
+      ? 'Google did not accept this key. Check it and try again.'
+      : 'Could not check the key with Google just now. Please try again.')
+  }
+  const final = await keys.put(connection.key, record)
+  await keys.revoke(staging).catch(() => null)
+  if (!final.ok) {
+    const data = await final.json().catch(() => ({}))
+    throw new Error(detailToMessage(data.detail, 'Could not save the key.'))
   }
   const others = GEMINI_CONNECTIONS.filter(other => other.id !== connection.id)
   await Promise.all([
-    ...others.map(other => api.keys.revoke(other.key).catch(() => null)),
-    api.auth.provider.geminiGoogleCloud.forget().catch(() => null),
+    ...others.map(other => keys.revoke(other.key).catch(() => null)),
+    Promise.resolve(forgetCloud()).catch(() => null),
   ])
 }
 

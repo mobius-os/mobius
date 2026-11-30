@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import GeminiConnection, { GEMINI_CONNECTIONS, geminiKeyRecord } from '../GeminiConnection.jsx'
+import GeminiConnection, { GEMINI_CONNECTIONS, connectWith, geminiKeyRecord } from '../GeminiConnection.jsx'
 
 function render(props = {}) {
   const client = new QueryClient()
@@ -74,4 +74,55 @@ test('Google Cloud sign-in: the sealed state rides back with the pasted code', a
   const { signInState } = await import('../GoogleCloudSignIn.jsx')
   assert.equal(signInState('https://accounts.google.com/o/oauth2/auth?client_id=x&state=sealed-abc&scope=y'), 'sealed-abc')
   assert.equal(signInState('not a url'), '')
+})
+
+/** A vault that remembers what is saved, answers the key check with `status`, and logs its calls. */
+function fakeVault(status, saved = {}) {
+  const calls = []
+  const keys = {
+    put: async (name, record) => { calls.push(['put', name]); saved[name] = record.value; return { ok: true } },
+    revoke: async (name) => { calls.push(['revoke', name]); delete saved[name]; return { ok: true } },
+    use: async (name) => {
+      calls.push(['use', name])
+      if (status === 'down') throw new Error('network')
+      return { ok: status >= 200 && status < 300, status, headers: new Headers() }
+    },
+  }
+  const forgot = []
+  return { keys, saved, calls, forgot, forgetCloud: () => { forgot.push(true) } }
+}
+
+const [studio, platform] = GEMINI_CONNECTIONS
+
+test('reconnecting with a mistyped key leaves the working key in place', async () => {
+  const vault = fakeVault(400, { gemini: 'good-key' })
+  await assert.rejects(connectWith(studio, 'typo', vault), /Google did not accept this key/)
+  assert.equal(vault.saved.gemini, 'good-key', 'the saved key is untouched')
+  assert.deepEqual(vault.saved, { gemini: 'good-key' }, 'the staging copy is gone')
+  assert.deepEqual(vault.calls.filter(([, name]) => name === 'gemini'), [], 'nothing touched the key in use')
+  assert.equal(vault.forgot.length, 0)
+})
+
+test('a check Google cannot answer is "try again", never a refusal, and changes nothing', async () => {
+  for (const status of [429, 500, 503, 'down']) {
+    const vault = fakeVault(status, { gemini: 'good-key' })
+    await assert.rejects(connectWith(studio, 'maybe-fine', vault), /Could not check the key with Google just now/)
+    assert.deepEqual(vault.saved, { gemini: 'good-key' })
+  }
+})
+
+test('only 400, 401 and 403 count as Google refusing the key', async () => {
+  for (const status of [400, 401, 403]) {
+    await assert.rejects(connectWith(platform, 'k', fakeVault(status)), /did not accept this key/)
+  }
+})
+
+test('a key Google accepts replaces the saved one, then the other connections go', async () => {
+  const vault = fakeVault(200, { gemini: 'old-key', 'gemini-agent-platform': 'other' })
+  await connectWith(studio, 'new-key', vault)
+  assert.deepEqual(vault.saved, { gemini: 'new-key' }, 'saved under its own name, the other key and the staging copy removed')
+  assert.equal(vault.forgot.length, 1, 'a Google Cloud sign-in is signed out too')
+  const order = vault.calls.map(([action, name]) => `${action}:${name}`)
+  assert.ok(order.indexOf('use:gemini-checking') < order.indexOf('put:gemini'), 'checked before the saved key is overwritten')
+  assert.ok(order.indexOf('put:gemini') < order.indexOf('revoke:gemini-agent-platform'), 'the other key goes only after the new one is saved')
 })
