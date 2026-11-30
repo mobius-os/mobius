@@ -3570,6 +3570,11 @@ async def delete_app(
         app_id,
       )
 
+  # The tombstone withdraws the app's agent grant; end turns started under it.
+  from app.agent_roles import stop_runs_outside_grant
+  if not await stop_runs_outside_grant(db, app_id):
+    log.warning("App %s was deleted but some of its running agents did not stop", app_id)
+
   return Response(status_code=204, headers={
     "X-Recovery-Notification-Id": recovery_notification_id,
   })

@@ -750,6 +750,28 @@ def test_revoking_consent_stops_the_apps_running_agents(
   assert stopped == [run.chat_id]
 
 
+def test_uninstalling_stops_the_apps_running_agents(
+  client, owner_token, db, monkeypatch
+):
+  from app import chat as chat_module
+  from app.runner_registry import registry
+
+  app = _local_app(db, "notes", _role("edit"))
+  _key, run = _agent_key_for(db, app, role="edit")
+  agent_roles.record_run_grant(run.chat_id, agent_roles.effective_grant(app))
+  stopped = []
+
+  async def stop(chat_id, db=None, **_kw):
+    stopped.append(chat_id)
+    return chat_module.ChatStopOutcome(True)
+
+  monkeypatch.setattr(chat_module, "_stop_chat_for_locked", stop)
+  monkeypatch.setattr(registry, "all_alive_chat_ids", lambda: {run.chat_id, "other"})
+  owner = {"Authorization": f"Bearer {owner_token}"}
+  assert client.delete(f"/api/apps/{app.id}", headers=owner).status_code == 204
+  assert stopped == [run.chat_id]
+
+
 def test_dropping_an_accepted_role_asks_for_full_access(db):
   app = _local_app(db, "notes", _role("read"))
   app.manifest_url = "https://example.test/notes/mobius.json"
