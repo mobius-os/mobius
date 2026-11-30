@@ -440,6 +440,29 @@ def test_reset_theme_idempotent_when_no_override(tmp_path):
   assert result == {"reset": False, "reason": "no override"}
 
 
+def test_reset_after_a_light_switch_serves_dark_mode(tmp_path):
+  """The reset theme is DEFAULT_THEME, the dark palette, so its mode must be
+  dark too rather than the light mode the switch saved."""
+  from app.theme import set_theme_mode, theme_with_toggle
+  (tmp_path / "shared").mkdir()
+  assert set_theme_mode(str(tmp_path), "light") is True
+  assert reset_theme_override(str(tmp_path))["reset"] is True
+  data = theme_with_toggle(str(tmp_path))
+  assert (data["bg"], data["mode"]) == ("#0d0d0d", "dark")
+  assert data["toggle"]["mode"] == "light"
+
+
+def test_delete_after_a_light_switch_serves_dark_mode(client, auth):
+  """DELETE of the storage theme.css resets the saved mode the same way."""
+  assert client.post("/api/theme/mode", headers=auth, json={"mode": "light"}).status_code == 200
+  try:
+    assert client.delete("/api/storage/shared/theme.css", headers=auth).status_code == 204
+    body = client.get("/api/theme", headers=auth).json()
+    assert (body["bg"], body["mode"]) == ("#0d0d0d", "dark")
+  finally:
+    client.post("/api/theme/mode", headers=auth, json={"mode": "dark"})
+
+
 def test_api_theme_reset_endpoint_idempotent(client, auth):
   """POST /api/theme/reset with no override returns reset=False."""
   res = client.post("/api/theme/reset", headers=auth)

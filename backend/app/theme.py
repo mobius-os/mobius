@@ -336,7 +336,20 @@ def reset_theme_override(data_dir: str) -> dict:
       return {"reset": False, "reason": "no override"}
     dst = src.with_name(f"theme.css.reset-bak-{int(time.time())}")
     src.rename(dst)
+    reset_theme_mode(data_dir)
   return {"reset": True, "backup": str(dst)}
+
+
+def reset_theme_mode(data_dir: str) -> None:
+  """Save the dark mode that DEFAULT_THEME paints, once theme.css is gone, so
+  a reset after a light switch does not serve the dark palette as light.  The
+  caller holds `THEME_CSS_LOCK`; a failed write leaves the theme reset."""
+  from app.storage_io import atomic_write
+
+  try:
+    atomic_write(Path(data_dir) / "shared" / "theme-mode", json.dumps("dark"))
+  except OSError as exc:
+    _log.warning("theme-mode reset failed: %s", exc)
 
 
 # =============================================================
