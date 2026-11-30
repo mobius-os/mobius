@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -25,7 +26,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
 from app import (
-  auth, chat_queue, drawer_pins, fs_locks, github_auth, models,
+  app_consent, auth, chat_queue, drawer_pins, fs_locks, github_auth, models,
   project_builders, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
@@ -232,6 +233,10 @@ class ProjectRemoteAction(BaseModel):
 
 class ProjectRemotePush(ProjectRemoteAction):
   confirmed: bool = False
+  # The destination the owner saw in the confirmation (``repository`` and
+  # ``push_branch``).
+  expected_repository: str | None = Field(default=None, min_length=3, max_length=200)
+  expected_push_branch: str | None = Field(default=None, min_length=1, max_length=255)
 
 
 class ProjectChatCreate(BaseModel):
@@ -380,6 +385,8 @@ class ArtifactCreate(BaseModel):
   # Optional caller-chosen id; otherwise derived from the name. Validated
   # against the slug charset before it is used as a path component.
   id: str | None = Field(default=None, min_length=1, max_length=64)
+  # Finder builds may reuse a result, but never for another source or builder.
+  reuse_source: bool = False
 
   @field_validator("name")
   @classmethod
@@ -585,6 +592,9 @@ def _project_collaboration_view(
     "members": members,
   }
   if principal.is_owner:
+    from app import project_agent_access
+    # Shared now, or since the owner last trusted it: see ``trust``.
+    payload["confined"] = project_agent_access.is_confined(db, project)
     payload["invites"] = [{
       "id": invite.id,
       "invitee_name": invite.invitee_name,
@@ -875,6 +885,10 @@ def _templates(db: Session) -> list[tuple[dict, models.App | None]]:
     models.App.project_templates_json.isnot(None),
   ).order_by(models.App.name, models.App.id).all()
   for app in apps:
+    if app_consent.dormant(app):
+      # Its project types run builder scripts, so they wait for the owner's
+      # answer at first open like the rest of the app's access.
+      continue
     for template in app.project_templates_json or []:
       if isinstance(template, dict):
         rows.append((template, app))
@@ -1322,6 +1336,7 @@ def import_github_project(
             source_app_id=None,
             template_snapshot_json=snapshot,
             artifacts_json=artifacts or None,
+            github_repository=body.repository,
           )
           db.add(project)
           place_and_commit_new_root(db, staging, root)
@@ -1549,6 +1564,9 @@ def redeem_project_invite(
   owner = db.query(models.Owner).first()
   if owner is None:
     raise HTTPException(503, "The project owner is unavailable.")
+  # The project may have just become shared: the owner's agents lock down.
+  from app import project_agent_access
+  project_agent_access.sharing_changed(str(project.id))
   token = auth.create_project_collaborator_token(
     owner_username=owner.username,
     owner_epoch=owner.token_epoch,
@@ -1745,6 +1763,18 @@ def create_project_invite(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
+  return _issue_project_invite(db, project, body.invitee_name, body.role)
+
+
+def _issue_project_invite(
+  db: Session, project: models.Project, invitee_name: str | None, role: str,
+) -> dict[str, Any]:
+  """Create and commit one single-use invitation; return it with its join URL.
+
+  The plain secret exists only in the returned ``join_url``: the link
+  invitation shows it to the owner, and a Möbius-handle invitation delivers it
+  to the invitee's own Möbius.
+  """
   active_count = db.query(models.ProjectInvite).filter(
     models.ProjectInvite.project_id == project.id,
     models.ProjectInvite.revoked_at.is_(None),
@@ -1757,8 +1787,8 @@ def create_project_invite(
   now = now_naive_utc()
   invite = models.ProjectInvite(
     id=str(uuid.uuid4()), project_id=project.id,
-    token_hash=_invite_hash(secret), invitee_name=body.invitee_name,
-    role=body.role, created_at=now, expires_at=now + _INVITE_TTL,
+    token_hash=_invite_hash(secret), invitee_name=invitee_name,
+    role=role, created_at=now, expires_at=now + _INVITE_TTL,
   )
   db.add(invite)
   db.commit()
@@ -1846,6 +1876,31 @@ def revoke_project_member(
   member.revoked_at = now_naive_utc()
   member.token_epoch += 1
   db.commit()
+  # The project may have just become private. It stays confined until the
+  # owner trusts it again (``trust_project``); its running turns keep theirs.
+  from app import project_agent_access
+  project_agent_access.sharing_changed(project_id)
+  return Response(status_code=204)
+
+
+@router.post(
+  "/{project_id}/trust", status_code=204,
+  dependencies=[Depends(reject_cross_site), Depends(require_account_owner_control)],
+)
+def trust_project(
+  project_id: str,
+  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  db: Session = Depends(get_db),
+):
+  """The owner trusts a project that has been shared again: its agents get
+  full access, and Möbius's Git reads its own settings, including any a
+  member's agent wrote while it was shared."""
+  from app import project_agent_access
+  project = _live_project(db, project_id)
+  try:
+    project_agent_access.trust(db, project)
+  except ValueError as exc:
+    raise HTTPException(409, str(exc)) from exc
   return Response(status_code=204)
 
 
@@ -2307,13 +2362,14 @@ def list_project_files(
     raise HTTPException(400, "Path is not a directory.")
 
   # `artifacts/` at the root is managed build output surfaced above the source
-  # tree, not a second editable copy of the same result.
+  # tree, not a second editable copy of the same result. Git review hides the
+  # same folder, so the tree and the change list agree on what is source.
   return workspace_files.list_entries(
     root, directory,
     path=path,
     recursive=recursive,
     hidden_dirs=workspace_files.GIT_METADATA_NAMES,
-    hidden_root_dirs=frozenset({"artifacts"}),
+    hidden_root_dirs=project_git.PROJECT_VISIBILITY.hidden_root_dirs,
   )
 
 
@@ -2382,6 +2438,21 @@ def read_project_file(
   )
 
 
+@contextlib.contextmanager
+def _project_git(db: Session, project: models.Project):
+  """Möbius's Git in this project: the repository's own settings are
+  untrusted while the project is confined (``project_git``), and a refusal is
+  an owner-actionable 409."""
+  from app import project_agent_access
+  try:
+    with project_git.untrusted_settings(
+      project_agent_access.is_confined(db, project), repository=project.github_repository,
+    ):
+      yield
+  except project_git.GitProjectError as exc:
+    raise HTTPException(409, str(exc)) from exc
+
+
 @router.get("/{project_id}/git/status")
 def get_project_git_status(
   project_id: str,
@@ -2390,15 +2461,16 @@ def get_project_git_status(
 ):
   project = _project_for(db, project_id, principal, "viewer")
   root = _project_root(project)
-  status = project_git.project_status(root)
-  app_id = linked_app_id(project.template_snapshot_json)
-  if app_id:
-    app = db.get(models.App, app_id)
-    status["app_build"] = (
-      project_git.applied_source_status(root, app.source_commit, status)
-      if app and Path(app.source_dir).resolve() == root.resolve()
-      else {"state": "unknown"}
-    )
+  with _project_git(db, project):
+    status = project_git.project_status(root)
+    app_id = linked_app_id(project.template_snapshot_json)
+    if app_id:
+      app = db.get(models.App, app_id)
+      status["app_build"] = (
+        project_git.applied_source_status(root, app.source_commit, status)
+        if app and Path(app.source_dir).resolve() == root.resolve()
+        else {"state": "unknown"}
+      )
   return status
 
 
@@ -2411,13 +2483,11 @@ async def initialize_project_git(
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "maintainer")
-  try:
+  with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
         project_git.initialize_project, _project_root(project),
       )
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 @router.post(
@@ -2430,13 +2500,11 @@ async def commit_project_git(
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "maintainer")
-  try:
+  with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
         project_git.commit_project, _project_root(project), body.message, body.expected_head,
       )
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/{project_id}/git/diff")
@@ -2448,13 +2516,14 @@ def get_project_git_diff(
 ):
   project = _project_for(db, project_id, principal, "viewer")
   root, target = _resolve_project_path(project, path)
-  if not target.is_file():
-    relative = target.relative_to(root).as_posix()
-    deleted = any(row["path"] == relative and row["status"] == "deleted"
-                  for row in project_git.project_status(root)["changes"])
-    if not deleted:
-      raise HTTPException(404, "File not found.")
-  return project_git.project_file_diff(root, target)
+  with _project_git(db, project):
+    if not target.is_file():
+      relative = target.relative_to(root).as_posix()
+      deleted = any(row["path"] == relative and row["status"] == "deleted"
+                    for row in project_git.project_status(root)["changes"])
+      if not deleted:
+        raise HTTPException(404, "File not found.")
+    return project_git.project_file_diff(root, target)
 
 
 @router.get("/{project_id}/git/remote")
@@ -2464,10 +2533,11 @@ def get_project_git_remote(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  return {
-    **project_git.project_remote_status(_project_root(project)),
-    "github_connected": github_auth.get_token() is not None,
-  }
+  with _project_git(db, project):
+    return {
+      **project_git.project_remote_status(_project_root(project)),
+      "github_connected": github_auth.get_token() is not None,
+    }
 
 
 @router.post(
@@ -2480,13 +2550,17 @@ def connect_project_git_remote(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  try:
+  with _project_git(db, project):
+    repository = project_git.connect_github_remote(_project_root(project), body.repository)
+  # The owner's choice, kept outside the project's folder: a confined
+  # project's fetch and push reach only this repository.
+  project.github_repository = repository
+  db.commit()
+  with _project_git(db, project):
     return {
-      **project_git.connect_github_remote(_project_root(project), body.repository),
+      **project_git.project_remote_status(_project_root(project)),
       "github_connected": github_auth.get_token() is not None,
     }
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 def _require_project_github_connection() -> None:
@@ -2504,13 +2578,11 @@ def fetch_project_git_remote(
 ):
   project = _live_project(db, project_id)
   _require_project_github_connection()
-  try:
+  with _project_git(db, project):
     return {
       **project_git.fetch_project(_project_root(project)),
       "github_connected": True,
     }
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 @router.post(
@@ -2525,11 +2597,9 @@ async def pull_project_git_remote(
   project = _live_project(db, project_id)
   _require_project_github_connection()
   root = _project_root(project)
-  try:
+  with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(root)):
       result = await settled.run_settled(project_git.pull_project, root, body.expected_head)
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
   project.updated_at = now_naive_utc()
   change = append_project_change(
     db,
@@ -2558,13 +2628,14 @@ def push_project_git_remote(
   if body.confirmed is not True:
     raise HTTPException(400, "Confirm the reviewed commits before pushing.")
   _require_project_github_connection()
-  try:
+  with _project_git(db, project):
     return {
-      **project_git.push_project(_project_root(project), body.expected_head),
+      **project_git.push_project(
+        _project_root(project), body.expected_head, body.expected_push_branch,
+        body.expected_repository,
+      ),
       "github_connected": True,
     }
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 @router.put(
@@ -2791,10 +2862,11 @@ def mark_project_artifact_opened(
 async def create_project_artifact(
   project_id: str,
   body: ArtifactCreate,
+  response: Response,
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
-  """Register a new buildable artifact.
+  """Register a buildable artifact (or reuse the matching result for a Finder build).
 
   Async so its ``artifacts_json`` read-update-commit is ordered on the single
   event loop against a concurrent build's status write — the loop runs this
@@ -2817,7 +2889,24 @@ async def create_project_artifact(
   if not project_builders.ARTIFACT_ID_RE.match(artifact_id):
     raise HTTPException(422, "Invalid artifact id.")
   entries = project_builders.read_artifacts(project)
-  if any(entry.get("id") == artifact_id for entry in entries):
+  by_id = {entry["id"]: entry for entry in entries}
+  if body.reuse_source:
+    preferred = by_id.get(artifact_id)
+    matches = [
+      entry for entry in entries
+      if entry.get("source") == source_rel and entry.get("builder") == body.builder
+    ]
+    if matches:
+      response.status_code = 200
+      return _artifact_view(project, root, preferred if preferred in matches else matches[0])
+    # A preferred ID is only a naming hint. Keep the existing binding intact.
+    stem = artifact_id
+    suffix_number = 2
+    while artifact_id in by_id:
+      suffix = f"-{suffix_number}"
+      artifact_id = stem[:64 - len(suffix)] + suffix
+      suffix_number += 1
+  elif artifact_id in by_id:
     raise HTTPException(409, "An artifact with that id already exists.")
   entry = project_builders.new_artifact_entry(
     artifact_id, body.name, body.builder, source_rel, artifact_type,

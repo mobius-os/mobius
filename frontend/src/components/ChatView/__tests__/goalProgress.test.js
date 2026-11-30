@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { advanceChatRunSignal, chatRunSignalDelta, EMPTY_CHAT_RUN_SIGNAL } from '../../../lib/chatRunSignal.js'
 import { chatDetailCacheValue, shouldRefetchTranscriptForRuntime } from '../../../lib/chatDetailCache.js'
+import { chatPath } from '../../../api/client.js'
 import {
   canResumeGoal, goalStatusLabel, compactGoalObjective, draftGoalObjective,
   goalMessageObjectiveFromText, goalPresentationFromRuntime, goalTaskDisplayStatus,
@@ -230,7 +231,7 @@ test('ChatView retains settled goals independently of transport liveness', () =>
   )
   assert.match(
     chatCss,
-    /\.chat__foot \.chat__progress-step--toggle,[\s\S]*?\.chat__foot \.chat__progress-action,[\s\S]*?\.chat__foot \.chat__progress-clear,[\s\S]*?\{ pointer-events: auto; \}/,
+    /\.chat__foot \.chat__progress-step--toggle,[\s\S]*?\.chat__foot \.chat__progress-action,[\s\S]*?\.chat__foot \.chat__row-dismiss,[\s\S]*?\{ pointer-events: auto; \}/,
     'the Goal action siblings must opt back into pointer input with the expandable step',
   )
   assert.doesNotMatch(progressRail, /goal|build/i,
@@ -281,7 +282,7 @@ test('draftGoalObjective keeps the goal visual open while typing the objective',
 test('the goal rail confirms and clears directly, sourced domain-neutrally', () => {
   assert.match(
     chatView,
-    /handleClearGoal\s*=\s*useCallback\(async \(item\)[\s\S]*?apiFetch\(`\/chats\/\$\{chatId\}\/goal`[\s\S]*?method:\s*'DELETE'[\s\S]*?goal_id:\s*goalId/,
+    /handleClearGoal\s*=\s*useCallback\(async \(item\)[\s\S]*?apiFetch\(`\$\{chatPath\(chatId\)\}\/goal`[\s\S]*?method:\s*'DELETE'[\s\S]*?goal_id:\s*goalId/,
     'the confirmed clear must call the exact-id lifecycle route directly',
   )
   assert.doesNotMatch(
@@ -294,12 +295,12 @@ test('the goal rail confirms and clears directly, sourced domain-neutrally', () 
   assert.match(chatView, /onClearItem=\{handleClearGoal\}/,
     'ChatView must wire the clear handler into the rail')
   // The rail itself stays domain-neutral: the label text comes from item data.
-  assert.match(progressRail, /className=\{`chat__progress-clear\$\{clearConfirmed/,
-    'the rail must render the clear button')
-  assert.match(progressRail, /if \(clearConfirmed\) onClear\(item\)[\s\S]*?else setClearConfirmed\(true\)/,
-    'the first click must arm confirmation and only the second may clear')
-  assert.match(progressRail, /clearConfirmed[\s\S]*?<Check width=\{14\} height=\{14\}/,
-    'the armed clear control must turn into a confirm check')
+  // Clearing uses the shared two-tap × (RowDismissButton, useTwoTapConfirm):
+  // the first tap arms it, only a second tap within its window clears.
+  assert.match(progressRail, /<RowDismissButton[\s\S]*?resetKey=\{item\.clearConfirmationKey\}[\s\S]*?onConfirm=\{\(\) => onClear\(item\)\}/,
+    'the rail must render the clear × through the shared two-tap control')
+  assert.doesNotMatch(progressRail, /setClearConfirmed|chat__progress-clear/,
+    'the rail keeps no second two-tap of its own')
   assert.match(progressRail, /item\.clearConfirmLabel \|\| 'Confirm clear'/,
     'the confirmation label must be item-supplied with a neutral fallback')
   assert.match(
@@ -346,7 +347,7 @@ test('a /goal draft renders the composer goal chip', () => {
     'the draft chip must render only for an actual /goal draft')
   assert.match(chatCss, /\.chat__goal-draft\s*\{/,
     'the draft chip needs its frosted-card styling')
-  assert.match(chatCss, /\.chat__progress-clear\s*\{/,
+  assert.match(chatCss, /\.chat__row-dismiss\s*\{/,
     'the clear X needs its button styling')
 })
 
@@ -430,7 +431,7 @@ function runtimeRefreshHarness(owner, server) {
     parkedQuestionHydrationRef: { current: null }, fetchGenRef: owner.state.fetchGenRef,
     localStartRequestRef: owner.state.localStartRequestRef, isStreamingRef: owner.state.isStreamingRef,
     sendingRef: owner.state.sendingRef, chatId: owner.state.chatId, CHAT_FETCH_TIMEOUT_MS: 1,
-    apiFetch: async () => ({ json: async () => server.runtime() }), jsonOrThrow: res => res.json(),
+    apiFetch: async () => ({ json: async () => server.runtime() }), jsonOrThrow: res => res.json(), chatPath,
     sharedRuntimeRead: (_chatId, read) => read(), inspectRuntimeSnapshot: () => ({ adopt: true, settled: null }),
     shouldAdoptRuntimeAssistantOwner: () => false, shouldRecoverSettledRuntime: () => false,
     shouldRetireSettledRunMarker: () => false, shouldRefetchTranscriptForRuntime,

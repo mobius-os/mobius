@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from starlette.requests import HTTPConnection
 
 from app import access_signal, app_consent, auth, browser_access, connect_outbound, models
-from app.agent_roles import AgentKey, confined_role_for_app
+from app.agent_roles import PROJECT_CLAIM, AgentKey, confined_role_for_app
 from app.app_capabilities import storage_grant
 from app.browser_access import BrowserLineage
 from app.config import get_settings
@@ -159,6 +159,8 @@ class SharedAppPrincipal:
   member_id: str | None = None
   display_name: str | None = None
   browser: BrowserLineage | None = None
+  # A delegated helper's bearer; it may use the app, never administer access.
+  delegation_id: str | None = None
 
   @property
   def is_owner(self) -> bool:
@@ -264,7 +266,24 @@ def _resolve_owner(
     ).first()
     if live_run is None:
       raise HTTPException(status_code=401, detail="Agent run is no longer active.")
+  if payload.get(PROJECT_CLAIM) is not None:
+    _require_project_grant(payload, db)
   return owner, payload
+
+
+def _require_project_grant(payload: dict, db: Session) -> None:
+  """A confined project room's key works only while the project's access is
+  still its grant: a project that became private, or whose access changed,
+  ends it from the next request (project_agent_access)."""
+  from app import project_agent_access
+  key = AgentKey.from_claims(payload)
+  project = db.get(models.Project, key.project) if key is not None else None
+  if (
+    project is None
+    or project.deleted_at is not None
+    or not key.matches(project_agent_access.role_for(db, project))
+  ):
+    raise HTTPException(status_code=401, detail="This project's agent access has changed.")
 
 
 def resolve_owner_only(token: str, db: Session) -> models.Owner:
@@ -430,7 +449,8 @@ def resolve_shared_app_principal(token: str, db: Session) -> SharedAppPrincipal:
   scope = payload.get("scope")
   if scope is None:
     return SharedAppPrincipal(owner=owner, role="owner", display_name=owner.username,
-                              browser=BrowserLineage.from_claims(payload))
+                              browser=BrowserLineage.from_claims(payload),
+                              delegation_id=payload.get("delegation_id"))
   if scope != "shared_app_collaborator":
     raise HTTPException(403, "Token scope is not valid for shared apps.")
   member_id = payload.get("shared_app_member")
@@ -779,7 +799,11 @@ def _generic_principal(owner: models.Owner, payload: dict, db: Session) -> Princ
     via_agent_chat=payload.get("via_agent_chat") if app_id is not None else None,
     browser=BrowserLineage.from_claims(payload),
     app_is_service=app_id is not None and payload.get("service") is True,
-    app_agent=AgentKey.from_claims(payload) if app_id is not None else None,
+    # An app's room key, or a project's (an owner bearer naming its project).
+    app_agent=(
+      AgentKey.from_claims(payload)
+      if app_id is not None or payload.get(PROJECT_CLAIM) is not None else None
+    ),
   )
 
 
@@ -1472,6 +1496,38 @@ def get_owner_or_app_with_railway_manage(
     detail=(
       "This app needs permissions.railway_manage=true in its manifest "
       "to manage Railway deployments on your behalf."
+    ),
+  )
+
+
+def get_owner_or_app_with_channels_manage(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """The owner or their top-level agent, or an app holding ``channels_manage``.
+
+  Outside channels receive owner notifications and speak for the owner in
+  other places, so, like a push subscription, a delegated helper or a
+  shared-browser guest may not manage or post to one. The grant lives in the
+  accepted capability contract (see ``_identity_manager``): omission on a later
+  app version revokes it on the next request. A helper can mint an app
+  credential that keeps its delegation, so both branches check lineage first.
+  """
+  require_installation_owner_control(principal)
+  if principal.app_id is None:
+    return _owner_principal_or_403(principal)
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  if not app:
+    raise HTTPException(status_code=401, detail="App not found.")
+  contract = app.capability_contract if isinstance(app.capability_contract, dict) else {}
+  data = contract.get("data") if isinstance(contract.get("data"), dict) else {}
+  if data.get("channels_manage") is True:
+    return principal.owner
+  raise HTTPException(
+    status_code=403,
+    detail=(
+      "This app needs permissions.channels_manage=true in its manifest "
+      "to manage or post to your outside channels."
     ),
   )
 

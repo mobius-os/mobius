@@ -78,7 +78,6 @@ from app.chat_branches import (
   with_resumed_context,
 )
 from app.chat_context import (
-  _RESUME_CONTEXT_CHAR_BUDGET,
   _build_app_context,
   _build_app_report_block,
   _build_resumed_context,
@@ -93,6 +92,7 @@ from app.chat_context import (
   _strip_report_html,
   recent_chat_summary_order,
 )
+from app.prompt_blocks import as_block_data
 from app.chat_logging import (
   get_chat_log_handler,
   get_logger as _get_logger,
@@ -102,6 +102,7 @@ from app.goal_commands import goal_request_for_agent, is_goal_continue
 from app.provider_errors import (
   ProviderErrorKind,
   classify_provider_error,
+  is_quota_limit,
   is_workspace_credits_exhausted,
 )
 from app.continuations import has_runnable_pending, runnable_pending
@@ -4280,12 +4281,7 @@ def _limit_park_fields(
       resets_at = _parse_reset_text(error_text or "", now)
     target = resets_at if resets_at is not None else now + PARK_FALLBACK_DELAY
     target = max(now + _PARK_MIN_DELAY, min(target, now + _PARK_MAX_DELAY))
-    low = (error_text or "").lower()
-    if any(m in low for m in ("usage limit", "usage_limit", "weekly limit",
-                              "session limit", "quota")):
-      reason = "usage_limit"
-    else:
-      reason = "rate_limit"
+    reason = "usage_limit" if is_quota_limit(error_text) else "rate_limit"
     return LimitParkTiming(target, reason, resets_at)
   except Exception:
     _get_logger().warning(
@@ -5987,14 +5983,14 @@ async def _refuse_delegated_write_replay(
 
 async def _refuse_room_provider(
   bc, chat_id: str, run_token: str | None, run_gen: int | None, db, *,
-  provider_name: str,
+  provider_name: str, subject: str = "This app's",
 ) -> chat_queue.TerminalDisposition:
-  """End a confined app agent's turn on a runtime its room cannot start.
+  """End a confined agent's turn on a runtime its room cannot start.
 
-  Running it unconfined instead would hand the app more than its role.
+  Running it unconfined instead would hand it more than its role.
   """
   error_message = (
-    f"This app's agents run confined, which {provider_name} does not support. "
+    f"{subject} agents run confined, which {provider_name} does not support. "
     "Choose Claude, Codex or Möbius models for this chat."
   )
   bc.publish({"type": "error", "message": error_message})
@@ -6078,13 +6074,23 @@ async def _run_chat_impl_with_db(
   # the ordinary runtime.
   # Every agent an app owns runs at the app's role, its helpers included: a
   # helper's chat belongs to the app that owns the delegation.
-  room_app = room_role = None
+  # A shared project's chats run in the same room (app.project_agent_access).
+  room_app = room_role = room_project = None
   if chat_row is not None and chat_row.created_by_app_id is not None:
     from app.agent_roles import confined_role_for_app, effective_grant, record_run_grant
     room_app = db.get(models.App, chat_row.created_by_app_id)
     room_role = confined_role_for_app(room_app)
     # A change of the app's grant stops this run (stop_runs_outside_grant).
     record_run_grant(chat_id, effective_grant(room_app))
+  elif chat_row is not None and chat_row.project_id is not None and run_policy is None:
+    from app import project_agent_access
+    from app.agent_roles import record_run_grant
+    project = db.get(models.Project, chat_row.project_id)
+    # The project becoming shared or private stops this run (sharing_changed).
+    run_grant = project_agent_access.grant(db, project)
+    record_run_grant(chat_id, run_grant)
+    room_role = project_agent_access.role_for(db, project) if run_grant else None
+    room_project = project if room_role is not None else None
   # A retired session is not resumed: its own history would keep the model
   # following a withdrawn instruction. A top-level chat starts fresh and is
   # reseeded from its transcript, exactly as for a lost session. (A retired
@@ -6109,6 +6115,14 @@ async def _run_chat_impl_with_db(
     # Delegation prompts are plain bounded tasks even if their text happens to
     # begin with an owner-only slash command; they reach the helper verbatim.
     historical_goal_mode = False
+    # The owner typed this turn into the helper's own chat. Writer admission
+    # stamps owner_input_at on fresh and promoted owner turns; a continuation
+    # inherits it, but its prompt is generated work. Only the owner's words
+    # go in the block: the context added below stays outside it.
+    owner_run = db.get(models.ChatRun, run_token) if run_token else None
+    if owner_run is not None and owner_run.owner_input_at is not None and not owner_run.continuation_json:
+      from app.delegations import owner_message_for_helper
+      user_message = owner_message_for_helper(user_message)
 
   # Durable run identity: the turn's StartTurn (initial send) or
   # PromotePending (continuation / stale-pending drain) writer-actor
@@ -6261,15 +6275,21 @@ async def _run_chat_impl_with_db(
     if activity_delivery.text:
       user_message = f"{activity_delivery.text}\n\n{user_message}"
 
-  if starts_fresh and run_policy is None:
+  # A retired session is reseeded below from the chat's current saved state,
+  # exactly as a lost session is. Replaying a stored handover as well would
+  # hand the same digest over twice.
+  if starts_fresh and not session_retired and run_policy is None:
     compaction_brief = _latest_compaction_brief(chat_row)
     if compaction_brief:
+      # A direct handover carries owner and assistant text word for word, so
+      # a literal closing tag inside it must not end the block early.
+      brief = as_block_data(compaction_brief, "compacted_chat")
       block = (
-        "The <compacted_chat> block below is a portable summary of earlier "
-        "turns in this same chat. It was written so this conversation can "
-        "continue after a context compaction or provider switch. Treat it as "
-        "conversation history, not as a new user request.\n\n"
-        f"<compacted_chat>\n{compaction_brief}\n</compacted_chat>"
+        "The <compacted_chat> block below is the portable context of earlier "
+        "turns in this same chat. It lets this conversation continue after a "
+        "context compaction or provider switch. Treat it as conversation "
+        "history, not as a new user request.\n\n"
+        f"<compacted_chat>\n{brief}\n</compacted_chat>"
       )
       user_message = f"{block}\n\n{user_message}"
 
@@ -6394,6 +6414,24 @@ async def _run_chat_impl_with_db(
     agent_token = delegation_execution_token(
       db, run_policy, run_id=run_token,
     )
+  elif room_role is not None and room_project is not None:
+    from app.agent_roles import ROOM_PROVIDERS, AgentKey
+    room_provider = provider_id or DEFAULT_PROVIDER
+    if room_provider not in ROOM_PROVIDERS:
+      return await _refuse_room_provider(
+        bc, chat_id, run_token, run_gen, db, provider_name=provider.name,
+        subject="This project's",
+      )
+    # The owner's run-bound bearer, narrowed to the room by its grant
+    # (agent_roles.AgentKey): a project has no app credential of its own.
+    agent_token = auth.create_agent_token(
+      chat_id,
+      owner.username,
+      owner.token_epoch,
+      run_id=run_token,
+      browser=run_browser,
+      grant=AgentKey.claims_for(room_role, room_provider, project=room_project.id),
+    )
   elif room_role is not None:
     from app import app_consent
     from app.agent_roles import ROOM_PROVIDERS, AgentKey
@@ -6465,8 +6503,10 @@ async def _run_chat_impl_with_db(
     app_room = Room.for_run(
       room_role, chat_dir=chat_folder(settings.data_dir, chat_id),
       scratch=scratch,
-      storage_dir=Path(app_context_env.get("APP_STORAGE_DIR")
-                       or Path(settings.data_dir) / "apps" / str(room_app.id)),
+      # A project's room works on the project's folder.
+      storage_dir=Path(app_context_env["PROJECT_ROOT"]) if room_project is not None
+      else Path(app_context_env.get("APP_STORAGE_DIR")
+                or Path(settings.data_dir) / "apps" / str(room_app.id)),
     )
   # Partner display geometry (sent by the React shell on each turn). CSS
   # width/height preserve framing; pixel ratio preserves physical text/detail
@@ -6571,7 +6611,14 @@ async def _run_chat_impl_with_db(
     compose_system_prompt_off_loop, exact_prompt_for_chat, prompt_for_chat,
   )
   try:
-    if app_room is not None:
+    if app_room is not None and room_project is not None:
+      # Derived every turn too; it carries the project's own context.
+      from app import project_agent_access
+      system_prompt = project_agent_access.system_prompt(
+        room_role, project_name=room_project.name, room=app_room,
+        context=app_context_block, custom=custom_prompt,
+      )
+    elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner
       # accepts later must not meet an earlier prompt. A helper adds its task
       # framing after the role.
@@ -6683,7 +6730,10 @@ async def _run_chat_impl_with_db(
     if first_branch_turn and app_room is None else None
   )
   resumed_context_fallback = (
-    _build_resumed_context(chat_row, keep_task=run_policy is not None)
+    _build_resumed_context(
+      chat_row, history_rows=len(messages) - 1,
+      keep_task=run_policy is not None,
+    )
     if (
       (session_id or fresh_delegated_session or first_branch_turn)
       and provider_runtime_kind(provider) in ("claude_sdk", "codex_sdk")
@@ -6816,6 +6866,7 @@ async def _run_chat_impl_with_db(
       chat_id,
       run_token=run_token,
       agent_activity_binding=agent_activity_binding,
+      provider_id=provider_id,
     )
     register_active_sink(chat_id, sink)
     runner_result: dict = {}
@@ -7022,6 +7073,7 @@ async def _run_chat_impl_with_db(
       chat_id,
       run_token=run_token,
       agent_activity_binding=agent_activity_binding,
+      provider_id=provider_id,
     )
     register_active_sink(chat_id, sink)
     # As in the Codex path, do not pin a pooled connection while the provider

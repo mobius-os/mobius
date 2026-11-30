@@ -43,6 +43,8 @@ os.environ["MOEBIUS_SKIP_BOOTSTRAP"] = "1"
 # A test started in a managed container must neither adopt its live account
 # nor call its root-owned broker. Managed-login tests opt in with local fakes.
 os.environ["MOBIUS_SSO_ISSUER"] = ""
+# A server on a developer's staging side exports this to its children.
+os.environ["MOBIUS_IDENTITY_ISSUER"] = ""
 os.environ["MOBIUS_SSO_INSTANCE_ID"] = ""
 os.environ["MOBIUS_IDENTITY_BROKER_SOCKET"] = f"{_tmp}/no-identity-broker.sock"
 # Restart admission asks the image's baked checkout for its package verdict;
@@ -463,7 +465,7 @@ def fresh_db():
   # Content-addressed app bundles no longer overwrite app-<id>.js between
   # tests. Clear compiled too, otherwise the per-test id reset leaves the next
   # test seeing an earlier test's immutable artifact for the same numeric id.
-  for _sub in ("apps", "app-secrets", "app-runtime", "app-envs", "shared", "compiled", "cli-auth"):
+  for _sub in ("apps", "app-schedules", "app-secrets", "app-runtime", "app-envs", "shared", "compiled", "cli-auth"):
     _shutil.rmtree(_os.path.join(_data_dir, _sub), ignore_errors=True)
   # The shared Möbius provider holds broker identity/balance reads briefly;
   # one test's linked account must not answer the next test's auth check.

@@ -856,7 +856,7 @@ class ChatCompactRequest(BaseModel):
 
 
 class ChatProviderSwitch(BaseModel):
-  """Atomic cross-provider switch prepared by the incoming provider."""
+  """Atomic cross-provider switch, handed over from saved chat state."""
 
   provider: str
 
@@ -960,6 +960,10 @@ class SendMessage(BaseModel):
   # private attribute, so request JSON can never set it; the send carries it
   # onto the writer command that accepts the message (app_chat_scopes).
   _scoped_start: tuple[int, str] | None = PrivateAttr(default=None)
+  # Set only by send_owner_message_to_helper (routes/chats_stream.py): the
+  # owner is messaging a helper's own chat directly. Private for the same
+  # reason, so request JSON can never claim owner authorship.
+  _helper_owner_message: bool = PrivateAttr(default=False)
 
   @model_validator(mode="after")
   def validate_continuation(self):

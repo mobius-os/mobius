@@ -81,7 +81,9 @@ from app.chat_titles import (
 )
 from app.database import SessionLocal, get_db
 from app.settled import run_settled
-from app.delegations import background_helper_chat_ids, serialize_background_helpers
+from app.delegations import (
+  background_helper_chat_ids, delegation_statuses, serialize_background_helpers,
+)
 from app.goal_plans import presented_goal, presented_deferred_goals, presented_dependency_goals
 from app.helper_transcripts import read_helper_conversation
 from app.memory_observability import record_memory_checkpoint_once
@@ -488,8 +490,15 @@ def _mirror_agent_defaults(
   data_dir: str,
   provider_id: str,
   settings_obj: dict,
+  owner_pick: bool,
 ) -> None:
-  """Repair the best-effort defaults mirrored from a committed chat choice."""
+  """Repair the best-effort defaults mirrored from a committed chat choice.
+
+  Only the owner's own pick becomes the default for new chats; an agent
+  switching one chat's provider leaves it alone.
+  """
+  if not owner_pick:
+    return
   # Keep the model's provider in the SAME atomic shared-file update. Live model
   # discovery can expose ids outside KNOWN_MODELS, so model text alone is not a
   # durable provider classifier.
@@ -507,24 +516,6 @@ def _mirror_agent_defaults(
   if owner is not None and owner.provider != provider_id:
     owner.provider = provider_id
     db.commit()
-
-
-def _remember_owner_model_choice(db: Session, model_id: str | None, provider_id: str) -> None:
-  """Mirror only a confirmed owner pick, serialized with visibility edits."""
-  if not model_id:
-    return
-  from sqlalchemy import text
-
-  db.commit()
-  db.execute(text("BEGIN IMMEDIATE"))
-  owner = db.query(models.Owner).first()
-  if owner is not None:
-    db.refresh(owner)
-    owner.model_prefs_json = providers.remember_recent_model(
-      owner.model_prefs_json, model_id,
-    )
-    owner.provider = provider_id
-  db.commit()
 
 
 def _switch_request_fingerprint(provider_id: str, settings_patch: dict) -> str:
@@ -1002,6 +993,10 @@ def _chat_detail_response(
   if expose_session:
     from app.routes.chats_stream import helper_chat_ref
     helper = helper_chat_ref(db, chat.id)
+  helper_status = None
+  if helper is not None:
+    row = helper["delegation"]
+    helper_status = delegation_statuses(db, [row], load_failed_results=True)[row.id]
   response = {
     "id": chat.id,
     "title": chat.title,
@@ -1054,6 +1049,9 @@ def _chat_detail_response(
     # anything else a helper's recovery card needs is done in its parent.
     "helper_delegation_id": (helper or {}).get("delegation_id"),
     "helper_parent_chat_id": (helper or {}).get("parent_chat_id"),
+    # The status the parent's helper rows show, so a preview of this chat
+    # learns how its helper ended after those rows are gone.
+    "helper_status": helper_status,
     # Armed durable waits: the visible "Waiting for …" state. Refreshed by the
     # detail refetches the run lifecycle already triggers, so declare (during a
     # run) and resume (a new run) both reach the UI without extra plumbing.
@@ -1983,9 +1981,11 @@ async def patch_chat(
     settings_obj = _coerce_agent_settings(chat.agent_settings_json) or {}
     # An auto-resume/title/pin-only PATCH must not mirror this chat's old
     # model snapshot back into the global defaults. Only an actual picker
-    # mutation owns that side effect.
+    # mutation owns that side effect, and only the owner's own pick: an agent
+    # configuring one chat must not rewrite the default for later chats.
     if (
       principal.scope != "chat_embed"
+      and is_owner_input_principal(principal)
       and settings_obj
       and picker_settings_changed
     ):
@@ -2006,9 +2006,7 @@ async def patch_chat(
     # auto-resume-only PATCH on a historical chat must not change which
     # provider the next new chat inherits.
     if is_owner_input_principal(principal) and not body.by_agent and chat.provider:
-      if "model" in agent_settings_patch:
-        _remember_owner_model_choice(db, settings_obj.get("model"), chat.provider)
-      elif target_provider is not None or picker_settings_changed:
+      if target_provider is not None or picker_settings_changed:
         owner = db.query(models.Owner).first()
         if owner is not None:
           owner.provider = chat.provider
@@ -3044,36 +3042,56 @@ async def recover_chat(
 async def switch_chat_provider(
   body: ChatProviderSwitch,
   chat_id: str,
+  principal: Principal = Depends(get_principal),
   _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
   db: Session = Depends(get_db),
 ):
-  """Have the incoming provider prepare and atomically commit a handoff.
+  """Move a chat to another provider and atomically commit its handover.
 
-  The selected provider reads the full per-chat ``## Digest`` plus the
-  complete visible transcript and synthesizes its own compact starting context
-  in bounded disposable sessions. The writer then appends that context, changes
-  provider/settings, and clears the outgoing session in one transaction. Any
-  synthesis or contention failure leaves every durable field unchanged.
+  No provider is asked to prepare anything: the handover is assembled from the
+  chat's saved note and the messages after its digest (``direct_handover``),
+  so a switch takes the same moment whatever the chat's size and works while
+  either provider is out of allowance. The writer appends that context,
+  changes provider/settings, and clears the outgoing session in one
+  transaction. Any contention failure leaves every durable field unchanged.
   """
   from app.chat_queue import get_transition_lock
 
   async with get_transition_lock(chat_id):
-    return await _compact_chat_locked(body, chat_id, db)
+    return await _switch_chat_provider_locked(
+      body, chat_id, db, owner_pick=is_owner_input_principal(principal),
+    )
 
 
-async def _compact_chat_locked(
+def _switch_handover(
+  data_dir: str, chat_id: str, messages: list[dict],
+) -> tuple[str, str | None]:
+  """Return the handover text and the digest hash its commit must still match."""
+  from app.chat_continuity import digest_fingerprint, read_note
+  from app.chat_notes import extract_full_digest
+  from app.compaction import CompactionError
+  from app.direct_handover import build_direct_handover
+
+  note = read_note(data_dir, chat_id)
+  try:
+    handover = build_direct_handover(note, messages)
+  except CompactionError as exc:
+    raise HTTPException(status_code=422, detail=str(exc))
+  digest = extract_full_digest(note)
+  return handover, digest_fingerprint(digest) if digest is not None else None
+
+
+async def _switch_chat_provider_locked(
   body: ChatProviderSwitch,
   chat_id: str,
   db: Session,
+  *,
+  owner_pick: bool,
 ):
   """Run one provider switch while settings PATCHes are excluded."""
-  from app.chat_compaction_state import compacting
   from app.chat_writer import (
     SwitchProviderWithCompaction, await_ack, get_writer,
     messages_fingerprint,
-  )
-  from app.compaction import (
-    CompactionError, load_full_digest, summarize_chat,
   )
 
   chat = get_active_chat_or_404(db, chat_id)
@@ -3128,6 +3146,7 @@ async def _compact_chat_locked(
       data_dir=data_dir,
       provider_id=body.provider,
       settings_obj=settings_obj,
+      owner_pick=owner_pick,
     )
     return {
       "ok": True,
@@ -3157,120 +3176,75 @@ async def _compact_chat_locked(
   if auth_error is not None:
     raise HTTPException(status_code=409, detail=auth_error)
 
-  # Only a switch that will actually run marks the chat; refused or replayed
-  # requests return above without flashing the notice in every view.
-  with compacting(chat_id, "provider_switch"):
-    messages = list(transcript_rows.history(chat))
-    source_messages_hash = messages_fingerprint(messages)
-    source_digest = load_full_digest(data_dir, chat_id)
-    source_digest_hash = (
-      hashlib.sha256(source_digest.encode("utf-8")).hexdigest()
-      if source_digest is not None
-      else None
-    )
-    try:
-      summary = await summarize_chat(
-        messages,
-        data_dir=data_dir,
-        provider_id=body.provider,
-        source_digest=source_digest,
-        model=settings_patch.get("model"),
-        effort=settings_patch.get("effort"),
-      )
-    except CompactionError as exc:
-      raise HTTPException(status_code=422, detail=str(exc))
-    except Exception as exc:
-      log.warning(
-        "provider-switch synthesis failed for chat %s: %s", chat_id, exc,
-      )
-      raise HTTPException(
-        status_code=502,
-        detail="The incoming provider could not prepare the chat.",
-      )
+  messages = list(transcript_rows.history(chat))
+  handover, source_digest_hash = _switch_handover(data_dir, chat_id, messages)
 
-    # The note is a separate file the agent saves as it works. If it was
-    # rewritten while synthesis ran, retry from the fresh detailed source rather
-    # than committing a handoff the incoming provider derived from stale data.
-    latest_digest = load_full_digest(data_dir, chat_id)
-    latest_hash = (
-      hashlib.sha256(latest_digest.encode("utf-8")).hexdigest()
-      if latest_digest is not None
-      else None
-    )
-    if latest_hash != source_digest_hash:
-      raise HTTPException(
-        status_code=409,
-        detail=(
-          "The chat summary changed while preparing the switch. Try again."
-        ),
-      )
-
-    ack = get_writer().submit(
-      SwitchProviderWithCompaction(
-        chat_id=chat_id,
-        switch_id=body.switch_id,
-        expected_provider=source_provider,
-        provider=body.provider,
-        settings_patch=settings_patch,
-        summary=summary,
-        source_messages_hash=source_messages_hash,
-        source_digest_hash=source_digest_hash,
-        data_dir=data_dir,
-        request_fingerprint=request_fingerprint,
-      )
-    )
-    try:
-      result = await await_ack(ack)
-    except Exception:
-      raise HTTPException(
-        status_code=503, detail="Could not save the provider switch; try again."
-      )
-    if result.get("status") == "conflict":
-      reason = result.get("reason")
-      if reason == "busy":
-        detail = "Chat is busy — finish or stop the turn before switching."
-      elif reason == "provider_pinned":
-        detail = (
-          "This chat runs in the background and stays on its original "
-          "provider; its provider can't be switched."
-        )
-      elif reason == "request_mismatch":
-        detail = "That provider-switch request id has different settings."
-      else:
-        detail = "The chat changed while preparing the switch. Try again."
-      raise HTTPException(status_code=409, detail=detail)
-
-    # The actor used its own session. Refresh this request's identity map before
-    # mirroring the committed choice to new-chat defaults.
-    db.expire_all()
-    settings_obj = _coerce_agent_settings(result.get("agent_settings_json"))
-    _mirror_agent_defaults(
-      db,
+  ack = get_writer().submit(
+    SwitchProviderWithCompaction(
+      chat_id=chat_id,
+      switch_id=body.switch_id,
+      expected_provider=source_provider,
+      provider=body.provider,
+      settings_patch=settings_patch,
+      summary=handover,
+      source_messages_hash=messages_fingerprint(messages),
+      source_digest_hash=source_digest_hash,
       data_dir=data_dir,
-      provider_id=body.provider,
-      settings_obj=settings_obj,
+      request_fingerprint=request_fingerprint,
     )
-    if result.get("status") == "committed":
-      _remember_owner_model_choice(db, settings_obj.get("model"), body.provider)
-      activity.log_event(
-        "provider_switch",
-        chat_id=chat_id,
-        provider=body.provider,
-        from_provider=source_provider,
+  )
+  try:
+    result = await await_ack(ack)
+  except Exception:
+    raise HTTPException(
+      status_code=503, detail="Could not save the provider switch; try again."
+    )
+  if result.get("status") == "conflict":
+    reason = result.get("reason")
+    if reason == "busy":
+      detail = "Chat is busy — finish or stop the turn before switching."
+    elif reason == "provider_pinned":
+      detail = (
+        "This chat runs in the background and stays on its original "
+        "provider; its provider can't be switched."
       )
+    elif reason == "request_mismatch":
+      detail = "That provider-switch request id has different settings."
+    else:
+      detail = "The chat changed while switching. Try again."
+    raise HTTPException(status_code=409, detail=detail)
 
-    return {
-      "ok": True,
-      "protocol": "provider-switch-v1",
-      "switch_id": body.switch_id,
-      "summary": (result.get("stored") or {}).get("content", ""),
-      "stored": result.get("stored"),
-      "provider": body.provider,
-      "agent_settings_json": settings_obj or None,
-      "effective": providers.effective_agent_settings(
-        data_dir, settings_obj or None, provider=body.provider,
-      ),
-    }
+  # The actor used its own session. Refresh this request's identity map before
+  # mirroring the committed choice to new-chat defaults.
+  db.expire_all()
+  settings_obj = _coerce_agent_settings(result.get("agent_settings_json"))
+  _mirror_agent_defaults(
+    db,
+    data_dir=data_dir,
+    provider_id=body.provider,
+    settings_obj=settings_obj,
+    owner_pick=owner_pick,
+  )
+  if result.get("status") == "committed":
+    activity.log_event(
+      "provider_switch",
+      chat_id=chat_id,
+      provider=body.provider,
+      from_provider=source_provider,
+    )
+
+  return {
+    "ok": True,
+    "protocol": "provider-switch-v1",
+    "switch_id": body.switch_id,
+    "summary": (result.get("stored") or {}).get("content", ""),
+    "stored": result.get("stored"),
+    "provider": body.provider,
+    "agent_settings_json": settings_obj or None,
+    "effective": providers.effective_agent_settings(
+      data_dir, settings_obj or None, provider=body.provider,
+    ),
+  }
 
 
 @router.post(
@@ -3299,7 +3273,7 @@ async def compact_chat(
     except CompactionError as exc:
       raise HTTPException(422, str(exc)) from exc
   from app.chat_queue import get_transition_lock
-  from app.chat_continuity import note_path, recovery_source
+  from app.chat_continuity import read_note, recovery_source
   from app.chat_notes import extract_full_digest
   from app.chat_writer import (
     PersistCompaction, alloc_run_token, await_ack, get_writer,
@@ -3332,10 +3306,7 @@ async def compact_chat(
       messages = list(transcript_rows.history(chat))
       data_dir = get_settings().data_dir
       try:
-        try:
-          note = note_path(data_dir, chat_id).read_text(encoding="utf-8")
-        except OSError:
-          note = ""
+        note = read_note(data_dir, chat_id)
         source_digest = extract_full_digest(note)
         source_messages = messages
         source_note_hash = None

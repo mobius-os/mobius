@@ -41,7 +41,6 @@ from weakref import WeakValueDictionary
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from slowapi import Limiter
-from slowapi.util import get_remote_address
 from sqlalchemy import Text, cast, or_
 from sqlalchemy.orm import Session, load_only, selectinload
 
@@ -49,6 +48,9 @@ from app import (
   activity,
   app_git,
   contribution_assignments,
+  contribution_attention,
+  contribution_lifecycle as lifecycle,
+  contribution_lifecycle_moves as lifecycle_moves,
   contribution_runtime,
   contribution_screenshots,
   contribution_staging,
@@ -128,6 +130,7 @@ from app.github_contribution_git import (
   _resolve_reviewed_commit,
   _assert_fresh,
 )
+from app.net_utils import rate_limit_client
 from app.storage_io import atomic_write
 from app.terminal_output import readable_output
 from app.github_contributions import (
@@ -158,7 +161,9 @@ from app.github_contributions import (
   publication_handoff_identity,
   publication_handoff_spec,
   terminal_checkout_cleanup,
+  finished_record,
   _claim_record,
+  stamped,
   _assert_publication_approval,
   confirmed_publication_records,
   _stack_meta,
@@ -188,6 +193,7 @@ from app.github_contributions import (
   _authoritative_public_reconciliation,
   observe_publication_effect,
   _exact_reviewed_pr_text,
+  _desired_public_text,
   assert_publishable_review_text,
   _find_existing_pr,
   _existing_branch_pr,
@@ -216,7 +222,7 @@ from app.deps import (
 from app.push import notify_owner
 
 router = APIRouter(prefix="/api/github", tags=["github"])
-_limiter = Limiter(key_func=get_remote_address)
+_limiter = Limiter(key_func=rate_limit_client)
 log = logging.getLogger("moebius.github")
 
 
@@ -676,10 +682,14 @@ def _personal_resume_allowed(
             recovery.head_repository,
             str(plan.get("branch") or current.get("branch") or ""),
           )
-          metadata_state = _assert_reviewed_existing_pr_metadata(
-            current,
-            live_title=target.get("title"),
-            live_body=target.get("body"),
+          desired_title, desired_body = _desired_public_text(
+            current, current,
+            str(plan.get("branch") or current.get("branch") or ""),
+          )
+          metadata_state = (
+            "desired" if desired_body is not None
+            and (target.get("title"), target.get("body"))
+            == (desired_title, desired_body) else ""
           )
         except (ContributionSubmitError, TypeError, ValueError):
           metadata_state = ""
@@ -727,6 +737,9 @@ def _personal_resume_allowed(
         "personal_submit_input_sha256", "submit_started_at", "submitter",
       ):
         restored.pop(key, None)
+      restored = stamped(
+        current, restored, lifecycle_moves.resume_released(current), record_path,
+      )
       _write_record(record_path, restored)
     return False
   if _cleanup_durable_complete_attempt(
@@ -749,14 +762,14 @@ def _personal_resume_allowed(
         status_code=409,
         detail="The contribution changed after its public attempt was recorded.",
       )
-    restored = {
+    restored = stamped(current, {
       **current,
       **patch,
       "status": "submitting",
       "submitter": claim_input.get("submitter"),
       "personal_submit_input_sha256": str(receipt.get("claim_sha256") or ""),
       "updated_at": _now_iso(),
-    }
+    }, lifecycle_moves.resume_restored(current), record_path)
     _write_record(record_path, restored)
     return True
   if current.get("status") != "submitting":
@@ -1169,9 +1182,9 @@ class ContributionStageBody(BaseModel):
   """What an agent supplies to stage a review branch; Git supplies the rest.
 
   A new record names its review checkout, target repository and the reviewed
-  public text. A restage keeps its checkout and may replace the text of a PR
-  that is not public yet. An open PR's title and description are never staged:
-  an update publishes only its branch, so staging copies the live text.
+  public text. A restage keeps its checkout and may replace reviewed public
+  text. For an open PR, omitted text copies GitHub's current text while an
+  explicit title or description is reviewed as the desired replacement.
   ``base_sha`` overrides the accepted base (normally the merge base with the
   target's freshly fetched default branch; a stack layer uses its parent).
   ``chat_id`` names the source conversation the work belongs to when a helper
@@ -1439,9 +1452,6 @@ _REVIEW_STATUS_MESSAGES = {
   ),
   "screenshot_changed": (
     "An attached screenshot is missing or changed since it was reviewed."
-  ),
-  "screenshot_update_unsupported": (
-    "Screenshots cannot be sent with an update to an open pull request."
   ),
   "screenshot_body_too_large": (
     "With its screenshot links, this description exceeds GitHub's size limit."
@@ -2343,7 +2353,22 @@ _SOURCE_SYNC_RESERVE = 1024
 _STAGE_CLEARED_FIELDS = (
   "last_submit_error", "last_submit_error_code", "last_submit_error_detail",
   "last_submit_upstream_conflict",
+  # The hint, and the probe that says it was already looked for, describe the version
+  # being replaced: the app looks again at the next pass.
+  "reconciliation_hint", "reconciliation_probe",
 )
+
+
+def _clear_restaged_attention(record: dict, in_place: bool) -> None:
+  """Re-preparing a public PR answers what GitHub raised about the version it replaces.
+
+  Left in place, that attention would hold the very update that answers it. An escalation
+  (`human_required`) stays: only the owner clears it. An Autopilot round restaging in place
+  keeps its own attention until its /complete.
+  """
+  if in_place or record["plan"].get("action") != "pr_update":
+    return
+  contribution_attention.clear_flags(record, lifecycle.attention_cleared_by("STAGE_UPDATE"))
 
 
 def _clear_superseded_push_stage(record: dict) -> None:
@@ -2431,15 +2456,6 @@ def _stage_inputs(
       )
     # Whatever action first published it, a public PR is now updated in place.
     action = "pr_update"
-  if action == "pr_update" and (
-    body.title is not None or body.body_draft is not None
-    or body.screenshots
-  ):
-    raise ContributionSubmitError(
-      "An open pull request's title and description are edited on GitHub "
-      "directly; staging its update copies the live text.",
-      status_code=422, code="stage_public_text",
-    )
   if not (repo_path / ".git").exists():
     raise ContributionSubmitError(
       "The review checkout is missing.", code="missing_checkout",
@@ -2540,9 +2556,18 @@ def _stage_record(
     if value is not None:
       plan[field] = value
   if live is not None:
-    plan["title"], plan["body_draft"] = live["title"], live["body"]
+    plan["title"] = body.title if body.title is not None else live["title"]
+    plan["body_draft"] = (
+      body.body_draft if body.body_draft is not None else live["body"]
+    )
     plan["pr_metadata"] = {"old_title": live["title"], "old_body": live["body"]}
-    plan.pop("screenshots", None)
+    if body.screenshots is not None:
+      plan["screenshots"], screenshot_bytes = contribution_screenshots.read(
+        [item.model_dump() for item in body.screenshots], plan["body_draft"],
+      )
+    else:
+      plan.pop("screenshots", None)
+      contribution_screenshots.check_references([], plan["body_draft"])
   elif body.screenshots is not None:
     plan["screenshots"], screenshot_bytes = contribution_screenshots.read(
       [item.model_dump() for item in body.screenshots],
@@ -2585,6 +2610,7 @@ def _stage_record(
     record["chat_ids"] = [*chat_ids, source_chat]
   for field in _STAGE_CLEARED_FIELDS:
     record.pop(field, None)
+  _clear_restaged_attention(record, inputs["in_place"])
   _clear_superseded_push_stage(record)
   _exact_reviewed_pr_text(record)
   _reviewed_pr_labels(plan)
@@ -2735,6 +2761,10 @@ async def stage_contribution(
         )
       except ContributionSubmitError as exc:
         raise _stage_error(exc) from exc
+      record = stamped(
+        previous, record, lifecycle_moves.staged(previous, record, inputs["in_place"]),
+        record_path, as_dict=True,
+      )
       contribution_screenshots.store(record_path, screenshot_bytes)
       atomic_write(diff_path, candidate.diff)
       _write_record(record_path, record)
@@ -3457,11 +3487,12 @@ async def observe_contribution_publication(
         return response("changed", current, "The publication or GitHub connection changed during observation; no result was saved.", attempt)
       if proof["outcome"] != "settled":
         return response(proof["outcome"], current, proof["message"], attempt, proof.get("effect"))
+      observed = _observed_pr_record(current, attempt, proof["result"])
+      observed = stamped(current, observed, lifecycle_moves.observed(
+        current, observed, proof["result"].get("base_is_default"),
+      ), record_path)
       settled_attempt = _signed_personal_attempt({
-        **attempt, "observation_settlement": {
-          "before": current,
-          "after": _observed_pr_record(current, attempt, proof["result"]),
-        },
+        **attempt, "observation_settlement": {"before": current, "after": observed},
       })
       atomic_write(
         contribution_runtime.personal_attempt_path(app_id, record_id),
@@ -4079,11 +4110,17 @@ async def update_existing_contribution(
           branch,
         )
         expected_head = str(plan.get("head_sha") or "")
+        desired_title, desired_body = _desired_public_text(
+          publication_record, record_patch, branch,
+        )
         if (
           settled_target.get("error")
           or str(settled_target.get("head_sha") or "") != expected_head
           or str(settled_target.get("base_branch") or "")
           != target_base_branch
+          or desired_body is None
+          or (settled_target.get("title"), settled_target.get("body"))
+          != (desired_title, desired_body)
         ):
           unconfirmed_patch = dict(record_patch or {})
           # Never persist an old base as the successful submit base merely
@@ -4095,8 +4132,8 @@ async def update_existing_contribution(
             "last_successor_base_branch": target_base_branch,
           })
           raise ContributionSubmitError(
-            "The reviewed successor branch is live, but GitHub did not "
-            "confirm its base retarget.",
+            "GitHub did not confirm the reviewed successor branch, base, "
+            "and description together.",
             status_code=503,
             code="update_unconfirmed",
             detail=(
@@ -4109,6 +4146,18 @@ async def update_existing_contribution(
             ),
             record_patch=unconfirmed_patch,
           )
+        old_title, old_body = (
+          (plan.get("pr_metadata") or {}).get("old_title"),
+          (plan.get("pr_metadata") or {}).get("old_body"),
+        )
+        if (desired_title, desired_body) != (old_title, old_body):
+          successor_request = {
+            "action": "update_pr", "repo": repo, "number": number,
+            "url": pr_url, "head_repository": head_repository,
+            "branch": branch, "head_sha": expected_head,
+            "base_branch": target_base_branch,
+            "title": desired_title, "body": desired_body,
+          }
         attempt_owner.event("complete", successor_request, record_patch)
 
       else:
@@ -5312,8 +5361,13 @@ async def cleanup_contribution_staging(
           "terminal contribution upstream lookup failed %s/%s",
           app_id, record_id, exc_info=True,
         )
+  # With the app on the lifecycle engine, a discarded update leaves its PR public: nothing of it is
+  # finished, so its pinned draft, its checkout and its follow-up stay. In shadow mode the route is
+  # exactly what it always was: the equivalence is settled and the grant closed out whatever the word.
+  finished = finished_record(settled_record, record_path)
+  settles = finished or lifecycle.writer_mode(record_path) != lifecycle.ENGINE
   async with fs_locks.source_dir_lock(str(lock_repo)):
-    if settled_record.get("status") != "merged" or upstream_sha is not None:
+    if settles and (settled_record.get("status") != "merged" or upstream_sha is not None):
       try:
         await settled.run_settled(
           _settle_equivalence, settled_record, upstream_sha,
@@ -5328,13 +5382,14 @@ async def cleanup_contribution_staging(
     )
   # Terminal cleanup also ends autopilot: the PR merged/closed, so release any
   # claim and disable the grant (symmetric with the submit-time grant stamp).
-  try:
-    from app import contribution_autopilot as autopilot
-    autopilot.close_out(db, app_id, record_id)
-    await autopilot.mirror_to_ledger(app_id, record_id)
-  except Exception:
-    log.debug("autopilot close_out failed %s/%s", app_id, record_id,
-              exc_info=True)
+  if settles:
+    try:
+      from app import contribution_autopilot as autopilot
+      autopilot.close_out(db, app_id, record_id)
+      await autopilot.mirror_to_ledger(app_id, record_id)
+    except Exception:
+      log.debug("autopilot close_out failed %s/%s", app_id, record_id,
+                exc_info=True)
   if kept_for:
     # Another unfinished contribution still needs this checkout. Say so, so
     # nobody removes it by hand and Contribute asks again later instead of
@@ -5591,11 +5646,12 @@ async def connect_published_app(
     if install._catalog_identity_matches(
       current.manifest_url, spec.manifest_url, spec.manifest_id,
     ):
-      from app.app_capabilities import capability_digest
+      from app.app_capabilities import access_review_digest
 
       try:
-        installed_capability_digest = capability_digest(
+        installed_capability_digest = access_review_digest(
           current.capability_contract,
+          project_builders=bool(current.project_templates_json),
         )
       except (TypeError, ValueError):
         installed_capability_digest = ""
@@ -6541,8 +6597,9 @@ async def autopilot_complete(
       "Autopilot's follow-up rounds keep failing to complete.",
     )
   elif result["productive"]:
-    await autopilot.set_ledger_attention(
-      app_id, record_id, None, needs_attention=False,
+    # The round answered GitHub's feedback. An escalation is the owner's to clear.
+    await autopilot.clear_ledger_attention(
+      app_id, record_id, lifecycle.github_flags(), untyped=True, shown_only=True,
     )
   await autopilot.mirror_to_ledger(app_id, record_id)
   return {"status": "ok"}
@@ -6647,10 +6704,13 @@ async def autopilot_toggle(
   if row is None:
     raise HTTPException(status_code=404, detail="No autopilot grant for this record.")
   if body.enabled and not started:
-    # Resume clears any human_required flag the owner is acting on. A first
-    # grant has raised none, and the record's attention is not its to clear.
-    await autopilot.set_ledger_attention(
-      app_id, record_id, None, needs_attention=False,
+    # Resume clears the human_required flag the owner is acting on, and no other:
+    # a failing check or a conflict on GitHub is still there. It looks at the flag
+    # on show alone, as it always did: the ones waiting behind it were never its
+    # to clear. A first grant has raised none, and the record's attention is not
+    # its to clear.
+    await autopilot.clear_ledger_attention(
+      app_id, record_id, ["human_required"], untyped=True, shown_only=True,
     )
   await autopilot.mirror_to_ledger(app_id, record_id)
   return {
@@ -7004,6 +7064,19 @@ async def autopilot_update(
       live_title=live_target.get("title"),
       live_body=live_target.get("body"),
     )
+    # A standing Autopilot grant covers source fixes, not a new public PR
+    # description or screenshot upload. Only the owner's Update PR press may
+    # authorize those effects, even though both paths share the push helper.
+    if (
+      _exact_reviewed_pr_text(record)
+      != (live_target.get("title"), live_target.get("body"))
+      or plan.get("screenshots") not in (None, [])
+    ):
+      raise ContributionSubmitError(
+        "Autopilot may update this PR's source only. Review and send any "
+        "title, description, or screenshot change with Update PR.",
+        status_code=422, code="autopilot_public_text",
+      )
 
   except ContributionSubmitError as exc:
     raise HTTPException(

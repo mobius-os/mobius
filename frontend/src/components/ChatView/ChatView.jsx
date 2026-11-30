@@ -28,11 +28,12 @@ import { useQueryClient } from '@tanstack/react-query'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
-import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, BASE } from '../../api/client.js'
+import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, BASE, chatPath } from '../../api/client.js'
 import { invalidateSharedRuntimeRead, sharedRuntimeRead } from './runtimeReads.js'
 import {
   chatMessagesQueryKey,
   chatQueries,
+  modelQueries,
   settingsQueries,
 } from '../../hooks/queries.js'
 import useStreamConnection from './useStreamConnection.js'
@@ -82,6 +83,7 @@ import {
 import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import usePendingQueue from './hooks/usePendingQueue.js'
 import useResume from './hooks/useResume.js'
+import { previousVisibleMessage } from './recoveryCard.js'
 import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
@@ -108,7 +110,7 @@ import useFootReveal from './hooks/useFootReveal.js'
 import GoalPlanDetails from './GoalPlanDetails.jsx'
 import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
-import { HelperPreviewProvider } from './helperPreviewSlot.jsx'
+import HelperPanelHost from './HelperPanelHost.jsx'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
 import AssistantReply from './AssistantReply.jsx'
 import ArchivedChatNotice from './ArchivedChatNotice.jsx'
@@ -1438,7 +1440,7 @@ export default function ChatView({
     const gen = fetchGenRef.current
     try {
       const res = await apiFetch(
-        `/chats/${chatId}?limit=20&compact=1`,
+        `${chatPath(chatId)}?limit=20&compact=1`,
         { timeoutMs: CHAT_FETCH_TIMEOUT_MS },
       )
       if (!res.ok) throw new Error(`CHAT_FETCH_FAILED_${res.status}`)
@@ -1641,7 +1643,7 @@ export default function ChatView({
     const gen = fetchGenRef.current
     try {
       const read = () => (
-        apiFetch(`/chats/${chatId}/runtime`, { timeoutMs: CHAT_FETCH_TIMEOUT_MS })
+        apiFetch(`${chatPath(chatId)}/runtime`, { timeoutMs: CHAT_FETCH_TIMEOUT_MS })
           .then(res => jsonOrThrow(res, 'Runtime refresh failed'))
       )
       const data = await (shared ? sharedRuntimeRead(chatId, read) : read())
@@ -1884,6 +1886,7 @@ export default function ChatView({
     patchQuestionAnswers,
     lastReadAtRef: streamLastReadAtRef,
   } = useStreamConnection(chatId, {
+    onOwnerSendAccepted: () => { void modelQueries.prefs.invalidate(queryClient) },
     onCatchUpSettled: acceptInitialStreamCatchUp,
     onConnectionLost: () => {
       // Browser transport ownership is uncertain here: the backend turn may
@@ -1983,6 +1986,10 @@ export default function ChatView({
     },
     onNeedsRefresh: fetchMessages,
     onQueuedTurnStarting: ({ ts, message } = {}) => {
+      // Queue promotion, not enqueue, is when an owner row's actual model is
+      // known and the backend updates recency. A non-owner head just causes a
+      // harmless fresh read.
+      void modelQueries.prefs.invalidate(queryClient)
       setActiveAssistantMessageId(null)
       // A queued message is being promoted into its OWN run — the rail's
       // run-start boundary for queue drains. useStreamConnection fires this
@@ -2715,7 +2722,7 @@ export default function ChatView({
 
       if (activationCacheReusable && typeof activationCache?.updated_at === 'string') {
         runtime = await requestJson(
-          `/chats/${chatId}/runtime`,
+          `${chatPath(chatId)}/runtime`,
           'CHAT_RUNTIME_FAILED',
         )
         // A terminal background refresh can win while this tiny runtime read is
@@ -2744,7 +2751,7 @@ export default function ChatView({
           ? `&anchor=${encodeURIComponent(activationAnchorKey)}`
           : ''
         runtime = await requestJson(
-          `/chats/${chatId}?limit=20&compact=1${anchorParam}`,
+          `${chatPath(chatId)}?limit=20&compact=1${anchorParam}`,
           'CHAT_LOAD_FAILED',
         )
         const runtimeAnchorMatch = anchorMatchIn(runtime)
@@ -3117,7 +3124,7 @@ export default function ChatView({
       retry.attempts += 1
     }
     apiFetch(
-      `/chats/${chatId}?limit=20&before=${before}&compact=1`,
+      `${chatPath(chatId)}?limit=20&before=${before}&compact=1`,
       { timeoutMs: CHAT_FETCH_TIMEOUT_MS },
     )
       .then(r => jsonOrThrow(r, 'Earlier messages failed to load'))
@@ -3372,8 +3379,8 @@ export default function ChatView({
     // elsewhere only re-reads the transcript, which shows it if it arrived.
     function keepFailedDraft(failedAttempt, error) {
       if (!fromComposer) return
-      // A helper's chat refuses every owner send, so nothing landed and there
-      // is no delivery to reconcile. Any attempt still remembered (an earlier
+      // A helper's chat refused this send (nothing is saved on a refusal), so
+      // there is no delivery to reconcile. Any attempt still remembered (an earlier
       // lost send of this draft) is settled too, or a later transcript read
       // would replace the refusal with "send it again".
       if (isHelperChatSendFailure(error)) clearFailedAttempt()
@@ -4380,7 +4387,7 @@ export default function ChatView({
     goalClearInFlightRef.current = true
     setGoalClearError('')
     try {
-      const res = await apiFetch(`/chats/${chatId}/goal`, {
+      const res = await apiFetch(`${chatPath(chatId)}/goal`, {
         method: 'DELETE',
         body: JSON.stringify({ goal_id: goalId }),
         timeoutMs: CHAT_FETCH_TIMEOUT_MS,
@@ -4444,12 +4451,13 @@ export default function ChatView({
     onRefresh: refreshResume,
     blocked: resumeBlocked,
   })
-  // A provider refusal is answered by changing the request, not by retrying
-  // it: the card reuses the composer's model picker and the /compact handoff.
-  // Stable references keep MsgContent's memo intact.
+  // A provider refusal, usage limit or credits pause is answered by changing
+  // the request, not by retrying it: the card reuses the composer's model
+  // picker, and a refusal also the /compact handoff. Stable references keep
+  // MsgContent's memo intact.
   const runCompactCommandRef = useRef(null)
   runCompactCommandRef.current = runCompactCommand
-  const handleRefusalModelChoice = useCallback(() => {
+  const handleChooseModel = useCallback(() => {
     setModelSelectionRequest(request => request + 1)
   }, [])
   const handleRefusalFreshSession = useCallback(() => {
@@ -4519,7 +4527,7 @@ export default function ChatView({
     }
     forgetSendIntent({ cid })
     try {
-      const res = await apiFetch(`/chats/${chatId}/pending/${encodeURIComponent(cid)}`, {
+      const res = await apiFetch(`${chatPath(chatId)}/pending/${encodeURIComponent(cid)}`, {
         method: 'DELETE',
         timeoutMs: CHAT_FETCH_TIMEOUT_MS,
       })
@@ -4531,7 +4539,7 @@ export default function ChatView({
       // response cannot overwrite unrelated queue mutations.
       try {
         const res = await apiFetch(
-          `/chats/${chatId}/runtime`,
+          `${chatPath(chatId)}/runtime`,
           { timeoutMs: CHAT_FETCH_TIMEOUT_MS },
         )
         const data = await jsonOrThrow(res, 'Queue refresh failed')
@@ -4578,7 +4586,7 @@ export default function ChatView({
     if (!getDeliveryReadySnapshot()) return 'waiting'
     try {
       const res = await apiFetch(
-        `/chats/${chatId}/pending/${encodeURIComponent(cid)}`,
+        `${chatPath(chatId)}/pending/${encodeURIComponent(cid)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -4650,7 +4658,7 @@ export default function ChatView({
       }
       const confirmStopIdle = async () => {
         try {
-          const res = await apiFetch(`/chats/${chatId}/runtime`, { timeoutMs: 5000 })
+          const res = await apiFetch(`${chatPath(chatId)}/runtime`, { timeoutMs: 5000 })
           if (!res.ok) return { failed: true, running: null }
           const data = await res.json()
           return {
@@ -5706,7 +5714,7 @@ export default function ChatView({
     loadingLatestRef.current = true
     const generation = fetchGenRef.current
     try {
-      const response = await apiFetch(`/chats/${chatId}?limit=20&compact=1`, {
+      const response = await apiFetch(`${chatPath(chatId)}?limit=20&compact=1`, {
         timeoutMs: CHAT_FETCH_TIMEOUT_MS,
       })
       if (!response.ok) return
@@ -6089,7 +6097,7 @@ export default function ChatView({
       onQuestionSubmitIntent={prepareQuestionSubmission}
       onQuestionSubmitCancel={cancelQuestionSubmission}
       onResume={activeAssistantIsStreaming && active ? undefined : handleResume}
-      onRefusalModelChoice={showPicker ? handleRefusalModelChoice : undefined}
+      onChooseModel={showPicker ? handleChooseModel : undefined}
       onRefusalFreshSession={canStartFreshSession ? handleRefusalFreshSession : undefined}
       canContinueAnyway={canStartFreshSession}
       helperChat={!!helperDelegationId}
@@ -6111,6 +6119,7 @@ export default function ChatView({
       resumeCardRef={resumeCardRef}
       isStreaming={continuingRun || (active && activeAssistantIsStreaming)}
       isLastMsg={last}
+      previousMsg={last ? previousVisibleMessage(peerTimeline.messages, tail.index) : null}
       // Each complete answer keeps its own footer; only one the running turn
       // is still writing, or briefly the one it is leaving, has no controls.
       footer={groupFooter?.state ?? null}
@@ -6570,7 +6579,6 @@ export default function ChatView({
             chatId={chatId}
             onCancel={handleCancelWait}
             onRevealRecovery={resumeCardEl ? () => revealPendingQuestion(resumeCardEl) : undefined}
-            onInternalNav={internalNav}
           />
         </div>
         {draftGoal !== null && <GoalDraftChip objective={draftGoal} />}
@@ -6651,7 +6659,6 @@ export default function ChatView({
           sendFailure={sendFailure}
           notice={compactionNotice(
             serverCompactingKind || (preparingCompaction ? 'compact' : null),
-            { sendBlockedBySwitch: providerSwitching },
           )}
           submissionBlocked={
             (!activationSettled && !activationFailed)
@@ -6698,7 +6705,7 @@ export default function ChatView({
                    a message and getting a reply in the same session
                    would skip the cross-provider handoff confirmation:
                    the user could flip Claude ↔ Codex mid-chat without
-                   preparing the incoming provider's context. */
+                   confirming that the new provider starts a fresh session. */
                 hasAssistantTurns={
                   (chatInfo?.has_assistant_turns ?? false)
                   || messages.some(m => m.role === 'assistant')
@@ -6737,6 +6744,8 @@ export default function ChatView({
       </div>
     </div>
   )
-  // One helper preview per pane: opening another helper replaces the open one.
-  return <HelperPreviewProvider>{pane}</HelperPreviewProvider>
+  // One helper preview per chat pane, docked beside it or a sheet over it:
+  // opening another helper replaces the open one.
+  return <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
+    onInternalNav={internalNav}>{pane}</HelperPanelHost>
 }

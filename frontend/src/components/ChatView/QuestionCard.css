@@ -11,6 +11,10 @@
   background: var(--surface, rgba(255,255,255,.06));
   border: 1px solid var(--border-light, var(--border));
 }
+/* The card is a programmatic landing spot for links to a saved question, not
+   a control. Focusing it must not paint the UA ring around the whole card;
+   its options, answer box and Submit keep their own keyboard indicators. */
+.qcard:focus { outline: none; }
 .qcard--answered {
   /* Keep the card geometry unchanged after submission. Individual controls
      are disabled, while the Submit slot remains visible as "Submitted". */
@@ -347,14 +351,6 @@
   overscroll-behavior-y: auto;
   resize: none;
   box-sizing: border-box;
-}
-
-/* A question with no choices is answered only by typing, often with pasted
-   output, so its box opens with room for a few lines. The box under a list of
-   choices stays one line. The pixel value is for browsers without `lh`. */
-.qcard__answer-row--typed .qcard__input {
-  min-height: 96px;
-  min-height: calc(4lh + 20px);
 }
 
 /* The composer carries the keyboard focus ring; don't draw a second one
