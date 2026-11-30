@@ -167,18 +167,20 @@ def test_deleting_a_file_keeps_it_and_records_what_it_replaced(client, auth, db)
   assert project_versions.read(project_id, _rev("doomed\n")) == b"doomed\n"
 
 
-def test_deleting_a_folder_keeps_every_file_in_it(client, auth, db):
+def test_deleting_a_folder_removes_it_at_once_and_records_one_change(client, auth, db):
+  """A folder delete keeps nothing: kept versions serve combining and
+  rollback of files that still exist, and copying a dependency tree would hold
+  the project's lock and spend disk on a delete."""
   project_id, mo, root = _shared_file(client, auth, db)
-  (root / "drafts" / "deep").mkdir(parents=True)
-  (root / "drafts" / "a.md").write_text("a\n")
-  (root / "drafts" / "deep" / "b.md").write_text("b\n")
-  response = client.delete(f"/api/projects/{project_id}/file?path=drafts", headers=mo)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
   assert response.status_code == 200, response.text
-  assert not (root / "drafts").exists()
+  assert not (root / "web").exists()
   [*_, last] = _rows(db, project_id)
-  assert (last.kind, last.path) == ("path_deleted", "drafts")
-  assert project_versions.read(project_id, _rev("a\n")) == b"a\n"
-  assert project_versions.read(project_id, _rev("b\n")) == b"b\n"
+  assert (last.kind, last.path) == ("path_deleted", "web")
+  assert project_versions.read(project_id, _rev("module.exports = 1\n")) is None
 
 
 # -- the gate's rule for edits made from an older version ----------------------------

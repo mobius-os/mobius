@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import json
@@ -28,7 +27,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app import chat_writer
 from app import (
   app_consent, auth, chat_queue, drawer_pins, fs_locks, github_auth, models,
-  project_builders, project_mutations, project_versions, schemas,
+  project_builders, project_mutations, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -2754,8 +2753,9 @@ async def delete_project_file(
       return {"ok": True}
     if not target.is_dir():
       raise HTTPException(404, "File not found.")
-    # A folder is removed whole; every file in it is kept as a version first.
-    await settled.run_settled(project_versions.keep_tree, project.id, target)
+    # A folder is removed whole, as before: nothing reads kept versions of
+    # files that no longer exist, and a dependency tree would only cost time
+    # under the lock and disk.
     shutil.rmtree(target)
   project.updated_at = now_naive_utc()
   change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
