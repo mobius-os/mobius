@@ -2,8 +2,9 @@
 
 Every writer describes what it wants as ``Change`` entries, each naming the
 version it started from (``base_revision``), and hands them over with who it
-is (today the browser editor's save, delete and move). Each file is decided
-on its own, under the project's source lock, by one rule:
+is: the browser editor's save, delete and move, or a live copy forwarding
+its edits (``routes.live_copy_source``). Each file is decided on its own,
+under the project's source lock, by one rule:
 
 - the file still holds the base: the change applies;
 - it already holds the change: nothing to do (``unchanged``), which is what
@@ -12,7 +13,8 @@ on its own, under the project's source lock, by one rule:
   they are combined line by line (``merged``), and the combination is what
   lands and what the caller gets back;
 - they changed the same lines (or a version is not text): the change lands
-  as the newer edit, and both versions stay kept (``clash``);
+  as the newer edit, both versions stay kept, and the person whose edit it
+  replaced gets a note (``clash``, ``edit_clashes``);
 - a removal of a file someone edited since leaves their edit (``kept``), and
   an edit of a file someone removed brings it back (``applied``).
 
@@ -28,16 +30,18 @@ browser editor's strict check (the file must still be that revision, or the
 save is refused for the editor to combine and retry), kept so editors can
 show the combination before it lands.
 
-Callers hold the project's source lock.
+Callers hold the project's source lock (``apply_changes``) or let
+``apply_changeset`` take it.
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from app import file_checks, project_versions, project_writes, workspace_files
+from app import file_checks, fs_locks, project_versions, project_writes, workspace_files
 
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
   "applied", "merged", "clash", "unchanged", "kept", "refused",
@@ -68,6 +72,9 @@ class Change:
   path: str
   content: bytes | None  # None removes the file
   base_revision: str | None  # the version this change was made from; None: a new file
+  # What the change was typed on when that is older than base_revision
+  # (an editor that took others' edits in); recorded, and the merge base.
+  opened_revision: str | None = None
   expected_revision: str | None = None
   check_expected: bool = False
   executable: bool = False
@@ -97,6 +104,7 @@ class Outcome:
   # When the change also moved the file: the move's change row (published
   # before ``change_id``; the same row when only the name changed).
   move_change_id: int | None = None
+  clash_id: str | None = None
 
 
 def apply_changes(
@@ -106,6 +114,7 @@ def apply_changes(
   """Decide and land one changeset (see the module docstring). The caller
   holds the project's source lock. Returns the transaction id and one
   outcome per change, in order."""
+  from app import edit_clashes
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
   plans: list[tuple[Change, str, bytes | None]] = []  # change, result, landed content
@@ -141,14 +150,14 @@ def apply_changes(
     current = workspace_files.file_revision(target)
     if change.check_expected and current != change.expected_revision:
       raise ExpectedRevisionChanged(change.path, change.expected_revision, current)
-    base = change.base_revision
+    base = change.opened_revision or change.base_revision
     if change.content is None:
       if current is None:
         plans.append((change, UNCHANGED, None))
       elif current in (change.base_revision, change.expected_revision) and change.base_revision is not None:
         writes.append(project_writes.Write(
           project_id=project_id, root=root, path=change.path, content=b"", deletes=True,
-          actor_key=actor_key, display_name=display_name,
+          actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
         ))
         plans.append((change, APPLIED, None))
       else:
@@ -161,7 +170,7 @@ def apply_changes(
     if current == revision and not moving:
       plans.append((change, UNCHANGED, None))
       continue
-    landed, result = change.content, APPLIED
+    landed, result, clash = change.content, APPLIED, None
     # The file moved on from what the change was made from (or both sides
     # created it): combine. A file removed since simply comes back.
     if current is not None and current != base and current != revision:
@@ -175,20 +184,23 @@ def apply_changes(
       # Combined line by line, and checked: a combination that breaks the
       # file where both edits alone did not is a clash too (``file_checks``).
       combination = file_checks.combine(change.path, theirs_base, ours, change.content, root=root)
-      merged = combination.content
+      merged, problem = combination.content, combination.problem
       if merged is not None:
         if merged == ours and not moving:
           plans.append((change, UNCHANGED, None))
           continue
         landed, result = merged, (APPLIED if merged == change.content else MERGED)
       else:
-        # The change lands as the newer edit; the edit it replaces stays
-        # kept (``project_versions``).
-        result = CLASH
+        # The change lands as the newer edit. It is a clash when it replaces
+        # someone else's edit (``edit_clashes.clash_for``): they get a note.
+        clash = edit_clashes.clash_for(
+          project_id, moving or change.path, current, ours, change.content, base, actor_key, problem,
+        )
+        result = CLASH if clash is not None else APPLIED
     writes.append(project_writes.Write(
       project_id=project_id, root=root, path=change.path, content=landed,
-      actor_key=actor_key, display_name=display_name,
-      executable=change.executable, moves_from=moving,
+      actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
+      executable=change.executable, clash=clash, moves_from=moving,
     ))
     plans.append((change, result, landed))
   landed_list = project_writes.land_many(writes, txn_id) if writes else []
@@ -203,7 +215,7 @@ def apply_changes(
     outcomes.append(Outcome(
       change.path, result, done.revision,
       content=content if content is not None and content != change.content else None,
-      change_id=done.change_id, moved_from=moved.get(id(change)),
+      change_id=done.change_id, clash_id=done.clash_id, moved_from=moved.get(id(change)),
       move_change_id=done.move_change_id,
     ))
   return txn_id, outcomes
@@ -217,7 +229,7 @@ def _now_at(project_id: str, root: Path, change: Change) -> str:
   """The path a change goes to: its own, unless the file it was made on has
   moved since (``project_files.follow``). Only asked when the path no longer
   holds the version the change was made on."""
-  revisions = [change.base_revision, change.expected_revision]
+  revisions = [change.base_revision, change.opened_revision, change.expected_revision]
   if not any(revisions):
     return change.path
   target = workspace_files.resolve_path(root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
@@ -228,3 +240,15 @@ def _now_at(project_id: str, root: Path, change: Change) -> str:
   with SessionLocal() as db:
     moved = project_files.follow(db, project_id, change.path, revisions)
   return moved if moved and _exists(root, moved) else change.path
+
+
+async def apply_changeset(
+  *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
+  txn_id: str | None = None,
+) -> tuple[str, list[Outcome]]:
+  """``apply_changes`` under the project's source lock."""
+  async with fs_locks.source_dir_lock(str(root)):
+    return await asyncio.to_thread(
+      apply_changes, project_id=project_id, root=root, changes=changes,
+      actor_key=actor_key, display_name=display_name, txn_id=txn_id,
+    )

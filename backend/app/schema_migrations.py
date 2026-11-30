@@ -7475,6 +7475,31 @@ def _add_project_change_base_and_txn(eng) -> None:
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_project_changes_txn_id ON project_changes (txn_id)"))
 
 
+def _add_project_change_opened_revision(eng) -> None:
+  """Change rows name what an edit was typed on when the writer combined it
+  with someone's newer save first (a live copy); older rows stay NULL."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_changes" not in inspector.get_table_names():
+    return
+  if "opened_revision" not in {c["name"] for c in inspector.get_columns("project_changes")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE project_changes ADD COLUMN opened_revision VARCHAR(64)"))
+
+
+def _add_project_member_handle(eng) -> None:
+  """Members name the @handle they joined by; older and link members: NULL."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_members" not in inspector.get_table_names():
+    return
+  if "handle" not in {c["name"] for c in inspector.get_columns("project_members")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE project_members ADD COLUMN handle VARCHAR(32)"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7609,6 +7634,8 @@ _SCHEMA_MIGRATIONS = (
   ("0110_schedule_state_out_of_app_data", _move_schedule_state_out_of_app_data),
   ("0111_project_trust_and_repository", _add_project_trust_and_repository),
   ("0112_project_change_base_and_txn", _add_project_change_base_and_txn),
+  ("0113_project_change_opened_revision", _add_project_change_opened_revision),
+  ("0114_project_member_handle", _add_project_member_handle),
 )
 
 

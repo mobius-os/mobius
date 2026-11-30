@@ -13,8 +13,8 @@ Contract for writers (callers hold the project's source lock):
 
 - ``keep_file(project_id, target)`` before replacing or deleting a file, and
   ``keep(project_id, content)`` (or ``keep_file`` after writing) for every
-  revision a record names. Every revision a ``ProjectChange`` names is
-  therefore readable with ``read``.
+  revision a record names. Every revision a ``ProjectChange``, clash or
+  live-copy base names is therefore readable with ``read``.
 - Blobs are written (fsynced, renamed, folder fsynced) before the record that
   names them commits, so a crash leaves at worst an orphan, never a record
   that points at nothing.
@@ -183,15 +183,32 @@ class SweepResult:
   removed_projects: int
 
 
+def _content_revision(content) -> str | None:
+  return revision_of(bytes(content)) if content is not None else None
+
+
 def referenced_revisions(db, project_id: str) -> set[str]:
-  """Every revision a retained change row of this project names (saved and
-  replaced)."""
+  """Every revision a retained record of this project names: change rows
+  (saved, replaced and typed-on revisions), clashes (all their versions,
+  whatever their state), and a live copy's agreed bases."""
   from app import models
   found: set[str | None] = set()
   for row in db.query(
     models.ProjectChange.revision, models.ProjectChange.base_revision,
+    models.ProjectChange.opened_revision,
   ).filter(models.ProjectChange.project_id == project_id):
     found.update(row)
+  for row in db.query(models.ProjectEditClash).filter(models.ProjectEditClash.project_id == project_id):
+    found.add(row.kept_revision)
+    found.update(
+      _content_revision(content)
+      for content in (row.base_content, row.kept_content, row.replaced_content)
+    )
+  found.update(
+    revision for (revision,) in db.query(models.ProjectLiveCopyFile.revision).filter(
+      models.ProjectLiveCopyFile.project_id == project_id,
+    )
+  )
   return {revision for revision in found if revision}
 
 

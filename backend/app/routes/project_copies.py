@@ -258,30 +258,43 @@ async def import_copy(body: CopyImport, _: models.Owner = Depends(get_current_ow
     existing = existing_copy()
     if existing is not None:
       return existing
-    locator = Path('projects') / project_id
-    root = Path(get_settings().data_dir) / locator
-    # Shared bytes never supply executable builder contracts: resolve only
-    # the recipient's own installed template with the same identity.
-    template_id, template, app, warning = local_template(db, package['project_type'])
-    snapshot = _safe_template(template, app)
-    snapshot['files'] = {}
-    snapshot['source_copy'] = {'digest': body.digest}
-    if root.exists() or root.is_symlink():
-      raise HTTPException(409, 'The project destination already exists.')
-    with creation_staging_root(root) as staging:
-      try:
-        for item in package['files']:
-          target = workspace_files.resolve_path(staging, item['path'])
-          target.parent.mkdir(parents=True, exist_ok=True)
-          target.write_bytes(base64.b64decode(item['content'], validate=True))
-        project = models.Project(id=project_id, name=(body.name or package['name']).strip() or 'Project copy', project_type=template_id, root_path=locator.as_posix(), chat_id=None, source_app_id=app.id if app is not None else None, template_snapshot_json=snapshot, artifacts_json=None)
-        db.add(project)
-        place_and_commit_new_root(db, staging, root)
-      except Exception:
-        db.rollback()
-        raise
-    db.refresh(project)
+    files = [(item['path'], base64.b64decode(item['content'], validate=True)) for item in package['files']]
+    project, warning = create_project_from_files(
+      db, project_id=project_id, name=(body.name or package['name']).strip() or 'Project copy',
+      project_type=package['project_type'], files=files, origin={'source_copy': {'digest': body.digest}},
+    )
     return {**_project_response(project), 'copy_warning': warning}
+
+def create_project_from_files(db, *, project_id: str, name: str, project_type: str, files: list[tuple[str, bytes]], origin: dict) -> tuple[models.Project, str | None]:
+  """Create a local project holding exactly ``files``, typed by this Möbius's
+  own template of the same identity. ``origin`` is recorded in the template
+  snapshot (``source_copy`` for an imported copy, ``live_copy`` for a live
+  copy). The caller holds ``PROJECT_LIFECYCLE_LOCK``; the project's chats and
+  builders are never taken from the shared files."""
+  locator = Path('projects') / project_id
+  root = Path(get_settings().data_dir) / locator
+  # Shared bytes never supply executable builder contracts: resolve only
+  # the recipient's own installed template with the same identity.
+  template_id, template, app, warning = local_template(db, project_type)
+  snapshot = _safe_template(template, app)
+  snapshot['files'] = {}
+  snapshot.update(origin)
+  if root.exists() or root.is_symlink():
+    raise HTTPException(409, 'The project destination already exists.')
+  with creation_staging_root(root) as staging:
+    try:
+      for path, data in files:
+        target = workspace_files.resolve_path(staging, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+      project = models.Project(id=project_id, name=name, project_type=template_id, root_path=locator.as_posix(), chat_id=None, source_app_id=app.id if app is not None else None, template_snapshot_json=snapshot, artifacts_json=None)
+      db.add(project)
+      place_and_commit_new_root(db, staging, root)
+    except Exception:
+      db.rollback()
+      raise
+  db.refresh(project)
+  return project, warning
 
 @router.post('/metadata')
 def public_metadata(body: CopyToken, response: Response, db: Session = Depends(get_db)):

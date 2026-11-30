@@ -322,6 +322,11 @@ class ProjectMemberPatch(BaseModel):
     return value
 
 
+OPENED_REVISION_HEADER = "X-Mobius-Opened-Revision"
+EDITED_BY_HEADER = "X-Mobius-Edited-By"
+TRANSACTION_HEADER = "X-Mobius-Transaction"
+
+
 class FileWrite(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
@@ -330,15 +335,19 @@ class FileWrite(BaseModel):
   # a digest means "replace exactly the revision I opened." Owner automation
   # that truly intends to discard a concurrent revision must opt into force.
   expected_revision: str | None = Field(default=None, max_length=64)
+  # Optional: the revision this text was typed on, when the writer took in
+  # someone's newer save before saving (a live copy). The server then checks
+  # the combination itself (``project_mutations``).
+  opened_revision: str | None = Field(default=None, max_length=64)
 
-  @field_validator("expected_revision")
+  @field_validator("expected_revision", "opened_revision")
   @classmethod
   def valid_revision(cls, value: str | None) -> str | None:
     if value is None:
       return None
     revision = workspace_files.parse_revision(value)
     if revision is None:
-      raise ValueError("expected_revision must be a SHA-256 digest")
+      raise ValueError("revisions must be SHA-256 digests")
     return revision
 
 
@@ -661,6 +670,9 @@ async def _save_project_file(
   expected_revision: str | None,
   *,
   force: bool,
+  opened_revision: str | None = None,
+  author: str | None = None,
+  txn_id: str | None = None,
 ) -> dict:
   """Save one file through the project's write path (``project_mutations``):
   checked against the revision the editor replaces (unless the owner forces
@@ -671,12 +683,13 @@ async def _save_project_file(
     change = project_mutations.Change(
       path=path, content=content,
       base_revision=workspace_files.file_revision(target) if force else expected_revision,
+      opened_revision=opened_revision,
       expected_revision=expected_revision, check_expected=not force,
     )
     try:
       _txn, [outcome] = await asyncio.to_thread(
         project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
-        actor_key=actor, display_name=by,
+        actor_key=actor, display_name=author or by, txn_id=txn_id,
       )
     except project_mutations.ExpectedRevisionChanged as exc:
       raise HTTPException(status_code=409, detail={
@@ -686,20 +699,36 @@ async def _save_project_file(
         # Where the file is now, when it was renamed since it was opened.
         **({"current_path": exc.moved_to} if exc.moved_to else {}),
       }) from None
+    except project_mutations.BaseMissing:
+      raise HTTPException(status_code=409, detail={
+        "code": "opened_revision_unavailable",
+        "message": "Send the version this text was typed on, then save again.",
+        "path": path, "opened_revision": opened_revision,
+      }) from None
   if outcome.result == project_mutations.REFUSED:
     raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
   _publish_landed(db, project.id, [outcome])
-  return {"ok": True, "path": outcome.path, "revision": outcome.revision}
+  saved = {"ok": True, "path": outcome.path, "revision": outcome.revision}
+  if outcome.content is not None:
+    # The save was combined with edits it had not seen: what the file holds now.
+    try:
+      saved["content"] = outcome.content.decode("utf-8")
+    except UnicodeDecodeError:
+      pass
+  return saved
 
 
 def _publish_landed(
   db: Session, project_id: str, outcomes: list[project_mutations.Outcome],
 ) -> None:
   """Tell open shells about every change row a changeset recorded."""
-  ids = [
+  _publish_change_rows(db, project_id, [
     change_id for outcome in outcomes
     for change_id in (outcome.move_change_id, outcome.change_id) if change_id is not None
-  ]
+  ])
+
+
+def _publish_change_rows(db: Session, project_id: str, ids: list[int]) -> None:
   if not ids:
     return
   rows = db.query(models.ProjectChange).filter(
@@ -1809,6 +1838,11 @@ def _issue_project_invite(
   invitation shows it to the owner, and a Möbius-handle invitation delivers it
   to the invitee's own Möbius.
   """
+  copy = db.get(models.ProjectLiveCopy, project.id)
+  if copy is not None:
+    # A live copy is kept in step with someone else's project: people
+    # invited here would be editing theirs without their say.
+    raise HTTPException(409, f"This is a live copy of @{copy.from_handle}’s project. Only they can invite people to it.")
   active_count = db.query(models.ProjectInvite).filter(
     models.ProjectInvite.project_id == project.id,
     models.ProjectInvite.revoked_at.is_(None),
@@ -2678,6 +2712,7 @@ def push_project_git_remote(
 async def write_project_file(
   project_id: str,
   body: FileWrite,
+  request: Request,
   path: str = Query(min_length=1, max_length=2048),
   force: bool = Query(default=False),
   principal: ProjectPrincipal = Depends(get_project_principal),
@@ -2694,7 +2729,8 @@ async def write_project_file(
   return await _save_project_file(
     db, project, principal, root, target,
     workspace_files.encoded_text(body.content), body.expected_revision,
-    force=force,
+    force=force, opened_revision=body.opened_revision,
+    author=_reported_author(request, principal), txn_id=_reported_transaction(request),
   )
 
 
@@ -2721,8 +2757,160 @@ async def write_project_file_bytes(
   )
   return await _save_project_file(
     db, project, principal, root, target, content, expected_revision,
-    force=force,
+    force=force, opened_revision=_opened_revision_header(request),
+    author=_reported_author(request, principal), txn_id=_reported_transaction(request),
   )
+
+
+def _reported_transaction(request: Request) -> str | None:
+  """``X-Mobius-Transaction``: the transaction a collaborator's own Möbius
+  recorded this edit under, kept on this side's change row so one change can
+  be followed across both servers. Only an identifier; it grants nothing."""
+  value = (request.headers.get(TRANSACTION_HEADER) or "").strip()
+  return value if re.fullmatch(r"[A-Za-z0-9-]{8,64}", value) else None
+
+
+def _opened_revision_header(request: Request) -> str | None:
+  """``X-Mobius-Opened-Revision`` on a raw-body save: what it was typed on."""
+  value = request.headers.get(OPENED_REVISION_HEADER)
+  if value is None:
+    return None
+  revision = workspace_files.parse_revision(value)
+  if revision is None:
+    raise HTTPException(400, f"{OPENED_REVISION_HEADER} must contain a file revision.")
+  return revision
+
+
+def _reported_author(request: Request, principal: ProjectPrincipal) -> str | None:
+  """A collaborator's own Möbius says when the edit it forwards was made by
+  that person's assistant (``X-Mobius-Edited-By``: the assistant's name).
+  It only qualifies the member's own name, so nobody can pass an edit off
+  as someone else's."""
+  if principal.is_owner:
+    return None
+  assistant = (request.headers.get(EDITED_BY_HEADER) or "").strip()[:80]
+  if not assistant:
+    return None
+  return f"{principal.display_name or 'Collaborator'} (assistant: {assistant})"
+
+
+class ChangesetEntry(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  path: str = Field(min_length=1, max_length=2048)
+  # base64 of the new content; null removes the file.
+  content: str | None = Field(default=None, max_length=(workspace_files.WRITE_MAX * 4) // 3 + 8)
+  base_revision: str | None = Field(default=None, max_length=64)
+  opened_revision: str | None = Field(default=None, max_length=64)
+  # The file's path before this change when the change also renames it
+  # (``path`` is its new name); it moves in the same transaction.
+  from_path: str | None = Field(default=None, min_length=1, max_length=2048)
+
+
+class ChangesetBody(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  txn_id: str = Field(pattern=r"^[A-Za-z0-9-]{8,64}$")
+  changes: list[ChangesetEntry] = Field(min_length=1, max_length=200)
+
+
+CHANGESET_MAX_BYTES = 24 * 1024 * 1024
+
+
+@router.post("/{project_id}/changeset", dependencies=[Depends(reject_cross_site)])
+async def apply_project_changeset(
+  project_id: str,
+  body: ChangesetBody,
+  request: Request,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """Several files changed together, landed as one transaction through the
+  project's write path (``project_mutations``): a collaborator's live copy
+  sends each local multi-file change this way, so nobody here ever sees part
+  of it. Each entry names the version it was made from; edits made here
+  meanwhile are combined, same-line edits recorded as clashes. Answers each
+  file's outcome, with the combined content where it differs from what was
+  sent."""
+  import base64 as b64
+  project = _project_for(db, project_id, principal, "editor")
+  root = _project_root(project)
+  changes, total = [], 0
+  for entry in body.changes:
+    _root, target = _resolve_project_path(project, entry.path)
+    if target == root:
+      raise HTTPException(400, "A project root is not a file.")
+    content = None
+    if entry.content is not None:
+      try:
+        content = b64.b64decode(entry.content, validate=True)
+      except ValueError as exc:
+        raise HTTPException(400, f"{entry.path}: content is not base64.") from exc
+      total += len(content)
+      if len(content) > workspace_files.WRITE_MAX or total > CHANGESET_MAX_BYTES:
+        raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
+    for revision in (entry.base_revision, entry.opened_revision):
+      if revision is not None and workspace_files.parse_revision(revision) != revision:
+        raise HTTPException(400, "Revisions must be SHA-256 digests.")
+    from_path = None
+    if entry.from_path is not None:
+      if content is None:
+        raise HTTPException(400, f"{entry.path}: a rename carries the file's content.")
+      _root, source = _resolve_project_path(project, entry.from_path)
+      if source == root:
+        raise HTTPException(400, "A project root is not a file.")
+      from_path = source.relative_to(root).as_posix()
+    changes.append(project_mutations.Change(
+      path=target.relative_to(root).as_posix(), content=content,
+      base_revision=entry.base_revision, opened_revision=entry.opened_revision,
+      from_path=from_path,
+    ))
+  actor, by = _change_actor(principal)
+  try:
+    txn_id, outcomes = await project_mutations.apply_changeset(
+      project_id=str(project.id), root=root, changes=changes, actor_key=actor,
+      display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
+    )
+  except project_mutations.BaseMissing as exc:
+    raise HTTPException(status_code=409, detail={
+      "code": "opened_revision_unavailable",
+      "message": "Send the version this change was made from, then send the changeset again.",
+      "path": exc.path, "opened_revision": exc.revision,
+    }) from None
+  except project_mutations.MoveBlocked as exc:
+    raise HTTPException(status_code=409, detail={
+      "code": "move_blocked", "message": f"{exc.path} already exists. Nothing was changed.", "path": exc.path,
+    }) from None
+  _publish_landed(db, project.id, outcomes)
+  return {"txn_id": txn_id, "outcomes": [{
+    "path": o.path, "result": o.result, "revision": o.revision,
+    **({"moved_from": o.moved_from} if o.moved_from else {}),
+    **({"content": b64.b64encode(o.content).decode("ascii")} if o.content is not None else {}),
+  } for o in outcomes]}
+
+
+@router.put(
+  "/{project_id}/versions/{revision}", status_code=204, dependencies=[Depends(reject_cross_site)],
+)
+async def keep_project_version(
+  project_id: str,
+  revision: str,
+  request: Request,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """Hand this server a file version it may not hold: the text a change was
+  made from, when it is refused as ``opened_revision_unavailable``. The body
+  must hash to ``revision``. It changes no file; an unused version is swept
+  after the store's grace."""
+  project = _project_for(db, project_id, principal, "editor")
+  if workspace_files.parse_revision(revision) != revision:
+    raise HTTPException(400, "revision must be a SHA-256 digest.")
+  content = await workspace_files.read_write_body(request)
+  if project_versions.revision_of(content) != revision:
+    raise HTTPException(400, "The body is not that version.")
+  await asyncio.to_thread(project_versions.keep, str(project.id), content)
+  return Response(status_code=204)
 
 
 @router.delete(
@@ -2731,6 +2919,9 @@ async def write_project_file_bytes(
 async def delete_project_file(
   project_id: str,
   path: str = Query(min_length=1, max_length=2048),
+  # Optional compare-and-delete: remove the file only while it is still this
+  # revision (a live copy deleting what it last saw).
+  expected_revision: str | None = Query(default=None, max_length=72),
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
@@ -2739,17 +2930,31 @@ async def delete_project_file(
   if target == root:
     raise HTTPException(400, "The project root cannot be deleted.")
   path = target.relative_to(root).as_posix()
+  expected = None
+  if expected_revision is not None:
+    expected = workspace_files.parse_revision(expected_revision)
+    if expected is None:
+      raise HTTPException(400, "expected_revision must be a file revision.")
   async with fs_locks.source_dir_lock(str(root)):
-    if target.is_file():
+    if target.is_file() or expected is not None:
       # One file goes through the write path: kept as a version, recorded.
       actor, by = _change_actor(principal)
-      _txn, outcomes = await asyncio.to_thread(
-        project_mutations.apply_changes, project_id=str(project.id), root=root,
-        changes=[project_mutations.Change(
-          path=path, content=None, base_revision=workspace_files.file_revision(target),
-        )],
-        actor_key=actor, display_name=by,
-      )
+      try:
+        _txn, outcomes = await asyncio.to_thread(
+          project_mutations.apply_changes, project_id=str(project.id), root=root,
+          changes=[project_mutations.Change(
+            path=path, content=None, base_revision=expected or workspace_files.file_revision(target),
+            expected_revision=expected, check_expected=expected is not None,
+          )],
+          actor_key=actor, display_name=by,
+        )
+      except project_mutations.ExpectedRevisionChanged as exc:
+        raise HTTPException(status_code=409, detail={
+          "code": "file_revision_conflict",
+          "message": "This file changed elsewhere. Your draft was not overwritten.",
+          "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
+          **({"current_path": exc.moved_to} if exc.moved_to else {}),
+        }) from None
       _publish_landed(db, project.id, outcomes)
       return {"ok": True}
     if not target.is_dir():

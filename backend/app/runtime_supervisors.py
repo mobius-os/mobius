@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import Protocol
 
@@ -721,6 +722,11 @@ class RuntimeSupervisors:
     # period.
     from app.project_versions import supervise as supervise_project_versions
     self._spawn("project-versions", supervise_project_versions())
+    # Live copies of projects shared with this owner sync from boot on. The
+    # test runtime drives passes directly instead of reaching peers.
+    if os.environ.get("MOBIUS_TEST_RUNTIME") != "1":
+      from app.live_copy_sync import supervise as supervise_live_copies
+      self._spawn("live-copy-sync", supervise_live_copies())
     self._spawn("repair-checkout-gc", self._repair_checkout_gc_loop())
     self._spawn("platform-update-watch", platform_update_watch_loop())
 
