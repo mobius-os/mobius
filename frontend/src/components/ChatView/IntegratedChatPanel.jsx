@@ -5,7 +5,7 @@
    transcript and composer keep their place, the preview is read-only, and
    "Open chat" is the separate way into the full conversation. The transcript
    itself is `children`. */
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowUpRight, X } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
@@ -20,21 +20,6 @@ import './IntegratedChatPanel.css'
 const DISMISS_FRACTION = 0.25
 const DISMISS_VELOCITY = 0.6 // px per ms
 const SHEET_EXIT_MS = 200
-
-// The chat pane element `hostRef` names now. The pane attaches its ref before
-// the panel's layout effects run, so a replaced pane is picked up in the same
-// commit, before paint.
-function useHostElement(hostRef) {
-  const [host, setHost] = useState(() => hostRef?.current || null)
-  // Every commit: a ref change re-renders nothing by itself. It settles at
-  // once, since it sets state only when the element differs.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useLayoutEffect(() => {
-    const current = hostRef?.current || null
-    if (current !== host) setHost(current)
-  })
-  return host
-}
 
 function prefersReducedMotion() {
   return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
@@ -103,14 +88,6 @@ function useSheetDrag(sheetRef, enabled, onDismiss) {
   }
 }
 
-// A refresh keeps unchanged message objects (mergePreviewWindow), so only the
-// messages that changed render again.
-const PreviewMessage = memo(function PreviewMessage({ msg, chatId, messageKey, onInternalNav }) {
-  return <li className={`chat__msg chat__msg--${msg.role}`}>
-    <MsgContent msg={msg} chatId={chatId} messageKey={messageKey} onInternalNav={onInternalNav} />
-  </li>
-})
-
 /* The panel's read-only body: the ordinary message renderer over a window of
    messages, with its loading, failure, earlier-history and empty states. No
    answer, resume or send handlers are passed, so nothing here acts. `lead`
@@ -140,24 +117,24 @@ export function PreviewTranscript({
       <ul className="chat__list">
         {shown.map((msg, index) => {
           const key = msg.cid || msg.id || msg.ts || String(index)
-          return <PreviewMessage key={key} msg={msg} chatId={chatId} messageKey={key} onInternalNav={onInternalNav} />
+          return <li key={key} className={`chat__msg chat__msg--${msg.role}`}>
+            <MsgContent msg={msg} chatId={chatId} messageKey={key} onInternalNav={onInternalNav} />
+          </li>
         })}
       </ul>
     </PeerTimelineContext.Provider>
   </>
 }
 
-/* `hostRef` is the chat pane it opens in; `opener` (a ref) is the row that
-   opened it, which gets focus back on close. When that row has gone (a preview
-   outlives its row), focus goes to `composerRef`, the chat's composer, or else
-   the pane. A touch device or a sheet gets the pane: focusing the composer
-   there would raise the keyboard the reader never asked for. `openChat` is
-   `{ href, onOpen }`. */
+/* `host` is the chat pane it opens in, which `hostRef` also names; `opener`
+   (a ref) is the row that opened it, which gets focus back on close. When that
+   row has gone (a preview outlives its row), focus goes to `composerRef`, the
+   chat's composer, except on a touch device or from a sheet, where that would
+   raise a keyboard the reader never asked for. `openChat` is `{ href, onOpen }`. */
 export default function IntegratedChatPanel({
-  hostRef, composerRef, opener, title, status, openChat = null, onClose, children,
+  host, hostRef, composerRef, opener, title, status, openChat = null, onClose, children,
   contentKey, contentStart = 0,
 }) {
-  const host = useHostElement(hostRef)
   const layout = useIntegratedChatLayout(host)
   const sheet = layout === 'sheet'
   const sheetRef = useRef(sheet)
@@ -192,15 +169,12 @@ export default function IntegratedChatPanel({
     // Move only focus the preview held; the reader may have moved on elsewhere.
     const active = document.activeElement
     if (active && active !== document.body && active.isConnected && !layerRef.current?.contains(active)) return false
-    const composer = isTouchPrimary() || sheetRef.current ? null : composerRef?.current
-    const fallback = [composer, hostRef?.current].find(node => node?.isConnected)
-    fallback?.focus?.({ preventScroll: true })
+    if (!isTouchPrimary() && !sheetRef.current) composerRef?.current?.focus({ preventScroll: true })
     return false
-  }, [opener, composerRef, hostRef])
+  }, [opener, composerRef])
   useDialogFocus({ containerRef: layerRef, initialFocusRef: closeRef, restoreFocusRef: opener, shouldRestoreFocus,
     onClose: requestClose, modal: false, lockScroll: false, inertBoundaryRef: sheet ? hostRef : undefined })
 
-  if (!host) return null
   const layerClass = `integrated-chat-layer integrated-chat-layer--${layout}${leaving ? ' integrated-chat-layer--leaving' : ''}`
   return createPortal(
     <div ref={layerRef} className={layerClass}>

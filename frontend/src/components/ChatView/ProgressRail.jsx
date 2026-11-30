@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
-import { RowDismissButton } from './TwoTapButton.jsx'
+import { RowDismissButton } from './RowDismissButton.jsx'
 
 function ProgressStep({ item, detailsExpanded, onDetailsToggle, onClear, onAction }) {
   const [labelExpanded, setLabelExpanded] = useState(false)

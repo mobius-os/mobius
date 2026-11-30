@@ -41,7 +41,6 @@ from weakref import WeakValueDictionary
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from slowapi import Limiter
-from slowapi.util import get_remote_address
 from sqlalchemy import Text, cast, or_
 from sqlalchemy.orm import Session, load_only, selectinload
 
@@ -131,6 +130,7 @@ from app.github_contribution_git import (
   _resolve_reviewed_commit,
   _assert_fresh,
 )
+from app.net_utils import rate_limit_client
 from app.storage_io import atomic_write
 from app.terminal_output import readable_output
 from app.github_contributions import (
@@ -193,7 +193,7 @@ from app.github_contributions import (
   _authoritative_public_reconciliation,
   observe_publication_effect,
   _exact_reviewed_pr_text,
-  _published_pr_body,
+  _desired_public_text,
   assert_publishable_review_text,
   _find_existing_pr,
   _existing_branch_pr,
@@ -222,7 +222,7 @@ from app.deps import (
 from app.push import notify_owner
 
 router = APIRouter(prefix="/api/github", tags=["github"])
-_limiter = Limiter(key_func=get_remote_address)
+_limiter = Limiter(key_func=rate_limit_client)
 log = logging.getLogger("moebius.github")
 
 
@@ -682,9 +682,8 @@ def _personal_resume_allowed(
             recovery.head_repository,
             str(plan.get("branch") or current.get("branch") or ""),
           )
-          desired_title, desired_body = _exact_reviewed_pr_text(current)
-          desired_body = _published_pr_body(
-            plan, desired_body, current,
+          desired_title, desired_body = _desired_public_text(
+            current, current,
             str(plan.get("branch") or current.get("branch") or ""),
           )
           metadata_state = (
@@ -4051,18 +4050,6 @@ async def update_existing_contribution(
         code="review_refresh_needed",
         detail=target_error,
       )
-    previous_effect = (
-      (attempt_owner.receipt() or {}).get("effective_request") or {}
-    )
-    if (
-      attempt_owner.replay_phase() == "pr_ambiguous"
-      and previous_effect.get("action") == "update_pr"
-    ):
-      raise ContributionSubmitError(
-        "The PR description edit may have reached GitHub. Observe the signed "
-        "attempt; it will not be sent a second time.",
-        status_code=503, code="update_unconfirmed",
-      )
     _assert_reviewed_existing_pr_metadata(
       publication_record,
       live_title=live_target.get("title"),
@@ -4123,9 +4110,8 @@ async def update_existing_contribution(
           branch,
         )
         expected_head = str(plan.get("head_sha") or "")
-        desired_title, desired_draft = _exact_reviewed_pr_text(publication_record)
-        desired_body = _published_pr_body(
-          plan, desired_draft, record_patch, branch,
+        desired_title, desired_body = _desired_public_text(
+          publication_record, record_patch, branch,
         )
         if (
           settled_target.get("error")

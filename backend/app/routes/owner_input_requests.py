@@ -122,9 +122,10 @@ def _result(db: Session, chat_id: str, result: str, row: models.OwnerInputReques
 
 
 def _confined_spec(principal: Principal, chat_id: str, spec: dict) -> dict:
-  """A confined app agent asks questions and approvals only.
+  """A confined agent (an app's, or a shared project's) asks questions and
+  approvals only.
 
-  Its approval's claim stays inside its own app and chat, so it can never
+  Its approval's claim stays inside its own app (or project) and chat, so it can never
   reserve owner work that another chat is about to do. A work_key copied
   from the list already carries that prefix and keeps it as it is. Secrets
   and restarts are refused here as well as by its key's route allow-list.
@@ -135,7 +136,7 @@ def _confined_spec(principal: Principal, chat_id: str, spec: dict) -> dict:
     refuse_app_agent(principal, "ask for a password or key")
   if spec.get("kind") == requests.RESTART:
     refuse_app_agent(principal, "ask to restart Möbius")
-  prefix = f"app:{principal.app_agent.app_id}:chat:{chat_id}:"
+  prefix = f"{principal.app_agent.subject}:chat:{chat_id}:"
   if isinstance(spec.get("work_key"), str) and not spec["work_key"].startswith(prefix):
     spec = {**spec, "work_key": prefix + spec["work_key"]}
   return spec

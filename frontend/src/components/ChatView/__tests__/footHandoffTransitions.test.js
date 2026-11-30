@@ -16,10 +16,10 @@ const vite = await createSsrRenderServer({
   plugins: [{
     name: 'stub-helper-conversation',
     enforce: 'pre',
-    resolveId: source => source.endsWith('/SubagentChatPreview.jsx') ? DIALOG_STUB : null,
+    resolveId: source => source.endsWith('/HelperPreview.jsx') ? DIALOG_STUB : null,
     load: id => id === DIALOG_STUB ? `
       import { createElement, useEffect } from 'react'
-      export default function SubagentChatPreview({ target: { taskId, status }, onClose }) {
+      export default function HelperPreview({ target: { taskId, status }, onClose }) {
         useEffect(() => {
           globalThis.__helperDialogEvents.push('open ' + taskId)
           return () => globalThis.__helperDialogEvents.push('close ' + taskId)
@@ -50,7 +50,7 @@ function mountTray(props) {
   // A fresh chat id each time: the summarized list's open state is per chat.
   // The chat owns the open preview (HelperPanelHost), above the regrouping stack.
   const chatId = `transition-chat-${++chat}`
-  const tray = next => h(HelperPanelHost, { chatId: next.chatId || chatId },
+  const tray = next => h(HelperPanelHost, { chatId: next.chatId || chatId, hostRef: { current: null } },
     h(WaitingChip, { chatId, onCancel: async () => ({}), ...props, ...next }))
   const view = mount(tray({}), { wrap: withModels })
   return { ...view, rerender: next => view.rerender(tray(next)) }
@@ -80,8 +80,7 @@ test('an open helper conversation stays open while its helper moves from Working
   view.rerender({ helpers: [helper(0, 'needs_input'), ...[1, 2, 3].map(i => helper(i))] })
   const group = helperButton(view.container, 0).closest('[role="group"]')
   assert.match(group.getAttribute('aria-label'), /^Waiting/)
-  // Still the same conversation, now saying its helper waits on its coordinator.
-  assert.equal(dialogs(view.container)[0]?.getAttribute('data-status'), 'needs_input')
+  // Still the same conversation; it reads its helper's status itself.
   assert.deepEqual(dialogEvents, ['open del-0'])
   view.unmount()
 })
@@ -102,10 +101,8 @@ test('a departing helper keeps its preview until the reader closes it, and retur
   const view = mountTray({ helpers: [helper(0), helper(1)] })
   click(helperButton(view.container, 1))
   view.rerender({ helpers: [helper(1, 'completed')] })
-  assert.equal(dialogs(view.container)[0]?.getAttribute('data-status'), 'completed')
   view.rerender({ helpers: [] })
   assert.equal(dialogs(view.container)[0]?.getAttribute('data-task'), 'del-1')
-  assert.equal(dialogs(view.container)[0]?.getAttribute('data-status'), 'completed')
   assert.deepEqual(dialogEvents, ['open del-1'])
   view.rerender({ helpers: [], hidden: true })
   assert.equal(dialogs(view.container).length, 1, 'owner input may hide rows, not the open preview')

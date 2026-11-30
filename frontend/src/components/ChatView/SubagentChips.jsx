@@ -86,24 +86,14 @@ export default function SubagentChips({ subagent, chatId }) {
   }, [anyRunning])
 
   // The chat's one preview lives above this list (HelperPanelHost), so it
-  // stays open after these rows settle or regroup; the open one follows them.
+  // stays open after these rows settle or regroup.
   const panel = useHelperPanel()
-  const sync = panel?.sync
-  const targets = chatId ? helpers.map(([taskId, helper]) => subagentPreviewTarget({
-    chatId, taskId, title: helperName(helper.description), status: helper.status,
-  })) : []
-  const targetsKey = targets.map(target => `${target.key}:${target.status}:${target.title}`).join('|')
-  useEffect(() => {
-    if (sync) targets.forEach(sync)
-    // targetsKey is the content identity of `targets`, rebuilt every render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sync, targetsKey])
 
   if (helpers.length === 0) return null
 
   return (
     <div className="chat__subagents-list">
-      {helpers.map(([taskId, helper], index) => {
+      {helpers.map(([taskId, helper]) => {
         const name = helperName(helper.description)
         const sub = subLine(helper)
         const isRunning = helper.status === 'running'
@@ -118,7 +108,9 @@ export default function SubagentChips({ subagent, chatId }) {
               type: 'button',
               'aria-label': `Open ${name} conversation`,
               'aria-haspopup': 'dialog',
-              onClick: event => panel.open(targets[index], event.currentTarget),
+              onClick: event => panel.open(subagentPreviewTarget({
+                chatId, taskId, title: name, status: helper.status,
+              }), event.currentTarget),
             })}
             className={
               'chat__subagent'

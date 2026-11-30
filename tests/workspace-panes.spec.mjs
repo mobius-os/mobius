@@ -24,7 +24,7 @@ import { mockAcceptedMessages, releaseMockRoutesAfterEach } from './_mockAccepte
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { DRAG_HOLD_HAPTIC_MS, PRESS_MENU_HOLD_MS } from '../frontend/src/components/Shell/dragController.js'
 import { settledBox } from './_geometry.mjs'
-import { waitForComposerSendable } from './_chatSession.mjs'
+import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const DESKTOP_SIDEBAR_STORAGE_KEY = 'mobius:desktop-sidebar-open:v1'
@@ -68,12 +68,7 @@ async function boot(page, viewport = WIDE) {
   await page.route('**/api/chat/stop', r => r.fulfill({ status: 200, body: '{}' }))
   await replaceStreamRoute(page, EMPTY_STREAM)
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    undefined,
-    { timeout: 10000 })
+  await waitForChatShell(page, { painted: false })
 }
 
 async function ensureNavigationOpen(page) {

@@ -83,6 +83,16 @@ test('focus pauses the window and blur disarms', () => {
   })
 })
 
+test('focus from a tap (not :focus-visible) keeps the window, so touch disarms by itself', () => {
+  withClock(() => {
+    const { result } = renderHook(() => useTwoTapConfirm(() => {}))
+    result.current.onFocus({ currentTarget: { matches: () => false } })
+    result.current.tap()
+    mock.timers.tick(TWO_TAP_WINDOW_MS)
+    assert.equal(result.current.armed, false)
+  })
+})
+
 test('a disabled control is never armed', () => {
   withClock(() => {
     const { result, rerender } = renderHook(disabled => useTwoTapConfirm(() => {}, { disabled }), false)

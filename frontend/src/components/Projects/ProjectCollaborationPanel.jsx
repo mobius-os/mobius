@@ -132,6 +132,18 @@ function ProjectLiveCollaboration({ project }) {
     } finally { setBusy('') }
   }
 
+  async function trustAgain() {
+    if (!window.confirm('Trust this project again? Its agents get full access, and Möbius runs Git with the settings in its .git folder, including any a collaborator’s agent wrote while it was shared.')) return
+    setBusy('trust'); setError('')
+    try {
+      const response = await api.projects.trust(project.id)
+      if (!response.ok) await jsonOrThrow(response, 'Trust failed:')
+      await collaborationQuery.refetch()
+    } catch (cause) {
+      setError(cause?.message || 'Could not trust this project again.')
+    } finally { setBusy('') }
+  }
+
   async function revokeInvite(inviteId) {
     setBusy(inviteId); setError('')
     try {
@@ -185,6 +197,11 @@ function ProjectLiveCollaboration({ project }) {
             {createdInvite && <div className="project-collab__invite-result" role="status">
               <strong>Invitation ready</strong><p>Send this private link to {createdInvite.invitee_name || 'your collaborator'}. It works once and expires in 7 days.</p>
               <div><input readOnly value={createdInvite.join_url} aria-label="Invitation link" onFocus={event => event.currentTarget.select()} /><button type="button" onClick={copyInvite}><Copy size={14} /> {copied ? 'Copied' : 'Copy'}</button></div>
+            </div>}
+
+            {collaboration.confined && members.length === 1 && <div className="project-collab__invite-result" role="status">
+              <strong>Agents here still work locked down</strong><p>While this project was shared, a collaborator’s agent could change its files and its hidden Git settings, which can run programs. Agents keep limited access, and Möbius ignores those Git settings, until you trust the project again.</p>
+              <div><button type="button" disabled={busy === 'trust'} onClick={() => void trustAgain()}><ShieldCheck size={14} /> {busy === 'trust' ? 'Trusting…' : 'Trust this project again'}</button></div>
             </div>}
 
             {invites.length > 0 && <div className="project-collab__pending"><small>Pending invitations</small>{invites.map(invite => <div key={invite.id}><span><strong>{invite.invitee_name || 'Invitation link'}</strong><small>{invite.role}</small></span><button type="button" aria-label={`Revoke invitation for ${invite.invitee_name || 'collaborator'}`} disabled={busy === invite.id} onClick={() => void revokeInvite(invite.id)}><X size={14} /></button></div>)}</div>}

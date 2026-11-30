@@ -987,9 +987,6 @@ class SendMessage(BaseModel):
   # owner is messaging a helper's own chat directly. Private for the same
   # reason, so request JSON can never claim owner authorship.
   _helper_owner_message: bool = PrivateAttr(default=False)
-  # How the locked admission placed that message (``running`` or
-  # ``settled``), echoed in the send's response as ``helper_phase``.
-  _helper_owner_phase: str | None = PrivateAttr(default=None)
 
   @model_validator(mode="after")
   def validate_continuation(self):

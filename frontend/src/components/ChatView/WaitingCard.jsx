@@ -1,7 +1,7 @@
 /* Waiting cards reuse the established bordered status panel; an action that needs the owner stays visible.
    An optional × at the end of the line ends the wait, only on a second tap (the Goal rail's ×). */
 import { ChevronRight, Clock } from '@openai/apps-sdk-ui/components/Icon'
-import { RowDismissButton } from './TwoTapButton.jsx'
+import { RowDismissButton } from './RowDismissButton.jsx'
 
 export default function WaitingCard({
   expanded, onToggle, ariaLabel, title, text, meta,

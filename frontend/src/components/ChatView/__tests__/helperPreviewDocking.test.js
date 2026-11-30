@@ -13,7 +13,7 @@ import { TEST_MODEL_REGISTRY } from './modelRegistryRender.js'
 const API_STUB = '\0docking-http'
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'docking-http', enforce: 'pre',
-  resolveId: (source, importer) => /\/(SubagentChatPreview\.jsx|useChatPreview\.js)$/.test(importer || '')
+  resolveId: (source, importer) => /\/(HelperPreview\.jsx|useChatPreview\.js)$/.test(importer || '')
     && source.endsWith('/api/client.js') ? API_STUB : null,
   // A helper's recorded conversation, or a helper chat's paged detail.
   load: id => id === API_STUB

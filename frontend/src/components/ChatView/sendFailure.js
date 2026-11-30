@@ -22,13 +22,9 @@ export function isHelperChatSendFailure(error) {
 export const HELPER_CHAT_SEND_LINK_TEXT = 'parent chat'
 export const HELPER_CHAT_SEND_MESSAGE = `This is a helper’s chat. Message it from its ${HELPER_CHAT_SEND_LINK_TEXT}.`
 
-// An owner send the helper can't take now carries a `reason` and says why;
-// any other refusal keeps the fixed notice.
+// The server's own refusal, which always names the parent chat.
 export function helperChatSendMessage(error) {
-  if (!error?.reason || !error?.detail) return HELPER_CHAT_SEND_MESSAGE
-  return error.detail.includes(HELPER_CHAT_SEND_LINK_TEXT)
-    ? error.detail
-    : `${error.detail} Open its ${HELPER_CHAT_SEND_LINK_TEXT}.`
+  return error?.detail?.includes(HELPER_CHAT_SEND_LINK_TEXT) ? error.detail : HELPER_CHAT_SEND_MESSAGE
 }
 
 export function isAmbiguousSendFailure(error) {

@@ -10,6 +10,7 @@ import { composerValue, composerSelection, expectComposerValue } from './_compos
 import { test, expect } from '@playwright/test'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { installMockProviderUsage, runtimeSnapshot, emptyChatPage } from './_chatTestPrerequisites.mjs'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const NAV_CHATS = [
@@ -217,13 +218,7 @@ async function setup(
   )
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    undefined,
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page, { painted: false })
 }
 
 for (const mode of ['single', 'panes']) {
@@ -2689,7 +2684,7 @@ test.describe('Drawer state machine — extended invariants', () => {
     await page.waitForFunction(() => history.state?.kind === 'app')
     await goBack(page)
     await goForward(page)
-    await page.waitForFunction(() => history.state?.kind === 'nav', null, { timeout: 2000 })
+    await page.waitForFunction(() => history.state?.kind === 'nav', undefined, { timeout: 2000 })
 
     await goBack(page)
     expect((await getNavState(page)).hasChat).toBe(true)

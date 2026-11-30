@@ -9,7 +9,7 @@ import { composerValue, expectComposerValue } from './_composer.mjs'
  */
 import { test, expect } from '@playwright/test'
 import { attachCleanup } from './_chatTracker.mjs'
-import { createChat, sendMessage, waitForComposerSendable } from './_chatSession.mjs'
+import { createChat, sendMessage, waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { mockPendingQuestionState } from './_mockPendingQuestion.mjs'
 import { applyApp } from './app-source.mjs'
 import { mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
@@ -42,13 +42,7 @@ async function setup(page, viewport = { width: 412, height: 915 }) {
   )
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    undefined,
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page, { painted: false })
 }
 
 async function waitForChatMode(page, chatId, kind, timeout = 3000) {
@@ -299,12 +293,7 @@ test.describe('Message rendering', () => {
 
     await page.setViewportSize({ width: 412, height: 915 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Render markdown')
     // sendMessage returns once the user row paints; the reply is still being
@@ -408,12 +397,7 @@ test.describe('Message rendering', () => {
 
     await page.setViewportSize({ width: 412, height: 915 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Ask me something')
 
@@ -494,11 +478,7 @@ test.describe('Message rendering', () => {
 
     await page.setViewportSize({ width: 412, height: 915 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap') || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Ask me')
     await expect(page.locator('[data-chat-surface="painted"] .qcard')).toBeVisible({ timeout: 5000 })
@@ -537,11 +517,7 @@ test.describe('Message rendering', () => {
 
     await page.setViewportSize({ width: 412, height: 915 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap') || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Ask me')
 
@@ -910,7 +886,7 @@ test.describe('Scroll position', () => {
     await page.goto(`${BASE}/shell/?chat=${chatId}`, { waitUntil: 'domcontentloaded' })
     await page.waitForFunction(
       () => document.querySelector('[data-key="history-cid-44"]'),
-      null,
+      undefined,
       { timeout: 10000 },
     )
     // Older pages now prefetch from the reader's near-top gesture instead of
@@ -924,7 +900,7 @@ test.describe('Scroll position', () => {
     })
     await page.waitForFunction(
       () => document.querySelector('[data-key="history-cid-10"]'),
-      null,
+      undefined,
       { timeout: 5000 },
     )
     // The prepend and its viewport compensation complete in one task. Wait for
@@ -962,7 +938,7 @@ test.describe('Scroll position', () => {
         const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         return !!el && getComputedStyle(el).visibility !== 'hidden'
       },
-      null,
+      undefined,
       { timeout: 10000 },
     )
     await page.evaluate(() => new Promise(resolve =>
@@ -1219,12 +1195,7 @@ test.describe('Enter key — touch-primary device (mobile)', () => {
     )
 
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
 
     const input = page.getByRole('textbox', { name: 'Message Möbius…' })
@@ -1320,12 +1291,7 @@ test.describe('Scroll after stream end', () => {
     )
 
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
 
     // Send message → stream completes.
@@ -1430,12 +1396,7 @@ test.describe('Connection recovery', () => {
     })
 
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
 
     // Send message → first stream completes.
@@ -1489,12 +1450,7 @@ test.describe('Connection recovery', () => {
     })
 
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      undefined,
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
 
     const input = page.getByRole('textbox', { name: 'Message Möbius…' })

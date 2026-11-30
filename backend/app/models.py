@@ -1477,6 +1477,14 @@ class Project(Base):
   # malformed entries rather than trusting the shape (see project_builders and
   # routes/projects.py artifact listing).
   artifacts_json = Column(JSON, nullable=True, default=None)
+  # When the owner, with the project private again, last chose to trust its
+  # files and Git settings. Until then a project that has been shared stays
+  # confined (``project_agent_access.is_confined``): a member's agent could
+  # write ``.git`` while it was shared, and what it wrote stays.
+  trusted_at = Column(DateTime, nullable=True, default=None)
+  # The GitHub repository (``owner/name``) the owner connected or imported.
+  # A confined project's Git reaches only this one, whatever its origin says.
+  github_repository = Column(String(256), nullable=True, default=None)
   deleted_at = Column(DateTime, nullable=True, default=None)
   created_at = Column(DateTime, default=lambda: datetime.now(UTC))
   updated_at = Column(

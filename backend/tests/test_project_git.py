@@ -255,7 +255,8 @@ def test_github_remote_flow_reviews_pushes_and_fast_forward_pulls(
     root, "config", f"url.file://{bare.as_posix()}.insteadOf",
     "https://github.com/example/shared-project.git",
   )
-  connected = project_git.connect_github_remote(root, "example/shared-project")
+  assert project_git.connect_github_remote(root, "example/shared-project") == "example/shared-project"
+  connected = project_git.project_remote_status(root)
   assert connected["connected"] is True
   assert connected["repository"] == "example/shared-project"
   assert connected["ahead"] == 1
@@ -417,6 +418,13 @@ def test_project_push_route_refuses_a_stale_reviewed_destination(
 
   assert response.status_code == 409, response.text
   assert "changed since this view" in response.json()["detail"]
+  # The repository the owner confirmed is checked the same way.
+  response = client.post(
+    f"/api/projects/{project['id']}/git/push", headers=auth,
+    json={"confirmed": True, "expected_head": status["head"], "expected_push_branch": "main",
+          "expected_repository": "example/elsewhere"},
+  )
+  assert response.status_code == 409, response.text
   assert _git(bare, "for-each-ref", "refs/heads") == ""
 
 
@@ -435,6 +443,9 @@ def test_project_remote_routes_keep_network_actions_owner_confirmed(
   )
   assert connect.status_code == 200, connect.text
   assert connect.json()["repository"] == "example/review"
+  # Kept outside the project's folder, where an agent cannot change it.
+  db.expire_all()
+  assert db.get(models.Project, project["id"]).github_repository == "example/review"
 
   status = client.get(
     f"/api/projects/{project['id']}/git/remote", headers=auth,

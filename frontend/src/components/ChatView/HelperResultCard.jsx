@@ -54,17 +54,10 @@ function useElapsed(startedAt, running) {
 /* A helper's one row, from launch to result: its name, provider and model,
    then what it is doing now with a running clock, or how it ended and how long
    it took. A tap previews its conversation in the chat's one preview panel
-   (HelperPanelHost), which this row keeps on its helper's latest status. */
+   (HelperPanelHost). */
 export function HelperRowLine({ event, chatId }) {
   const panel = useHelperPanel()
   const target = chatId && event.delegation_id ? helperPreviewTarget(event, chatId) : null
-  const sync = panel?.sync
-  const targetKey = target && `${target.key}:${target.status}:${target.title}`
-  useEffect(() => {
-    if (sync && target) sync(target)
-    // targetKey is the content identity of `target`, rebuilt every render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sync, targetKey])
   const name = helperTitle(event)
   const working = isWorkingHelper({ ...event, type: 'helper_result' })
   const paused = event.status === 'paused'
