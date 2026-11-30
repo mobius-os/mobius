@@ -126,7 +126,13 @@ def get_theme_css(data_dir: str) -> str:
   """
   theme_path = Path(data_dir) / "shared" / "theme.css"
   if theme_path.exists():
-    content = theme_path.read_text(encoding="utf-8").strip()
+    try:
+      content = theme_path.read_text(encoding="utf-8").strip()
+    except UnicodeDecodeError:
+      # Raw-bytes writes and shell edits can store a non-UTF-8 file. Serving
+      # the default keeps the shell (and `?reset-theme=1`) reachable.
+      _log.warning("theme.css is not valid UTF-8; serving the default theme")
+      return DEFAULT_THEME
     if content:
       return _ensure_core_vars(content)
   return DEFAULT_THEME
@@ -174,7 +180,7 @@ def get_theme_mode(data_dir: str) -> str:
       mode = raw
     if mode in ("dark", "light"):
       return mode
-  except OSError:
+  except (OSError, UnicodeDecodeError):
     pass
   return "dark"
 
@@ -301,7 +307,7 @@ def migrate_theme_surface2_token(data_dir: str) -> bool:
   with THEME_CSS_LOCK:
     try:
       content = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
       # Missing file (fresh install using DEFAULT_THEME) or unreadable — nothing
       # to migrate. Never a hard failure: the served theme is already canonical.
       return False

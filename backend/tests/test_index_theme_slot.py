@@ -163,3 +163,23 @@ def test_index_slot_escapes_script_breakout(client, static_index):
   # And the pwned marker must NOT appear as executable script text outside the
   # JSON slot (it's inert inside the JSON string).
   assert "window.__pwned=1</script>" not in html
+
+
+def test_non_utf8_theme_css_falls_back_to_the_default(client, auth, static_index):
+  """A theme.css that is not UTF-8 (the raw-bytes PUT accepts one) serves the
+  default theme instead of 500ing the shell, /api/theme and the switch."""
+  data_dir = get_settings().data_dir
+  _reset_theme(data_dir)
+  latin1 = b"/* \xa9 2026 */\n:root { --bg: #ffffff; --text: #111111; }\n"
+  put = client.put(
+    "/api/storage/shared/theme.css", content=latin1,
+    headers={**auth, "Content-Type": "application/octet-stream"},
+  )
+  assert put.status_code == 204
+  res = client.get("/")
+  assert res.status_code == 200
+  assert json.loads(_extract_slot(res.text))["bg"] == "#0d0d0d"
+  theme = client.get("/api/theme", headers=auth)
+  assert theme.status_code == 200
+  assert theme.json()["css"].startswith(":root {")
+  assert client.post("/api/theme/mode", headers=auth, json={"mode": "light"}).status_code == 200
