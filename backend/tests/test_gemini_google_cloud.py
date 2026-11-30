@@ -204,7 +204,7 @@ def test_a_project_is_proven_with_one_gemini_call_before_it_replaces_the_connect
   assert revoke_url == "https://oauth2.googleapis.com/revoke", "the replaced grant is revoked only after the check"
   assert method == "POST"
   assert url == ("https://aiplatform.googleapis.com/v1/projects/other-proj-456/locations/global"
-                 "/publishers/google/models/gemini-3.6-flash:countTokens")
+                 "/publishers/google/models/gemini-3.8-flash:countTokens")
   assert kwargs["headers"] == {"Authorization": "Bearer access-9", "x-goog-user-project": "other-proj-456"}
   assert cloud.project(data_dir) == "other-proj-456"
 

@@ -266,7 +266,7 @@ def test_each_gemini_model_offers_its_documented_thinking_levels():
   assert levels["gemini-3.1-flash-lite"] == (["minimal", "low", "medium", "high"], "minimal")
   assert levels["gemini-3.6-flash"] == (["minimal", "low", "medium", "high"], "medium")
   assert "gemini-3.5-flash" not in levels, "Google no longer lists it"
-  assert gemini.declaration["default_model"] == "gemini-3.6-flash"
+  assert gemini.declaration["default_model"] == "gemini-3.8-flash"
   assert gemini.resolve_selection("gemini-4-neon", "xhigh") == ("gemini-4-neon", "xhigh")
   assert gemini.resolve_selection("gemini-4-carbon", "xhigh") == ("gemini-4-carbon", None)
   assert to_gemini_request({"input": [], "reasoning": {"effort": "max"}})[

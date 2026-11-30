@@ -1747,7 +1747,10 @@ GEMINI_DECLARATION: dict[str, Any] = {
   "base_url": "https://generativelanguage.googleapis.com/v1beta",
   "secret_name": GEMINI_KEY_NAME,
   "protocol": "gemini",
-  "default_model": "gemini-3.6-flash",
+  # The default must be one both AI Studio and Agent Platform serve: the Google
+  # Cloud sign-in checks the chosen project with it (gemini-3.6-flash was retired
+  # on Agent Platform on 19 Nov 2026 while AI Studio still lists it).
+  "default_model": "gemini-3.8-flash",
   # Effort levels and defaults are each model's thinking levels as Google's
   # Gemini API documents them (https://ai.google.dev/gemini-api/docs/thinking).
   "models": [

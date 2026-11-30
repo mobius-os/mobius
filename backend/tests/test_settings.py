@@ -448,7 +448,7 @@ def test_set_background_agents_persists_only_current_provider_rows(client, auth)
   # The platform-owned Möbius row is offered with no app installed; built-in
   # Gemini is offered too, switched off until the owner chooses it.
   assert resolved["providers"] == rows + [
-    {"provider": "gemini", "model": "gemini-3.6-flash", "effort": "medium", "enabled": False},
+    {"provider": "gemini", "model": "gemini-3.8-flash", "effort": "medium", "enabled": False},
   ]
   assert resolved["primary"]["provider"] == "claude"
   assert resolved["fallback"]["provider"] == "codex"
