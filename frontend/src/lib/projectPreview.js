@@ -170,6 +170,13 @@ export async function assembleProjectHtmlPreview(source, entryPath, loadText, lo
     } catch { /* the CSP-blocked original makes a missing dependency visible */ }
   }
 
+  // Inlining drops `src`, and with it the attributes that only apply to an
+  // external script. Keep `type`: an inline module still runs as a module, after
+  // parsing. An inline classic script ignores `defer`, so a deferred one moves
+  // to the end of the body, where the document it reads has been parsed. A
+  // JavaScript MIME type (or no type) marks a classic script.
+  const classicType = /^(?:text|application)\/(?:x-)?(?:javascript|ecmascript)$/i
+  const deferred = []
   const scripts = [...document.matchAll(script)]
   for (const match of scripts) {
     const path = localProjectPath(match[2], entryPath)
@@ -177,11 +184,17 @@ export async function assembleProjectHtmlPreview(source, entryPath, loadText, lo
     try {
       let content = await loadText(path)
       if (loadDataUri) content = await inlineCssAssets(content, entryPath)
-      document = document.replace(
-        match[0],
-        () => `<script data-project-file="${path}">${escapeInlineScript(content)}</script>`,
-      )
+      const type = /(?:^|\s)type=["']?([^"'\s>]+)/i.exec(match[1])?.[1]
+      const inline = `<script${type ? ` type="${type}"` : ''} data-project-file="${path}">${escapeInlineScript(content)}</script>`
+      const defer = (!type || classicType.test(type)) && /(?:^|\s)defer(?=[\s=]|$)/i.test(match[1])
+      if (defer) deferred.push(inline)
+      document = document.replace(match[0], () => (defer ? '' : inline))
     } catch { /* the CSP-blocked original makes a missing dependency visible */ }
+  }
+  if (deferred.length) {
+    const bodyEnd = document.toLowerCase().lastIndexOf('</body')
+    const at = bodyEnd === -1 ? document.length : bodyEnd
+    document = document.slice(0, at) + deferred.join('') + document.slice(at)
   }
 
   if (loadDataUri) {
