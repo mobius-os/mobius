@@ -36,12 +36,11 @@ Callers hold the project's source lock (``apply_changes``) or let
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from app import file_checks, fs_locks, project_versions, project_writes, workspace_files
+from app import file_checks, fs_locks, project_versions, project_writes, settled, workspace_files
 
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
   "applied", "merged", "clash", "unchanged", "kept", "refused",
@@ -248,7 +247,7 @@ async def apply_changeset(
 ) -> tuple[str, list[Outcome]]:
   """``apply_changes`` under the project's source lock."""
   async with fs_locks.source_dir_lock(str(root)):
-    return await asyncio.to_thread(
+    return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
       actor_key=actor_key, display_name=display_name, txn_id=txn_id,
     )

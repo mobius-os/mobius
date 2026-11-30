@@ -21,7 +21,6 @@ a live copy's clash report (``routes.live_copy_source``), and the note routes
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import uuid
@@ -32,7 +31,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app import file_checks, fs_locks, models, project_versions, workspace_files
+from app import file_checks, fs_locks, models, project_versions, settled, workspace_files
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 
@@ -315,18 +314,18 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
   if target is None:
     raise NoteGone("That file can no longer be changed here.")
   async with fs_locks.source_dir_lock(str(root)):
-    current = await asyncio.to_thread(read_file, target)
+    current = await settled.run_settled(read_file, target)
     if current == mine:
       written, lands_as_clash = None, False
     elif current is None or current == kept:
       written, lands_as_clash = mine, False
     else:
-      merged = (await asyncio.to_thread(file_checks.combine, path, kept, current, mine, root=root)).content \
+      merged = (await settled.run_settled(file_checks.combine, path, kept, current, mine, root=root)).content \
         if kept is not None else None
       written, lands_as_clash = (merged, False) if merged is not None else (mine, True)
-    replaced_actor, replaced_by, replaced_at = await asyncio.to_thread(_last_edit, project_id, path, target)
+    replaced_actor, replaced_by, replaced_at = await settled.run_settled(_last_edit, project_id, path, target)
     if written is None:
-      await asyncio.to_thread(_mark_restored, clash_id)
+      await settled.run_settled(_mark_restored, clash_id)
       return []
     # The write, the settled note and any clash or note it causes are one
     # recoverable operation (see project_writes).
@@ -344,7 +343,7 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
       ), note["base"]
     else:
       spec, spec_base = None, None
-    landed = await asyncio.to_thread(project_writes.land, project_writes.Write(
+    landed = await settled.run_settled(project_writes.land, project_writes.Write(
       project_id=project_id, root=root, path=path, content=written, actor_key=actor,
       display_name=by, clash=spec, clash_base=spec_base, restores_clash_id=clash_id,
     ))

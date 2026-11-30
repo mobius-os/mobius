@@ -75,7 +75,7 @@ from typing import Any, Callable
 import httpx
 from fastapi import HTTPException
 
-from app import file_checks, fs_locks, line_merge, models, project_scan, project_versions, storage_io, workspace_files
+from app import file_checks, fs_locks, line_merge, models, project_scan, project_versions, settled, storage_io, workspace_files
 from app.database import SessionLocal
 from app.federation_transport import FederationTransportError, federation_request
 from app.timeutil import now_naive_utc
@@ -951,7 +951,7 @@ class _Pass:
       return project_writes.land_many(writes, txn) if writes else []
 
     async with fs_locks.source_dir_lock(str(root)):
-      landed = await asyncio.to_thread(land)
+      landed = await settled.run_settled(land)
     if landed is None:
       return involved, True  # changing here right now: all of it next pass
     await asyncio.to_thread(_publish, self.copy.project_id, [
@@ -1263,7 +1263,7 @@ async def _apply_remote_moves(copy: _Copy, feed, skip: set = frozenset()) -> int
               db.delete(row)
           db.commit()
       try:
-        await asyncio.to_thread(_move)
+        await settled.run_settled(_move)
       except OSError as exc:
         log.info("live copy %s could not rename %s here: %s", copy.project_id, prior, exc)
         continue
@@ -1275,22 +1275,22 @@ async def sync_once(project_id: str, *, sweep: bool = False) -> Outcome:
   """One full pull-scan-reconcile pass for one copy."""
   runtime = _runtime(project_id)
   async with runtime.lock:
-    copy = await asyncio.to_thread(_load_copy, project_id)
+    copy = await settled.run_settled(_load_copy, project_id)
     if copy is None or not copy.live:
       return Outcome("stopped")
     if not copy.token:
-      await asyncio.to_thread(_set_state, project_id, "ended", "Your access to this project ended.")
+      await settled.run_settled(_set_state, project_id, "ended", "Your access to this project ended.")
       return Outcome("ended", detail="Your access to this project ended.")
     peer = Peer(copy.host, copy.remote_project_id, copy.token)
     try:
       peer = await _renewed(copy, peer)
       outcome = await _sync(copy, peer, runtime, sweep or runtime.sweep_needed)
     except AccessEnded as exc:
-      await asyncio.to_thread(_set_state, project_id, "ended", str(exc))
+      await settled.run_settled(_set_state, project_id, "ended", str(exc))
       return Outcome("ended", detail=str(exc))
     except PeerUnavailable as exc:
       runtime.sweep_needed = True
-      await asyncio.to_thread(_set_state, project_id, "offline", str(exc))
+      await settled.run_settled(_set_state, project_id, "offline", str(exc))
       return Outcome("offline", detail=str(exc))
     features = runtime.features if runtime.features is not None else copy.features
     if CLASH_FEATURE in features and time.monotonic() - runtime.notes_at >= NOTES_S:
@@ -1299,7 +1299,7 @@ async def sync_once(project_id: str, *, sweep: bool = False) -> Outcome:
       except (PeerUnavailable, PeerRefused) as exc:
         log.info("live copy %s could not read notes: %s", project_id, exc)
       except AccessEnded as exc:
-        await asyncio.to_thread(_set_state, project_id, "ended", str(exc))
+        await settled.run_settled(_set_state, project_id, "ended", str(exc))
         return Outcome("ended", detail=str(exc))
     return outcome
 
@@ -1578,8 +1578,8 @@ async def create_live_copy(invite_id: str) -> str:
   project and start keeping it in step. Returns the local project id."""
   lock = _creating.setdefault(invite_id, asyncio.Lock())
   async with lock:
-    invite = await asyncio.to_thread(_accepted_invite, invite_id)
-    project_id = await asyncio.to_thread(_relink, invite)
+    invite = await settled.run_settled(_accepted_invite, invite_id)
+    project_id = await settled.run_settled(_relink, invite)
     if project_id is None:
       peer = Peer(invite.host, invite.remote_project_id, invite.token)
       try:
@@ -1592,7 +1592,7 @@ async def create_live_copy(invite_id: str) -> str:
         (path, data) for path, data in snapshot["files"]
         if project_scan.included(path, rules) and len(data) <= project_scan.MAX_FILE_BYTES
       ]
-      project_id = await asyncio.to_thread(_create_copy, invite, snapshot, files)
+      project_id = await settled.run_settled(_create_copy, invite, snapshot, files)
   nudge(project_id)
   return project_id
 

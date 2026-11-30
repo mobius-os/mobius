@@ -20,7 +20,6 @@ only what that needs on top of the editor role:
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
 from datetime import UTC, datetime
@@ -32,7 +31,7 @@ from sqlalchemy.orm import Session
 
 from app import (
   auth, edit_clashes, fs_locks, models,
-  project_scan, project_versions, project_writes,
+  project_scan, project_versions, project_writes, settled,
 )
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
@@ -241,7 +240,7 @@ async def report_live_copy_clash(
     if newer is mine and ours is not None:
       # The copy's edit lands as the newer one: the write and its clash are
       # one recoverable operation (see project_writes).
-      landed = await asyncio.to_thread(project_writes.land, project_writes.Write(
+      landed = await settled.run_settled(project_writes.land, project_writes.Write(
         project_id=str(project.id), root=root, path=path, content=ours,
         actor_key=mine.actor, display_name=mine.by,
         clash=project_writes.ClashSpec(
@@ -252,7 +251,7 @@ async def report_live_copy_clash(
         clash_base=base,
       ))
     else:
-      await asyncio.to_thread(
+      await settled.run_settled(
         edit_clashes.record_clash, project_id=project.id, root=root, path=path,
         base=base, older=older, newer=newer, problem=body.problem or "",
       )
