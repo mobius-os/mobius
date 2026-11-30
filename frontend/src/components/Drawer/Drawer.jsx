@@ -5,6 +5,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
   Archive,
+  ChevronDown,
   Clock,
   Pause,
   Pin,
@@ -54,7 +55,13 @@ import {
   findDrawerMenuItem,
   recentAt,
 } from './drawerInformationArchitecture.js'
-import { useGroupRecentsByDate, withRecentsDateHeadings } from './recentsByDate.js'
+import {
+  recentsDateGroupContaining,
+  setRecentsGroupCollapsed,
+  useCollapsedRecentsGroups,
+  useGroupRecentsByDate,
+  withRecentsDateHeadings,
+} from './recentsByDate.js'
 import ShareAppSheet from './ShareAppSheet.jsx'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
@@ -231,11 +238,32 @@ export default function Drawer({
     projectedDrawerItems.apps,
   ), [projectedDrawerItems])
   // Recents may be grouped by date (a Settings choice, on by default). The
-  // headings are list entries of one row height, so windowing stays exact.
+  // headings are list entries of one row height, so windowing stays exact; a
+  // collapsed group's rows are left out of the list, not hidden in place.
   const groupRecentsByDate = useGroupRecentsByDate()
+  const collapsedRecentsGroups = useCollapsedRecentsGroups()
   const groupedRecents = useMemo(() => (
-    groupRecentsByDate ? withRecentsDateHeadings(allRecents, recentAt) : allRecents
-  ), [allRecents, groupRecentsByDate])
+    groupRecentsByDate
+      ? withRecentsDateHeadings(allRecents, recentAt, Date.now(), collapsedRecentsGroups)
+      : allRecents
+  ), [allRecents, collapsedRecentsGroups, groupRecentsByDate])
+
+  // Arriving at a chat opens its date group if that group was collapsed, so the
+  // active row is never hidden. It runs once per chat and group: collapsing the
+  // group again afterwards is the owner's choice and is kept.
+  const openedActiveGroupRef = useRef(null)
+  useEffect(() => {
+    if (!groupRecentsByDate || activeChatId == null) return
+    const chatId = String(activeChatId)
+    const group = recentsDateGroupContaining(allRecents, recentAt, ({ kind, item }) => (
+      kind === 'chat' && String(item.id) === chatId
+    ))
+    if (!group) return
+    const arrival = `${chatId}:${group}`
+    if (openedActiveGroupRef.current === arrival) return
+    openedActiveGroupRef.current = arrival
+    if (collapsedRecentsGroups.has(group)) setRecentsGroupCollapsed(group, false)
+  }, [activeChatId, allRecents, collapsedRecentsGroups, groupRecentsByDate])
   const listItems = showingArchived ? archivedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (
@@ -1326,7 +1354,22 @@ export default function Drawer({
                   )}
                   {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => kind === 'heading' ? (
                     <h3 key={`heading:${item.id}`} className="drawer__label drawer__label--section drawer__date-label">
-                      <span>{item.label}</span>
+                      <button
+                        type="button"
+                        className="drawer__date-toggle"
+                        aria-expanded={!item.collapsed}
+                        onClick={() => setRecentsGroupCollapsed(item.id, !item.collapsed)}
+                      >
+                        <span className="drawer__date-toggle-text">
+                          {item.label}
+                          <ChevronDown
+                            className={`drawer__apps-card-chevron${item.collapsed ? '' : ' drawer__apps-card-chevron--open'}`}
+                            width={14}
+                            height={14}
+                            aria-hidden="true"
+                          />
+                        </span>
+                      </button>
                     </h3>
                   ) : (
                     <DrawerRow

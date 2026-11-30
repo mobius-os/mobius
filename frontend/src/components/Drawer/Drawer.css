@@ -253,14 +253,50 @@
   color: var(--muted);
 }
 /* A Recents date heading (Today, Yesterday, ...) is one windowed list entry,
-   exactly one row tall (DRAWER_ROW_HEIGHT), with its text near the rows below. */
+   exactly one row tall (DRAWER_ROW_HEIGHT), with its text near the rows below.
+   The whole row is the button that collapses or opens the group; its chevron
+   is the Apps "Show less" one (same size, colour and turn). */
 .drawer__label.drawer__date-label {
   box-sizing: border-box;
   height: 40px;
   margin: 0;
   padding-top: 0;
-  padding-bottom: 4px;
+  padding-bottom: 0;
+  align-items: stretch;
+}
+.drawer__date-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
   align-items: flex-end;
+  padding: 0 0 4px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.drawer__date-toggle-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.drawer__date-toggle .drawer__apps-card-chevron {
+  flex: none;
+  color: var(--muted);
+}
+.drawer__date-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .drawer__date-toggle:hover,
+  .drawer__date-toggle:hover .drawer__apps-card-chevron { color: var(--text); }
 }
 
 .drawer__label .drawer__label-count {
