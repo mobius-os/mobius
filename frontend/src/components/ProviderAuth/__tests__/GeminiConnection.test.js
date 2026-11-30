@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import GeminiConnection, { GEMINI_CONNECTIONS, connectWith, geminiKeyRecord } from '../GeminiConnection.jsx'
+import GeminiConnection, { DisconnectConfirm, GEMINI_CONNECTIONS, connectWith, geminiKeyRecord } from '../GeminiConnection.jsx'
 
 function render(props = {}) {
   const client = new QueryClient()
@@ -149,4 +149,15 @@ test('a key Google accepts replaces the saved one, then the other connections go
   const order = vault.calls.map(([action, name]) => `${action}:${name}`)
   assert.ok(order.indexOf('use:gemini-checking') < order.indexOf('put:gemini'), 'checked before the saved key is overwritten')
   assert.ok(order.indexOf('put:gemini') < order.indexOf('revoke:gemini-agent-platform'), 'the other key goes only after the new one is saved')
+})
+
+test('disconnecting a Google Cloud sign-in says Möbius only forgets it and points to Google for the rest', () => {
+  const client = new QueryClient()
+  const html = text(renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(DisconnectConfirm, { active: 'google_cloud', onCancel() {}, onDisconnected() {} }),
+  )))
+  client.clear()
+  assert.match(html, /Möbius forgets this sign-in/)
+  assert.match(html, /stays until you remove it in Google’s account permissions/)
+  assert.doesNotMatch(html, /also removed from your Google account/, 'Möbius no longer revokes at Google')
 })

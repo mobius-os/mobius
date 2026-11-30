@@ -123,7 +123,15 @@ export function geminiConnectionDetails(status) {
 }
 
 const DISCONNECT_COPY = {
-  google_cloud: 'Möbius’s access is also removed from your Google account; your Cloud project and billing don’t change.',
+  // Möbius never revokes at Google: its sign-in uses the Cloud SDK's shared client, so a
+  // revocation would also end the owner's other sessions on that client.
+  google_cloud: (
+    <>
+      Möbius forgets this sign-in; your Cloud project and billing don’t change. Its access to your Google
+      account stays until you remove it in{' '}
+      <GoogleLink href="https://myaccount.google.com/permissions">Google’s account permissions</GoogleLink>
+    </>
+  ),
   key: 'The saved key is deleted from this Möbius; it keeps working in Google’s console until you delete it there.',
 }
 
@@ -242,7 +250,7 @@ function OtherMethods({ active, done }) {
   )
 }
 
-function DisconnectConfirm({ active, onCancel, onDisconnected }) {
+export function DisconnectConfirm({ active, onCancel, onDisconnected }) {
   const { disconnect, busy, error } = useProviderDisconnect('gemini', onDisconnected)
   return (
     <div className="provider-connection" aria-busy={busy}>

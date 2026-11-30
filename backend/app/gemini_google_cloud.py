@@ -12,7 +12,14 @@ tokens. Tokens are refreshed here, before they expire, with the same refresh
 call the connectors use. A new sign-in waits as ``pending`` until the owner
 picks a project, and the project is proven with one Gemini call before the
 pending grant replaces anything, so signing in again never drops a working
-connection. A grant Möbius stops using is revoked at Google.
+connection.
+
+Möbius never revokes a Google grant: both sign-ins use the Cloud SDK's one
+OAuth client, and Google's revocation removes the whole authorization for that
+client, not just the token it is given, so revoking a replaced or pending token
+could also end the replacement, an active Gemini sign-in, or the owner's own
+gcloud and connector sessions. A grant Möbius stops using is only discarded
+here; the owner can remove Möbius's access in their Google account.
 
 The lock guards only the grant file's reads and writes, never a network call:
 async routes take it on the event loop, so holding it across a slow token
@@ -99,15 +106,12 @@ async def accept_code(data_dir: str, code: str, state: str) -> list[dict]:
   if not tokens.get("refresh_token"):
     raise GoogleCloudSignInError("Google did not grant lasting access. Start the sign-in again.")
   with _lock:
-    record = _read(data_dir)
-    replaced = record.get("pending")
-    _write(data_dir, {**record, "pending": _sealed(tokens, {})})
-  await _revoke(replaced)
+    _write(data_dir, {**_read(data_dir), "pending": _sealed(tokens, {})})
   return await oauth.list_google_projects(str(tokens["access_token"]))
 
 
 async def choose_project(data_dir: str, project_id: str, name: str | None = None) -> None:
-  """Finish the sign-in: the pending grant replaces any earlier one, which is revoked.
+  """Finish the sign-in: the pending grant replaces any earlier one, which is discarded.
 
   One Gemini call on the chosen project proves it works first; a refused or
   unreachable check leaves the current connection and the pending sign-in as
@@ -123,12 +127,9 @@ async def choose_project(data_dir: str, project_id: str, name: str | None = None
     raise GoogleCloudSignInError("The sign-in expired. Start it again.")
   await _check_project(_pending_token(pending), project_id)
   with _lock:
-    record = _read(data_dir)
-    if record.get("pending") != pending:
+    if _read(data_dir).get("pending") != pending:
       raise GoogleCloudSignInError("The sign-in changed. Start it again.")
     _write(data_dir, {"project": project_id, "project_name": label, **pending})
-  if record.get("refresh") != pending.get("refresh"):
-    await _revoke(record)
 
 
 def _pending_token(pending: dict[str, Any]) -> str:
@@ -231,25 +232,11 @@ def _signed_out(data_dir: str, record: dict[str, Any]) -> None:
       _grant_file(data_dir).unlink(missing_ok=True)
 
 
-async def forget(data_dir: str) -> None:
-  """Remove the sign-in and revoke it at Google; other Gemini keys are untouched."""
+def forget(data_dir: str) -> None:
+  """Remove the sign-in, and any pending one, from this Möbius; other Gemini keys are untouched.
+
+  Nothing is revoked at Google (see the module docstring); the owner removes
+  Möbius's access from their Google account.
+  """
   with _lock:
-    record = _read(data_dir)
     _grant_file(data_dir).unlink(missing_ok=True)
-  await _revoke(record)
-  await _revoke(record.get("pending"))
-
-
-async def _revoke(grant: dict[str, Any] | None) -> None:
-  """Best-effort revoke of a sealed grant at Google; revoking the refresh token ends the grant."""
-  sealed = (grant or {}).get("refresh")
-  if not sealed:
-    return
-  try:
-    token = core.decrypt_oauth(sealed)
-    await oauth.oauth_json_request(
-      "POST", oauth.gcloud_discovery(_TOKEN_RESOURCE).revocation_endpoint,
-      form={"token": token}, timeout_seconds=10.0,
-    )
-  except core.ConnectorError:
-    return

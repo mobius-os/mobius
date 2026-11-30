@@ -1783,7 +1783,7 @@ async def gemini_google_cloud_forget(
   """Remove the Google Cloud sign-in when the owner switches to a key."""
   from app import gemini_google_cloud
   async with _provider_login_locks["gemini"]:
-    await gemini_google_cloud.forget(get_settings().data_dir)
+    gemini_google_cloud.forget(get_settings().data_dir)
     await _provider_signin_changed("gemini")
   return {"ok": True}
 

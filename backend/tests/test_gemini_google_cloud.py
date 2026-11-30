@@ -118,55 +118,101 @@ def test_a_revoked_sign_in_disconnects_but_a_network_blip_keeps_the_last_token(t
   assert cloud.project(data_dir) is None
 
 
-def _revocations(monkeypatch):
-  revoked = []
+class GoogleGrants:
+  """Google's side of the Cloud SDK client: one authorization per account.
 
-  async def request(method, url, **kwargs):
+  Every refresh token the shared client issued to an account belongs to that
+  one authorization, and revoking any of them ends all of them, as Google's
+  revocation does (the owner's gcloud and connector sessions included).
+  """
+
+  def __init__(self, monkeypatch, account_of):
+    self.account_of = account_of
+    self.revoked_accounts = set()
+    self.revocations = []
+    monkeypatch.setattr(oauth, "refresh_tokens", self._refresh)
+    monkeypatch.setattr(oauth, "oauth_json_request", self._request)
+
+  def works(self, refresh_token):
+    return self.account_of[refresh_token] not in self.revoked_accounts
+
+  async def _refresh(self, discovery, client_id, client_secret, refresh_token):
+    if not self.works(refresh_token):
+      raise oauth.OAuthError("invalid_grant")
+    return {"access_token": f"access-for-{refresh_token}", "expires_in": 3600}
+
+  async def _request(self, method, url, **kwargs):
     assert url == "https://oauth2.googleapis.com/revoke"
-    revoked.append(kwargs["form"]["token"])
+    self.revocations.append(kwargs["form"]["token"])
+    self.revoked_accounts.add(self.account_of[kwargs["form"]["token"]])
     return 200, {}, {}
 
-  monkeypatch.setattr(oauth, "oauth_json_request", request)
-  return revoked
+
+def _sign_in_as(monkeypatch, data_dir, refresh):
+  _sign_in(monkeypatch, data_dir, {"access_token": f"access-{refresh}", "refresh_token": refresh, "expires_in": 3600})
+
+
+ONE_ACCOUNT = {"refresh-1": "me", "refresh-9": "me", "refresh-10": "me", "connector-refresh": "me"}
 
 
 def test_signing_in_again_keeps_gemini_connected_until_the_new_project_is_chosen(tmp_path, monkeypatch):
   data_dir = str(tmp_path)
-  revoked = _revocations(monkeypatch)
-  _sign_in(monkeypatch, data_dir)
+  GoogleGrants(monkeypatch, ONE_ACCOUNT)
+  _sign_in_as(monkeypatch, data_dir, "refresh-1")
   asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
 
-  _sign_in(monkeypatch, data_dir, {"access_token": "access-9", "refresh_token": "refresh-9", "expires_in": 3600})
+  _sign_in_as(monkeypatch, data_dir, "refresh-9")
   assert cloud.project(data_dir) == "my-proj-123", "the working sign-in stays until a project is chosen"
-  assert cloud.access_token(data_dir) == "access-1"
-  assert revoked == []
+  assert cloud.access_token(data_dir) == "access-refresh-1"
 
   asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
-  assert cloud.access_token(data_dir) == "access-9"
-  assert revoked == ["refresh-1"], "the replaced grant is revoked at Google"
+  assert cloud.access_token(data_dir) == "access-refresh-9"
 
 
-def test_disconnecting_revokes_the_grant_at_google(tmp_path, monkeypatch):
+def test_reconnecting_the_same_google_account_leaves_the_replacement_usable(tmp_path, monkeypatch):
+  """Replacing a sign-in must not revoke the old token: for one account that is the
+  same authorization as the new one, so the new connection would die with it."""
   data_dir = str(tmp_path)
-  revoked = _revocations(monkeypatch)
-  _sign_in(monkeypatch, data_dir)
+  google = GoogleGrants(monkeypatch, ONE_ACCOUNT)
+  _sign_in_as(monkeypatch, data_dir, "refresh-1")
   asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
-  asyncio.run(cloud.forget(data_dir))
-  assert cloud.project(data_dir) is None
-  assert revoked == ["refresh-1"]
+  _sign_in_as(monkeypatch, data_dir, "refresh-9")
+  asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
+
+  _expire(tmp_path)
+  assert cloud.access_token(data_dir) == "access-for-refresh-9", "the replacement still refreshes"
+  assert cloud.project(data_dir) == "my-proj-123"
+  assert google.revocations == []
+  assert google.works("connector-refresh"), "the owner's other sessions on that client are untouched"
 
 
-def test_a_failed_revoke_still_disconnects(tmp_path, monkeypatch):
+def test_replacing_a_pending_sign_in_leaves_the_active_connection_usable(tmp_path, monkeypatch):
   data_dir = str(tmp_path)
-  _sign_in(monkeypatch, data_dir)
+  google = GoogleGrants(monkeypatch, ONE_ACCOUNT)
+  _sign_in_as(monkeypatch, data_dir, "refresh-1")
   asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
+  _sign_in_as(monkeypatch, data_dir, "refresh-9")
+  _sign_in_as(monkeypatch, data_dir, "refresh-10")
 
-  async def unreachable(*_args, **_kwargs):
-    raise core.ConnectorError("down", transient=True)
+  _expire(tmp_path)
+  assert cloud.access_token(data_dir) == "access-for-refresh-1", "the active sign-in survives a replaced pending one"
+  asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
+  _expire(tmp_path)
+  assert cloud.access_token(data_dir) == "access-for-refresh-10"
+  assert google.revocations == []
 
-  monkeypatch.setattr(oauth, "oauth_json_request", unreachable)
-  asyncio.run(cloud.forget(data_dir))
+
+def test_disconnecting_forgets_the_sign_in_here_and_revokes_nothing_at_google(tmp_path, monkeypatch):
+  data_dir = str(tmp_path)
+  google = GoogleGrants(monkeypatch, ONE_ACCOUNT)
+  _sign_in_as(monkeypatch, data_dir, "refresh-1")
+  asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
+  _sign_in_as(monkeypatch, data_dir, "refresh-9")
+  cloud.forget(data_dir)
   assert cloud.project(data_dir) is None
+  assert not (tmp_path / "cli-auth" / "gemini" / "google-cloud.json").exists(), "the pending sign-in is gone too"
+  assert google.revocations == []
+  assert google.works("connector-refresh"), "other sessions of the same account keep working"
 
 
 def test_the_chosen_projects_name_is_kept_for_settings(tmp_path, monkeypatch):
@@ -200,8 +246,7 @@ def test_a_project_is_proven_with_one_gemini_call_before_it_replaces_the_connect
 
   seen = _google_answers(monkeypatch, 200)
   asyncio.run(cloud.choose_project(data_dir, "other-proj-456"))
-  (method, url, kwargs), (_, revoke_url, _) = seen
-  assert revoke_url == "https://oauth2.googleapis.com/revoke", "the replaced grant is revoked only after the check"
+  (method, url, kwargs), = seen
   assert method == "POST"
   assert url == ("https://aiplatform.googleapis.com/v1/projects/other-proj-456/locations/global"
                  "/publishers/google/models/gemini-3.8-flash:countTokens")
@@ -257,7 +302,6 @@ def test_a_slow_token_refresh_does_not_freeze_the_event_loop(tmp_path, monkeypat
   """Signing out while a refresh waits on Google must answer at once, and the
   refresh that finishes afterwards must not bring the signed-out grant back."""
   data_dir = str(tmp_path)
-  _revocations(monkeypatch)
   _sign_in(monkeypatch, data_dir)
   asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
   _expire(tmp_path)
@@ -286,7 +330,7 @@ def test_a_slow_token_refresh_does_not_freeze_the_event_loop(tmp_path, monkeypat
 
     tick_task = asyncio.create_task(ticker())
     began = time.monotonic()
-    await cloud.forget(data_dir)
+    cloud.forget(data_dir)
     elapsed = time.monotonic() - began
     tick_task.cancel()
     release.set()
