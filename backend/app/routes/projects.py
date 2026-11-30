@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import json
@@ -2909,7 +2908,7 @@ async def keep_project_version(
   content = await workspace_files.read_write_body(request)
   if project_versions.revision_of(content) != revision:
     raise HTTPException(400, "The body is not that version.")
-  await asyncio.to_thread(project_versions.keep, str(project.id), content)
+  await settled.run_settled(project_versions.keep, str(project.id), content)
   return Response(status_code=204)
 
 
@@ -2959,8 +2958,9 @@ async def delete_project_file(
       return {"ok": True}
     if not target.is_dir():
       raise HTTPException(404, "File not found.")
-    # A folder is removed whole; every file in it is kept as a version first.
-    await settled.run_settled(project_versions.keep_tree, project.id, target)
+    # A folder is removed whole, as before: nothing reads kept versions of
+    # files that no longer exist, and a dependency tree would only cost time
+    # under the lock and disk.
     shutil.rmtree(target)
   project.updated_at = now_naive_utc()
   change = _record_project_change(db, project, principal, kind="path_deleted", path=path)

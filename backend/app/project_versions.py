@@ -150,20 +150,6 @@ def keep_file(project_id: str, target: Path) -> str | None:
   return keep(project_id, content)
 
 
-def keep_tree(project_id: str, folder: Path) -> int:
-  """Keep every regular file under a folder about to be removed; returns how
-  many were kept. Symbolic links are never followed."""
-  kept = 0
-  if folder.is_symlink() or not folder.is_dir():
-    return 0
-  for current, dirs, files in os.walk(folder, followlinks=False):
-    dirs[:] = [name for name in dirs if name not in workspace_files.GIT_METADATA_NAMES]
-    for name in files:
-      if keep_file(project_id, Path(current) / name) is not None:
-        kept += 1
-  return kept
-
-
 def read(project_id: str, revision: str | None) -> bytes | None:
   """One kept version, or None when it was never kept (or no longer is)."""
   if not revision or not workspace_files.REVISION_RE.fullmatch(revision):
