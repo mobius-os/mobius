@@ -1277,7 +1277,9 @@ async def _apply_remote_moves(copy: _Copy, feed, skip: set = frozenset()) -> int
         for old, new in pairs:
           row = db.get(models.ProjectLiveCopyFile, (copy.project_id, old))
           if row is not None:
-            db.add(models.ProjectLiveCopyFile(
+            # Replaces any base still recorded for the new name (a file both
+            # sides deleted before this rename took its name).
+            db.merge(models.ProjectLiveCopyFile(
               project_id=copy.project_id, path=new, revision=row.revision, content=row.content,
             ))
             db.delete(row)

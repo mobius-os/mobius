@@ -303,6 +303,22 @@ def test_a_folder_renamed_on_the_shared_side_moves_its_synced_files_here(client,
   assert (root / "lib/app.js").read_text() == "console.log('hi')\n" and not (root / "src").exists()
 
 
+def test_a_shared_rename_onto_a_name_both_sides_deleted_lands_in_one_pass(client, auth, db, shared):
+  root = _root(db, shared["local"])
+  # Both sides delete notes.txt before the copy's next pass, then the owner
+  # renames another file onto that name: its old agreed base must give way.
+  (root / "notes.txt").unlink()
+  assert client.delete(f"/api/projects/{shared['remote']}/file?path=notes.txt", headers=auth).status_code == 200
+  moved = client.post(f"/api/projects/{shared['remote']}/move", headers=auth,
+                      json={"from_path": "src/app.js", "to_path": "notes.txt"})
+  assert moved.status_code == 200, moved.text
+  assert sync(shared["local"]).state == "connected"
+  assert (root / "notes.txt").read_text() == "console.log('hi')\n" and not (root / "src/app.js").exists()
+  db.expire_all()
+  base = db.get(models.ProjectLiveCopyFile, (shared["local"], "notes.txt"))
+  assert base is not None and base.revision == project_versions.revision_of(b"console.log('hi')\n")
+
+
 def test_a_rename_from_the_shared_side_never_moves_a_file_this_copy_does_not_sync(client, auth, db, shared):
   root = _root(db, shared["local"])
   (root / ".env.local").write_text("KEY=secret\n")
