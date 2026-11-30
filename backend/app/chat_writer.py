@@ -7593,22 +7593,33 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
 
   The continuation's text says what was picked and what was typed, apart,
   and keeps any upload note the route added (each attached file is named
-  under the answer it belongs to); `owner_answers` is what the
-  transcript shows as "You answered". Its Goal and source are the answered
-  requests' own when they share one.
+  under the answer it belongs to); `owner_answers`, with
+  `owner_unanswered` (the rest of the block answered on), is what the
+  transcript keeps as the answered block, where it was asked. Its Goal and
+  source are the answered requests' own when they share one.
   """
-  from app.owner_input_requests import answers_message, stage_owner_answers
+  from app.owner_input_requests import answers_message, asked_entry, owner_requests, stage_owner_answers
 
   files: dict[str, list[str]] = {}
   for attachment in new_msg.get("attachments") or []:
     files.setdefault(attachment["request_id"], []).append(attachment["name"])
+  # The block as the owner was shown it, read before the answers settle it.
+  shown = {entry["id"]: asked_entry(entry) for entry in owner_requests(db, chat)}
   reports = stage_owner_answers(
     db, chat, cmd.owner_answers, owner=cmd.owner_input, files=files,
   )
   rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
-  # The history row names a participant other than the owner as such.
-  new_msg["owner_answers"] = reports if cmd.owner_input else [
-    {**report, "by": "participant"} for report in reports]
+  # Each answer keeps what it answered, so the transcript can show the
+  # block where it was asked; the history row names a participant other
+  # than the owner as such.
+  new_msg["owner_answers"] = [
+    {**report, "asked": shown[row.id], **({} if cmd.owner_input else {"by": "participant"})}
+    for report, row in zip(reports, rows)]
+  # The rest of that block, still open: kept folded under the answers.
+  unanswered = [entry for request_id, entry in shown.items()
+                if request_id not in {row.id for row in rows}]
+  if unanswered:
+    new_msg["owner_unanswered"] = unanswered
   new_msg["content"] = "\n\n".join(part for part in (
     answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
   ) if part)

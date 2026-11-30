@@ -1234,6 +1234,13 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
           **({"action_key": spec["work_key"]} if kind == APPROVAL else {})}
 
 
+def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
+  """An `owner_requests` entry as an answer's record keeps it: what was
+  asked and the options offered, never a secret's fields or state."""
+  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "options", "multiple")
+          if name in entry}
+
+
 def offered(row: models.OwnerInputRequest | None, chat: models.Chat | None,
             revision: Any) -> bool:
   """Whether the owner may settle this request at ``revision`` now.
@@ -1436,7 +1443,8 @@ def stage_owner_answers(
   secret takes none.
 
   Returns, per item, what the owner is reported to have answered (labels,
-  text and file names), in the order given.
+  text and file names, and the picked option ids as ``chosen``), in the
+  order given.
   """
   if not isinstance(items, list) or not items or len(items) > MAX_OPEN_REQUESTS:
     raise AnswerInvalid(f"answers must list 1-{MAX_OPEN_REQUESTS} requests")
@@ -1466,6 +1474,7 @@ def stage_owner_answers(
       **({"text": answer["text"]} if answer.get("text") else {}),
       **({"files": answer["files"]} if answer.get("files") else {}),
       **({} if settles else {"left_open": True}),
+      **({"chosen": answer["selected"]} if answer.get("selected") else {}),
     })
     # Every item, settling or left open, holds only at the revision read:
     # one reworded or closed since makes the writer roll back the whole

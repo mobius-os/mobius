@@ -382,15 +382,26 @@ async def test_answering_some_requests_leaves_the_rest_answerable_now_and_again(
     carried = [message for message in [*inputs.transcript(chat_id)[1],
                                        *(chat_row.pending_messages or [])]
                if message.get("owner_answers")]
-  # Each settlement is one continuation that carries what was answered.
+  # Each settlement is one continuation that carries what was answered,
+  # with the request as its block showed it, so the transcript keeps the
+  # block where it was asked.
+  tone_id = next(item["id"] for item in first.json()["requests"])
+  asked_choice = {"id": answered.id, "kind": "question", "prompt": CHOICE["prompt"],
+                  "options": [{"id": "0", **CHOICE["options"][0]}, {"id": "1", **CHOICE["options"][1]}]}
+  asked_tone = {"id": tone_id, "kind": "question", "prompt": "How formal should the changelog be?",
+                "options": []}
   assert sorted((message["owner_answers"] for message in carried), key=str) == sorted([
     [{"key": "tone", "kind": "question", "prompt": "How formal should the changelog be?",
-      "text": "Casual"}],
+      "text": "Casual", "asked": asked_tone}],
     [{"key": "release-target", "kind": "question", "prompt": CHOICE["prompt"],
-      "selected": ["Staging"]}],
+      "selected": ["Staging"], "chosen": ["0"], "asked": asked_choice}],
   ], key=str)
   typed = next(m for m in carried if m["owner_answers"][0]["key"] == "tone")
   assert "Wrote (their own words, not a choice):\n  > Casual" in typed["content"]
+  # The first answer left the rest of its block open: kept, folded, with it.
+  picked = next(m for m in carried if m["owner_answers"][0]["key"] == "release-target")
+  assert picked["owner_unanswered"] == [asked_tone]
+  assert "owner_unanswered" not in typed
 
 
 @pytest.mark.asyncio
