@@ -1747,7 +1747,7 @@ GEMINI_DECLARATION: dict[str, Any] = {
   "base_url": "https://generativelanguage.googleapis.com/v1beta",
   "secret_name": GEMINI_KEY_NAME,
   "protocol": "gemini",
-  "default_model": "gemini-3.5-flash",
+  "default_model": "gemini-3.6-flash",
   # Effort levels and defaults are each model's thinking levels as Google's
   # Gemini API documents them (https://ai.google.dev/gemini-api/docs/thinking).
   "models": [
@@ -1758,7 +1758,7 @@ GEMINI_DECLARATION: dict[str, Any] = {
       ("gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"], "medium"),
       ("gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"], "high"),
       ("gemini-3.8-flash", "Gemini 3.8 Flash", ["low", "medium", "high"], "medium"),
-      ("gemini-3.5-flash", "Gemini 3.5 Flash", ["low", "medium", "high"], "medium"),
+      ("gemini-3.6-flash", "Gemini 3.6 Flash", ["minimal", "low", "medium", "high"], "medium"),
       ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", ["minimal", "low", "medium", "high"], "minimal"),
     )
   ],

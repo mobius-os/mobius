@@ -229,6 +229,9 @@ def test_each_gemini_model_offers_its_documented_thinking_levels():
   assert levels["gemini-4-neon"] == (["low", "medium", "high", "xhigh"], "high")
   assert levels["gemini-4-hydrogen"] == (["low", "medium", "high", "xhigh"], "high")
   assert levels["gemini-3.1-flash-lite"] == (["minimal", "low", "medium", "high"], "minimal")
+  assert levels["gemini-3.6-flash"] == (["minimal", "low", "medium", "high"], "medium")
+  assert "gemini-3.5-flash" not in levels, "Google no longer lists it"
+  assert gemini.declaration["default_model"] == "gemini-3.6-flash"
   assert gemini.resolve_selection("gemini-4-neon", "xhigh") == ("gemini-4-neon", "xhigh")
   assert gemini.resolve_selection("gemini-4-carbon", "xhigh") == ("gemini-4-carbon", None)
   assert to_gemini_request({"input": [], "reasoning": {"effort": "max"}})[
@@ -257,10 +260,10 @@ def test_an_agent_platform_key_sends_gemini_to_google_cloud(client, monkeypatch)
 
   assert gemini.connection_kind("/unused") == "agent_platform"
   response = client.post("/api/model-relay/gemini/v1/responses",
-                         json={"model": "gemini-3.5-flash", "input": []},
+                         json={"model": "gemini-3.6-flash", "input": []},
                          headers={"authorization": f"Bearer {gemini.relay_token()}"})
   assert response.status_code == 200
   assert str(seen[0].url) == (
-    "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash:streamGenerateContent?alt=sse"
+    "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.6-flash:streamGenerateContent?alt=sse"
   )
   assert seen[0].headers["x-goog-api-key"] == REAL_KEY
