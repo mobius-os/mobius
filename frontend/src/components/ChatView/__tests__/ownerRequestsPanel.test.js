@@ -379,3 +379,20 @@ test('a Restart now picked beside answers is pressed only once those answers are
     assert.deepEqual(view.presses, ['r-restart'])
   } finally { view.panel.unmount() }
 })
+
+// The panel is the transcript's last row, so new rows are inserted above it.
+// Keyed as a row of entries, the scroll controller holds the reader's place on
+// an entry (the one worked in first) rather than on a row above the panel,
+// which a reply streamed in pushed the entry being typed in off the screen.
+test('the panel is a keyed row of entries the scroll controller can hold by key', () => {
+  const view = mount([tone, regions])
+  try {
+    const row = elements(view.tree()).find(node => node.type === 'li')
+    assert.equal(row.props['data-key'], 'owner-requests')
+    assert.ok('data-anchor-entries' in row.props)
+    assert.deepEqual(
+      elements(view.tree()).filter(node => node.props?.['data-request-id']).map(node => node.props['data-scroll-anchor-key']),
+      ['request:r-tone', 'request:r-regions'],
+    )
+  } finally { view.panel.unmount() }
+})

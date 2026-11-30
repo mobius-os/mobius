@@ -20,6 +20,8 @@ import {
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
 
+// The panel row's transcript key: never a message id or cid.
+export const OWNER_REQUESTS_ROW_KEY = 'owner-requests'
 // Fixed copy only: server text never reaches the panel.
 const SUBMIT_ERRORS = {
   request_changed: 'A question changed while you were answering. Nothing was sent; your answers are kept.',
@@ -176,11 +178,15 @@ export default function OwnerRequestsPanel({
   }
 
   return (
-    <li className="chat__msg chat__msg--assistant owner-requests-row">
+    // Keyed like a transcript row so the scroll controller can hold the
+    // reader's place on it, by entry (data-anchor-entries): the entry worked
+    // in, or the one at the top of the view.
+    <li className="chat__msg chat__msg--assistant owner-requests-row" data-key={OWNER_REQUESTS_ROW_KEY} data-anchor-entries="">
     <section className="qcard qcard--grouped owner-requests" aria-label="What the agent needs from you">
       <div className="qcard__questions">
         {entries.map(entry => (
-          <div key={entry.id} className={`qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}`} data-request-id={entry.id} data-state={entry.state}>
+          <div key={entry.id} className={`qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}`} data-request-id={entry.id} data-state={entry.state}
+            data-scroll-anchor-key={`request:${entry.id}`}>
             {entry.request.kind === 'secret'
               ? <SecretEntry chatId={chatId} entry={entry} onDone={status => dispatch({ type: 'secret_done', entry, status })} />
               : answerEntry({

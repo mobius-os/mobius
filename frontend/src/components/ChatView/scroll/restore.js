@@ -5,6 +5,7 @@ import { cidOf } from '../messageIdentity.js'
 import { isOwnerUserMessage } from '../chatRuntimeState.js'
 import {
   _anchorEl,
+  _anchorRow,
   _anchorModeIntersectsContent,
   _durableSubmissionMode,
   _pinnedUserEl,
@@ -45,6 +46,9 @@ export function _validateSavedMode(saved, messages, scrollEl) {
     // Enforce the same content-intersection invariant used by spacer sizing,
     // self-healing every off-content restore to the real tail.
     const durable = _durableSubmissionMode(saved)
+    // A hold on the owner-requests panel's entries is live, like following:
+    // the panel is not a transcript message, so it is stored as the tail.
+    if (_anchorRow(scrollEl, durable.key)?.hasAttribute?.('data-anchor-entries')) return holdBottom()
     const target = _anchorEl(scrollEl, durable)
     return _anchorModeIntersectsContent(target, durable, scrollEl?.clientHeight)
       ? durable

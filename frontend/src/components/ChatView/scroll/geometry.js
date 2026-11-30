@@ -189,6 +189,19 @@ function _rowPartTarget(row, mode) {
 }
 
 
+/** The entry of an entries row that holds the reader's place: the first one
+ * starting inside the viewport (the one being read, and the least likely to
+ * be the one settled away above it), else the one under the viewport top. */
+function _entryAnchorAt(scrollEl, row, scrollTop, measurement, partTarget) {
+  const bottom = scrollTop + (scrollEl.clientHeight || 0)
+  for (const node of row.querySelectorAll?.('[data-scroll-anchor-key]') || []) {
+    const top = _scrollTopOf(scrollEl, node, measurement)
+    if (top >= scrollTop && top < bottom) return node
+  }
+  return partTarget?.closest?.('[data-scroll-anchor-key]') || null
+}
+
+
 /** Build an ANCHOR_AT for `row` describing the viewport at `scrollTop`. */
 function _anchorModeForRow(scrollEl, row, scrollTop, extra = null) {
   if (!row?.dataset?.key) return null
@@ -198,13 +211,62 @@ function _anchorModeForRow(scrollEl, row, scrollTop, extra = null) {
     ? _captureScrollMeasurement(scrollEl)
     : null
   const part = _partPathAt(scrollEl, row, scrollTop, measurement)
-  const target = _rowPartTarget(row, { part })
+  let target = _rowPartTarget(row, { part })
+  // A row of independent entries (`data-anchor-entries`, the owner-requests
+  // panel) addresses an entry by its key: entries come and go around it, so
+  // a child index would land on a neighbour.
+  const entry = row.hasAttribute?.('data-anchor-entries')
+    ? _entryAnchorAt(scrollEl, row, scrollTop, measurement, target)
+    : null
+  const targetKey = entry && entry !== row && row.contains?.(entry)
+    ? entry.dataset.scrollAnchorKey
+    : null
+  if (targetKey) target = entry
   return {
     kind: 'ANCHOR_AT',
     key: row.dataset.key,
     offset: _scrollTopOf(scrollEl, target, measurement) - scrollTop,
-    ...(part == null ? {} : { part }),
+    ...(targetKey
+      ? { part: _partPathToElement(row, entry), targetKey, neighbours: _entryNeighbours(scrollEl, row, entry, scrollTop, measurement) }
+      : part == null ? {} : { part }),
     ...(extra || {}),
+  }
+}
+
+
+/** Where an entries row's other entries sit now, nearest first after the
+ * anchored one, then before it: the place to hold if the anchored entry is
+ * settled away (an answer sent with it leaves when its turn ends). */
+function _entryNeighbours(scrollEl, row, entry, scrollTop, measurement) {
+  const all = [...(row.querySelectorAll?.('[data-scroll-anchor-key]') || [])]
+  const at = all.indexOf(entry)
+  if (at < 0) return []
+  const order = [...all.slice(at + 1), ...all.slice(0, at).reverse()]
+  return order.map(node => ({
+    targetKey: node.dataset.scrollAnchorKey,
+    offset: _scrollTopOf(scrollEl, node, measurement) - scrollTop,
+  }))
+}
+
+
+/** An entry hold whose entry left: the same place held on the nearest entry
+ * still shown, where it was when the hold was taken. The mode itself when its
+ * entry is still there, or when it is not an entry hold. */
+export function entryHoldAfterRemoval(scrollEl, mode) {
+  if (mode?.kind !== 'ANCHOR_AT' || !mode.targetKey || !Array.isArray(mode.neighbours)) return mode
+  const row = _anchorRow(scrollEl, mode.key)
+  if (!row || _rowPartTarget(row, mode)) return mode
+  const keyed = new Map([...(row.querySelectorAll?.('[data-scroll-anchor-key]') || [])]
+    .map(node => [node.dataset.scrollAnchorKey, node]))
+  const at = mode.neighbours.findIndex(n => keyed.has(n.targetKey))
+  if (at < 0) return mode
+  const next = mode.neighbours[at]
+  return {
+    ...mode,
+    targetKey: next.targetKey,
+    offset: next.offset,
+    part: _partPathToElement(row, keyed.get(next.targetKey)),
+    neighbours: mode.neighbours.slice(at + 1),
   }
 }
 
@@ -220,11 +282,31 @@ function _anchorModeForRow(scrollEl, row, scrollTop, extra = null) {
  *  shows the latest user row; mode alone neither grants nor retires it. */
 export function anchorModeFromScroll(scrollEl) {
   if (!scrollEl) return null
-  return _anchorModeForRow(
+  return focusAnchorModeFromScroll(scrollEl) || _anchorModeForRow(
     scrollEl,
     _topmostVisibleMsg(scrollEl),
     scrollEl.scrollTop,
   )
+}
+
+
+/** The reader's place while they work in a row of entries
+ * (`data-anchor-entries`, the owner-requests panel): the visible
+ * `data-scroll-anchor-key` element holding focus, addressed by that key. Text
+ * streamed above the row, and entries added or settled around the focused one,
+ * then never move it on screen: the anchor is the entry, not the topmost row
+ * (which, above the panel, is where new rows are inserted). Null otherwise. */
+export function focusAnchorModeFromScroll(
+  scrollEl,
+  active = globalThis.document?.activeElement,
+) {
+  const target = active?.closest?.('[data-anchor-entries] [data-scroll-anchor-key]')
+  if (!scrollEl || !target || scrollEl.contains?.(target) !== true) return null
+  const top = _scrollTopOf(scrollEl, target)
+  const height = target.offsetHeight || 0
+  const scrollTop = scrollEl.scrollTop
+  if (!(top + height > scrollTop && top < scrollTop + scrollEl.clientHeight)) return null
+  return anchorModeForElement(scrollEl, target)
 }
 
 
@@ -244,6 +326,9 @@ export function anchorModeForElement(scrollEl, target) {
     part,
     ...(target.dataset?.scrollAnchorKey
       ? { targetKey: target.dataset.scrollAnchorKey }
+      : {}),
+    ...(target.dataset?.scrollAnchorKey && row.hasAttribute?.('data-anchor-entries')
+      ? { neighbours: _entryNeighbours(scrollEl, row, target, scrollEl.scrollTop, measurement) }
       : {}),
     offset: _scrollTopOf(scrollEl, target, measurement) - scrollEl.scrollTop,
   }
@@ -371,13 +456,23 @@ export function modeForInlineEditorGrowth({
 }
 
 
+/** The last keyed row that is conversation: a row of live entries (the
+ * owner-requests panel) is never a durable or tail location. */
+function _lastConversationRow(scrollEl) {
+  const items = [...scrollEl.querySelectorAll('.chat__msg[data-key]')]
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (!items[index].hasAttribute?.('data-anchor-entries')) return items[index]
+  }
+  return null
+}
+
+
 /** Create a settled anchor with the latest real conversation content at the
  * viewport bottom. This is a one-time restoration target, NOT FOLLOW_BOTTOM:
  * later streaming/layout growth cannot drag the reader after return. */
 export function bottomAnchorModeFromScroll(scrollEl) {
   if (!scrollEl) return null
-  const items = scrollEl.querySelectorAll('.chat__msg[data-key]')
-  const last = items[items.length - 1]
+  const last = _lastConversationRow(scrollEl)
   const key = last?.dataset?.key
   if (!last || !key) return null
   // Exclude reservation from the anchor calculation. Whether the resulting
@@ -408,8 +503,7 @@ export function bottomAnchorModeFromScroll(scrollEl) {
  */
 export function physicalBottomAnchorModeFromScroll(scrollEl) {
   if (!scrollEl) return null
-  const items = scrollEl.querySelectorAll('.chat__msg[data-key]')
-  const last = items[items.length - 1]
+  const last = _lastConversationRow(scrollEl)
   const key = last?.dataset?.key
   if (!last || !key) return null
   const targetScrollTop = Math.max(

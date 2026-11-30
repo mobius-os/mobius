@@ -1,0 +1,182 @@
+/* The reader's place while the owner works in the owner-requests panel, the
+   transcript's last row. New rows (a reply streamed after the owner answers,
+   a helper result) are inserted ABOVE the panel, so a hold on the topmost row
+   pushed the entry being typed in down, off the screen. The panel is keyed as
+   a row of entries (data-anchor-entries): the hold is on an entry by key, the
+   one holding focus first, and an entry settled away hands the place on to
+   its nearest neighbour. Laid out with a minimal fixture: elements carry
+   container-space tops; the scroller sits at client 0. */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  anchorModeFromScroll,
+  applyMode,
+  entryHoldAfterRemoval,
+  focusAnchorModeFromScroll,
+} from '../scroll/geometry.js'
+
+class Box {
+  constructor(attrs = {}, height = 0, children = []) {
+    this.attrs = { ...attrs }
+    this.ownHeight = height
+    this.childList = []
+    this.parentElement = null
+    for (const child of children) this.append(child)
+  }
+  append(child) { child.parentElement = this; this.childList.push(child); return child }
+  remove(child) { this.childList.splice(this.childList.indexOf(child), 1); child.parentElement = null }
+  insertFirst(child) { child.parentElement = this; this.childList.unshift(child) }
+  get children() { return this.childList }
+  get dataset() {
+    const out = {}
+    for (const [name, value] of Object.entries(this.attrs)) {
+      if (name.startsWith('data-')) out[name.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = value
+    }
+    return out
+  }
+  hasAttribute(name) { return name in this.attrs }
+  get offsetHeight() { return this.childList.length ? this.childList.reduce((sum, c) => sum + c.offsetHeight, 0) : this.ownHeight }
+  // Stacked layout: a box starts where its previous sibling ends.
+  get layoutTop() {
+    if (!this.parentElement) return 0
+    let top = this.parentElement.layoutTop
+    for (const sibling of this.parentElement.childList) {
+      if (sibling === this) break
+      top += sibling.offsetHeight
+    }
+    return top
+  }
+  get offsetTop() { return this.layoutTop }
+  root() { let node = this; while (node.parentElement) node = node.parentElement; return node }
+  getBoundingClientRect() {
+    const scroller = this.root().scroller
+    const top = this.layoutTop - (scroller?.scrollTop || 0)
+    return { top, bottom: top + this.offsetHeight, height: this.offsetHeight, left: 0, right: 390, width: 390 }
+  }
+  matches(selector) {
+    if (selector === '[data-scroll-anchor-key]') return 'data-scroll-anchor-key' in this.attrs
+    if (selector === '.chat__msg[data-key]') return String(this.attrs.class || '').split(' ').includes('chat__msg') && 'data-key' in this.attrs
+    if (selector === '[data-anchor-entries] [data-scroll-anchor-key]') {
+      if (!('data-scroll-anchor-key' in this.attrs)) return false
+      for (let node = this.parentElement; node; node = node.parentElement) if (node.hasAttribute('data-anchor-entries')) return true
+      return false
+    }
+    const keyed = selector.match(/^\[data-key="(.*)"\]$/)
+    if (keyed) return this.attrs['data-key'] === keyed[1]
+    return false
+  }
+  closest(selector) {
+    for (let node = this; node; node = node.parentElement) if (node.matches(selector)) return node
+    return null
+  }
+  querySelectorAll(selector) {
+    const found = []
+    const visit = node => node.childList.forEach(child => { if (child.matches(selector)) found.push(child); visit(child) })
+    visit(this)
+    return found
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null }
+  contains(node) { for (let n = node; n; n = n.parentElement) if (n === this) return true; return false }
+}
+
+// History rows, the reply row the agent streams into, then the panel with four
+// entries; the scroller's viewport is 800px.
+function transcript() {
+  const entry = (id, height) => new Box({ 'data-scroll-anchor-key': `request:${id}`, 'data-request-id': id }, 0,
+    [new Box({}, 40), new Box({}, height - 80), new Box({ textarea: true }, 40)])
+  const entries = { tone: entry('tone', 220), regions: entry('regions', 150), title: entry('title', 100), publish: entry('publish', 330) }
+  const panel = new Box({ class: 'chat__msg owner-requests-row', 'data-key': 'owner-requests', 'data-anchor-entries': '' }, 0,
+    [new Box({}, 0, Object.values(entries))])
+  const reply = new Box({ class: 'chat__msg', 'data-key': 'a-live' }, 120)
+  const list = new Box({}, 0, [
+    new Box({ class: 'chat__msg', 'data-key': 'h1' }, 900),
+    new Box({ class: 'chat__msg', 'data-key': 'a1' }, 300),
+    reply, panel,
+  ])
+  const scrollEl = new Box({}, 0, [list])
+  scrollEl.scroller = scrollEl
+  scrollEl.scrollTop = 0
+  scrollEl.clientHeight = 800
+  Object.defineProperty(scrollEl, 'scrollHeight', { get: () => list.offsetHeight + 200 })
+  scrollEl.getBoundingClientRect = () => ({ top: 0, bottom: 800, height: 800, left: 0, right: 390, width: 390 })
+  return { scrollEl, list, reply, panel, entries }
+}
+const clientTop = node => Math.round(node.getBoundingClientRect().top)
+const restreamed = (reply, by) => { reply.ownHeight += by }
+
+test('typing in an entry: a reply streamed above the panel never moves it', () => {
+  const { scrollEl, reply, entries } = transcript()
+  scrollEl.scrollTop = 1200
+  const box = entries.title.children[2]
+  assert.equal(clientTop(entries.title), 1320 + 370 - 1200)
+  const hold = focusAnchorModeFromScroll(scrollEl, box)
+  assert.equal(hold.key, 'owner-requests')
+  assert.equal(hold.targetKey, 'request:title', 'the entry holding focus is the place')
+  const before = clientTop(entries.title)
+  restreamed(reply, 640)
+  applyMode(scrollEl, hold)
+  assert.equal(clientTop(entries.title), before, 'the entry stays under the finger')
+
+  // The topmost-row hold it replaces: the reply row's top stays put and the
+  // panel, below the inserted text, is pushed down by all of it.
+  const fresh = transcript()
+  fresh.scrollEl.scrollTop = 1200
+  const rowHold = { kind: 'ANCHOR_AT', key: 'a1', offset: 900 - 1200 }
+  fresh.reply.ownHeight += 640
+  applyMode(fresh.scrollEl, rowHold)
+  assert.equal(clientTop(fresh.entries.title) - before, 640)
+})
+
+test('reading the panel: the hold is the first entry in view, by key, so entries settled above it do not move it', () => {
+  const { scrollEl, entries } = transcript()
+  // tone starts above the view; regions is the first entry starting in it.
+  scrollEl.scrollTop = 1400
+  const hold = anchorModeFromScroll(scrollEl)
+  assert.equal(hold.key, 'owner-requests')
+  assert.equal(hold.targetKey, 'request:regions')
+  const before = clientTop(entries.regions)
+  // tone is answered in another tab and leaves; a child index would now
+  // address title instead.
+  entries.tone.parentElement.remove(entries.tone)
+  applyMode(scrollEl, hold)
+  assert.equal(clientTop(entries.regions), before)
+})
+
+test('focus outside the panel, or an entry out of view, holds nothing special', () => {
+  const { scrollEl, entries, reply } = transcript()
+  scrollEl.scrollTop = 0
+  assert.equal(focusAnchorModeFromScroll(scrollEl, entries.publish.children[2]), null, 'not visible')
+  assert.equal(focusAnchorModeFromScroll(scrollEl, reply), null, 'not in an entries row')
+  assert.equal(focusAnchorModeFromScroll(scrollEl, null), null)
+  assert.equal(anchorModeFromScroll(scrollEl).key, 'h1', 'ordinary rows keep their ordinary hold')
+})
+
+test('an entry settled away hands the place to its nearest neighbour, where it was', () => {
+  const { scrollEl, entries } = transcript()
+  scrollEl.scrollTop = 1300
+  const hold = focusAnchorModeFromScroll(scrollEl, entries.tone.children[1])
+  assert.equal(hold.targetKey, 'request:tone')
+  assert.deepEqual(hold.neighbours.map(n => n.targetKey), ['request:regions', 'request:title', 'request:publish'])
+  const regionsBefore = clientTop(entries.regions)
+  assert.equal(entryHoldAfterRemoval(scrollEl, hold), hold, 'still there: unchanged')
+  // The answer sent with tone leaves when its turn ends.
+  entries.tone.parentElement.remove(entries.tone)
+  const moved = entryHoldAfterRemoval(scrollEl, hold)
+  assert.equal(moved.targetKey, 'request:regions')
+  assert.deepEqual(moved.neighbours.map(n => n.targetKey), ['request:title', 'request:publish'])
+  applyMode(scrollEl, moved)
+  assert.equal(clientTop(entries.regions), regionsBefore, 'the next entry keeps its place')
+  // Not an entry hold: untouched.
+  const plain = { kind: 'ANCHOR_AT', key: 'h1', offset: 0 }
+  assert.equal(entryHoldAfterRemoval(scrollEl, plain), plain)
+})
+
+test('the panel is never the tail fallback nor a stored reading position', async () => {
+  const { _validateSavedMode } = await import('../scroll/restore.js')
+  const { bottomAnchorModeFromScroll } = await import('../scroll/geometry.js')
+  const { scrollEl, entries } = transcript()
+  scrollEl.scrollTop = 1300
+  assert.equal(bottomAnchorModeFromScroll(scrollEl).key, 'a-live', 'the tail is the last conversation row')
+  const hold = focusAnchorModeFromScroll(scrollEl, entries.tone)
+  assert.equal(_validateSavedMode(hold, [], scrollEl).key, 'a-live', 'an entry hold is stored as the tail')
+})

@@ -89,6 +89,8 @@ import {
   anchorModeFromScroll,
   applyMode,
   contentHoldModeFromScroll,
+  entryHoldAfterRemoval,
+  focusAnchorModeFromScroll,
   isQuestionSubmissionMode,
   modeForInlineEditorGrowth,
   modeForInlineEditorReveal,
@@ -1460,6 +1462,14 @@ export default function useScrollMode({
     // Re-applies only when _anchorReapplyNeeded says the anchor shifted or was
     // clamped (never every firing), so it does not fight the reader or jitter.
     function settleAnchoredMode(authorityVersion) {
+      // An entry hold whose entry was settled away holds the same place on
+      // the nearest entry still shown (geometry.entryHoldAfterRemoval).
+      const entryHold = entryHoldAfterRemoval(scrollEl, modeRef.current)
+      if (entryHold !== modeRef.current) {
+        transitionMode(entryHold, 'layout:entry-hold-moved')
+        applyLayoutMode('layout:repair-anchor', authorityVersion)
+        return
+      }
       if (!_anchorReapplyNeeded(scrollEl, modeRef.current, lastAnchorTopRef.current)) {
         return
       }
@@ -1703,7 +1713,27 @@ export default function useScrollMode({
         })
       })
     }
-    const onInlineEditorFocus = (event) => observeQuestionEditor(event.target)
+    // Working in the owner-requests panel (a press or focus on one of its
+    // entries) holds the reader's place on that entry, so text streamed above
+    // the panel and entries added, reworded or settled around it never move
+    // it on screen (focusAnchorModeFromScroll). An ordinary hold is rebased in
+    // place, and so is following: the panel is the transcript's tail, so
+    // following showed the same view, but moved the entry up whenever the
+    // panel grew below it. A send pin and a question submission keep theirs.
+    const holdWorkedEntry = (event) => {
+      const mode = modeRef.current
+      if ((mode?.kind !== 'ANCHOR_AT' && mode?.kind !== 'FOLLOW_BOTTOM')
+          || isQuestionSubmissionMode(mode)) return
+      const hold = focusAnchorModeFromScroll(scrollEl, event.target)
+      if (!hold || (hold.key === mode.key && hold.targetKey === mode.targetKey
+          && Math.abs(hold.offset - mode.offset) <= 0.5)) return
+      transitionMode(hold, 'reader:hold-worked-entry')
+      rememberAppliedMode(scrollEl)
+    }
+    const onInlineEditorFocus = (event) => {
+      observeQuestionEditor(event.target)
+      holdWorkedEntry(event)
+    }
     const onInlineEditorBlur = (event) => stopObservingQuestionEditor(event.target)
 
     // ResizeObserver — re-runs spacer sizing on content size changes.
@@ -2246,6 +2276,7 @@ export default function useScrollMode({
     composerEditRunRef.current = runComposerTailIntent
 
     scrollEl.addEventListener('pointerdown', onPointerDownInput, { passive: true })
+    scrollEl.addEventListener('pointerdown', holdWorkedEntry, { passive: true })
     scrollEl.addEventListener('pointermove', onPointerMoveInput, { passive: true })
     // Observe intent without cancelling or moving either scroll surface.
     // The browser owns nested edge handoff and wheel/touch momentum.
@@ -2398,6 +2429,7 @@ export default function useScrollMode({
       scrollEl.removeEventListener('scroll', onScroll)
       scrollEl.removeEventListener('scrollend', settleReaderScroll)
       scrollEl.removeEventListener('pointerdown', onPointerDownInput)
+      scrollEl.removeEventListener('pointerdown', holdWorkedEntry)
       scrollEl.removeEventListener('pointermove', onPointerMoveInput)
       scrollEl.removeEventListener('wheel', onUserInput)
       scrollEl.removeEventListener('keydown', onUserInput)
