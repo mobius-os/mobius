@@ -97,6 +97,7 @@ const MAX_GLOBAL_PENDING_SIGNALS = 2e3;
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8388608;
 const SIGNAL_SEND_BATCH = 100;
 const MAX_BLOB_BYTES = 26214400;
+const encodePath = (path) => String(path ?? "").split("/").map(encodeURIComponent).join("/");
 function overlayPending(ops, path, fallback) {
 	let pending;
 	for (const op of ops) if (op.path === path) pending = op;
@@ -946,7 +947,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		} catch (e) {}
 	}
 	async function send(op) {
-		const url = `/api/storage/apps/${appId}/${op.path}`;
+		const url = `/api/storage/apps/${appId}/${encodePath(op.path)}`;
 		const init = {
 			method: op.method,
 			headers: {}
@@ -1253,7 +1254,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			let cursor = null;
 			for (let guard = 0; guard < 1e4; guard++) {
 				const q = `?limit=500${options.includeContent ? "&include_content=true" : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${prefix || ""}${q}`, {}, fetchBounded);
+				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${encodePath(prefix || "")}${q}`, {}, fetchBounded);
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const body = await res.json();
 				for (const e of body.entries || []) entries.push(e);
@@ -1385,7 +1386,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function fetchValueWithVersion(path, kind = "json", wantVersion = false) {
 		const headers = {};
 		if (wantVersion) headers["X-Mobius-Version"] = "1";
-		const res = await fetchWithAppToken(getToken, `/api/storage/apps/${appId}/${path}`, {
+		const res = await fetchWithAppToken(getToken, `/api/storage/apps/${appId}/${encodePath(path)}`, {
 			headers,
 			...wantVersion ? { cache: "no-store" } : {}
 		}, fetchBounded);

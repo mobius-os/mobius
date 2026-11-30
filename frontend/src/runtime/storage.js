@@ -38,6 +38,11 @@ const SIGNAL_SEND_BATCH = 100
 // large media belongs in OPFS / a direct upload, not the offline outbox.
 const MAX_BLOB_BYTES = 25 * 1024 * 1024
 
+// Storage paths are app-chosen names, not URL syntax: encode each segment so a
+// `#`, `?` or `%` names the file instead of ending or rewriting the URL path.
+// Same shape as the public host's encodePath.
+const encodePath = (path) => String(path ?? '').split('/').map(encodeURIComponent).join('/')
+
 // PURE: given the outbox ops (FIFO by seq), the path, and a fallback value
 // (the server/cache value), return what the caller should SEE — read-your-
 // writes. The newest queued op for the path wins (a DELETE resolves to null);
@@ -968,7 +973,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // throw 'AUTH' so the drain stops WITHOUT discarding the op (a fresh
   // token on the next trigger retries it).
   async function send(op) {
-    const url = `/api/storage/apps/${appId}/${op.path}`
+    const url = `/api/storage/apps/${appId}/${encodePath(op.path)}`
     const init = { method: op.method, headers: {} }
     if (op.method === 'PUT') {
       if (op.ifMatch) init.headers['If-Match'] = op.ifMatch
@@ -1443,7 +1448,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         const q = `?limit=${pageLimit}${include}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`
         const res = await fetchWithAppToken(
           getToken,
-          `/api/storage/apps-list/${appId}/${prefix || ''}${q}`,
+          `/api/storage/apps-list/${appId}/${encodePath(prefix || '')}${q}`,
           {},
           fetchBounded,
         )
@@ -1658,7 +1663,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     if (wantVersion) headers['X-Mobius-Version'] = '1'
     const res = await fetchWithAppToken(
       getToken,
-      `/api/storage/apps/${appId}/${path}`,
+      `/api/storage/apps/${appId}/${encodePath(path)}`,
       {
         headers,
         // A normal read of a large storage file may have populated Chromium's

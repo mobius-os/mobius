@@ -1846,3 +1846,30 @@ test('useDocument serializes updates and reconciles item ids by content identity
   assert.equal(server.serverValue('doc.json')[0].id, 'local-stable')
   doc.cleanup()
 })
+
+test('storage paths with URL-reserved characters reach their own server file', async () => {
+  const { server } = freshEnv()
+  // A browser resolves a root-relative fetch() URL first: `#` starts a
+  // fragment that is never sent and `?` starts the query string.
+  globalThis.fetch = (url, init) => {
+    const parsed = new URL(url, 'https://mobius.test')
+    return server.fetch(parsed.pathname + parsed.search, init)
+  }
+  const s = await newStorage()
+  await s.set('langs/C', { name: 'C' })
+  await s.set('langs/C#.json', { name: 'C#' })
+  await s.set('faq/why?.json', { q: 'why?' })
+  await s.set('stats/50%.json', { pct: 50 })
+  assert.deepEqual(server.serverValue('langs/C'), { name: 'C' })
+  assert.deepEqual(server.serverValue('langs/C#.json'), { name: 'C#' })
+  assert.deepEqual(server.serverValue('faq/why?.json'), { q: 'why?' })
+  assert.deepEqual(server.serverValue('stats/50%.json'), { pct: 50 })
+
+  // A device without the local mirror reads and lists the same files.
+  globalThis.indexedDB = new IDBFactory()
+  const other = await newStorage()
+  assert.deepEqual(await other.get('langs/C#.json'), { name: 'C#' })
+  assert.deepEqual(await other.get('faq/why?.json'), { q: 'why?' })
+  server.seed('tags/#1/a.json', { a: 1 })
+  assert.deepEqual((await other.list('tags/#1')).map((entry) => entry.path), ['tags/#1/a.json'])
+})
