@@ -190,7 +190,7 @@ def test_withdrawing_one_of_two_approvals_for_one_action_keeps_its_claim(
 def test_an_app_agents_work_key_copied_from_the_list_is_not_prefixed_again():
   from app.routes.owner_input_requests import _confined_spec
 
-  principal = SimpleNamespace(app_agent=SimpleNamespace(app_id=7))
+  principal = SimpleNamespace(app_agent=SimpleNamespace(app_id=7, subject="app:7"))
   once = _confined_spec(principal, "chat-1", {"kind": "approval", "work_key": "notes:publish"})
   again = _confined_spec(principal, "chat-1", dict(once))
 
@@ -199,6 +199,16 @@ def test_an_app_agents_work_key_copied_from_the_list_is_not_prefixed_again():
   # Another chat's prefix is just text inside this chat's key.
   other = _confined_spec(principal, "chat-2", dict(once))
   assert other["work_key"] == "app:7:chat:chat-2:app:7:chat:chat-1:notes:publish"
+
+
+def test_a_shared_project_agents_approval_claims_inside_its_project_and_chat():
+  from app.agent_roles import AgentKey
+  from app.routes.owner_input_requests import _confined_spec
+
+  principal = SimpleNamespace(app_agent=AgentKey(0, "read", frozenset({"ask"}), "claude", "c", "r", "p1"))
+  spec = _confined_spec(principal, "c", {"kind": "approval", "work_key": "deploy"})
+
+  assert spec["work_key"] == "project:p1:chat:c:deploy"
 
 
 # ---- No edit loses a concurrent change --------------------------------------
