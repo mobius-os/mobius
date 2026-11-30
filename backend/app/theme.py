@@ -365,7 +365,7 @@ def reset_theme_override(data_dir: str) -> dict:
 # stay sourced from DEFAULT_THEME for both modes.
 _LIGHT_DEFAULTS = {
   "--bg": "#ffffff",
-  "--surface": "#ffffff",
+  "--surface": "#f6f5f3",
   "--surface-2": "#e8e6e2",
   "--border": "#d4d1cc",
   "--border-light": "#e2dfdb",
