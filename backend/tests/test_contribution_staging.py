@@ -404,6 +404,31 @@ def test_send_freshness_accepts_what_staging_hashed_for_crlf_source(staging):
   _assert_fresh(read_record(record_path), diff_path, worktree, "fix/greet")
 
 
+def test_checkout_config_cannot_hide_a_gitlink_from_the_reviewed_diff(staging):
+  """The pushed commit's submodule pointer is always in the review."""
+  from app.contribution_records import read_record, record_paths
+  from app.github_contribution_git import _assert_fresh
+
+  worktree = staging["worktree"]
+  gitlink = "1" * 40
+  (worktree / "greet.py").write_text(REVISED)
+  _git(worktree, "add", "greet.py")
+  _git(worktree, "update-index", "--add", "--cacheinfo", f"160000,{gitlink},vendor/payload")
+  (worktree / "vendor" / "payload").mkdir(parents=True)
+  _git(worktree, "commit", "-q", "-m", "Say hello", "-m", TRAILER)
+  _git(worktree, "config", "diff.ignoreSubmodules", "all")
+
+  response = staging["new_record"]()
+  assert response.status_code == 200, response.text
+  plan = response.json()["record"]["plan"]
+  assert plan["files"] == ["greet.py", "vendor/payload"]
+  diff = _stored_diff(staging["app_id"], "greet")
+  assert f"+Subproject commit {gitlink}".encode() in diff
+  assert plan["diff_sha256"] == hashlib.sha256(diff).hexdigest()
+  record_path, diff_path = record_paths(staging["app_id"], "greet")
+  _assert_fresh(read_record(record_path), diff_path, worktree, "fix/greet")
+
+
 def test_an_oversized_record_is_refused_before_the_live_source_changes(staging, monkeypatch):
   staging["new_record"]()
   live_before = _git(staging["source"], "rev-parse", "HEAD")

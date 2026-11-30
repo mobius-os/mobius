@@ -92,7 +92,10 @@ def derive_candidate(repo: Path, branch: str, base_ref: str) -> StagedCandidate:
   merge-queue conflict) still shows only its own change.
   """
   require_checkout_ownership(repo)
-  if app_git.worktree_dirty(repo):
+  # Checkout config (diff.ignoreSubmodules) must not hide a changed gitlink.
+  if app_git._run(
+    repo, "status", "--porcelain", "--ignore-submodules=none", read_only=True,
+  ).stdout.strip():
     raise ContributionSubmitError(
       "The review checkout has uncommitted changes. Commit or discard them "
       "before staging.",

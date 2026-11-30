@@ -1809,7 +1809,7 @@ def _inspect_prepared_review(
     if not (repo / ".git").exists():
       return _review_status_problem(record_id, code="missing_checkout")
     status = app_git._run(
-      repo, "status", "--porcelain", read_only=True,
+      repo, "status", "--porcelain", "--ignore-submodules=none", read_only=True,
     ).stdout.strip()
     if status:
       raise ContributionSubmitError(
