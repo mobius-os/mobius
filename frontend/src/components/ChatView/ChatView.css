@@ -2479,10 +2479,13 @@
   outline-offset: -2px;
 }
 
+/* The context line sits beside the title when both fit on one line and wraps
+   under it when they do not, so a short event stays one row tall. */
 .chat__marker-label {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 1px 8px;
   min-width: 0;
   flex: 1;
 }
@@ -4959,6 +4962,14 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__lifecycle-icon svg {
   width: 16px;
   height: 16px;
+}
+/* The flag of a Goal card and the clock of a Wait card are identity marks,
+   not status: they take the 14px size of the card's own chevron, one step
+   below the 16px status glyphs, and keep the 28px slot. */
+.chat__goal-history > .chat__lifecycle-icon svg,
+.chat__goal-history-summary > .chat__lifecycle-icon svg {
+  width: 14px;
+  height: 14px;
 }
 .chat__lifecycle-icon svg,
 .chat__lifecycle-outcome {
