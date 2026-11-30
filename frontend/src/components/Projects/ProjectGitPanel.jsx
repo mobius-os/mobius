@@ -39,7 +39,7 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
   const status = statusQuery.data || null
   const summary = remoteSyncPresentation(status)
   const actions = remoteSyncActions(status)
-  useEffect(() => { setPushReview(false) }, [status?.head, status?.push_branch, status?.ahead, status?.behind, status?.dirty])
+  useEffect(() => { setPushReview(false) }, [status?.repository, status?.head, status?.push_branch, status?.ahead, status?.behind, status?.dirty])
 
   async function prepare() {
     if (busy) return
@@ -96,7 +96,7 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
         ? await api.projects.fetchRemote(project.id)
         : action === 'pull'
           ? await api.projects.pullRemote(project.id, status.head)
-          : await api.projects.pushRemote(project.id, status.head, status.push_branch)
+          : await api.projects.pushRemote(project.id, status.head, status.push_branch, status.repository)
       const next = await jsonOrThrow(response, `${action} failed:`)
       await statusQuery.refetch()
       await Promise.all([
