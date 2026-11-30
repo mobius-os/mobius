@@ -1105,7 +1105,7 @@ def test_repair_exact_destination_identity_and_rights_are_required(monkeypatch, 
     return SimpleNamespace(stdout=json.dumps(value))
   with pytest.raises(HTTPException):
     repo, live = repairs._live_head(gh, "/tmp", target)
-    repairs._head_destination(gh, "/tmp", live)
+    repairs._head_destination(gh, "/tmp", live, repo)
 
 
 def test_new_takeover_requires_preview_hash_not_merely_mode_scope(setup, monkeypatch):
