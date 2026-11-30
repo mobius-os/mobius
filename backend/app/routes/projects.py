@@ -687,7 +687,7 @@ async def _save_project_file(
       expected_revision=expected_revision, check_expected=not force,
     )
     try:
-      _txn, [outcome] = await asyncio.to_thread(
+      _txn, [outcome] = await settled.run_settled(
         project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
         actor_key=actor, display_name=author or by, txn_id=txn_id,
       )
@@ -2940,7 +2940,7 @@ async def delete_project_file(
       # One file goes through the write path: kept as a version, recorded.
       actor, by = _change_actor(principal)
       try:
-        _txn, outcomes = await asyncio.to_thread(
+        _txn, outcomes = await settled.run_settled(
           project_mutations.apply_changes, project_id=str(project.id), root=root,
           changes=[project_mutations.Change(
             path=path, content=None, base_revision=expected or workspace_files.file_revision(target),
@@ -2960,7 +2960,7 @@ async def delete_project_file(
     if not target.is_dir():
       raise HTTPException(404, "File not found.")
     # A folder is removed whole; every file in it is kept as a version first.
-    await asyncio.to_thread(project_versions.keep_tree, project.id, target)
+    await settled.run_settled(project_versions.keep_tree, project.id, target)
     shutil.rmtree(target)
   project.updated_at = now_naive_utc()
   change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
