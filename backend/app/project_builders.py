@@ -38,7 +38,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
-from app import project_git, workspace_files
+from app import build_confinement, project_git, workspace_files
 from app.project_templates import linked_app_id
 from app.terminal_output import strip_terminal_noise
 from app.timeutil import now_naive_utc
@@ -497,17 +497,48 @@ async def _drain_to_log(stream: asyncio.StreamReader, log_file) -> None:
 
 
 async def _run_provider_script(
-  *, script: Path, root: Path, source: str, output_dir: Path,
-  artifact_id: str, log_path: Path,
+  *, script: Path, app_source: Path, root: Path, source: str,
+  output_dir: Path, artifact_id: str, log_path: Path,
 ) -> None:
   """Run one manifest-reviewed on-demand app job for a Project artifact."""
+  if not build_confinement.available():
+    # Fail closed: collaborator-authored source never builds unconfined.
+    _write_log(log_path, "")
+    raise RuntimeError(build_confinement.UNAVAILABLE_MESSAGE)
   env = _provider_script_env(
     root=root, source=source, output_dir=output_dir, artifact_id=artifact_id,
   )
   if output_dir.exists():
     shutil.rmtree(output_dir)
   output_dir.mkdir(parents=True, exist_ok=True)
-  cmd = ["bash", str(script)]
+  from app.config import get_settings
+
+  home_cache = env.get("XDG_CACHE_HOME") or f"{env.get('HOME', '~')}/.cache"
+  caches = [
+    Path(get_settings().data_dir) / ".cache" / "tectonic",
+    Path(home_cache).expanduser(),
+  ]
+  for cache in caches:
+    try:
+      cache.mkdir(parents=True, exist_ok=True)
+    except OSError:
+      pass
+  build_tmp = Path(tempfile.mkdtemp(prefix="mobius-build-"))
+  env.update({"TMPDIR": str(build_tmp), "TMP": str(build_tmp), "TEMP": str(build_tmp)})
+  cmd = build_confinement.confined_command(
+    ["bash", str(script)],
+    read_only=[root, app_source],
+    read_write=[output_dir.parent, *caches, build_tmp],
+  )
+  try:
+    await _run_confined(cmd, script=script, root=root, env=env, log_path=log_path)
+  finally:
+    shutil.rmtree(build_tmp, ignore_errors=True)
+
+
+async def _run_confined(
+  cmd: list[str], *, script: Path, root: Path, env: dict[str, str], log_path: Path,
+) -> None:
   with open(log_path, "wb") as log_file:
     log_file.write(f"$ {script.name}\n".encode())
     log_file.flush()
@@ -741,6 +772,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
             raise RuntimeError("artifact provider is unavailable")
           await _run_provider_script(
             script=script,
+            app_source=app_source,
             root=root,
             source=source,
             output_dir=staged,

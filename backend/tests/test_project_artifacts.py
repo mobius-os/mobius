@@ -404,6 +404,98 @@ def test_app_contributed_builder_runs_reviewed_script_and_serves_output(
   assert output.text == "<h1>Project-owned</h1>"
 
 
+def _provider_project(client, auth, db, script_body):
+  source = Path(os.environ["DATA_DIR"]) / "apps" / "confined"
+  (source / "templates").mkdir(parents=True)
+  (source / "templates" / "main.deck").write_text("<h1>In project</h1>")
+  (source / "project-builder.sh").write_text(
+    "#!/usr/bin/env bash\nset -euo pipefail\n" + script_body,
+  )
+  db.add(models.App(
+    name="Confined", description="", jsx_source="", slug="confined",
+    source_dir=str(source), version="1.0.0",
+    project_templates_json=[{
+      "id": "deck", "name": "Deck", "files": {"main.deck": "templates/main.deck"},
+      "artifact_types": [{
+        "id": "deck", "name": "Deck", "extensions": ["deck"], "preview": "html",
+        "script": "project-builder.sh", "output": "preview.html",
+      }],
+    }],
+  ))
+  db.commit()
+  project = client.post(
+    "/api/projects", headers=auth,
+    json={"name": "Confined", "template_id": "confined:deck"},
+  ).json()
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"id": "deck", "name": "Deck", "builder": "deck", "source": "main.deck"},
+  )
+  assert created.status_code == 201, created.text
+  return project
+
+
+def _log(client, auth, project_id):
+  return client.get(
+    f"/api/projects/{project_id}/artifacts/deck/log", headers=auth,
+  ).json()["log"]
+
+
+def test_provider_build_cannot_read_server_files_outside_the_project(
+  client, auth, db,
+):
+  secret = Path(os.environ["DATA_DIR"]) / ".confinement-secret"
+  secret.write_text("SERVER-ONLY-VALUE")
+  project = _provider_project(client, auth, db, (
+    f"cat {secret} > \"$PROJECT_OUTPUT_DIR/preview.html\" || true\n"
+    f"cat {secret} || true\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert "SERVER-ONLY-VALUE" not in _log(client, auth, project["id"])
+  output = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  )
+  assert "SERVER-ONLY-VALUE" not in output.text
+
+
+def test_confined_provider_build_still_reads_project_and_writes_output(
+  client, auth, db,
+):
+  project = _provider_project(client, auth, db, (
+    "echo scratch > \"$TMPDIR/work\" 2>/dev/null\n"
+    "cat \"$PROJECT_ROOT/$PROJECT_SOURCE\" \"$TMPDIR/work\" "
+    "> \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "ok"
+  output = client.get(
+    f"/api/projects/{project['id']}/artifacts/deck/output/preview.html",
+    headers=auth,
+  )
+  assert output.text == "<h1>In project</h1>scratch\n"
+
+
+def test_provider_build_fails_closed_without_isolation(
+  client, auth, db, monkeypatch, tmp_path,
+):
+  from app import build_confinement
+
+  marker = tmp_path / "ran"
+  project = _provider_project(client, auth, db, f"touch {marker}\n")
+  monkeypatch.setattr(build_confinement, "available", lambda: False)
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert not marker.exists()
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "error"
+  assert build_confinement.UNAVAILABLE_MESSAGE in _log(client, auth, project["id"])
+
+
 def test_malformed_artifacts_json_never_500s(client, auth, db):
   project = _make_project(client, auth)
   row = db.get(models.Project, project["id"])
