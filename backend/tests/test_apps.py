@@ -896,11 +896,28 @@ def test_invalid_zone_cadence_does_not_suppress_healthy_app_cron(
     "99 * * * *", "0 25 * * *", "0 0 0 * *", "0 0 * 13 *",
     "0 0 * * 8", "*/0 * * * *", "1-0 * * * *", "1,,2 * * * *",
     f"*/{'9' * 4500} * * * *", "٠ * * * *", "0 * * * *\n",
+    # Debian cron refuses a step after a single number and the whole crontab
+    # install fails with it, which keeps cron off for every app at boot.
+    "5/15 * * * *", "0 9/2 * * *", "0 0 * * 1/2", "1,5/10 * * * *",
+    # Digit-padded tokens: no field needs more than two digits, and cron's
+    # number parser refuses long ones.
+    f"{'0' * 200}5 * * * *", "*/015 * * * *", "0 0 * * 001-005",
   ],
 )
 def test_cron_contract_rejects_values_the_scaffold_cannot_install(cron):
   with pytest.raises(ManifestContractError):
     validate_cron_expr(cron)
+
+
+@pytest.mark.parametrize(
+  "cron",
+  [
+    "*/15 * * * *", "5-59/15 * * * *", "0 9-17/2 * * 1-5", "00 09 * * *",
+    "0,30 * 1-31/2 */3 0-7",
+  ],
+)
+def test_cron_contract_accepts_steps_over_star_or_range(cron):
+  validate_cron_expr(cron)
 
 
 def test_app_schedules_expose_zone_declaration(client, auth):

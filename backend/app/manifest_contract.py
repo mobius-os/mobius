@@ -344,8 +344,15 @@ def validate_cron_expr(expr: str) -> None:
         _fail(f"schedule.default has an empty {label} item: {expr!r}")
       base, separator, step_text = item.partition("/")
       if separator:
-        if "/" in step_text or not step_text.isdigit():
+        if "/" in step_text or not step_text.isdigit() or len(step_text) > 2:
           _fail(f"schedule.default has an invalid {label} step: {expr!r}")
+        # Debian cron accepts a step only after `*` or `a-b`; `5/15` makes
+        # it refuse the whole crontab install.
+        if base != "*" and "-" not in base:
+          _fail(
+            f"schedule.default has a {label} step without `*` or a range "
+            f"(use e.g. `5-59/15`): {expr!r}"
+          )
         try:
           step = int(step_text)
         except ValueError:
@@ -355,7 +362,11 @@ def validate_cron_expr(expr: str) -> None:
       if base == "*":
         continue
       start_text, dash, end_text = base.partition("-")
-      if not start_text.isdigit() or (dash and not end_text.isdigit()) or "-" in end_text:
+      if (
+        not start_text.isdigit() or (dash and not end_text.isdigit())
+        or "-" in end_text or len(start_text) > 2 or len(end_text) > 2
+      ):
+        # No field needs more than two digits; cron cannot parse long ones.
         _fail(f"schedule.default has an invalid {label} value: {expr!r}")
       try:
         start = int(start_text)
