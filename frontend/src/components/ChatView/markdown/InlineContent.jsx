@@ -241,6 +241,14 @@ function resolveStaticImageSrc(href) {
   return src
 }
 
+function chatMediaSrc(rawSrc, param) {
+  const src = `${BASE}${new URL(rawSrc, location.origin).pathname}${param}`
+  // Generated files have no display derivative (preview only selects
+  // inline delivery), so the viewer reuses the transcript's URL rather
+  // than downloading the original a second time.
+  return src.includes('/generated-files/') ? previewSrcForChatMedia(src) : src
+}
+
 export function ExpandableImage({
   href,
   alt,
@@ -258,6 +266,8 @@ export function ExpandableImage({
 
   const rawSrc = safeImageHref(href)
   const mediaChatId = rawSrc ? getMediaChatId(rawSrc) : null
+  const rawSrcRef = useRef(rawSrc)
+  rawSrcRef.current = rawSrc
   const previewSrc = resolvedSrc
     ? previewSrcForChatMedia(resolvedSrc)
     : null
@@ -297,11 +307,7 @@ export function ExpandableImage({
       // Media path: fetch a short-lived media token, never the owner JWT in URL.
       mediaTokenParam(mediaChatId).then(param => {
         if (cancelled) return
-        const src = `${BASE}${new URL(rawSrc, location.origin).pathname}${param}`
-        // Generated files have no display derivative (preview only selects
-        // inline delivery), so the viewer reuses the transcript's URL rather
-        // than downloading the original a second time.
-        setResolvedSrc(src.includes('/generated-files/') ? previewSrcForChatMedia(src) : src)
+        setResolvedSrc(chatMediaSrc(rawSrc, param))
       })
     } else {
       // Non-media API path or external URL: use owner token (or no token for external).
@@ -309,6 +315,20 @@ export function ExpandableImage({
     }
     return () => { cancelled = true }
   }, [rawSrc, mediaChatId, dimensionError])
+
+  // The media token in resolvedSrc was minted at mount and lives 15 minutes.
+  // Opening the original or retrying a failed (late, lazy) preview asks the
+  // token cache again, which mints a new one once the old one nears expiry.
+  function withFreshSrc(next) {
+    if (!mediaChatId) return next(resolvedSrc)
+    const requested = rawSrc
+    mediaTokenParam(mediaChatId).then(param => {
+      if (rawSrcRef.current !== requested) return
+      const src = param ? chatMediaSrc(requested, param) : resolvedSrc
+      if (src !== resolvedSrc) setResolvedSrc(src)
+      next(src)
+    })
+  }
 
   useEffect(() => {
     if (resolvedSrc && onResolved) {
@@ -341,11 +361,13 @@ export function ExpandableImage({
         disabled={!resolvedSrc}
         onClick={() => {
           if (!resolvedSrc) return
-          if (onOpen) onOpen(imageIndex, { href, src: resolvedSrc, alt })
-          else {
-            historyDismiss.open()
-            setOpen(true)
-          }
+          withFreshSrc(src => {
+            if (onOpen) onOpen(imageIndex, { href, src, alt })
+            else {
+              historyDismiss.open()
+              setOpen(true)
+            }
+          })
         }}
       >
         {previewState !== 'loaded' && (
@@ -361,7 +383,15 @@ export function ExpandableImage({
             loading={loading || 'lazy'}
             decoding="async"
             onLoad={() => setPreviewResult({ src: previewSrc, state: 'loaded' })}
-            onError={() => setPreviewResult({ src: previewSrc, state: 'failed' })}
+            onError={() => {
+              const failed = previewSrc
+              withFreshSrc(src => {
+                // Retry once with a new token; the same URL failing again is final.
+                if (previewSrcForChatMedia(src) === failed) {
+                  setPreviewResult({ src: failed, state: 'failed' })
+                }
+              })
+            }}
           />
         )}
       </button>
