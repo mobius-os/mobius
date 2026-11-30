@@ -2146,6 +2146,8 @@ export default function useScrollMode({
         gesture.touchEndChecked = false
       }
       onUserInput(event)
+      // A press inside the owner-requests panel then holds its entry.
+      holdWorkedEntry(event)
     }
     // Pointerdown already owns an ordinary gesture. Client-coordinate math is
     // the only per-move work. Once per touch, a meaningful swipe toward the end
@@ -2276,7 +2278,6 @@ export default function useScrollMode({
     composerEditRunRef.current = runComposerTailIntent
 
     scrollEl.addEventListener('pointerdown', onPointerDownInput, { passive: true })
-    scrollEl.addEventListener('pointerdown', holdWorkedEntry, { passive: true })
     scrollEl.addEventListener('pointermove', onPointerMoveInput, { passive: true })
     // Observe intent without cancelling or moving either scroll surface.
     // The browser owns nested edge handoff and wheel/touch momentum.
@@ -2429,7 +2430,6 @@ export default function useScrollMode({
       scrollEl.removeEventListener('scroll', onScroll)
       scrollEl.removeEventListener('scrollend', settleReaderScroll)
       scrollEl.removeEventListener('pointerdown', onPointerDownInput)
-      scrollEl.removeEventListener('pointerdown', holdWorkedEntry)
       scrollEl.removeEventListener('pointermove', onPointerMoveInput)
       scrollEl.removeEventListener('wheel', onUserInput)
       scrollEl.removeEventListener('keydown', onUserInput)
