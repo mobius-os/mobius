@@ -1583,12 +1583,29 @@
 
     const OWNED_FONT_FAMILIES = new Set(['Inter', 'JetBrains Mono']);
 
+    // The shipped families the active theme's --font and --mono name. Every
+    // shipped face stays declared for themes that choose it, but waiting on a
+    // face no theme token names would download it and hold the app's first
+    // paint for nothing (the default --font is the platform's own UI font).
+    function themedOwnedFamilies() {
+      const root = getComputedStyle(document.documentElement);
+      const named = new Set();
+      for (const token of ['--font', '--mono']) {
+        for (const part of root.getPropertyValue(token).split(',')) {
+          const family = part.trim().replace(/^['"]|['"]$/g, '');
+          if (OWNED_FONT_FAMILIES.has(family)) named.add(family);
+        }
+      }
+      return named;
+    }
+
     async function settleOwnedFontsBeforeMount() {
       if (!document.fonts) return true;
+      const themed = themedOwnedFamilies();
       const specs = new Set();
       for (const face of document.fonts) {
         const family = String(face.family || '').replace(/^['"]|['"]$/g, '');
-        if (!OWNED_FONT_FAMILIES.has(family)) continue;
+        if (!themed.has(family)) continue;
         specs.add([
           face.style || 'normal', face.weight || '400', '14px', JSON.stringify(family)
         ].join(' '));
