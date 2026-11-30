@@ -459,6 +459,7 @@ class ReleasedClaim:
 
 
 _DELETED_OWNER_OUTCOME = "Owning chat was deleted before this action completed."
+STOPPED_HELPER_OUTCOME = "Owning helper was stopped before this action completed."
 
 
 def _stage_settle(
@@ -514,7 +515,7 @@ def _open_claims_for_chat(db: Session, chat_id: str):
 
 
 def stage_release_claims_for_chat(
-  db: Session, chat_id: str,
+  db: Session, chat_id: str, *, outcome: str = _DELETED_OWNER_OUTCOME,
 ) -> list[ReleasedClaim]:
   """Release a deleted chat's unfinished exact actions in the caller's txn.
 
@@ -522,17 +523,20 @@ def stage_release_claims_for_chat(
   action. Deleting the chat ends both responsibilities: followers may reclaim
   the action, while completed claims remain untouched as idempotency history.
   The caller commits the release atomically with the chat tombstone and then
-  nudges exact-Goal dependency delivery.
+  nudges exact-Goal dependency delivery. A stopped helper can never act again
+  either, so its cancellation releases its claims the same way with its own
+  ``outcome``; its chat still exists, so notices addressed to it stay open.
   """
-  _unresolved_transfer_notices(db).filter(
-    models.AgentWorkClaimRevocation.recipient_chat_id == chat_id,
-  ).update({models.AgentWorkClaimRevocation.outcome: "recipient_deleted",
-            models.AgentWorkClaimRevocation.closed_at: now_naive_utc()},
-           synchronize_session=False)
+  if outcome == _DELETED_OWNER_OUTCOME:
+    _unresolved_transfer_notices(db).filter(
+      models.AgentWorkClaimRevocation.recipient_chat_id == chat_id,
+    ).update({models.AgentWorkClaimRevocation.outcome: "recipient_deleted",
+              models.AgentWorkClaimRevocation.closed_at: now_naive_utc()},
+             synchronize_session=False)
   released = [
     settled for row in _open_claims_for_chat(db, chat_id)
     if (settled := _stage_settle(
-      db, row, complete=False, outcome=_DELETED_OWNER_OUTCOME,
+      db, row, complete=False, outcome=outcome,
     )) is not None
   ]
   db.flush()
