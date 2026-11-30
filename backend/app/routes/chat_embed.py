@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
-from app import auth, browser_access, models
+from app import app_consent, auth, browser_access, models
 from app.browser_access import BrowserLineage
 from app.config import get_settings
 from app.database import get_db
@@ -167,6 +167,7 @@ def exchange_embed_capability(
     or owner.token_epoch != grant.owner_epoch
     or app is None
     or app.token_nonce != grant.app_nonce
+    or app_consent.dormant(app)
     or chat is None
     or chat.created_by_app_id != grant.app_id
   ):

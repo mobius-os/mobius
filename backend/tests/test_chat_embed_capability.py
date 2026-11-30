@@ -508,3 +508,52 @@ def test_embed_session_keeps_the_minting_agents_lineage(client, owner_token, cha
     headers=_embed_headers(owner_embed),
   )
   assert owner_answer.status_code != 409
+
+
+def test_consent_revocation_ends_embed_sessions_and_pending_grants(
+  client, owner_token, db,
+):
+  """Taking back a Store app's acceptance ends its embedded chat at once:
+  live sessions, their media tokens, and grants minted before the revoke."""
+  from app import app_consent
+  from app.deps import chat_embed_session_is_active
+  from tests.test_app_consent import _app, _contract
+
+  owner_headers = {"Authorization": f"Bearer {owner_token}"}
+  contract = _contract(github_access=True)
+  app = _app(db, "embedconsent", contract=contract,
+             accepted=app_consent.platform_acceptance(contract))
+  minted = client.post(
+    "/api/auth/app-token", json={"app_id": app.id}, headers=owner_headers,
+  )
+  assert minted.status_code == 200, minted.text
+  app_token = minted.json()["token"]
+  chat_id = _make_chat(client, app_token)
+  live = _exchange(client, _mint(client, app_token, chat_id, "embed-consent-live"),
+                   "embed-consent-live")
+  assert live.status_code == 200, live.text
+  session = live.json()
+  headers = _embed_headers(session)
+  pending = _mint(client, app_token, chat_id, "embed-consent-pending")
+  assert client.post(
+    f"/api/chats/{chat_id}/uploads",
+    files={"files": ("note.txt", b"hello", "text/plain")}, headers=headers,
+  ).status_code == 200
+  media_token = client.post(
+    f"/api/chats/{chat_id}/media-token", headers=headers,
+  ).json()["token"]
+  session_id = auth.decode_access_token(session["token"])["embed_session"]
+  assert chat_embed_session_is_active(session_id)
+
+  revoked = client.delete(f"/api/apps/{app.id}/consent", headers=owner_headers)
+  assert revoked.status_code == 200, revoked.text
+
+  assert client.get(f"/api/chats/{chat_id}", headers=headers).status_code == 401
+  assert client.post(
+    f"/api/chats/{chat_id}/media-token", headers=headers,
+  ).status_code == 401
+  assert client.get(
+    f"/api/chats/{chat_id}/uploads/note.txt?token={media_token}",
+  ).status_code == 401
+  assert not chat_embed_session_is_active(session_id)
+  assert _exchange(client, pending, "embed-consent-pending").status_code == 401

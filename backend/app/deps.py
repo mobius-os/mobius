@@ -378,6 +378,7 @@ def resolve_media_or_header_owner(
       or grant.owner_epoch != owner.token_epoch
       or app is None
       or app.token_nonce != app_nonce
+      or app_consent.dormant(app)
       or chat is None
       or chat.created_by_app_id != app_id
       or not chat_embed_grant_is_latest_consumed(db, grant)
@@ -612,7 +613,9 @@ def _enforce_chat_embed_scope(
     models.App.id == app_id,
     models.App.deleted_at.is_(None),
   ).first()
-  if app is None or app.token_nonce != app_nonce:
+  # A dormant app (its acceptance taken back, or an update awaiting approval)
+  # has no live authority, so its embedded chat ends with its frame token.
+  if app is None or app.token_nonce != app_nonce or app_consent.dormant(app):
     raise HTTPException(status_code=401, detail="Chat embed app is no longer valid.")
   grant = db.query(models.ChatEmbedGrant).filter(
     models.ChatEmbedGrant.session_id == session_id,
@@ -1164,6 +1167,7 @@ def chat_embed_session_is_active(session_id: str | None) -> bool:
       and grant.session_expires_at > now_naive_utc()
       and app is not None
       and app.token_nonce == grant.app_nonce
+      and not app_consent.dormant(app)
       and chat is not None
       and chat.created_by_app_id == grant.app_id
       and owner is not None
