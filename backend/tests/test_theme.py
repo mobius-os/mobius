@@ -719,3 +719,46 @@ def test_default_cards_and_highlights_stand_apart_from_the_page_in_both_modes():
   assert _LIGHT_DEFAULTS["--surface"].lower() != _LIGHT_DEFAULTS["--bg"].lower()
   assert "--surface: #f6f5f3" in light
   assert "--surface: #171717" in dark
+
+
+_SAVED_DARK = (":root {\n  color-scheme: dark;\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
+               "  --surface-2: #212121;\n  --accent: #ff00aa;\n}\n.x { background: var(--surface); }\n")
+_SAVED_LIGHT = (":root {\n  --bg: #F0EEEB;\n  --surface: #ffffff;\n  --surface-2: #e8e6e2;\n"
+                "  --text: #1c1b1a;\n}\n")
+
+
+def test_retired_default_page_palettes_move_to_the_current_defaults(tmp_path):
+  """An install that toggled light/dark saved the old default page colours;
+  they move to the new ones and everything else, the owner's accent included,
+  stays byte for byte."""
+  from app.theme import migrate_retired_default_palette
+
+  path = _write_theme(tmp_path, _SAVED_DARK)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  assert path.read_text(encoding="utf-8") == _SAVED_DARK.replace("--bg: #0d0d0d", "--bg: #000000")
+  assert len(list((tmp_path / "shared").glob("theme.css.bak-*"))) == 1
+  assert migrate_retired_default_palette(str(tmp_path)) is False  # once only
+
+  path = _write_theme(tmp_path, _SAVED_LIGHT)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  out = path.read_text(encoding="utf-8")
+  assert "--bg: #ffffff;" in out and "--surface: #f6f5f3;" in out
+  assert "--surface-2: #e8e6e2;" in out and "--text: #1c1b1a;" in out
+
+
+def test_a_palette_the_owner_changed_is_never_migrated(tmp_path):
+  """Any base colour off the retired set, or a second declaration of one, means
+  the owner made the palette their own: the file is left untouched."""
+  from app.theme import migrate_retired_default_palette
+
+  for css in (
+    _SAVED_DARK.replace("--surface: #171717", "--surface: #181818"),
+    _SAVED_LIGHT.replace("--surface: #ffffff", "--surface: #fafafa"),
+    _SAVED_DARK + ".panel { --bg: #0d0d0d; }\n",
+    ":root { --bg: #0d0d0d; }\n",
+  ):
+    path = _write_theme(tmp_path, css)
+    assert migrate_retired_default_palette(str(tmp_path)) is False, css
+    assert path.read_text(encoding="utf-8") == css
+  (tmp_path / "shared" / "theme.css").unlink()
+  assert migrate_retired_default_palette(str(tmp_path)) is False

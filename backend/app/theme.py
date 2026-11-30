@@ -321,6 +321,54 @@ def migrate_theme_surface2_token(data_dir: str) -> bool:
     return True
 
 
+# Shipped page palettes that later defaults replaced. A toggle or save writes
+# the actual colours into theme.css, so an install that ever switched mode
+# keeps these values instead of following the new defaults. Each entry is the
+# complete identifying set (an owner who changed any of them chose their own
+# palette) and the values it moves to.
+_RETIRED_PAGE_PALETTES = (
+  # 2026-11: a true black dark page.
+  ({"--bg": "#0d0d0d", "--surface": "#171717", "--surface-2": "#212121"},
+   {"--bg": "#000000"}),
+  # 2026-11: a white light page with faint warm-grey cards.
+  ({"--bg": "#f0eeeb", "--surface": "#ffffff", "--surface-2": "#e8e6e2"},
+   {"--bg": "#ffffff", "--surface": "#f6f5f3"}),
+)
+
+
+def _root_declaration_re(name: str) -> re.Pattern:
+  return re.compile(rf"(?<![\w-]){re.escape(name)}(\s*:\s*)(#[0-9a-fA-F]{{3,8}})(?=\s*[;}}])")
+
+
+def migrate_retired_default_palette(data_dir: str) -> bool:
+  """Move a saved theme.css that still carries a retired default page palette
+  to the current one, once and in place.
+
+  Only a theme whose base colours exactly equal one retired default set, each
+  declared once, is rewritten; any other value means the owner chose it and the
+  file is left alone. Like `migrate_theme_surface2_token`, it snapshots the
+  prior file before an atomic write, preserves every other byte, and returns
+  True only when it changed the file.
+  """
+  path = Path(data_dir) / "shared" / "theme.css"
+  with THEME_CSS_LOCK:
+    try:
+      content = path.read_text(encoding="utf-8")
+    except OSError:
+      return False
+    for retired, current in _RETIRED_PAGE_PALETTES:
+      found = {name: _root_declaration_re(name).findall(content) for name in retired}
+      if not all(len(values) == 1 and values[0][1].lower() == retired[name]
+                 for name, values in found.items()):
+        continue
+      migrated = content
+      for name, value in current.items():
+        migrated = _root_declaration_re(name).sub(lambda m: f"{name}{m.group(1)}{value}", migrated, count=1)
+      _write_theme_css(data_dir, migrated)
+      return True
+    return False
+
+
 def reset_theme_override(data_dir: str) -> dict:
   """Moves /data/shared/theme.css aside so DEFAULT_THEME paints again.
 
