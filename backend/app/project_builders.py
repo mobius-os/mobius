@@ -32,6 +32,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import time
 import tempfile
 import unicodedata
@@ -527,7 +528,9 @@ async def _run_provider_script(
   env.update({"TMPDIR": str(build_tmp), "TMP": str(build_tmp), "TEMP": str(build_tmp)})
   cmd = build_confinement.confined_command(
     ["bash", str(script)],
-    read_only=[root, app_source],
+    # The server's own Python environment (a virtualenv outside /usr in CI or
+    # development) stays readable so builders can run python3 from PATH.
+    read_only=[root, app_source, *{Path(sys.prefix), Path(sys.base_prefix)}],
     read_write=[output_dir.parent, *caches, build_tmp],
   )
   try:

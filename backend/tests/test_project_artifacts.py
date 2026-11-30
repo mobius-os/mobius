@@ -480,6 +480,29 @@ def test_confined_provider_build_still_reads_project_and_writes_output(
   assert output.text == "<h1>In project</h1>scratch\n"
 
 
+def test_confined_provider_build_can_run_the_servers_own_python(
+  client, auth, db, monkeypatch, tmp_path,
+):
+  """A server running from a virtualenv outside /usr (as in CI) can still
+  run python3 from PATH inside the confined build."""
+  import subprocess
+  import sys
+
+  venv = tmp_path / "server-venv"
+  subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+  monkeypatch.setattr(sys, "prefix", str(venv))
+  monkeypatch.setenv("PATH", f"{venv / 'bin'}{os.pathsep}{os.environ['PATH']}")
+  project = _provider_project(client, auth, db, (
+    "python3 -c \"print('<p>python ran</p>')\" > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+  ))
+
+  asyncio.run(project_builders.run_build(project["id"], "deck"))
+
+  assert _artifact(client, auth, project["id"], "deck")["status"] == "ok", _log(
+    client, auth, project["id"],
+  )
+
+
 def test_provider_build_fails_closed_without_isolation(
   client, auth, db, monkeypatch, tmp_path,
 ):
