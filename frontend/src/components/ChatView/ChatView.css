@@ -32,10 +32,10 @@
    ║        - Same background: the page colour at 60%           ║
    ║          (--composer-backdrop-color).                      ║
    ║        - Same backdrop-filter: blur(0.8px)                 ║
-   ║          (--composer-backdrop-blur), declared -webkit-     ║
-   ║          first, standard last (the build keeps the         ║
-   ║          standard one; current Chrome ignores the          ║
-   ║          prefixed form).                                   ║
+   ║          (--composer-backdrop-blur). Write only the        ║
+   ║          standard property: the build adds the -webkit-    ║
+   ║          form, and a hand-written one after it would       ║
+   ║          replace the standard one (Chrome ignores it).     ║
    ║        - Pill min-height 48px === + button 48×48.          ║
    ║        - Same hairline border-color.                       ║
    ║      Touching one without the other breaks the visual      ║
@@ -279,7 +279,6 @@
   line-height: 1.2;
   cursor: pointer;
   backdrop-filter: blur(12px) saturate(135%);
-  -webkit-backdrop-filter: blur(12px) saturate(135%);
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
@@ -2606,7 +2605,6 @@
   right: 0;
   top: -100px;
   bottom: calc(0px - var(--chat-foot-safe-bottom));
-  -webkit-backdrop-filter: blur(0.5px);
   backdrop-filter: blur(0.5px);
   -webkit-mask-image: linear-gradient(to bottom, transparent 30%, #000 70%);
   mask-image: linear-gradient(to bottom, transparent 30%, #000 70%);
@@ -2716,7 +2714,6 @@
   font-size: 12px;
   line-height: 1.35;
   backdrop-filter: blur(12px) saturate(140%);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
 }
 
 .chat__offline-note--error {
@@ -2865,7 +2862,6 @@
 .chat__pill,
 .chat__plus {
   background-color: var(--composer-backdrop-color);
-  -webkit-backdrop-filter: blur(var(--composer-backdrop-blur));
   backdrop-filter: blur(var(--composer-backdrop-blur));
 }
 
@@ -3145,7 +3141,6 @@
   border: 1px solid var(--accent); /* CONTRACT: vivid accent line */
   background: color-mix(in srgb, var(--accent) 16%, color-mix(in srgb, var(--surface) 78%, transparent));
   backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   color: var(--accent-text, var(--accent)); /* CONTRACT: text-safe accent text */
   font-size: 12px;
   font-weight: 600;
@@ -3186,7 +3181,6 @@
   border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
   background: color-mix(in srgb, var(--surface) 45%, transparent);
   backdrop-filter: blur(12px) saturate(140%);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
   color: color-mix(in srgb, var(--text) 78%, transparent);
   cursor: pointer;
   /* Same entrance + press behavior as the nudges (no fill mode — a filled
@@ -4233,7 +4227,6 @@
   background: color-mix(in srgb, var(--surface) 78%, transparent); /* CONTRACT: frosted surface floor over the chat */
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on the frosted card */
   backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   font-size: var(--chat-status-font-size);
   line-height: 1.3;
   animation: progress-rail-in 0.22s ease both;
@@ -4453,7 +4446,6 @@
   background: color-mix(in srgb, var(--surface) 78%, transparent);
   border: 1px solid var(--border-light);
   backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   font-size: 12px;
   line-height: 1.3;
   animation: progress-rail-in 0.22s ease both;
@@ -4500,7 +4492,6 @@
   border-radius: 12px;
   background: color-mix(in srgb, var(--surface) 78%, transparent);
   backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   transition: border-color 140ms ease, background 140ms ease;
 }
 
@@ -4651,7 +4642,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__handoffs .chat__wait-card {
   background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
   backdrop-filter: none;
-  -webkit-backdrop-filter: none;
 }
 
 /* A collapsed wait is one line: what it waits for, then its countdown. */

@@ -1,8 +1,11 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+// The production CSS minifier: Vite depends on it directly and minifies the
+// shell's CSS with it.
+import { transform } from 'lightningcss'
 
 // CSS invariants the manual scroll model depends on (CLAUDE.md "Chat UX —
 // non-negotiable constraints"). These live in ChatView.css but were asserted
@@ -153,9 +156,7 @@ test('the handoff stack respects measured keyboard room and owns the only helper
 test('the field and Brain share one backdrop while idle and typing', () => {
   const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
   assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
-  for (const prefix of ['-webkit-', '']) {
-    assert.ok(shared.split('\n').includes(`  ${prefix}backdrop-filter: blur(var(--composer-backdrop-blur));`))
-  }
+  assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
   assert.match(css, /--composer-backdrop-blur: 0\.8px;/)
   assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
   assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
@@ -185,4 +186,29 @@ test('the fade below the composer starts at the field on desktop too', () => {
   assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ padding-bottom: 20px; \}\s*\}/,
     'the desktop gutter it follows')
   assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ --chat-foot-fade-room: 20px; \}\s*\}/)
+})
+
+// The composer's blur (and every other frosted surface) must survive the
+// production build. A hand-written -webkit-backdrop-filter after the standard
+// declaration makes the minifier keep only the prefixed form, which current
+// Chrome ignores: the surface blurs in development and silently loses its blur
+// in production. Vite's default target still includes Safari 16, so the
+// minifier adds the prefix itself when only the standard property is written.
+test('every blurred surface keeps the standard backdrop-filter after minification', () => {
+  const src = join(dir, '..', '..', '..')
+  const targets = { chrome: 107 << 16, edge: 107 << 16, firefox: 104 << 16, safari: 16 << 16 }
+  const cssFiles = (folder) => readdirSync(folder).flatMap((name) => {
+    const path = join(folder, name)
+    if (statSync(path).isDirectory()) return cssFiles(path)
+    return name.endsWith('.css') ? [path] : []
+  })
+  const lost = cssFiles(src).flatMap((path) => {
+    const built = transform({
+      filename: path, code: readFileSync(path), minify: true, targets, errorRecovery: true,
+    }).code.toString()
+    const standard = (built.match(/[;{]backdrop-filter:/g) || []).length
+    const prefixed = (built.match(/-webkit-backdrop-filter:/g) || []).length
+    return standard === prefixed ? [] : [`${relative(src, path)}: ${standard} standard, ${prefixed} prefixed`]
+  })
+  assert.deepEqual(lost, [], 'write only backdrop-filter; the build adds the -webkit- form')
 })
