@@ -113,6 +113,11 @@ def mint_embed_capability(
     owner_epoch=principal.owner.token_epoch,
     browser_grant_id=principal.browser_grant_id,
     browser_session_id=principal.browser.session_id if principal.browser else None,
+    # Keep the minting token's agent lineage (auth.create_app_token): the
+    # session must stay that helper's or agent's, never clean owner input.
+    delegation_id=principal.delegation_id,
+    delegation_chat=principal.delegation_chat,
+    via_agent_chat=principal.via_agent_chat,
     role="participant",
     operations_json=list(PARTICIPANT_OPERATIONS),
     expires_at=expires_at,
@@ -230,6 +235,9 @@ def exchange_embed_capability(
     "instance_id": grant.instance_id,
     "role": grant.role,
     "operations": list(grant.operations_json or []),
+    "delegation_id": grant.delegation_id,
+    "delegation_chat": grant.delegation_chat,
+    "via_agent_chat": grant.via_agent_chat,
   }
   db.commit()
 
@@ -245,6 +253,9 @@ def exchange_embed_capability(
     operations=claims["operations"],
     expires_delta=SESSION_TTL,
     browser=browser,
+    delegation_id=claims["delegation_id"],
+    delegation_chat=claims["delegation_chat"],
+    via_agent_chat=claims["via_agent_chat"],
   )
   return {
     "token": token,

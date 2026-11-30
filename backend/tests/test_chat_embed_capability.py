@@ -446,3 +446,65 @@ def test_an_embed_reads_its_own_dependency_text_and_no_other(client, owner_token
   assert "private-source" not in own.text and "Private" not in own.text
   assert client.get("/api/chat-waits/dependencies/other-dependency/text",
                     headers=headers).status_code in (403, 404)
+
+
+def _app_token_for(client, bearer, app_id):
+  response = client.post(
+    "/api/auth/app-token", json={"app_id": app_id},
+    headers={"Authorization": f"Bearer {bearer}"},
+  )
+  assert response.status_code == 200, response.text
+  return response.json()["token"]
+
+
+def _embed_from(client, app_token, chat_id, instance_id):
+  response = _exchange(client, _mint(client, app_token, chat_id, instance_id), instance_id)
+  assert response.status_code == 200, response.text
+  return response.json()
+
+
+def test_embed_session_keeps_the_minting_agents_lineage(client, owner_token, chat):
+  """An embed opened from a helper's or agent's app token stays that agent's:
+  the one-use exchange must not launder it into owner input."""
+  app_id, owner_app_token = _make_app(client, owner_token, "embed-lineage")
+  chat_id = _make_chat(client, owner_app_token)
+
+  owner_embed = _embed_from(client, owner_app_token, chat_id, "embed-owner-0001")
+  owner_claims = auth.decode_access_token(owner_embed["token"])
+  for claim in ("delegation_id", "delegation_chat", "via_agent_chat"):
+    assert claim not in owner_claims
+
+  helper = auth.create_agent_token(
+    chat.id, "test", 0, delegation_id="deleg-embed", delegation_chat=chat.id,
+  )
+  helper_embed = _embed_from(
+    client, _app_token_for(client, helper, app_id), chat_id, "embed-helper-0001",
+  )
+  claims = auth.decode_access_token(helper_embed["token"])
+  assert claims["delegation_id"] == "deleg-embed"
+  assert claims["delegation_chat"] == chat.id
+  resume = {"content": "continue", "continuation": "manual",
+            "resume_run_id": "run-1", "allow_low_storage": True}
+  refused = client.post(
+    f"/api/chats/{chat_id}/messages", json=resume, headers=_embed_headers(helper_embed),
+  )
+  assert refused.status_code == 403
+  assert refused.json()["detail"] == "Delegated agents cannot perform owner-confirmed controls."
+
+  agent = auth.create_agent_token(chat.id, "test", 0)
+  agent_embed = _embed_from(
+    client, _app_token_for(client, agent, app_id), chat_id, "embed-agent-0001",
+  )
+  assert auth.decode_access_token(agent_embed["token"])["via_agent_chat"] == chat.id
+  answered = client.post(
+    f"/api/chats/{chat_id}/question-answers", json={"answers": {"q": "yes"}},
+    headers=_embed_headers(agent_embed),
+  )
+  assert answered.status_code == 409
+  assert answered.json()["detail"] == "Agent card answers require an exact question_id."
+  # The owner's own embed is still owner input.
+  owner_answer = client.post(
+    f"/api/chats/{chat_id}/question-answers", json={"answers": {"q": "yes"}},
+    headers=_embed_headers(owner_embed),
+  )
+  assert owner_answer.status_code != 409

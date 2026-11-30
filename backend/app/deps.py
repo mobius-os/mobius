@@ -631,6 +631,9 @@ def _enforce_chat_embed_scope(
     or grant.role != role
     or grant.owner_epoch != payload.get("epoch", 0)
     or frozenset(grant.operations_json or []) != frozenset(operations)
+    or grant.delegation_id != payload.get("delegation_id")
+    or grant.delegation_chat != payload.get("delegation_chat")
+    or grant.via_agent_chat != payload.get("via_agent_chat")
     or not chat_embed_grant_is_latest_consumed(db, grant)
   ):
     raise HTTPException(status_code=401, detail="Chat embed session is invalid.")
@@ -648,6 +651,9 @@ def _enforce_chat_embed_scope(
     "session_id": session_id,
     "role": role,
     "operations": frozenset(operations),
+    "delegation_id": grant.delegation_id,
+    "delegation_chat": grant.delegation_chat,
+    "via_agent_chat": grant.via_agent_chat,
   }
 
 
@@ -963,8 +969,9 @@ def get_owner_or_delegated_owner_for_app_token(
 
 def is_owner_input_principal(principal: Principal) -> bool:
   """Whether this principal represents direct human/browser owner input."""
-  if principal.scope == "chat_embed" and principal.delegation_id is None:
-    return True
+  if principal.scope == "chat_embed":
+    # An embed opened from a helper's or agent's app token keeps that lineage.
+    return principal.delegation_id is None and principal.via_agent_chat is None
   return not (
     principal.scope != "owner"
     or principal.app_id is not None
@@ -1101,6 +1108,9 @@ def get_chat_view_principal(
     embed_session_id=embed["session_id"],
     embed_role=embed["role"],
     operations=embed["operations"],
+    delegation_id=embed["delegation_id"],
+    delegation_chat=embed["delegation_chat"],
+    via_agent_chat=embed["via_agent_chat"],
     browser=BrowserLineage.from_claims(payload),
   )
 

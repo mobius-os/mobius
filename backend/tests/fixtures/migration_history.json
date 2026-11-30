@@ -121,6 +121,7 @@
     "0108_chat_pending_revision": "3b00f74a78f05521779ac6585866ba8d8b357cf67f62b98065dc261ea93bc0b7",
     "0109_channel_feeds": "303c5153a2b788c1533aee335ae8109826c395b0a5d4236bc8843aa8c6e9e83f",
     "0110_schedule_state_out_of_app_data": "1943e2301ba344c5576dbd9bcf6d498c4daf63eee463b69ec8eb49f6f67302a1",
-    "0111_project_trust_and_repository": "91cdbf5621238fd4dda31c63762c6ec1617371952f5da21318637a92352ee1af"
+    "0111_project_trust_and_repository": "91cdbf5621238fd4dda31c63762c6ec1617371952f5da21318637a92352ee1af",
+    "0112_embed_delegation_lineage": "f9f061cc4512bc5ce8b72814cd27da3e913a31d2042aaad4ec126797927b9307"
   }
 }

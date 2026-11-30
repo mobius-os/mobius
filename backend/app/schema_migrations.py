@@ -5874,6 +5874,18 @@ def _add_embed_browser_lineage(eng) -> None:
         conn.execute(text(f"ALTER TABLE chat_embed_grants ADD COLUMN {name} {sqltype}"))
 
 
+def _add_embed_delegation_lineage(eng) -> None:
+  """Embedded app chats retain the agent lineage of the token that opened them."""
+  from sqlalchemy import inspect as sa_inspect, text
+  if not sa_inspect(eng).has_table("chat_embed_grants"):
+    return
+  columns = {c["name"] for c in sa_inspect(eng).get_columns("chat_embed_grants")}
+  with eng.begin() as conn:
+    for name, sqltype in (("delegation_id", "VARCHAR(64)"), ("delegation_chat", "VARCHAR(64)"), ("via_agent_chat", "VARCHAR(64)")):
+      if name not in columns:
+        conn.execute(text(f"ALTER TABLE chat_embed_grants ADD COLUMN {name} {sqltype}"))
+
+
 def _add_browser_account_grants(eng) -> None:
   from sqlalchemy import inspect as sa_inspect, text
   if not sa_inspect(eng).has_table("browser_access_grants"):
@@ -7592,6 +7604,7 @@ _SCHEMA_MIGRATIONS = (
   ("0109_channel_feeds", _add_channel_feeds),
   ("0110_schedule_state_out_of_app_data", _move_schedule_state_out_of_app_data),
   ("0111_project_trust_and_repository", _add_project_trust_and_repository),
+  ("0112_embed_delegation_lineage", _add_embed_delegation_lineage),
 )
 
 
