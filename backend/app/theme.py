@@ -336,7 +336,7 @@ _RETIRED_PAGE_PALETTES = (
 )
 
 
-def _root_declaration_re(name: str) -> re.Pattern:
+def _hex_declaration_re(name: str) -> re.Pattern:
   return re.compile(rf"(?<![\w-]){re.escape(name)}(\s*:\s*)(#[0-9a-fA-F]{{3,8}})(?=\s*[;}}])")
 
 
@@ -345,8 +345,10 @@ def migrate_retired_default_palette(data_dir: str) -> bool:
   to the current one, once and in place.
 
   Only a theme whose base colours exactly equal one retired default set, each
-  declared once, is rewritten; any other value means the owner chose it and the
-  file is left alone. Like `migrate_theme_surface2_token`, it snapshots the
+  declared once anywhere in the file, is rewritten; any other value or a second
+  declaration means the owner chose the palette and the file is left alone. An
+  owner who deliberately re-enters a complete retired set would see it moved
+  again on the next boot, which is accepted as vanishingly rare. Like `migrate_theme_surface2_token`, it snapshots the
   prior file before an atomic write, preserves every other byte, and returns
   True only when it changed the file.
   """
@@ -357,13 +359,13 @@ def migrate_retired_default_palette(data_dir: str) -> bool:
     except OSError:
       return False
     for retired, current in _RETIRED_PAGE_PALETTES:
-      found = {name: _root_declaration_re(name).findall(content) for name in retired}
+      found = {name: _hex_declaration_re(name).findall(content) for name in retired}
       if not all(len(values) == 1 and values[0][1].lower() == retired[name]
                  for name, values in found.items()):
         continue
       migrated = content
       for name, value in current.items():
-        migrated = _root_declaration_re(name).sub(lambda m: f"{name}{m.group(1)}{value}", migrated, count=1)
+        migrated = _hex_declaration_re(name).sub(lambda m: f"{name}{m.group(1)}{value}", migrated, count=1)
       _write_theme_css(data_dir, migrated)
       return True
     return False

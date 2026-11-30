@@ -2688,6 +2688,10 @@
 .chat-embed .chat { --chat-foot-safe-bottom: 0px; }
 .chat-embed .chat__foot {
   padding-bottom: 8px;
+  /* The fade starts at the field's bottom edge, so its room is this same
+     gutter; without it the desktop 20px room would start the fade 12px inside
+     the embedded field. */
+  --chat-foot-fade-room: 8px;
 }
 
 /* The form is a transparent shell. File chips render above the

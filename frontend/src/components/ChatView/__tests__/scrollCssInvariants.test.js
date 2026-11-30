@@ -193,6 +193,11 @@ test('the embedded chat zeroes its bottom gap at the one source the foot, fade a
   // No embedded rule pins a geometry piece by hand: each follows the shared gap,
   // so the fade cannot start inside the field when the device has a bottom inset.
   assert.doesNotMatch(css, /\.chat-embed \.chat__foot(::before|::after)?[^{]*\{[^}]*bottom: 0;/)
+  // Its fade starts at its own flat gutter, not the desktop composer's.
+  const embedFoot = ruleBody('.chat-embed .chat__foot')
+  const gutter = embedFoot.match(/padding-bottom:\s*(\d+px);/)?.[1]
+  assert.ok(gutter, 'the embedded foot sets its gutter')
+  assert.match(embedFoot, new RegExp(`--chat-foot-fade-room:\\s*${gutter};`))
 })
 
 // The composer's blur (and every other frosted surface) must survive the
