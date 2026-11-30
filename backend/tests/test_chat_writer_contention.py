@@ -730,7 +730,7 @@ def test_update_pending_preserves_non_text_fields(actor):
     {"role": "user", "content": "next", "ts": 20, "cid": "c-next"},
   ])
   result = _await(actor.submit(UpdatePending(
-    chat_id="c1", run_token="", cid="c-edit", content="after",
+    chat_id="c1", run_token="", cid="c-edit", content="after", owner_input=True,
   )))
   assert result["updated"] is True
   assert result["pending"] == [
@@ -871,11 +871,11 @@ def test_every_queue_mutation_advances_the_revision_it_reports(actor):
   assert _pending_revision() == 4
 
   edited = _await(actor.submit(UpdatePending(
-    chat_id="c1", run_token="", cid="c-a", content="edited",
+    chat_id="c1", run_token="", cid="c-a", content="edited", owner_input=True,
   )))
   assert edited["pending_revision"] == _pending_revision() == 5
   same = _await(actor.submit(UpdatePending(
-    chat_id="c1", run_token="", cid="c-a", content="edited",
+    chat_id="c1", run_token="", cid="c-a", content="edited", owner_input=True,
   )))
   assert same["pending_revision"] == _pending_revision() == 5
 
