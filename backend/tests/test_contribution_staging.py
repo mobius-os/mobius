@@ -314,6 +314,14 @@ def test_stage_refuses_a_commit_without_the_coauthor_trailer(staging):
   assert response.json()["detail"]["code"] == "missing_coauthor"
 
 
+@pytest.mark.parametrize("hidden", ["\x1f", "\x85", "\u200b", "\u00a0docs"])
+def test_stage_refuses_a_label_with_invisible_characters(staging, hidden):
+  """Such a label would make the card and Send disagree."""
+  response = staging["new_record"](labels=[hidden, "docs", "breaking-change"])
+  assert response.status_code == 422, response.text
+  assert staging["new_record"](labels=["docs", "area: ui"]).status_code == 200
+
+
 def test_stage_names_a_branch_that_shares_no_history_with_upstream(staging):
   empty_tree = _git(staging["source"], "hash-object", "-t", "tree", "/dev/null")
   staging["upstream"]["sha"] = _git(

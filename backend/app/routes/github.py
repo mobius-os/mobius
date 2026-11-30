@@ -39,7 +39,7 @@ from urllib.parse import quote
 from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter
 from sqlalchemy import Text, cast, or_
 from sqlalchemy.orm import Session, load_only, selectinload
@@ -190,6 +190,7 @@ from app.github_contributions import (
   _parse_pr_number,
   _reviewed_pr_labels,
   _apply_reviewed_pr_labels,
+  pr_label_has_hidden_characters,
   _authoritative_public_reconciliation,
   observe_publication_effect,
   _exact_reviewed_pr_text,
@@ -1207,6 +1208,17 @@ class ContributionStageBody(BaseModel):
   coauthor_trailer: Literal[False] | None = None
   # Replaces the attached screenshots; [] removes them, None keeps them.
   screenshots: list[ContributionScreenshotItem] | None = None
+
+  @field_validator("labels")
+  @classmethod
+  def labels_are_visible(cls, value):
+    # An invisible character would let the card and Send disagree about
+    # which labels the owner reviewed.
+    if value and any(pr_label_has_hidden_characters(label) for label in value):
+      raise ValueError(
+        "Labels cannot contain control, format or non-ASCII whitespace characters."
+      )
+    return value
 
 
 class ContributionReviewBody(BaseModel):
