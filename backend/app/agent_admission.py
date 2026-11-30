@@ -84,27 +84,34 @@ def _section(status: dict[str, Any], *path: str) -> dict[str, Any]:
   return node if isinstance(node, dict) else {}
 
 
-def _memory_deferral(status: dict[str, Any]) -> str | None:
+def _memory_deferral(status: dict[str, Any], *, owner_turn: bool) -> str | None:
   """Why a new turn must wait for memory, or ``None`` when it may start.
 
   PSI is a retrospective contention signal: an avg60 threshold can remain
   tripped after the stall has cleared, and by itself does not imply OOM risk.
   Keep PSI visible in resource diagnostics, but admission defers only when the
-  point-in-time unreclaimable working set is at its critical ratio.
+  point-in-time unreclaimable working set reaches the turn's line: the
+  critical ratio for a turn the owner started, and the lower background ratio
+  (critical less the owner's reserve) for everything else, so helpers stop
+  first and the owner keeps room to work and recover.
   """
   memory = _section(status, "pressure", "memory")
   ratio = memory.get("working_set_ratio")
   critical_at = memory.get("critical_at_ratio")
+  background_at = memory.get("background_at_ratio")
+  threshold = (
+    background_at
+    if not owner_turn and isinstance(background_at, (int, float))
+    else critical_at
+  )
   if (
     not isinstance(ratio, (int, float))
-    or not isinstance(critical_at, (int, float))
-    or ratio < critical_at
+    or not isinstance(threshold, (int, float))
+    or ratio < threshold
   ):
     return None
-  return (
-    "memory headroom because unreclaimable footprint is "
-    f"{ratio:.0%} of the limit (threshold {critical_at:.0%})"
-  )
+  # "RAM", not "memory": owners often call storage memory.
+  return f"RAM is {ratio:.0%} full (pauses at {threshold:.0%})"
 
 
 def _storage_deferral(status: dict[str, Any]) -> str | None:
@@ -163,6 +170,7 @@ def _deferral(
   status: dict[str, Any],
   *,
   owner_overrides: frozenset[str] = frozenset(),
+  owner_turn: bool,
   starting_turns: int,
 ) -> AgentTurnDeferred | None:
   """One attempt: the owner-facing deferral for measured critical memory,
@@ -171,14 +179,20 @@ def _deferral(
 
   ``owner_overrides`` names the floors one warned Continue anyway lifts
   (``storage``, ``processes``); memory admission always applies.
+  ``owner_turn`` selects the owner's memory line (see :func:`_memory_deferral`).
   ``starting_turns`` is required so every caller accounts for admitted turns
   the measured task count does not include yet."""
-  memory_reason = _memory_deferral(status)
+  memory_reason = _memory_deferral(status, owner_turn=owner_turn)
+  if memory_reason is not None and owner_turn:
+    return AgentTurnDeferred(
+      f"{memory_reason}, so this message is waiting. It continues by itself "
+      "when RAM frees up; stop something below to go sooner.",
+      resource="memory",
+    )
   if memory_reason is not None:
     return AgentTurnDeferred(
-      f"This turn is waiting for {memory_reason}. Finish or stop other agent "
-      "work if you want to free headroom sooner; it will continue "
-      "automatically when memory settles.",
+      f"{memory_reason}, so this background turn is waiting and your own "
+      "messages keep room to run. It continues by itself when RAM frees up.",
       resource="memory",
     )
   storage_reason = None if "storage" in owner_overrides else _storage_deferral(status)
@@ -205,12 +219,16 @@ def _deferral(
 async def require_agent_turn_admission(
   data_dir: str | Path,
   *,
-  status_reader: Callable[[str | Path], dict[str, Any]] = resource_status,
+  status_reader: Callable[[str | Path], dict[str, Any]] | None = None,
   scratch_sweeper: Callable[[], Awaitable[dict[str, Any]]] | None = None,
   owner_overrides: frozenset[str] = frozenset(),
+  owner_turn: bool = False,
   holds: TurnStartHolds | None = None,
 ) -> TurnStartHold:
   """Admit a turn or raise its owner-facing :class:`AgentTurnDeferred`.
+
+  ``owner_turn`` is true only for a turn the owner started directly; every
+  other turn defers at the lower background memory line.
 
   The returned hold counts the turn against the process budget while it
   starts; release it when the turn ends. Admission runs on the event loop and
@@ -220,7 +238,7 @@ async def require_agent_turn_admission(
   holds = START_HOLDS if holds is None else holds
   deferral = await agent_turn_deferral(
     data_dir, status_reader=status_reader, scratch_sweeper=scratch_sweeper,
-    owner_overrides=owner_overrides, holds=holds,
+    owner_overrides=owner_overrides, owner_turn=owner_turn, holds=holds,
   )
   if deferral is not None:
     raise deferral
@@ -230,9 +248,10 @@ async def require_agent_turn_admission(
 async def agent_turn_deferral(
   data_dir: str | Path,
   *,
-  status_reader: Callable[[str | Path], dict[str, Any]] = resource_status,
+  status_reader: Callable[[str | Path], dict[str, Any]] | None = None,
   scratch_sweeper: Callable[[], Awaitable[dict[str, Any]]] | None = None,
   owner_overrides: frozenset[str] = frozenset(),
+  owner_turn: bool = False,
   holds: TurnStartHolds | None = None,
 ) -> AgentTurnDeferred | None:
   """Why a new turn must wait now, reclaiming idle scratch once first.
@@ -246,11 +265,14 @@ async def agent_turn_deferral(
   unusual self-hosted runtimes.
   """
   holds = START_HOLDS if holds is None else holds
+  # Looked up per call, not bound as a default, so tests can stub the module's
+  # reader (tests/conftest.py) instead of reading the host's real pressure.
+  status_reader = resource_status if status_reader is None else status_reader
   status = status_reader(data_dir)
   # One warned owner continuation may start past the disk or process floor.
   # Memory admission still applies; this is not a global resource bypass.
   deferral = _deferral(
-    status, owner_overrides=owner_overrides,
+    status, owner_overrides=owner_overrides, owner_turn=owner_turn,
     starting_turns=holds.starting_turns(),
   )
   if deferral is None:
@@ -274,5 +296,5 @@ async def agent_turn_deferral(
     pass
   return _deferral(
     status_reader(data_dir), owner_overrides=owner_overrides,
-    starting_turns=holds.starting_turns(),
+    owner_turn=owner_turn, starting_turns=holds.starting_turns(),
   )

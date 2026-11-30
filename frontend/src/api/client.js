@@ -1848,6 +1848,21 @@ export const api = {
       'Could not dismiss notification:',
     ),
   },
+  // What uses memory, by chat (owner only); Stop ends one chat's work and
+  // keeps the chat.
+  memory: {
+    consumers: async () => jsonOrThrow(
+      await apiFetch('/memory/consumers'),
+      'Could not read memory use:',
+    ),
+    stop: async (chatId) => jsonOrThrow(
+      await apiFetch(
+        `/memory/consumers/${encodeURIComponent(chatId)}/stop`,
+        { method: 'POST' },
+      ),
+      'Could not stop that work:',
+    ),
+  },
   admin: {
     restart: () => apiFetch('/admin/restart', { method: 'POST' }),
     rebuildStatus: () => apiFetch('/admin/rebuild'),

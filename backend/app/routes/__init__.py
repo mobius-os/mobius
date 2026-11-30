@@ -97,6 +97,7 @@ push_router = _load("push")
 channels_router = _load("channels")
 notifications_router = _load("notifications")
 debug_router = _load("debug")
+memory_router = _load("memory")
 delegations_router = _load("delegations")
 chat_waits_router = _load("chat_waits")
 goal_plans_router = _load("goal_plans")
@@ -165,6 +166,7 @@ __all__ = [
   "channels_router",
   "notifications_router",
   "debug_router",
+  "memory_router",
   "delegations_router",
   "chat_waits_router",
   "goal_plans_router",
