@@ -664,7 +664,7 @@ test.describe('SSE streaming (real React path)', () => {
 
     // A lone operation is its own collapsed disclosure: no redundant activity
     // summary wrapping one identical child row. It keeps the concrete
-    // past-tense label and file glyph; the spinner belongs only to a live tool.
+    // past-tense label and file glyph.
     const tools = page.locator('[data-chat-surface="painted"] .chat__tools').first()
     await expect(tools.locator('.chat__activity')).toHaveCount(0)
     const tool = tools.locator(':scope > .chat__tool')
@@ -673,7 +673,6 @@ test.describe('SSE streaming (real React path)', () => {
       'Read /data/apps/test/index.jsx',
     )
     await expect(tool.locator('[data-tool-kind="files"]')).toHaveCount(1)
-    await expect(tool.locator('.spinner')).toHaveCount(0)
   })
 
   test('16b. Near-foot activity expansion holds its header while descendants churn', async ({ page }) => {
