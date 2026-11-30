@@ -6115,6 +6115,14 @@ async def _run_chat_impl_with_db(
     # Delegation prompts are plain bounded tasks even if their text happens to
     # begin with an owner-only slash command; they reach the helper verbatim.
     historical_goal_mode = False
+    # The owner typed this turn into the helper's own chat. Writer admission
+    # stamps owner_input_at on fresh and promoted owner turns; a continuation
+    # inherits it, but its prompt is generated work. Only the owner's words
+    # go in the block: the context added below stays outside it.
+    owner_run = db.get(models.ChatRun, run_token) if run_token else None
+    if owner_run is not None and owner_run.owner_input_at is not None and not owner_run.continuation_json:
+      from app.delegations import owner_message_for_helper
+      user_message = owner_message_for_helper(user_message)
 
   # Durable run identity: the turn's StartTurn (initial send) or
   # PromotePending (continuation / stale-pending drain) writer-actor

@@ -18,6 +18,8 @@ grant (owner_grants.consume_owner_grant) parse one request the same way.
 """
 
 import asyncio
+import json
+import shlex
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -32,15 +34,20 @@ from app import contribution_pr_machine as machine
 from app import contribution_pull_status as pull_status
 from app import contribution_review_post_findings as post_findings
 from app import contribution_review_runs as reviews
-from app import models, owner_grants
+from app import contribution_records, models, owner_grants, schemas
 from app.config import get_settings
 from app.database import get_db
 from app.deps import Principal, get_agent_run_principal, get_principal, reject_cross_site
 from app.github_contributions import _validate_submit_app
+from app.manifest_identity import parse_root_manifest, requested_manifest_source
+from app.resource_access import get_active_chat_or_404
 from app.routes import contribution_reviews as routes
 from app.routes import github as publication
 
 router = APIRouter(prefix="/api/owner-grants", tags=["owner-grants"])
+
+# Where Contribute is published; GitHub compares owner/repo case-insensitively.
+_CONTRIBUTE_REPOSITORY = ("mobius-os", "app-contribute")
 
 MERGE_VERBS = {"squash": "Squash and merge", "merge": "Merge", "rebase": "Rebase and merge",
                None: "Add to the merge queue"}
@@ -70,7 +77,7 @@ class RespondPostResult(BaseModel):
   model_config = ConfigDict(extra="forbid")
   repo: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", max_length=256)
   number: int = Field(ge=1)
-  result_id: str = Field(min_length=1, max_length=64)
+  result_id: str = Field(pattern=r"^r-[0-9a-f]{12}$")
   digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -222,13 +229,53 @@ async def _read_pull(repo: str, number: int) -> dict:
     raise HTTPException(404, direct_merge.UNREADABLE) from exc
 
 
+def _respond_chat(db: Session, app_id: int, body: RespondPost) -> models.Chat:
+  """Bind a Respond wake to an app chat or this PR's recorded source chat.
+
+  A source chat is not generally app-messageable. Only a contribution record
+  naming that exact public PR and chat gives this one owner-approved wake a
+  destination; no caller-supplied message text crosses this boundary.
+  """
+  chat = get_active_chat_or_404(db, body.chat_id, load_fields=(
+    models.Chat.id, models.Chat.title, models.Chat.created_by_app_id,
+  ))
+  if chat.created_by_app_id == app_id:
+    return chat
+  if chat.created_by_app_id is not None:
+    raise HTTPException(404, "That conversation was not found.")
+  folder = contribution_records.records_dir(app_id)
+  if folder.is_symlink():
+    raise HTTPException(404, "That conversation is not linked to this pull request.")
+  try:
+    paths = list(folder.glob("*.json"))
+  except OSError:
+    paths = []
+  # The app controls its ledger, not the owner grant. A fabricated association
+  # still needs the owner's host-sheet tap for this chat and this PR.
+  for path in paths:
+    if path.is_symlink():
+      continue
+    try:
+      record = contribution_records.read_record(path)
+    except HTTPException:
+      continue
+    chats = record.get("chat_ids") if isinstance(record.get("chat_ids"), list) else []
+    plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+    if (record.get("id") == path.stem
+        and record.get("type") == "pr"
+        and record.get("status") in {"prepared", "open", "draft"}
+        and plan.get("action") in {"pr", "pr_update"}
+        and str(record.get("repo") or "").casefold() == body.repo.casefold()
+        and record.get("number") == body.number
+        and record.get("url") == f"https://github.com/{body.repo}/pull/{body.number}"
+        and body.chat_id in [record.get("chat_id"), *chats]):
+      return chat
+  raise HTTPException(404, "That conversation is not linked to this pull request.")
+
+
 async def _describe_respond_post(ask: Ask) -> dict:
   body = ask.body
-  chat = ask.db.query(models.Chat).filter(
-    models.Chat.id == body.chat_id, models.Chat.deleted_at.is_(None),
-    models.Chat.created_by_app_id == ask.app_id).first()
-  if chat is None:
-    raise HTTPException(404, "That conversation was not found.")
+  chat = _respond_chat(ask.db, ask.app_id, body)
   pull = await _read_pull(body.repo, body.number)
   return _sheet(f"Post your prepared response on {body.repo}#{body.number}", [
     _fact("Pull request", f"{body.repo}#{body.number}: {pull.get('title')}"),
@@ -237,6 +284,71 @@ async def _describe_respond_post(ask: Ask) -> dict:
     _fact("Prepared response", body.result_id),
     _fact("What is posted", "The replies and changes you read in Contribute. They are not shown here."),
   ], "Post to GitHub", "caution")
+
+
+@router.post("/respond-deliver", dependencies=[Depends(reject_cross_site)])
+async def deliver_respond_post(
+  body: RespondPost, principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """Wake only the owner-approved Respond chat with one host-built instruction.
+
+  The app token cannot send to arbitrary owner chats; this endpoint grants no
+  GitHub write. The chat's agent must separately spend the bound grant.
+  """
+  app_id = principal.app_id
+  if app_id is None or principal.scope != "app":
+    raise HTTPException(403, "Only the contributing app can deliver its response.")
+  _validate_submit_app(app_id, principal, db)
+  app = db.get(models.App, app_id)
+  # Contribute is the package installed from its own repository. A slug can be
+  # retaken and any manifest can declare this id; only the install's source
+  # repository is the provenance. (Contribute declares no package_id, so it has
+  # no source_identity.) A fork install is refused until it is allowed here.
+  root = parse_root_manifest(app.manifest_url or "")
+  if (
+    requested_manifest_source(app.manifest_url or "")[1] != "contribute"
+    or root is None or root.repository != _CONTRIBUTE_REPOSITORY
+  ):
+    raise HTTPException(403, "Only Contribute can deliver a prepared response.")
+  helper = Path(app.source_dir) / "respond_result.py"
+  chat = _respond_chat(db, app_id, body)
+  grant_id = owner_grants.live_grant_id(db, principal.owner, app_id,
+                                        "respond_post", body)
+  if grant_id is None:
+    raise HTTPException(403, owner_grants.OWNER_GRANT_REQUIRED)
+  from app.routes.chats_stream import send_message
+  from hashlib import sha256
+
+  command = (
+    f"python3 {shlex.quote(str(helper))} post "
+    f"--pr {body.repo}#{body.number} --id {body.result_id}"
+  )
+  content = (
+    f"Contribute's owner-approved Post for {body.repo}#{body.number}, "
+    f"result {body.result_id}. Run exactly this and report its result:\n\n"
+    f"    {command}\n\n"
+    "The helper spends the owner's grant and checks the exact saved result. "
+    "Do not make a separate GitHub write."
+  )
+  cid = "respond-post-" + sha256(
+    f"{app_id}:{body.chat_id}:{body.result_id}:{body.digest}:{grant_id}".encode()
+  ).hexdigest()[:32]
+  response = await send_message(
+    schemas.SendMessage(content=content, cid=cid, hidden=True),
+    chat.id, Principal(owner=principal.owner, app_id=None), db,
+  )
+  status_code = getattr(response, "status_code", 500)
+  if status_code >= 400:
+    raise HTTPException(status_code, "Möbius did not accept this Post handoff.")
+  try:
+    result = json.loads(response.body)
+  except (AttributeError, TypeError, ValueError):
+    raise HTTPException(503, "Möbius could not confirm the Post handoff.")
+  if result.get("status") == "rejected":
+    raise HTTPException(409, "Möbius rejected the Post handoff.")
+  return {"ok": True, "chat_id": chat.id,
+          "duplicate": result.get("status") == "duplicate"}
 
 
 async def _describe_follow(ask: Ask) -> dict:

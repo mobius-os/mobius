@@ -17,6 +17,7 @@ import {
   registerCreatedChats,
   attachCleanup,
 } from './_chatTracker.mjs'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -35,12 +36,7 @@ async function setup(page, viewport = { width: 412, height: 915 }) {
     route.fulfill({ status: 200, body: '{}' })
   )
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page, { painted: false })
 }
 
 /** Create N empty chats via the API so navigation tests have content.
@@ -142,12 +138,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
     await setup(page)
     const ids = await ensureChats(page, 2)
     await page.reload({ waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('.chat__empty-wrap')
-            || document.querySelector('.chat__scroll')
-            || document.querySelector('.chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page, { painted: false })
 
     // Use only the exact fixture IDs returned by ensureChats. The test never
     // enumerates the owner account or borrows rows created elsewhere.
@@ -158,12 +149,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
 
     // Visit chat A through the explicit shell navigation contract.
     await visitChat(page, chatA)
-    await page.waitForFunction(
-      () => !!(document.querySelector('.chat__empty-wrap')
-            || document.querySelector('.chat__scroll')
-            || document.querySelector('.chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page, { painted: false })
     // The shell (composer) mounts before chat A's detail read answers, and
     // the persister writes at most once per second. Leaving before chat A's
     // own entry reaches IndexedDB would make the return visit a cold load.
@@ -171,12 +157,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
 
     // Navigate to chat B.
     await visitChat(page, chatB)
-    await page.waitForFunction(
-      () => !!(document.querySelector('.chat__empty-wrap')
-            || document.querySelector('.chat__scroll')
-            || document.querySelector('.chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page, { painted: false })
 
     // Chat B's page restored chat A's entry and persists it again; the next
     // load reads whatever this page last wrote.
@@ -191,12 +172,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
     await visitChat(page, chatA)
     // Wait only for the chat shell to mount; do not wait for any fetch
     // (we just blocked the relevant one).
-    await page.waitForFunction(
-      () => !!(document.querySelector('.chat__empty-wrap')
-            || document.querySelector('.chat__scroll')
-            || document.querySelector('.chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page, { painted: false })
 
     // The active chat ID should match — proving useState initializer
     // received the cached value, not a fresh fetch (which we blocked).
@@ -237,12 +213,7 @@ test.describe('Chat messages cache (TanStack Query)', () => {
     const [chatId] = await ensureChats(page, 1)
     expect(chatId).toBeTruthy()
     await visitChat(page, chatId)
-    await page.waitForFunction(
-      () => !!(document.querySelector('.chat__empty-wrap')
-            || document.querySelector('.chat__scroll')
-            || document.querySelector('.chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page, { painted: false })
     // The persister throttles writes (1000ms). Wait long enough.
     await page.evaluate(() => new Promise(r => setTimeout(r, 1500)))
 

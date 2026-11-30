@@ -64,6 +64,7 @@ async function stopAgent(page) {
   await page.evaluate(() => document.querySelector('[data-chat-surface="painted"] .chat__stop')?.click())
   await page.waitForFunction(
     () => !document.querySelector('[data-chat-surface="painted"] .chat__stop'),
+    undefined,
     { timeout: 3000 }
   )
   // Let React settle.
@@ -233,12 +234,7 @@ async function setupWithSSE(page, events, viewport = { width: 412, height: 915 }
   })
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-          || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-          || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page)
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +430,7 @@ test.describe('Short responses', () => {
     await page.waitForFunction(
       () => !!(document.querySelector('[data-chat-surface="painted"] .chat__scroll')
               && localStorage.getItem('moebius_active_chat')),
+      undefined,
       { timeout: 3000 },
     )
     await page.evaluate(async () => {

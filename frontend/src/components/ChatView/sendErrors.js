@@ -12,8 +12,8 @@ export class ChatHttpError extends Error {
     this.status = Number(status)
     this.code = typeof code === 'string' ? code : null
     this.detail = typeof detail === 'string' ? detail : null
-    // A helper's chat refuses owner sends and names the parent chat that
-    // messages it (`delegation_managed`).
+    // A helper's chat that refuses a send names the parent chat that can
+    // message it (`delegation_managed`), and says why in `detail`.
     this.parentChatId = typeof parentChatId === 'string' && parentChatId ? parentChatId : null
   }
 }

@@ -81,7 +81,9 @@ from app.chat_titles import (
 )
 from app.database import SessionLocal, get_db
 from app.settled import run_settled
-from app.delegations import background_helper_chat_ids, serialize_background_helpers
+from app.delegations import (
+  background_helper_chat_ids, delegation_statuses, serialize_background_helpers,
+)
 from app.goal_plans import presented_goal, presented_deferred_goals, presented_dependency_goals
 from app.helper_transcripts import read_helper_conversation
 from app.memory_observability import record_memory_checkpoint_once
@@ -991,6 +993,10 @@ def _chat_detail_response(
   if expose_session:
     from app.routes.chats_stream import helper_chat_ref
     helper = helper_chat_ref(db, chat.id)
+  helper_status = None
+  if helper is not None:
+    row = helper["delegation"]
+    helper_status = delegation_statuses(db, [row], load_failed_results=True)[row.id]
   response = {
     "id": chat.id,
     "title": chat.title,
@@ -1043,6 +1049,9 @@ def _chat_detail_response(
     # anything else a helper's recovery card needs is done in its parent.
     "helper_delegation_id": (helper or {}).get("delegation_id"),
     "helper_parent_chat_id": (helper or {}).get("parent_chat_id"),
+    # The status the parent's helper rows show, so a preview of this chat
+    # learns how its helper ended after those rows are gone.
+    "helper_status": helper_status,
     # Armed durable waits: the visible "Waiting for …" state. Refreshed by the
     # detail refetches the run lifecycle already triggers, so declare (during a
     # run) and resume (a new run) both reach the UI without extra plumbing.

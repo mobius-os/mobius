@@ -1,5 +1,7 @@
 /* Exercise the real preview's read/refresh lifetime after its tray row leaves.
-   Only its HTTP boundary is stubbed; no live backend or browser is involved. */
+   The tray opens the chat's one preview (HelperPanelHost), which outlives the
+   row. Only its HTTP boundary is stubbed; no live backend or browser is
+   involved. */
 import { after, afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { act } from 'react'
@@ -11,12 +13,17 @@ import { TEST_MODEL_REGISTRY } from './modelRegistryRender.js'
 const API_STUB = '\0preview-http'
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'preview-http', enforce: 'pre',
-  resolveId: (source, importer) => importer?.endsWith('/HelperConversation.jsx') && source.endsWith('/api/client.js') ? API_STUB : null,
+  resolveId: (source, importer) => /\/(HelperPreview\.jsx|useChatPreview\.js)$/.test(importer || '')
+    && source.endsWith('/api/client.js') ? API_STUB : null,
   load: id => id === API_STUB ? 'export const apiFetch = (...args) => globalThis.__previewRead(...args)' : null,
 }] })
 after(() => vite.close())
 const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
-const client = new QueryClient()
+const { default: HelperPanelHost } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
+const { notifyChatRun } = await vite.ssrLoadModule('/src/lib/chatRunEvents.js')
+// No garbage-collection timers: one made under a test's mocked clock would
+// be cleared under the next test's.
+const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } })
 client.setQueryData(['models', 'registry'], TEST_MODEL_REGISTRY)
 after(() => client.clear())
 afterEach(() => { unmountAll(); delete globalThis.__previewRead })
@@ -25,74 +32,118 @@ const helper = { delegation_id: 'helper', task_key: 'Review', provider: 'codex',
 const dialog = () => document.body.querySelector('[role="dialog"]')
 const row = container => container.querySelectorAll('button').find(node => node.getAttribute('aria-label')?.startsWith('Review:'))
 const flush = () => act(async () => {})
+const closeButton = () => dialog().querySelectorAll('button').find(node => node.getAttribute('aria-label') === 'Close conversation preview')
+// The chat view: its preview owner around the foot tray, in a wide chat so
+// the preview docks and Close takes effect at once.
+const hostRef = { current: null }
+const setHost = node => {
+  if (node) node.clientWidth = 1200
+  hostRef.current = node
+}
+const chatView = ({ chatId, ...tray }) => h(HelperPanelHost, { chatId, hostRef },
+  h(WaitingChip, { chatId, ...tray }))
+const mountChatView = helpers => mount(chatView({ chatId: 'parent', helpers }), {
+  wrap: node => h(QueryClientProvider, { client }, h('div', { className: 'chat', ref: setHost }, node)),
+})
+// Whatever the preview has scheduled next, run now.
+const nextRefresh = async t => {
+  await act(async () => t.mock.timers.runAll())
+  await flush()
+}
 
 for (const [initialStatus, finalStatus] of [['running', 'needs_review'], ['needs_input', 'completed'], ['paused', 'completed']]) {
-  test(`a ${initialStatus} preview survives departure, learns resumption and settlement, and releases refresh on close`, async t => {
+  test(`a ${initialStatus} recorded preview survives departure, learns resumption and settlement, and releases refresh on close`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
     let status = initialStatus
     const reads = []
     globalThis.__previewRead = async (url, { signal }) => {
       reads.push({ url, signal })
       return { ok: true, json: async () => ({ status, provider: 'codex', blocks: [], child_chat_id: 'child' }) }
     }
-    const timers = new Map()
-    const originalSet = globalThis.setTimeout
-    const originalClear = globalThis.clearTimeout
-    t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
-      if (delay !== 3000) return originalSet(callback, delay, ...args)
-      const id = Symbol('preview timer')
-      timers.set(id, callback)
-      return id
-    })
-    t.mock.method(globalThis, 'clearTimeout', id => {
-      if (timers.has(id)) timers.delete(id)
-      else if (typeof id !== 'symbol') originalClear(id)
-    })
-    const view = mount(h(WaitingChip, { chatId: 'parent', helpers: [{ ...helper, status: initialStatus }] }), {
-      wrap: node => h(QueryClientProvider, { client }, node),
-    })
+    const view = mountChatView([{ ...helper, status: initialStatus }])
     click(row(view.container))
     await flush()
     const opened = dialog()
     assert.match(opened.textContent, initialStatus === 'running' ? /Working/ : initialStatus === 'paused' ? /On hold/ : /Waiting for coordinating agent/)
-    assert.equal(timers.size, 1)
-    view.rerender(h(WaitingChip, { chatId: 'parent', helpers: [], hidden: true }))
+    view.rerender(chatView({ chatId: 'parent', helpers: [], hidden: true }))
     assert.equal(dialog(), opened, 'neither departure nor owner-card hiding remounts the preview')
     status = 'running'
-    await act(async () => {
-      const [id, tick] = timers.entries().next().value
-      timers.delete(id)
-      await tick()
-    })
+    await nextRefresh(t)
     assert.equal(dialog(), opened)
-    assert.match(dialog().textContent, /Working/)
-    assert.equal(timers.size, 1, 'held helpers keep observing after resumption')
+    assert.match(dialog().textContent, /Working/, 'an unfinished helper is read again')
     status = finalStatus
-    await act(async () => {
-      const [id, tick] = timers.entries().next().value
-      timers.delete(id)
-      await tick()
-    })
-    assert.equal(dialog(), opened)
+    await nextRefresh(t)
     assert.match(dialog().textContent, finalStatus === 'completed' ? /Finished/ : /Needs review/)
-    assert.doesNotMatch(dialog().textContent, /Still working/)
-    assert.equal(timers.size, 0, 'the endpoint settles polling without an intermediate completed tray row')
+    const settled = reads.length
+    await nextRefresh(t)
+    assert.equal(reads.length, settled, 'its own read settles it, with no completed row left')
     assert.ok(reads.every(read => read.url === '/chats/parent/helpers/helper'))
-    click(dialog().querySelectorAll('button').find(node => node.getAttribute('aria-label') === 'Close helper conversation'))
+    click(closeButton())
     assert.equal(dialog(), null)
     assert.ok(reads.at(-1).signal.aborted)
-    view.rerender(h(WaitingChip, { chatId: 'parent', helpers: [helper] }))
+    view.rerender(chatView({ chatId: 'parent', helpers: [helper] }))
     assert.equal(dialog(), null, 'returning does not reopen the preview')
     for (const action of ['close', 'switch']) {
       status = initialStatus
       click(row(view.container))
       await flush()
-      assert.equal(timers.size, 1)
-      if (action === 'close') click(dialog().querySelectorAll('button').find(node => node.getAttribute('aria-label') === 'Close helper conversation'))
-      else view.rerender(h(WaitingChip, { chatId: 'another-parent', helpers: [] }))
+      if (action === 'close') click(closeButton())
+      else view.rerender(chatView({ chatId: 'another-parent', helpers: [] }))
       assert.equal(dialog(), null)
-      assert.equal(timers.size, 0, `${action} releases unfinished helper refresh`)
+      const before = reads.length
+      await nextRefresh(t)
+      assert.equal(reads.length, before, `${action} releases unfinished helper refresh`)
       assert.ok(reads.at(-1).signal.aborted)
+      if (action === 'switch') {
+        view.rerender(chatView({ chatId: 'parent', helpers: [helper] }))
+        assert.equal(dialog(), null, 'coming back to the chat does not revive its old preview')
+      }
     }
   })
+}
 
+// A helper with its own chat previews that chat, and the chat's detail carries
+// the helper's delegation status: no row has to be left to report it. Its run
+// events, not a row, wake a preview that stopped reading.
+for (const [initialStatus, finalStatus] of [['running', 'completed'], ['needs_input', 'completed'], ['running', 'failed']]) {
+  test(`a ${initialStatus} helper chat preview learns settlement after its row leaves, and its next run wakes it`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const page = (status, running) => ({ offset: 0, total: 1, running, helper_status: status,
+      messages: [{ id: 'm1', role: 'user', content: 'Review the change' }] })
+    let detail = page(initialStatus, initialStatus === 'running')
+    const reads = []
+    globalThis.__previewRead = async (url, { signal }) => {
+      reads.push({ url, signal })
+      return { ok: true, status: 200, json: async () => detail }
+    }
+    const view = mountChatView([{ ...helper, child_chat_id: 'child', status: initialStatus }])
+    click(row(view.container))
+    await flush()
+    const opened = dialog()
+    assert.equal(reads[0].url, '/chats/child?limit=20&compact=1', 'it reads the helper’s own chat')
+    assert.match(opened.textContent, initialStatus === 'running' ? /Working/ : /Waiting for coordinating agent/)
+    view.rerender(chatView({ chatId: 'parent', helpers: [], hidden: true }))
+    assert.equal(dialog(), opened, 'departure does not remount the preview')
+
+    detail = page(finalStatus, false)
+    await act(async () => notifyChatRun('child'))
+    assert.equal(dialog(), opened)
+    assert.match(dialog().textContent, finalStatus === 'completed' ? /Finished/ : /Failed/,
+      'the chat’s own detail reports how the helper ended, with no row left to say so')
+    const settled = reads.length
+    await nextRefresh(t)
+    assert.equal(reads.length, settled, 'nothing reads a chat that is not running')
+
+    detail = page('running', true)
+    await act(async () => notifyChatRun('child'))
+    assert.match(dialog().textContent, /Working/, 'the helper’s next run wakes the read at once')
+    click(closeButton())
+    assert.equal(dialog(), null)
+    assert.ok(reads.at(-1).signal.aborted)
+    const closed = reads.length
+    await act(async () => notifyChatRun('child'))
+    await nextRefresh(t)
+    assert.equal(reads.length, closed, 'a closed preview reads nothing more')
+    assert.ok(reads.every(read => read.url === '/chats/child?limit=20&compact=1'))
+  })
 }
