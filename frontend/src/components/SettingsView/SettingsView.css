@@ -131,7 +131,7 @@
   align-items: center;
   min-height: 64px;
   padding: 0;
-  background: var(--surface);
+  background: var(--bg);
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
@@ -159,7 +159,7 @@
 }
 
 .settings-bg-row--drop-target {
-  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg));
 }
 
 /* Connected providers left out of background work, and disconnected ones,
@@ -232,7 +232,7 @@
   border-radius: 8px;
 }
 @media (hover: hover) and (pointer: fine) {
-  .settings-bg-row:not(.settings-bg-row--dragging):hover { background: color-mix(in srgb, var(--text) 3%, var(--surface)); }
+  .settings-bg-row:not(.settings-bg-row--dragging):hover { background: color-mix(in srgb, var(--text) 3%, var(--bg)); }
 }
 
 .settings-provider-summary__icon {

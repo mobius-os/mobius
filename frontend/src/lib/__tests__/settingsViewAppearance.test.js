@@ -181,7 +181,10 @@ test('provider rows keep six-dot background priority without reorder chrome', ()
   assert.match(view, /<GripVertical size=\{18\} strokeWidth=\{2\}/)
   assert.doesNotMatch(view, /settings-agent-group__reorder|>Reorder<|model-trigger__caret/)
   assert.match(view, /background-task priority/)
-  assert.match(css, /\.settings-bg-row\s*\{[^}]*background:\s*var\(--surface\);/s)
+  // A row paints its own opaque fill (the held row lifts off the list while
+  // dragging); that fill is the page colour, like the list it sits in.
+  assert.match(css, /\.settings-bg-row\s*\{[^}]*background:\s*var\(--bg\);/s)
+  assert.match(pageCss, /\.settings-list\s*\{[^}]*background:\s*var\(--bg\);/s)
   assert.match(css, /\.settings-bg-row__effort-visual\s*\{[^}]*min-width:\s*68px;/s)
   assert.doesNotMatch(view, /dropPosition|settings-bg-row--drop-before|settings-bg-row--drop-after/)
   assert.doesNotMatch(css, /settings-bg-row--drop-before|settings-bg-row--drop-after/)

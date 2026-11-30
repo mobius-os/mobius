@@ -57,11 +57,13 @@
 .settings-link:hover { text-decoration: underline; }
 
 /* ── Grouped list ─────────────────────────────────────────────────────── */
+/* A grouped list sits on the page colour: its 1px border and row lines draw
+   the box, so no second surface is stacked on the page. */
 .settings-list {
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--surface);
+  background: var(--bg);
 }
 [data-theme="light"] .settings-list {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.04);
