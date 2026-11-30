@@ -2408,8 +2408,7 @@ def test_the_keys_pages_password_check_is_the_owners_own_and_audited(client, aut
 
 def test_an_app_waiting_on_a_locked_key_tells_the_owner_once(client, auth, db, vault, pushes, monkeypatch):
   _locked_shared(vault, monkeypatch)
-  from app.routes import keys as keys_routes
-  monkeypatch.setattr(keys_routes, "_LOCKED_KEY_NOTICES", {})
+  monkeypatch.setattr(key_vault, "_LOCKED_KEY_NOTICES", {})
   weather = _app(db, "weather")
   vault.put_key("shared", {"locked": True, "grants": {
     "apps": [{"id": weather.id, "install": weather.install_id, "sites": [SITE]}], "agents": True, "sites": [SITE]}})
@@ -2420,3 +2419,29 @@ def test_an_app_waiting_on_a_locked_key_tells_the_owner_once(client, auth, db, v
   assert notice["tag"] == "key-locked-shared" and "Settings › Keys" in notice["body"]
   assert client.get(path, headers=_agent_auth(db)).status_code == 423
   assert len(pushes) == 1, "agents ask on an Unlock card; only apps push"
+
+
+def test_a_locked_model_provider_key_says_it_is_locked_and_tells_the_owner(db, vault, pushes, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  monkeypatch.setattr(key_vault, "_LOCKED_KEY_NOTICES", {})
+  app = _app(db, "models", provider_key="api_key")
+  vault.put_key("provider", {"value": DUMMY, "inject": {"type": "header", "name": "Authorization", "prefix": "Bearer "},
+                             "grants": {"apps": [{"id": app.id, "install": app.install_id, "sites": [PROVIDER_SITE]}],
+                                        "agents": False, "sites": []},
+                             "origin": {"app": app.id, "install": app.install_id, "name": "api_key"}})
+  assert vault.list_keys()[1]["locked"] or vault.list_keys()[0]["locked"]
+  with pytest.raises(key_vault.KeyIsLocked):
+    _reveal(app, "api_key", PROVIDER)
+  key_vault.tell_owner_an_app_needs_an_unlock_sync("provider")
+  vault.unlock_key("provider", LOCK_PASSWORD, actor="owner")
+  assert _reveal(app, "api_key", PROVIDER) == DUMMY
+
+
+def test_a_new_key_confirmed_with_the_password_on_a_card_starts_its_hour_unlocked(client, auth, db, vault, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  body = {"value": DUMMY, "inject": ASK["inject"], "password": LOCK_PASSWORD,
+          "grants": {"apps": [], "agents": True, "sites": [SITE]}}
+  assert client.put("/api/keys/fresh", json=body, headers=auth).status_code == 200
+  fresh = next(k for k in vault.list_keys() if k["name"] == "fresh")
+  assert fresh["locked"] and fresh["unlocked_until"], "typed once: no second password to use it now"
+  assert client.get("/api/keys/use/fresh/api.example.com/v1/x", headers=_agent_auth(db)).status_code == 200

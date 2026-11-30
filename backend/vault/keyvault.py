@@ -1961,7 +1961,7 @@ class Vault:
       for name, record in sorted(records.items())
     ]
 
-  def put_key(self, name: str, body: dict, *, actor: str = "owner") -> dict:
+  def put_key(self, name: str, body: dict, *, actor: str = "owner", open_unlock: bool = False) -> dict:
     """Create or update a key.
 
     An update changes only what it names: an omitted ``inject`` or ``grants``
@@ -1991,7 +1991,9 @@ class Vault:
     the key is the owner's, and the app uses it only if the owner grants it.
 
     Once a vault password is set, every new key starts locked; ``password``,
-    when given, must be that password (the owner confirming a new key).
+    when given, must be that password (the owner confirming a new key), and
+    the key then starts its hour unlocked (``open_unlock``), so the owner
+    who just typed the password is not asked for it again at once.
 
     ``actor`` is who made the change, as the server attested it, for the audit
     log. An agent may set keys up and take access away, but switching agent
@@ -2004,6 +2006,7 @@ class Vault:
       # The owner confirms a new key with the vault password (Settings); a
       # wrong one saves nothing. Checked before the store is held: it is slow.
       self.lock.private_for(body["password"])
+      open_unlock = True
     with self._lock:
       outer = self._fresh_seals is None
       if outer:
@@ -2011,17 +2014,30 @@ class Vault:
       try:
         result = self._put_key(name, body, origin, actor=actor)
         if outer:
-          self._carry_unlock(name)
+          self._carry_unlock(name, created=result["created"], open_unlock=open_unlock, actor=actor)
         return result
       finally:
         if outer:
           self._fresh_seals = None
 
-  def _carry_unlock(self, name: str) -> None:
-    """Keep an unlocked key unlocked across a value saved meanwhile (with
-    ``_lock`` held, after the change is saved)."""
+  def _carry_unlock(self, name: str, *, created: bool, open_unlock: bool, actor: str) -> None:
+    """After a saved change (with ``_lock`` held): start the hour's unlock
+    when the owner confirmed the save with the password (``open_unlock``),
+    or keep an unlocked existing key unlocked across a value saved
+    meanwhile. A key just created never inherits an earlier unlock."""
+    if not self._fresh_seals:
+      return
     held = self._unlocked.get(name)
-    if held is not None and held["until"] > time.monotonic() and self._fresh_seals:
+    live = held is not None and held["until"] > time.monotonic() and not created
+    if open_unlock:
+      until = time.time() + UNLOCK_SECS
+      self._unlocked[name] = {
+        "until": time.monotonic() + UNLOCK_SECS,
+        "until_text": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until)),
+        "values": {**(held["values"] if live else {}), **self._fresh_seals},
+      }
+      self.log_event(name, actor, "unlocked", reason=f"saved with the vault password, for {UNLOCK_SECS // 60} minutes")
+    elif live:
       held["values"].update(self._fresh_seals)
 
   def _put_key(self, name: str, body: dict, origin: dict | None, *, actor: str) -> dict:
@@ -2257,6 +2273,7 @@ class Vault:
     else:
       del self._records[name]
       self._stats.pop(name, None)
+      self._unlocked.pop(name, None)
     return not others
 
   def erase_owned(self, app_id: int) -> list[str]:
@@ -2643,6 +2660,9 @@ class Vault:
       if not body.get("password"):
         raise VaultError(403, "Enter your vault password to save a new key.")
       self.lock.private_for(body["password"])
+      confirmed = True
+    else:
+      confirmed = False
     with self._change():
       request = self._requests.get(request_id)
       if request is None:
@@ -2685,7 +2705,7 @@ class Vault:
       put = {"grants": grants, "inject": inject}
       if existing is None:
         put.update(_new_key_parts(request, body))
-      result = self.put_key(name, put, actor=actor)
+      result = self.put_key(name, put, actor=actor, open_unlock=confirmed)
       self._requests.pop(request_id, None)
       self._audit_change(name, actor, f"granted {_asker_label(request)}")
     return {**result, "granted": request["app"] if not for_agents else "agents"}

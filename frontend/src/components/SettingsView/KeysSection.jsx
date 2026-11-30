@@ -854,7 +854,7 @@ function NewKey({ existingNames, canLock, onCreated }) {
           <label className="settings-field" htmlFor={passwordId}>
             <span className="settings-field__label">Vault password</span>
             <PasswordInput id={passwordId} value={password} onChange={setPassword} label="Vault password" />
-            <span className="settings-field__hint">The key is saved locked. Nothing can use it until you unlock it, and agents never read it.</span>
+            <span className="settings-field__hint">The key is saved locked and, since you just typed the password, opens for the next hour. Agents never read it.</span>
           </label>
         )}
 

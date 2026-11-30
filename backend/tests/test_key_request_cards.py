@@ -490,7 +490,8 @@ def test_a_new_key_pasted_on_a_card_is_confirmed_with_the_vault_password(
   approved = client.post("/api/keys/requests/agent-nasa/approve", headers=auth,
                          json={**answer, "password": UNLOCK_PASSWORD})
   assert approved.status_code == 200, approved.text
-  assert vault.list_keys()[0]["locked"] is True
+  [saved] = vault.list_keys()
+  assert saved["locked"] is True and saved["unlocked_until"], "confirmed with the password: open for the hour"
   assert _answer(client, chat, auth, qid, "allow").status_code == 202
 
 

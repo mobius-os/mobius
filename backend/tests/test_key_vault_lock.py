@@ -241,3 +241,23 @@ def test_a_request_for_a_locked_key_says_it_is_locked(vault):
                            actor="agent:chat-1")
   [request] = vault.list_requests()
   assert request["key_exists"] and request["key_locked"]
+
+
+def test_a_key_saved_with_the_password_is_unlocked_for_the_hour(vault):
+  vault.put_key("fresh", {"value": NEWER, "inject": HEADER_SLOT, "password": PASSWORD,
+                          "grants": {"apps": [], "agents": True, "sites": [SITE]}})
+  listed = next(k for k in vault.list_keys() if k["name"] == "fresh")
+  assert listed["locked"] and listed["unlocked_until"]
+  assert vault.authorize("fresh", AGENT, "GET", "echo.example.com", "/anything/x").values["value"] == NEWER
+  vault.put_key("plain", {"value": NEWER, "inject": HEADER_SLOT})
+  assert next(k for k in vault.list_keys() if k["name"] == "plain")["unlocked_until"] is None
+
+
+def test_an_app_secret_erased_and_saved_again_does_not_inherit_the_old_unlock(vault):
+  install = "0" * 32
+  vault.save_owned(7, install, "token", DUMMY)
+  vault.unlock_key("app7-token", PASSWORD, actor="owner")
+  vault.erase_owned(7)
+  vault.save_owned(7, install, "token", NEWER)
+  listed = next(k for k in vault.list_keys() if k["name"] == "app7-token")
+  assert listed["locked"] and listed["unlocked_until"] is None

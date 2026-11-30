@@ -442,8 +442,68 @@ def reveal_model_provider_key(
     return vault_call_sync(
       "GET", f"/keys/{key}/value", caller=f"platform:app-{app_id}",
     )["value"]
-  except (VaultUnavailable, VaultRefused):
+  except VaultRefused as exc:
+    if exc.status == 423:
+      raise KeyIsLocked(key) from None
     return None
+  except VaultUnavailable:
+    return None
+
+
+class KeyIsLocked(RuntimeError):
+  """A key the owner locked with the vault password, not unlocked now."""
+
+  def __init__(self, key: str) -> None:
+    super().__init__(f"{key} is locked.")
+    self.key = key
+
+
+# When each locked key last told the owner an app needs it (process memory):
+# a background app retrying every minute must not push every minute.
+_LOCKED_KEY_NOTICES: dict[str, float] = {}
+_LOCKED_KEY_NOTICE_SECS = 3600
+
+
+def _locked_key_notice(name: str) -> dict | None:
+  """The owner's notice that an app waits on locked key ``name``, at most
+  once an hour per key; None when one went out within the hour."""
+  import time
+
+  now = time.monotonic()
+  if now - _LOCKED_KEY_NOTICES.get(name, -_LOCKED_KEY_NOTICE_SECS) < _LOCKED_KEY_NOTICE_SECS:
+    return None
+  _LOCKED_KEY_NOTICES[name] = now
+  return {
+    "title": "An app needs a locked key",
+    "body": f"An app tried to use “{name}”, which is locked. Unlock it in Settings › Keys.",
+    "source_type": "system", "target": "/shell/?settings=keys", "tag": f"key-locked-{name}",
+  }
+
+
+async def tell_owner_an_app_needs_an_unlock(name: str) -> None:
+  """Apps have no Unlock card of their own, so the owner hears it instead."""
+  notice = _locked_key_notice(name)
+  if notice is None:
+    return
+  from app import models, push
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).first()
+    if owner is not None:
+      await push.notify_owner_async(db, owner.id, **notice)
+
+
+def tell_owner_an_app_needs_an_unlock_sync(name: str) -> None:
+  """``tell_owner_an_app_needs_an_unlock`` for a blocking worker."""
+  notice = _locked_key_notice(name)
+  if notice is None:
+    return
+  from app import models, push
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).first()
+    if owner is not None:
+      push.notify_owner(db, owner.id, **notice)
 
 
 class AppGone(LookupError):

@@ -650,7 +650,14 @@ is protected from that too, as long as it is locked.
   approved request). The owner confirms a new key with the password wherever
   they paste it: the Settings form (`password` on the save) and every key
   request card that creates one (`password` on the approval, required once a
-  password is set), both checked before anything is written.
+  password is set), both checked before anything is written. A key confirmed
+  that way starts its hour unlocked, so the owner is not asked again at once.
+- **Apps.** An app has no Unlock card. Its borrow of a locked key answers 423
+  naming Settings › Keys, and the owner is pushed at most once an hour per
+  key; an app's declared model runtime says the key is locked the same way. A
+  value saved while its key is unlocked stays usable for the rest of the
+  unlock (an app refreshing its token), but a key deleted and saved again
+  never inherits an earlier unlock.
 - **Who.** Only the owner's own session sets the password or unlocks
   (`routes/keys.py`). The password is typed in Settings › Keys or on the
   Unlock card Möbius draws (`key_request_cards.unlock_card_payload`): an

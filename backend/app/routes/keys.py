@@ -483,8 +483,9 @@ async def use_key(
   except key_vault.VaultTimeout as exc:
     raise HTTPException(504, str(exc)) from exc
   upstream = answer[0]
-  if principal.app_id is not None and upstream.status_code == 423:
-    await _tell_owner_an_app_needs_an_unlock(principal, name)
+  # The vault's own refusal: a site's 423 arrives marked as sent (x-vault-key).
+  if principal.app_id is not None and upstream.status_code == 423 and "x-vault-key" not in upstream.headers:
+    await key_vault.tell_owner_an_app_needs_an_unlock(name)
   if "x-vault-key" in upstream.headers:
     # The vault sets this on every answer once the request had left with the
     # key: the site's own answer, or a failure after sending (the site hung
@@ -519,34 +520,6 @@ async def use_key(
       await key_vault.close_use(answer)
 
   return StreamingResponse(pieces(), status_code=upstream.status_code, headers=response_headers)
-
-
-# When each locked key last told the owner an app needs it (process memory):
-# a background app retrying every minute must not push every minute.
-_LOCKED_KEY_NOTICES: dict[str, float] = {}
-_LOCKED_KEY_NOTICE_SECS = 3600
-
-
-async def _tell_owner_an_app_needs_an_unlock(principal: Principal, name: str) -> None:
-  """An app has no Unlock card of its own, so the owner hears that it is
-  waiting on a locked key, at most once an hour per key."""
-  import time
-
-  from app.database import SessionLocal
-
-  now = time.monotonic()
-  if now - _LOCKED_KEY_NOTICES.get(name, -_LOCKED_KEY_NOTICE_SECS) < _LOCKED_KEY_NOTICE_SECS:
-    return
-  _LOCKED_KEY_NOTICES[name] = now
-  with SessionLocal() as db:
-    await push.notify_owner_async(
-      db, principal.owner.id,
-      title="An app needs a locked key",
-      body=f"An app tried to use “{name}”, which is locked. Unlock it in Settings › Keys.",
-      source_type="system",
-      target="/shell/?settings=keys",
-      tag=f"key-locked-{name}",
-    )
 
 
 def _relayed_request_headers(request: Request) -> list[tuple[str, str]]:

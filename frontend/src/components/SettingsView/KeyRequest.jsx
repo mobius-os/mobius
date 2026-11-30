@@ -201,7 +201,7 @@ function VaultPasswordConfirm({ answer, disabled }) {
         spellCheck={false}
         disabled={disabled}
       />
-      <p className="settings-keys__muted" id={`${id}-note`}>The key is saved locked. Agents can use it only while you've unlocked it, and never read it.</p>
+      <p className="settings-keys__muted" id={`${id}-note`}>The key is saved locked and opens for the next hour. Agents can use it only while it's unlocked, and never read it.</p>
     </>
   )
 }
