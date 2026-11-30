@@ -2594,8 +2594,8 @@
   z-index: -1;
 }
 
-/* The composer's light blur continues in the band above it: the same 0.5px,
-   easing in from nothing at the top of the band to full strength near the
+/* The composer's light blur continues in the band above it, at 0.5px (the
+   field uses 0.8px), easing in from nothing at the top of the band to full strength near the
    field, so the last reply line and its copy actions stay sharp. Same box as
    the fade; a mask, not a gradient colour, controls only where the blur shows. */
 .chat__foot::after {
@@ -2630,16 +2630,13 @@
   }
 }
 
-/* In the embedded composer the app sheet owns the safe area, so there is no
-   device gesture strip to fill and the shorter, flat-bottomed foot doesn't want
-   the tall fade. Keep it subtle: just enough to soften content under the pill. */
-.chat-embed .chat__foot::before {
-  top: -44px;
-  bottom: 0;
-}
+/* In the embedded composer the app sheet owns the safe area (see the
+   `.chat-embed .chat` rule), so there is no device gesture strip to fill and
+   the shorter, flat-bottomed foot doesn't want the tall fade. Keep it subtle:
+   just enough to soften content under the pill. */
+.chat-embed .chat__foot::before,
 .chat-embed .chat__foot::after {
   top: -44px;
-  bottom: 0;
 }
 
 .chat__foot .queued,
@@ -2685,9 +2682,11 @@
    safe area, so any `env(safe-area-inset-bottom)` reservation here
    would double-gap the bottom inside the sheet. Pin BOTH the anchor
    and the bottom padding flat so the pill sits flush in the embed
-   (and the iOS tuck in the base rule can't shift it). */
+   (and the iOS tuck in the base rule can't shift it). The bottom gap is
+   zeroed at its one source, so the foot, its fade and blur, and the list's
+   clearance all agree on the flush edge. */
+.chat-embed .chat { --chat-foot-safe-bottom: 0px; }
 .chat-embed .chat__foot {
-  bottom: 0;
   padding-bottom: 8px;
 }
 

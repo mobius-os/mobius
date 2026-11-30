@@ -118,13 +118,13 @@ test('standalone, shared, and project app frames stay above the device bottom ba
 
 test('the composer backdrop fills the safe area without moving controls into it', () => {
   const backdrop = ruleBody('.chat__foot::before')
-  const embeddedBackdrop = ruleBody('.chat-embed .chat__foot::before')
 
   assert.match(
     backdrop,
     /bottom:\s*calc\(0px\s*-\s*var\(--chat-foot-safe-bottom\)\)/,
   )
-  assert.match(embeddedBackdrop, /bottom:\s*0/)
+  // The embedded chat zeroes the gap itself (tested below), so its backdrop
+  // ends flush with the sheet through this same rule.
 })
 
 test('the durable-wait disclosure and cancel controls receive footer taps', () => {
@@ -186,6 +186,13 @@ test('the fade below the composer starts at the field on desktop too', () => {
   assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ padding-bottom: 20px; \}\s*\}/,
     'the desktop gutter it follows')
   assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ --chat-foot-fade-room: 20px; \}\s*\}/)
+})
+
+test('the embedded chat zeroes its bottom gap at the one source the foot, fade and list share', () => {
+  assert.match(css, /\n\.chat-embed \.chat \{ --chat-foot-safe-bottom: 0px; \}/)
+  // No embedded rule pins a geometry piece by hand: each follows the shared gap,
+  // so the fade cannot start inside the field when the device has a bottom inset.
+  assert.doesNotMatch(css, /\.chat-embed \.chat__foot(::before|::after)?[^{]*\{[^}]*bottom: 0;/)
 })
 
 // The composer's blur (and every other frosted surface) must survive the

@@ -461,7 +461,9 @@ def _contrasting_accent_fg(accent: str | None) -> str | None:
 # --accent, --danger and --green serve as dots, borders and washes, where
 # 3:1 is enough, but small text on a surface and labels on a button fill
 # need 4.5:1.  Each base therefore has a text role and (except --warning,
-# which is itself text-safe) a fill role.  The shipped values live in
+# which is itself text-safe) a derived fill role.  --warning-fill is a fixed
+# default instead, not derived from --warning (see DEFAULT_THEME).  The
+# shipped values live in
 # DEFAULT_THEME / _LIGHT_DEFAULTS; `theme_role_vars` fills in roles a theme
 # omitted, deriving them from the theme's own base when it is custom.
 # The case tables backend/tests/theme_role_cases.json (flat declarations) and
