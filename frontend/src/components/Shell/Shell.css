@@ -115,7 +115,6 @@
   cursor: pointer;
   box-shadow: 0 10px 32px rgba(0, 0, 0, 0.24);
   backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -330,7 +329,6 @@
   border-radius: 999px;
   border: 1px solid var(--border-light);
   background: color-mix(in srgb, var(--bg) 72%, transparent);
-  -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
   color: var(--text);
   cursor: pointer;

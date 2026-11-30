@@ -190,7 +190,7 @@ def test_ensure_core_vars_fills_light_theme_with_light_defaults():
   css = ":root {\n  --bg: #f0eeeb;\n  --text: #1c1b1a;\n}\n"
   out = _ensure_core_vars(css)
   # Mode-dependent structural defaults must be the LIGHT values.
-  assert "--surface: #ffffff" in out
+  assert "--surface: #f6f5f3" in out
   assert "--surface-2: #e8e6e2" in out
   assert "--border: #d4d1cc" in out
   assert "--border-light: #e2dfdb" in out
@@ -216,7 +216,7 @@ def test_ensure_core_vars_dark_theme_unchanged_by_mode_awareness():
   # Assert the LIGHT --surface value specifically, not a bare "#ffffff"
   # substring: --accent-fg is legitimately #ffffff in both modes (white on
   # the purple accent fill), so the loose form fails for the wrong reason.
-  assert "--surface: #ffffff" not in out
+  assert "--surface: #f6f5f3" not in out
   assert "#e8e6e2" not in out  # light --surface-2
 
 
@@ -229,7 +229,7 @@ def test_ensure_core_vars_light_4digit_rgba_bg():
   css = ":root {\n  --bg: #ffff;\n  --text: #1c1b1a;\n}\n"
   out = _ensure_core_vars(css)
   # LIGHT structural defaults must be injected.
-  assert "--surface: #ffffff" in out
+  assert "--surface: #f6f5f3" in out
   assert "--surface-2: #e8e6e2" in out
   # The DARK structural literals must NOT leak in.
   assert "#212121" not in out  # dark --surface-2
@@ -242,7 +242,7 @@ def test_ensure_core_vars_light_8digit_rrggbbaa_bg():
   dropped, matching the frontend's slice(0, 6)."""
   css = ":root {\n  --bg: #ffffffff;\n  --text: #1c1b1a;\n}\n"
   out = _ensure_core_vars(css)
-  assert "--surface: #ffffff" in out
+  assert "--surface: #f6f5f3" in out
   assert "--surface-2: #e8e6e2" in out
   assert "#212121" not in out  # dark --surface-2
   assert "#171717" not in out  # dark --surface
@@ -259,7 +259,7 @@ def test_ensure_core_vars_dark_4digit_rgba_bg():
   # Assert the LIGHT --surface value specifically, not a bare "#ffffff"
   # substring: --accent-fg is legitimately #ffffff in both modes (white on
   # the purple accent fill), so the loose form fails for the wrong reason.
-  assert "--surface: #ffffff" not in out
+  assert "--surface: #f6f5f3" not in out
   assert "#e8e6e2" not in out  # light --surface-2
 
 
@@ -708,3 +708,57 @@ def test_served_theme_uses_surface_2_and_custom_value_wins(tmp_path):
   bundle = theme_data(str(tmp_path))
   assert "--surface2" not in bundle["css"]
   assert "--surface-2: #333333" in bundle["css"]
+
+
+def test_default_cards_and_highlights_stand_apart_from_the_page_in_both_modes():
+  """Hover, pressed and active states paint --surface onto the page, so a
+  default palette whose --surface equals its --bg makes them invisible."""
+  from app.theme import _LIGHT_DEFAULTS
+  light = _ensure_core_vars(":root { --bg: #ffffff; }\n")
+  dark = _ensure_core_vars(":root { --bg: #000000; }\n")
+  assert _LIGHT_DEFAULTS["--surface"].lower() != _LIGHT_DEFAULTS["--bg"].lower()
+  assert "--surface: #f6f5f3" in light
+  assert "--surface: #171717" in dark
+
+
+_SAVED_DARK = (":root {\n  color-scheme: dark;\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
+               "  --surface-2: #212121;\n  --accent: #ff00aa;\n}\n.x { background: var(--surface); }\n")
+_SAVED_LIGHT = (":root {\n  --bg: #F0EEEB;\n  --surface: #ffffff;\n  --surface-2: #e8e6e2;\n"
+                "  --text: #1c1b1a;\n}\n")
+
+
+def test_retired_default_page_palettes_move_to_the_current_defaults(tmp_path):
+  """An install that toggled light/dark saved the old default page colours;
+  they move to the new ones and everything else, the owner's accent included,
+  stays byte for byte."""
+  from app.theme import migrate_retired_default_palette
+
+  path = _write_theme(tmp_path, _SAVED_DARK)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  assert path.read_text(encoding="utf-8") == _SAVED_DARK.replace("--bg: #0d0d0d", "--bg: #000000")
+  assert len(list((tmp_path / "shared").glob("theme.css.bak-*"))) == 1
+  assert migrate_retired_default_palette(str(tmp_path)) is False  # once only
+
+  path = _write_theme(tmp_path, _SAVED_LIGHT)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  out = path.read_text(encoding="utf-8")
+  assert "--bg: #ffffff;" in out and "--surface: #f6f5f3;" in out
+  assert "--surface-2: #e8e6e2;" in out and "--text: #1c1b1a;" in out
+
+
+def test_a_palette_the_owner_changed_is_never_migrated(tmp_path):
+  """Any base colour off the retired set, or a second declaration of one, means
+  the owner made the palette their own: the file is left untouched."""
+  from app.theme import migrate_retired_default_palette
+
+  for css in (
+    _SAVED_DARK.replace("--surface: #171717", "--surface: #181818"),
+    _SAVED_LIGHT.replace("--surface: #ffffff", "--surface: #fafafa"),
+    _SAVED_DARK + ".panel { --bg: #0d0d0d; }\n",
+    ":root { --bg: #0d0d0d; }\n",
+  ):
+    path = _write_theme(tmp_path, css)
+    assert migrate_retired_default_palette(str(tmp_path)) is False, css
+    assert path.read_text(encoding="utf-8") == css
+  (tmp_path / "shared" / "theme.css").unlink()
+  assert migrate_retired_default_palette(str(tmp_path)) is False

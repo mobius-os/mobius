@@ -448,7 +448,7 @@ def test_standalone_host_is_platform_code_and_its_icons_are_not(client, owner_to
   assert icon.headers["content-security-policy"] == _INERT_CONTENT_CSP
 
 
-def test_theme_color_meta_is_matched_by_pattern(client, owner_token, tmp_path, monkeypatch):
+def test_theme_color_meta_is_matched_by_pattern(client, owner_token):
   """A different default colour in index.html must not make the standalone
   host answer 503 "out of sync": the meta tag is matched by pattern, like the
   icon link, not by its exact default value."""
