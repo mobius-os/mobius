@@ -635,3 +635,105 @@ def test_source_edit_during_build_leaves_successful_output_out_of_date(
   assert (current["status"], current["has_output"], current["out_of_date"]) == (
     "ok", True, True,
   )
+
+
+def _project_root(db, project_id):
+  return Path(os.environ["DATA_DIR"]) / db.get(models.Project, project_id).root_path
+
+
+def _guest_headers(client, auth, project_id, role):
+  from urllib.parse import urlsplit
+
+  invite = client.post(
+    f"/api/projects/{project_id}/invites", headers=auth,
+    json={"invitee_name": role, "role": role},
+  )
+  assert invite.status_code == 200, invite.text
+  redeemed = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite.json()["join_url"]).fragment, "display_name": role,
+  })
+  assert redeemed.status_code == 200, redeemed.text
+  return {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
+
+
+def test_viewer_cannot_read_outside_through_a_symlinked_output(
+  client, auth, db, tmp_path,
+):
+  project = _make_project(client, auth)
+  root = _project_root(db, project["id"])
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (outside / "secret.txt").write_text("outside the project")
+  # A cloned repository can commit this link into the managed area.
+  (root / "artifacts" / "leak").mkdir(parents=True)
+  os.symlink(outside, root / "artifacts" / "leak" / "output")
+  viewer = _guest_headers(client, auth, project["id"], "viewer")
+
+  served = client.get(
+    f"/api/projects/{project['id']}/artifacts/leak/output/secret.txt",
+    headers=viewer,
+  )
+
+  assert served.status_code == 403
+  assert "outside the project" not in served.text
+
+
+def test_editor_delete_never_removes_outside_a_symlinked_artifacts_area(
+  client, auth, db, tmp_path,
+):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>Hi</h1>")
+  root = _project_root(db, project["id"])
+  outside = tmp_path / "apps"
+  (outside / "site").mkdir(parents=True)
+  (outside / "site" / "keep.txt").write_text("owner data")
+  os.symlink(outside, root / "artifacts")
+  editor = _guest_headers(client, auth, project["id"], "editor")
+
+  # A registry entry written before the link appeared is refused, not followed.
+  row = db.get(models.Project, project["id"])
+  row.artifacts_json = [project_builders.new_artifact_entry(
+    "site", "Site", "website", "index.html",
+    project_builders.BUILTIN_ARTIFACT_TYPES["website"],
+  )]
+  flag_modified(row, "artifacts_json")
+  db.commit()
+  deleted = client.delete(
+    f"/api/projects/{project['id']}/artifacts/site", headers=editor,
+  )
+
+  assert (outside / "site" / "keep.txt").read_text() == "owner data"
+  assert deleted.status_code == 409
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=editor,
+    json={"id": "other", "name": "Other", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 409
+
+
+def test_build_never_replaces_outside_a_symlinked_artifact_dir(
+  client, auth, db, tmp_path, monkeypatch,
+):
+  async def copy_builder(*, root, source, output_dir, log_path):
+    (output_dir / source).write_text((root / source).read_text())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", copy_builder)
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>Hi</h1>")
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"id": "site", "name": "Site", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+  root = _project_root(db, project["id"])
+  outside = tmp_path / "victim"
+  (outside / "output").mkdir(parents=True)
+  (outside / "output" / "keep.txt").write_text("owner data")
+  (root / "artifacts").mkdir(exist_ok=True)
+  os.symlink(outside, root / "artifacts" / "site")
+
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+
+  assert (outside / "output" / "keep.txt").read_text() == "owner data"
+  assert not (outside / "build.log").exists()
+  assert _artifact(client, auth, project["id"], "site")["status"] == "error"

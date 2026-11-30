@@ -676,13 +676,26 @@ async def _save_project_file(
 
 
 def _artifacts_root(root: Path) -> Path:
-  """The reserved build-output area under a project root."""
-  return (root / "artifacts").resolve()
+  """The reserved build-output area under a project root.
+
+  Never resolved: a symlinked ``artifacts`` must not move the containment base
+  along with the paths checked against it.
+  """
+  return root.resolve() / "artifacts"
 
 
 def _within_artifacts(root: Path, path: Path) -> bool:
   """Whether a resolved path is the reserved artifacts area or inside it."""
   return path.resolve().is_relative_to(_artifacts_root(root))
+
+
+def _refuse_artifact_symlink(
+  root: Path, artifact_id: str, *parts: str, status_code: int = 409,
+) -> None:
+  if project_builders.artifact_path_has_symlink(root, artifact_id, *parts):
+    raise HTTPException(
+      status_code, "Symbolic links are not available in the artifacts area.",
+    )
 
 
 def _artifact_view(
@@ -2908,6 +2921,7 @@ async def create_project_artifact(
       suffix_number += 1
   elif artifact_id in by_id:
     raise HTTPException(409, "An artifact with that id already exists.")
+  _refuse_artifact_symlink(root, artifact_id, "output")
   entry = project_builders.new_artifact_entry(
     artifact_id, body.name, body.builder, source_rel, artifact_type,
   )
@@ -2940,6 +2954,7 @@ async def delete_project_artifact(
   remaining = [entry for entry in entries if entry.get("id") != artifact_id]
   if len(remaining) == len(entries):
     raise HTTPException(404, "Artifact not found.")
+  _refuse_artifact_symlink(root, artifact_id, "output")
   artifact_dir = (root / "artifacts" / artifact_id).resolve()
   if _within_artifacts(root, artifact_dir) and artifact_dir != _artifacts_root(root):
     shutil.rmtree(artifact_dir, ignore_errors=True)
@@ -2991,6 +3006,7 @@ async def build_project_artifact(
     raise HTTPException(422, "The artifact source file is missing.")
   if project_builders.is_build_live(project.id, artifact_id):
     raise HTTPException(409, "A build is already in progress.")
+  _refuse_artifact_symlink(root, artifact_id, "output")
   project_builders.start_build(project.id, artifact_id)
   return _artifact_view(project, root, entry)
 
@@ -3007,6 +3023,7 @@ def read_project_artifact_log(
   root = _project_root(project)
   if not project_builders.ARTIFACT_ID_RE.match(artifact_id):
     raise HTTPException(400, "Invalid artifact id.")
+  _refuse_artifact_symlink(root, artifact_id, "build.log", status_code=403)
   log_path = (root / "artifacts" / artifact_id / "build.log").resolve()
   if not _within_artifacts(root, log_path):
     raise HTTPException(400, "Invalid artifact path.")
@@ -3044,6 +3061,11 @@ def serve_project_artifact_output(
   rel = (path or "").lstrip("/")
   if "\x00" in rel:
     raise HTTPException(400, "Invalid path.")
+  # Every literal segment, as published sites do: a linked parent would move
+  # the resolved containment base outside the project with it.
+  _refuse_artifact_symlink(
+    root, artifact_id, "output", *Path(rel).parts, status_code=403,
+  )
   try:
     target = validate_path_within_base(rel, output_root)
   except ValueError as exc:

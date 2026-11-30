@@ -213,6 +213,20 @@ def default_log_rel(artifact_id: str) -> str:
   return f"artifacts/{artifact_id}/build.log"
 
 
+def artifact_path_has_symlink(root: Path, artifact_id: str, *parts: str) -> bool:
+  """Whether any literal component of ``artifacts/<id>/<parts...>`` is a symlink.
+
+  The project tree is agent- and repository-authored, so a link anywhere in the
+  managed area would redirect reads, writes and deletes outside the project.
+  """
+  cursor = root
+  for part in ("artifacts", artifact_id, *parts):
+    cursor = cursor / part
+    if cursor.is_symlink():
+      return True
+  return False
+
+
 def new_artifact_entry(
   artifact_id: str, name: str, builder: str, source: str,
   artifact_type: dict[str, Any],
@@ -665,6 +679,10 @@ def _publish_build_event(project_id: str, artifact_id: str, status: str) -> None
 def _publish_build_output(staged: Path, output: Path) -> None:
   """Replace a complete Creation, restoring its previous files if publication fails."""
   previous = output.with_name("output-previous")
+  if any(path.is_symlink() for path in (
+    staged.parent, output.parent, output.parent.parent, output, previous,
+  )):
+    raise RuntimeError("symbolic links are not available in the artifacts area")
   # A prior process may have stopped between these two directory renames.
   if previous.exists() and not output.exists():
     previous.rename(output)
@@ -702,6 +720,15 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     artifact_dir = root / "artifacts" / artifact_id
     output_dir = artifact_dir / "output"
     log_path = artifact_dir / "build.log"
+    if any(
+      artifact_path_has_symlink(root, artifact_id, part)
+      for part in ("output", "output-previous", "build.log")
+    ):
+      # Never write a log, stage or publish through a link out of the project.
+      log.warning("Refusing to build %s/%s through a symlink", project_id, artifact_id)
+      _write_status(project_id, artifact_id, status="error", duration_ms=None)
+      _publish_build_event(project_id, artifact_id, "error")
+      return
     try:
       artifact_dir.mkdir(parents=True, exist_ok=True)
     except OSError:

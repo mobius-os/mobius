@@ -116,6 +116,8 @@ def _built_artifact(project: models.Project, artifact_id: str) -> tuple[dict, Pa
   if not isinstance(output_rel, str) or not output_rel:
     raise HTTPException(422, "Artifact output is invalid.")
   project_root = (Path(get_settings().data_dir) / project.root_path).resolve()
+  if project_builders.artifact_path_has_symlink(project_root, artifact_id, "output"):
+    raise HTTPException(422, "Shared builds cannot contain symbolic links.")
   output_root = (project_root / "artifacts" / artifact_id / "output").resolve()
   try:
     entry = (project_root / output_rel.lstrip("/")).resolve()
