@@ -12,6 +12,10 @@ tokens. Tokens are refreshed here, before they expire, with the same refresh
 call the connectors use. A new sign-in waits as ``pending`` until the owner
 picks a project, so signing in again never drops a working connection. A
 grant Möbius stops using is revoked at Google.
+
+The lock guards only the grant file's reads and writes, never a network call:
+async routes take it on the event loop, so holding it across a slow token
+refresh would freeze the whole server.
 """
 
 from __future__ import annotations
@@ -140,36 +144,46 @@ def access_token(data_dir: str) -> str | None:
   """A current access token, refreshed when it is about to expire.
 
   Runs on a worker thread (the relay reads credentials off the event loop), so
-  the connectors' async refresh call runs in its own short loop. A revoked or
+  the connectors' async refresh call runs in its own short loop, outside the
+  lock. The new token is stored only if the grant is still the one that was
+  refreshed; a sign-out or a new sign-in meanwhile wins. A revoked or
   undecryptable grant signs Gemini out; a transient failure keeps the last token.
   """
   with _lock:
     record = _read(data_dir)
-    if not record.get("refresh") or not record.get("project"):
-      return None
-    try:
-      if float(record.get("expires_at") or 0) - time.time() > _REFRESH_SKEW_SECONDS:
-        return core.decrypt_oauth(record["access"])
-      return _refreshed(data_dir, record)
-    except oauth.OAuthError:
-      _grant_file(data_dir).unlink(missing_ok=True)
-      return None
-    except core.ConnectorError as exc:
-      if exc.transient:
-        return core.decrypt_oauth(record["access"])
-      _grant_file(data_dir).unlink(missing_ok=True)
-      return None
+  if not record.get("refresh") or not record.get("project"):
+    return None
+  try:
+    if float(record.get("expires_at") or 0) - time.time() > _REFRESH_SKEW_SECONDS:
+      return core.decrypt_oauth(record["access"])
+    tokens = _refresh(record)
+  except oauth.OAuthError:
+    return _signed_out(data_dir, record)
+  except core.ConnectorError as exc:
+    if exc.transient:
+      return core.decrypt_oauth(record["access"])
+    return _signed_out(data_dir, record)
+  with _lock:
+    current = _read(data_dir)
+    if current.get("refresh") == record["refresh"]:
+      _write(data_dir, {**current, **_sealed(tokens, current)})
+      return str(tokens["access_token"])
+  return access_token(data_dir)
 
 
-def _refreshed(data_dir: str, record: dict[str, Any]) -> str:
-  """Refresh the grant (caller holds the lock) and return the new access token."""
+def _refresh(record: dict[str, Any]) -> dict:
   client_id, client_secret = oauth.gcloud_client_identity()
-  tokens = asyncio.run(oauth.refresh_tokens(
+  return asyncio.run(oauth.refresh_tokens(
     oauth.gcloud_discovery(_TOKEN_RESOURCE), client_id, client_secret,
     core.decrypt_oauth(record["refresh"]),
   ))
-  _write(data_dir, {**record, **_sealed(tokens, record)})
-  return str(tokens["access_token"])
+
+
+def _signed_out(data_dir: str, record: dict[str, Any]) -> None:
+  """Remove a grant Google refused, unless it was replaced while that was being found out."""
+  with _lock:
+    if _read(data_dir).get("refresh") == record.get("refresh"):
+      _grant_file(data_dir).unlink(missing_ok=True)
 
 
 async def forget(data_dir: str) -> None:

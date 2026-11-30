@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -164,3 +165,49 @@ def test_the_chosen_projects_name_is_kept_for_settings(tmp_path, monkeypatch):
   asyncio.run(cloud.choose_project(data_dir, "my-proj-123", "My project"))
   assert cloud.project_label(data_dir) == {"id": "my-proj-123", "name": "My project"}
   assert cloud.project_label(str(tmp_path / "other")) is None
+
+
+def test_a_slow_token_refresh_does_not_freeze_the_event_loop(tmp_path, monkeypatch):
+  """Signing out while a refresh waits on Google must answer at once, and the
+  refresh that finishes afterwards must not bring the signed-out grant back."""
+  data_dir = str(tmp_path)
+  _revocations(monkeypatch)
+  _sign_in(monkeypatch, data_dir)
+  asyncio.run(cloud.choose_project(data_dir, "my-proj-123"))
+  _expire(tmp_path)
+  started, release = threading.Event(), threading.Event()
+
+  async def slow_refresh(*_args):
+    started.set()
+    while not release.is_set():
+      await asyncio.sleep(0.01)
+    return {"access_token": "access-2", "expires_in": 3600}
+
+  monkeypatch.setattr(oauth, "refresh_tokens", slow_refresh)
+  result = {}
+
+  async def scenario():
+    worker = threading.Thread(target=lambda: result.update(token=cloud.access_token(data_dir)))
+    worker.start()
+    assert await asyncio.to_thread(started.wait, 5)
+    ticks = 0
+
+    async def ticker():
+      nonlocal ticks
+      while True:
+        ticks += 1
+        await asyncio.sleep(0.01)
+
+    tick_task = asyncio.create_task(ticker())
+    began = time.monotonic()
+    await cloud.forget(data_dir)
+    elapsed = time.monotonic() - began
+    tick_task.cancel()
+    release.set()
+    await asyncio.to_thread(worker.join, 5)
+    return elapsed, ticks
+
+  elapsed, ticks = asyncio.run(scenario())
+  assert elapsed < 1, "forget did not wait for the refresh"
+  assert result["token"] is None, "the signed-out grant is not revived by the refresh that was in flight"
+  assert cloud.project(data_dir) is None
