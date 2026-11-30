@@ -63,7 +63,7 @@ const ALLOWED_GLOBALS = new Set([
   'requestAnimationFrame', 'requestIdleCallback', 'ResizeObserver', 'Response',
   'screen', 'sessionStorage', 'setImmediate', 'setInterval', 'setTimeout',
   'Range', 'Sanitizer', 'ShadowRoot', 'TextDecoder', 'TextEncoder', 'URL',
-  'URLSearchParams',
+  'URLSearchParams', 'VideoFrame',
   'WebSocket', 'Window', 'window', 'Worker', 'XMLHttpRequest',
 
   // Service-worker globals and names emitted by Workbox's generated wrapper.
