@@ -628,7 +628,15 @@ async def _open_live_copy(db: Session, row: models.ReceivedProjectInvite) -> dic
   """Where an accepted invitation opens: its live copy here (made now if
   the sender offers one), else the shared workspace on the sender's Möbius."""
   local = live_copy_sync.copy_for_invite(db, row)
-  if local is None and _has_feature(db, row, LIVE_COPY):
+  link = db.get(models.ProjectLiveCopy, local) if local is not None else None
+  # A copy made from an earlier invitation (removed or expired, then invited
+  # again) continues with this invitation's access instead of staying ended.
+  # Only a newer acceptance takes over: opening an old one changes nothing.
+  linked = db.get(models.ReceivedProjectInvite, link.invite_id) if link is not None and link.invite_id else None
+  relink = link is not None and link.invite_id != row.id and (
+    linked is None or (row.responded_at or row.received_at) > (linked.responded_at or linked.received_at)
+  )
+  if (local is None or relink) and _has_feature(db, row, LIVE_COPY):
     try:
       local = await live_copy_sync.create_live_copy(row.id)
     except live_copy_sync.CopyUnavailable as exc:

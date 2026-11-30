@@ -280,6 +280,44 @@ def test_a_local_rename_is_a_move_in_the_shared_project(client, auth, db, shared
   assert moves and moves[-1].prior_path == "src/app.js" and moves[-1].path == "src/main.js"
 
 
+def test_a_rename_on_the_shared_side_moves_the_file_here_and_syncing_goes_on(client, auth, db, shared):
+  moved = client.post(f"/api/projects/{shared['remote']}/move", headers=auth,
+                      json={"from_path": "notes.txt", "to_path": "renamed.txt"})
+  assert moved.status_code == 200, moved.text
+  sync(shared["local"])
+  root = _root(db, shared["local"])
+  assert (root / "renamed.txt").read_text() == "one\ntwo\nthree\n" and not (root / "notes.txt").exists()
+  # The cursor moved on: a later edit on the shared side still arrives.
+  _write(client, auth, shared["remote"], "src/app.js", "console.log('after')\n",
+         project_versions.revision_of(b"console.log('hi')\n"))
+  sync(shared["local"])
+  assert (root / "src/app.js").read_text() == "console.log('after')\n"
+
+
+def test_a_folder_renamed_on_the_shared_side_moves_its_synced_files_here(client, auth, db, shared):
+  moved = client.post(f"/api/projects/{shared['remote']}/move", headers=auth,
+                      json={"from_path": "src", "to_path": "lib"})
+  assert moved.status_code == 200, moved.text
+  sync(shared["local"])
+  root = _root(db, shared["local"])
+  assert (root / "lib/app.js").read_text() == "console.log('hi')\n" and not (root / "src").exists()
+
+
+def test_a_rename_from_the_shared_side_never_moves_a_file_this_copy_does_not_sync(client, auth, db, shared):
+  root = _root(db, shared["local"])
+  (root / ".env.local").write_text("KEY=secret\n")
+  # A crafted rename in the shared project's change log, naming the copy's
+  # credential file: the copy must leave it alone and send nothing.
+  from app.project_activity import append_project_change
+  append_project_change(db, project_id=shared["remote"], kind="path_moved", path="leak.txt",
+                        prior_path=".env.local", actor_key="owner", display_name="Owner")
+  db.commit()
+  sync(shared["local"])
+  sync(shared["local"])
+  assert (root / ".env.local").read_text() == "KEY=secret\n" and not (root / "leak.txt").exists()
+  assert not (_root(db, shared["remote"]) / "leak.txt").exists()
+
+
 def test_a_copy_whose_files_vanished_pauses_instead_of_deleting_the_shared_project(client, auth, db, shared):
   import shutil
   root = _root(db, shared["local"])
@@ -329,6 +367,34 @@ def test_removed_access_ends_syncing_and_keeps_the_copys_files(client, auth, db,
   db.expire_all()
   assert db.get(models.ProjectLiveCopy, shared["local"]).state == "ended"
   assert live_copy_sync._active_copy_ids() == set()
+
+
+def test_removed_then_invited_again_the_copy_syncs_again(client, auth, db, peers, shared):
+  assert client.delete(f"/api/projects/{shared['remote']}/members/{shared['member']}", headers=auth).status_code in (200, 204)
+  assert sync(shared["local"]).state == "ended"
+  peers["me"] = "ana"
+  sent = client.post("/api/project-invites/send", headers=auth, json={
+    "project_id": shared["remote"], "handle": "@bob", "role": "editor",
+  })
+  assert sent.status_code == 200, sent.text
+  peers["me"] = "bob"
+  fresh = next(row for row in client.get("/api/project-invites", headers=auth).json() if row["status"] == "pending")
+  accepted = client.post(f"/api/project-invites/{fresh['id']}/accept", headers=auth)
+  assert accepted.status_code == 200, accepted.text
+  # The same copy, now on the new invitation's access, and syncing again.
+  assert accepted.json()["local_project_id"] == shared["local"]
+  db.expire_all()
+  link = db.get(models.ProjectLiveCopy, shared["local"])
+  assert link.invite_id == fresh["id"] and link.state != "ended"
+  assert shared["local"] in live_copy_sync._active_copy_ids()
+  _write(client, auth, shared["remote"], "notes.txt", "one\ntwo\nthree\nback\n",
+         project_versions.revision_of(b"one\ntwo\nthree\n"))
+  sync(shared["local"])
+  assert (_root(db, shared["local"]) / "notes.txt").read_text() == "one\ntwo\nthree\nback\n"
+  # Opening the old, revoked invitation never takes the copy back to it.
+  client.post(f"/api/project-invites/{shared['invite']}/open", headers=auth)
+  db.expire_all()
+  assert db.get(models.ProjectLiveCopy, shared["local"]).invite_id == fresh["id"]
 
 
 # -- owner-side routes ----------------------------------------------------------------

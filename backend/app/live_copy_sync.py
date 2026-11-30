@@ -1228,8 +1228,13 @@ def _moved_here(project_id: str, deleted: set[str], local) -> dict[str, str]:
 
 async def _apply_remote_moves(copy: _Copy, feed, skip: set = frozenset()) -> int:
   """Make the shared project's renames here as renames (see ``_sync``);
-  ``skip``: change ids applied with their transaction instead."""
-  from app import project_files
+  ``skip``: change ids applied with their transaction instead.
+
+  The feed comes from another person's server, so a rename moves only files
+  this copy already syncs (they have an agreed base) onto paths it may sync
+  (``project_scan.included``): a crafted rename can never turn an excluded
+  local file, such as a credential or ignored output, into a synced one."""
+  from app import project_writes
   moved = 0
   for change in feed.changes:
     if change.get("id") in skip:
@@ -1237,37 +1242,59 @@ async def _apply_remote_moves(copy: _Copy, feed, skip: set = frozenset()) -> int
     prior, path = change.get("prior_path"), change.get("path")
     if change.get("kind") != "path_moved" or not isinstance(prior, str) or not isinstance(path, str) or not prior or not path:
       continue
-    try:
-      source = workspace_files.resolve_path(copy.root, prior, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
-      dest = workspace_files.resolve_path(copy.root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
-    except (workspace_files.InvalidWorkspacePath, workspace_files.UnavailableWorkspacePath):
-      continue
     author = Author.from_change(change, f"@{copy.from_handle}")
+
+    def _move() -> list[int]:
+      rules = project_scan.IgnoreRules.for_root(copy.root)
+      with SessionLocal() as db:
+        agreed = [path_ for (path_,) in db.query(models.ProjectLiveCopyFile.path).filter(
+          models.ProjectLiveCopyFile.project_id == copy.project_id,
+        )]
+      writes, pairs = [], []
+      for old in agreed:
+        if old != prior and not old.startswith(prior + "/"):
+          continue
+        new = path + old[len(prior):]
+        if not (project_scan.included(old, rules) and project_scan.included(new, rules)):
+          continue
+        try:
+          source = workspace_files.resolve_path(copy.root, old, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+          dest = workspace_files.resolve_path(copy.root, new, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+        except (workspace_files.InvalidWorkspacePath, workspace_files.UnavailableWorkspacePath):
+          continue
+        if source.is_symlink() or not source.is_file() or dest.exists():
+          continue  # already here (this copy's own rename echoed back), or nothing to move
+        writes.append(project_writes.Write(
+          project_id=copy.project_id, root=copy.root, path=new, content=source.read_bytes(),
+          actor_key=author.actor_key, display_name=author.name, moves_from=old,
+          executable=bool(source.stat().st_mode & 0o111),
+        ))
+        pairs.append((old, new))
+      if not writes:
+        return []
+      landed = project_writes.land_many(writes)
+      with SessionLocal() as db:
+        for old, new in pairs:
+          row = db.get(models.ProjectLiveCopyFile, (copy.project_id, old))
+          if row is not None:
+            db.add(models.ProjectLiveCopyFile(
+              project_id=copy.project_id, path=new, revision=row.revision, content=row.content,
+            ))
+            db.delete(row)
+        db.commit()
+      for old, _new in pairs:
+        _prune_empty_folders(copy.root, (copy.root / old).parent)
+      return [change_id for done in landed for change_id in (done.move_change_id, done.change_id) if change_id is not None]
+
     async with fs_locks.source_dir_lock(str(copy.root)):
-      if not source.exists() or dest.exists():
-        continue  # already here (this copy's own rename echoed back), or nothing to move
-      def _move() -> None:
-        with SessionLocal() as db:
-          project_files.move_path(
-            db, project_id=copy.project_id, root=copy.root, source=prior, dest=path,
-            actor_key=author.actor_key, display_name=author.name,
-          )
-          for row in db.query(models.ProjectLiveCopyFile).filter(
-            models.ProjectLiveCopyFile.project_id == copy.project_id,
-          ).all():
-            if row.path == prior or row.path.startswith(prior + "/"):
-              db.add(models.ProjectLiveCopyFile(
-                project_id=copy.project_id, path=path + row.path[len(prior):], revision=row.revision,
-                content=row.content,
-              ))
-              db.delete(row)
-          db.commit()
       try:
-        await settled.run_settled(_move)
-      except OSError as exc:
+        change_ids = await settled.run_settled(_move)
+      except (OSError, project_writes.ChangedMeanwhile) as exc:
         log.info("live copy %s could not rename %s here: %s", copy.project_id, prior, exc)
         continue
-    moved += 1
+    if change_ids:
+      await settled.run_settled(_publish, copy.project_id, change_ids)
+      moved += 1
   return moved
 
 
