@@ -127,3 +127,89 @@ test('frame bridge accepts results and changes only from its exact parent', asyn
   assert.deepEqual(values, ['current'])
   assert.equal(h.posts.at(-1).message.method, 'unsubscribe')
 })
+
+// The published-app host answers the same storage bridge as AppCanvas. Load the
+// real host module beside the frame runtime's storage client, cloning every
+// message as postMessage would.
+async function withPublicHost(pages, run) {
+  const hostListeners = []
+  const replies = new Map()
+  const frameWindow = {
+    postMessage(message) {
+      const reply = structuredClone(message)
+      queueMicrotask(() => replies.get(reply.requestId)?.(reply))
+    },
+  }
+  const elements = {
+    'mobius-public-host': { textContent: JSON.stringify({
+      appId: 7, token: 'public-token', version: '1', appInstance: 'nonce', capabilityContract: {},
+    }) },
+    app: { contentWindow: frameWindow, addEventListener() {} },
+  }
+  let sequence = 0
+  const bridgeCall = (method, args) => new Promise((resolve, reject) => {
+    const requestId = `storage-${++sequence}`
+    replies.set(requestId, (reply) => {
+      replies.delete(requestId)
+      if (reply.ok) resolve(reply.result)
+      else reject(Object.assign(new Error(reply.error.message), { code: reply.error.code }))
+    })
+    const data = structuredClone({ type: 'moebius:storage-rpc', requestId, method, args })
+    for (const listener of hostListeners) listener({ source: frameWindow, origin: 'null', data })
+  })
+  const saved = Object.fromEntries(['window', 'document', 'fetch', 'indexedDB']
+    .map(key => [key, globalThis[key]]))
+  Object.assign(globalThis, {
+    // One page hosts both sides here: the host listener and an opaque app
+    // frame whose IndexedDB is denied and whose storage bridge is present.
+    window: {
+      location: { origin: 'https://mobius.test', reload() {} },
+      addEventListener(type, listener) { if (type === 'message') hostListeners.push(listener) },
+      removeEventListener() {},
+      __mobiusStorageBridgeCall: bridgeCall,
+    },
+    document: {
+      visibilityState: 'visible',
+      addEventListener() {},
+      removeEventListener() {},
+      getElementById: id => elements[id] || { textContent: '', className: '' },
+    },
+    async fetch(url) {
+      const page = pages[new URL(url, 'https://mobius.test').searchParams.get('cursor') || '']
+      if (!page) return { ok: false, status: 503, json: async () => null }
+      return { ok: true, status: 200, json: async () => page }
+    },
+    indexedDB: { open() { throw Object.assign(new Error('denied'), { name: 'SecurityError' }) } },
+  })
+  try {
+    await import(`../../publicHost/index.js?case=${Math.random()}`)
+    const { makeStorage } = await import('../../runtime/storage.js')
+    await run(makeStorage({
+      appId: 7, appInstanceId: 'nonce', getToken: async () => null, isOnline: () => true,
+    }))
+  } finally {
+    Object.assign(globalThis, saved)
+  }
+}
+
+test('a published app lists its public storage through the public host', async () => {
+  const entry = name => ({ name, path: `public/${name}`, type: 'file' })
+  await withPublicHost({
+    '': { entries: [entry('a.json')], next_cursor: 'next' },
+    next: { entries: [entry('b.json')], next_cursor: null },
+  }, async (storage) => {
+    assert.deepEqual((await storage.list('public')).map(item => item.name), ['a.json', 'b.json'])
+    const status = await storage.listWithStatus('public')
+    assert.equal(status.complete, true)
+    assert.equal(status.source, 'server')
+  })
+
+  // A walk that loses a later page is never presented as the whole collection.
+  await withPublicHost({
+    '': { entries: [entry('a.json')], next_cursor: 'next' },
+  }, async (storage) => {
+    const status = await storage.listWithStatus('public')
+    assert.deepEqual(status.entries.map(item => item.name), ['a.json'])
+    assert.equal(status.complete, false)
+  })
+})
