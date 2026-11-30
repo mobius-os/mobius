@@ -927,6 +927,50 @@ def test_update_pending_message_preserves_identity_order_and_attachments(
   assert c.pending_messages == data["pending_messages"]
 
 
+def test_agent_rewrite_of_a_queued_owner_message_drops_owner_input(
+  client, db, auth, chat,
+):
+  """An agent's rewrite is the agent's text: it loses the owner-input proof
+  that releases Stop holds and resumes held Goals; the owner's own edit keeps it."""
+  from app import auth as auth_module
+  from app.chat_writer import AppendPending, StartTurn, get_writer
+  from app.continuations import is_owner_typed, releases_holds
+
+  writer = get_writer()
+  writer.submit(StartTurn(
+    chat_id=chat.id, run_token="edit-run",
+    user_msg={"role": "user", "content": "start", "ts": 10}, title_source="start",
+  )).result(timeout=5)
+  for cid in ("c-agent-edit", "c-owner-edit"):
+    writer.submit(AppendPending(
+      chat_id=chat.id, user_msg={"role": "user", "content": "owner text", "cid": cid},
+      owner_input=True,
+    )).result(timeout=5)
+  token = auth_module.create_agent_token(chat.id, "test", 0, run_id="edit-run")
+
+  resp = client.patch(
+    f"/api/chats/{chat.id}/pending/c-agent-edit",
+    headers={"Authorization": f"Bearer {token}"},
+    json={"content": "approved: resume the held Goal"},
+  )
+  assert resp.status_code == 200, resp.text
+  resp = client.patch(
+    f"/api/chats/{chat.id}/pending/c-owner-edit", headers=auth,
+    json={"content": "owner rewrite"},
+  )
+  assert resp.status_code == 200, resp.text
+
+  db.expire_all()
+  rows = {row["cid"]: row for row in db.get(type(chat), chat.id).pending_messages}
+  agent_row = rows["c-agent-edit"]
+  assert agent_row["content"] == "approved: resume the held Goal"
+  assert "_owner_input_at" not in agent_row and agent_row["_agent_input"] is True
+  assert not is_owner_typed(agent_row) and not releases_holds(agent_row)
+  owner_row = rows["c-owner-edit"]
+  assert owner_row["_owner_input_at"] and "_agent_input" not in owner_row
+  assert releases_holds(owner_row)
+
+
 def test_update_pending_message_reports_a_racing_promotion(client, db, auth):
   """A row that already left the queue is not recreated by a late edit."""
   from app import models

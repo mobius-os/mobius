@@ -1148,6 +1148,9 @@ class UpdatePending(_Command):
   run_token: str = ""
   cid: str = ""
   content: str = ""
+  # Whether the editor is direct owner input; any other editor's text loses
+  # the row's owner-input proof and becomes an agent's row.
+  owner_input: bool = False
 
 
 @dataclass
@@ -6052,7 +6055,15 @@ class ChatWriterActor:
         if message.get("content") == cmd.content:
           next_pending.append(message)
         else:
-          next_pending.append({**message, "content": cmd.content})
+          replacement = {**message, "content": cmd.content}
+          if not cmd.owner_input:
+            # Same provenance AppendPending gives a row this editor queues.
+            replacement.pop("_owner_input_at", None)
+            if (replacement.get("_initiated_by_app_id") is None
+                and replacement.get("_browser_grant_id") is None
+                and not replacement.get("hidden")):
+              replacement["_agent_input"] = True
+          next_pending.append(replacement)
           changed = True
       else:
         next_pending.append(message)

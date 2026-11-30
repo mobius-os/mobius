@@ -2305,6 +2305,10 @@ async def update_pending_message(
       run_token="",
       cid=cid,
       content=content,
+      # A guest's rewrite cannot run as the owner's input either.
+      owner_input=(
+        is_owner_input_principal(principal) and principal.browser is None
+      ),
     )
   )
   result = await await_ack(ack)
