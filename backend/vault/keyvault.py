@@ -1578,7 +1578,7 @@ class KeyLocked(VaultError):
   """A locked key that is not unlocked right now (HTTP 423)."""
 
   def __init__(self, name: str) -> None:
-    super().__init__(423, f"{name} is locked. The owner unlocks it with the vault password.")
+    super().__init__(423, f"{name} is locked. The owner unlocks it in Settings › Keys.")
 
 
 class KeyLock:
@@ -1707,6 +1707,10 @@ class Vault:
     # each locked part's value by the nonce it was sealed with, so a value
     # replaced or a key deleted and made again never matches a stale entry.
     self._unlocked: dict[str, dict] = {}
+    # Locked values sealed by the running ``put_key`` (nonce -> value), so a
+    # value saved while its key is unlocked stays usable for the rest of the
+    # unlock: an app refreshing its token must not lock itself out.
+    self._fresh_seals: dict[str, str] | None = None
     records, migrated = self._load_records()
     if migrated:
       self._write_store(records)
@@ -1887,8 +1891,10 @@ class Vault:
         raise VaultError(400, f"Part {meta['name']} isn't secret, so it is one line.")
       return {**meta, "text": value}
     if locked:
-      return {**meta, **self.lock.seal(value.encode(), self._sealed_for(name, meta["name"])),
-              "multiline": "\n" in value or "\r" in value}
+      sealed = self.lock.seal(value.encode(), self._sealed_for(name, meta["name"]))
+      if self._fresh_seals is not None:
+        self._fresh_seals[sealed["nonce"]] = value
+      return {**meta, **sealed, "multiline": "\n" in value or "\r" in value}
     nonce = secrets.token_bytes(12)
     sealed = self._aead.encrypt(nonce, value.encode(), self._sealed_for(name, meta["name"]))
     return {**meta, "nonce": base64.b64encode(nonce).decode(), "sealed": base64.b64encode(sealed).decode(),
@@ -1998,6 +2004,27 @@ class Vault:
       # The owner confirms a new key with the vault password (Settings); a
       # wrong one saves nothing. Checked before the store is held: it is slow.
       self.lock.private_for(body["password"])
+    with self._lock:
+      outer = self._fresh_seals is None
+      if outer:
+        self._fresh_seals = {}
+      try:
+        result = self._put_key(name, body, origin, actor=actor)
+        if outer:
+          self._carry_unlock(name)
+        return result
+      finally:
+        if outer:
+          self._fresh_seals = None
+
+  def _carry_unlock(self, name: str) -> None:
+    """Keep an unlocked key unlocked across a value saved meanwhile (with
+    ``_lock`` held, after the change is saved)."""
+    held = self._unlocked.get(name)
+    if held is not None and held["until"] > time.monotonic() and self._fresh_seals:
+      held["values"].update(self._fresh_seals)
+
+  def _put_key(self, name: str, body: dict, origin: dict | None, *, actor: str) -> dict:
     with self._change():
       existing = self._records.get(name)
       if existing is not None and body.get("create_only"):
@@ -2567,6 +2594,8 @@ class Vault:
         item["chat_id"] = chat if isinstance(chat, str) and chat else None
         record = self._records.get(item["key"])
         item["key_exists"] = record is not None
+        # Agents never read a locked key: its card says so.
+        item["key_locked"] = bool(record and record.get("locked"))
         item["key_origin"] = dict(record["origin"]) if record is not None and record.get("origin") else None
         item["granted"] = record is not None and asker_grant(record["grants"], item) is not None
         # Whether Allow also sets how the key is sent (its card shows the new

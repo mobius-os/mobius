@@ -47,7 +47,7 @@ export function useKeyAnswer(request, names, { lockSet = false } = {}) {
     setPassword('')
   }
   return {
-    words: request ? requestWording(request, names) : null, guard, value, setValue, send,
+    words: request ? requestWording(request, names, { lockSet }) : null, guard, value, setValue, send,
     parts,
     partValues,
     setPartValue: (name, text) => setPartValues(current => ({ ...current, [name]: text })),

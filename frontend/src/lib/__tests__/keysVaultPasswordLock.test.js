@@ -83,3 +83,13 @@ test('once a vault password is set, the Keys pages open only after it', async ()
   const ungated = render(KeysGate, { children: createElement('p', null, 'SECRET LIST') }, [key()], { ...LOCK, password_set: false })
   assert.match(ungated, /SECRET LIST/)
 })
+
+test('locked keys never promise that agents can read them', async () => {
+  const { usedByRows, requestWording } = await import('../keysSettingsText.js')
+  assert.equal(usedByRows(key({ locked: true }), {}).agents.sub, 'Can use it while unlocked, never read it')
+  assert.equal(usedByRows(key(), {}).agents.sub, 'Can use it and read it')
+  const ask = { id: 'agent-weather', requester: 'agent', key: 'weather', sites: [SITE], status: 'pending' }
+  assert.match(requestWording({ ...ask, key_exists: false }, {}, { lockSet: true }).note, /saved locked.*never read it/)
+  assert.match(requestWording({ ...ask, key_exists: true, key_locked: true }, {}).note, /never read it/)
+  assert.match(requestWording({ ...ask, key_exists: true, key_locked: false }, {}).note, /read it and send it/)
+})

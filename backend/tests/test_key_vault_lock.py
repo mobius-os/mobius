@@ -110,15 +110,18 @@ def test_only_the_password_takes_a_lock_off(vault):
   assert use(kv.Vault(vault.dir)) == DUMMY
 
 
-def test_a_new_value_stays_locked_and_an_earlier_unlock_never_serves_it(vault):
+def test_a_value_saved_during_an_unlock_stays_locked_and_serves_only_the_new_value(vault):
   vault.put_key("echo", {"locked": True})
   vault.unlock_key("echo", PASSWORD, actor="owner")
   vault.put_key("echo", {"value": NEWER}, actor="agent:chat-1")
   assert vault.list_keys()[0]["locked"] is True
+  assert use(vault) == NEWER, "the unlock carries over to the new value, never the old one"
+  vault.relock_key("echo", actor="owner")
   with pytest.raises(kv.KeyLocked):
     use(vault)
-  vault.unlock_key("echo", PASSWORD, actor="owner")
-  assert use(vault) == NEWER
+  restarted = kv.Vault(vault.dir)
+  restarted.unlock_key("echo", PASSWORD, actor="owner")
+  assert use(restarted) == NEWER
 
 
 def test_a_deleted_and_recreated_key_is_not_left_unlocked(vault):
@@ -205,3 +208,36 @@ def test_a_new_key_confirmed_with_a_wrong_password_is_not_saved(vault):
   assert "fresh" not in {key["name"] for key in vault.list_keys()}
   vault.put_key("fresh", {"value": NEWER, "inject": HEADER_SLOT, "password": PASSWORD})
   assert next(k for k in vault.list_keys() if k["name"] == "fresh")["locked"] is True
+
+
+def test_an_app_refreshing_its_own_secret_stays_unlocked_for_the_rest_of_the_hour(vault):
+  install = "0" * 32
+  vault.save_owned(7, install, "token", DUMMY)
+  app_use = lambda: vault.authorize("app7-token", ("app", f"7:{install}"), "GET", "echo.example.com", "/anything/x")
+  vault.put_key("app7-token", {"grants": {"apps": [{"id": 7, "install": install, "sites": [SITE]}],
+                                          "agents": False, "sites": []}})
+  with pytest.raises(kv.KeyLocked, match="Settings › Keys"):
+    app_use()
+  vault.unlock_key("app7-token", PASSWORD, actor="owner")
+  assert app_use().values["value"] == DUMMY
+  vault.save_owned(7, install, "token", NEWER)
+  assert app_use().values["value"] == NEWER, "the refreshed token is usable at once"
+  vault.relock_key("app7-token", actor="owner")
+  with pytest.raises(kv.KeyLocked):
+    app_use()
+
+
+def test_a_value_saved_while_locked_is_not_unlocked_by_it(vault):
+  vault.put_key("echo", {"locked": True})
+  vault.put_key("echo", {"value": NEWER})
+  with pytest.raises(kv.KeyLocked):
+    use(vault)
+
+
+def test_a_request_for_a_locked_key_says_it_is_locked(vault):
+  vault.put_key("echo", {"locked": True})
+  vault.request_for_agents({"key": "echo", "reason": "Try it",
+                            "sites": [{"host": "other.example.com", "methods": ["GET"], "paths": ["/*"]}]},
+                           actor="agent:chat-1")
+  [request] = vault.list_requests()
+  assert request["key_exists"] and request["key_locked"]

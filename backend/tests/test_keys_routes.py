@@ -2404,3 +2404,19 @@ def test_the_keys_pages_password_check_is_the_owners_own_and_audited(client, aut
   assert client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=auth).json() == {"ok": True}
   outcomes = [(e["outcome"], e.get("reason")) for e in vault.usage(key="(vault)")][:2]
   assert outcomes[0][0] == "opened Settings › Keys" and outcomes[1][0] == "denied"
+
+
+def test_an_app_waiting_on_a_locked_key_tells_the_owner_once(client, auth, db, vault, pushes, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  from app.routes import keys as keys_routes
+  monkeypatch.setattr(keys_routes, "_LOCKED_KEY_NOTICES", {})
+  weather = _app(db, "weather")
+  vault.put_key("shared", {"locked": True, "grants": {
+    "apps": [{"id": weather.id, "install": weather.install_id, "sites": [SITE]}], "agents": True, "sites": [SITE]}})
+  path = "/api/keys/use/shared/api.example.com/v1/x"
+  for _ in range(2):
+    assert client.get(path, headers=_app_auth(db, weather)).status_code == 423
+  [notice] = pushes
+  assert notice["tag"] == "key-locked-shared" and "Settings › Keys" in notice["body"]
+  assert client.get(path, headers=_agent_auth(db)).status_code == 423
+  assert len(pushes) == 1, "agents ask on an Unlock card; only apps push"
