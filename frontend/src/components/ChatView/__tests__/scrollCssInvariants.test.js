@@ -150,21 +150,22 @@ test('the handoff stack respects measured keyboard room and owns the only helper
   assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
 })
 
-test('the composer is glass: nearly clear while idle, denser while typing, the Brain button a step clearer', () => {
-  const pill = css.match(/\n\.chat__pill \{[\s\S]*?\n\}/)?.[0] || ''
-  assert.match(pill, /background: color-mix\(in srgb, var\(--surface\) 8%, transparent\)/, 'idle field is nearly clear glass')
-  assert.match(pill, /\n  backdrop-filter: blur\(6px\) saturate\(140%\);/, 'text behind the idle field is visibly blurred')
-  const plus = css.match(/\n\.chat__plus \{[\s\S]*?\n\}/)?.[0] || ''
-  assert.match(plus, /background: color-mix\(in srgb, var\(--surface\) 6%, transparent\)/, 'the idle Brain button is a step clearer')
-  assert.match(plus, /\n  backdrop-filter: blur\(6px\) saturate\(140%\);/)
-  const typing = css.match(/\.chat__pill:focus-within,\n\.chat__pill:not\(:has\(\.cm-placeholder\)\),\n\.chat__pill--with-attach \{([^}]*)\}/)
-  assert.ok(typing, 'a focused, filled or attaching field gets its own glass')
-  assert.match(typing[1], /background: color-mix\(in srgb, var\(--surface\) 45%, transparent\)/)
-  assert.match(typing[1], /\n  backdrop-filter: blur\(16px\) saturate\(140%\);/, 'a strong blur keeps the draft readable')
-  const typingPlus = css.match(/\.chat__input-row:has\(\.chat__pill:focus-within, \.chat__pill--with-attach\) \.chat__plus:not\(:hover\):not\(\.chat__plus--active\),\n\.chat__input-row:not\(:has\(\.cm-placeholder\)\) \.chat__plus:not\(:hover\):not\(\.chat__plus--active\) \{([^}]*)\}/)
-  assert.ok(typingPlus, 'the paired Brain button follows the field')
-  assert.match(typingPlus[1], /background: color-mix\(in srgb, var\(--surface\) 35%, transparent\)/, 'never a solid disc')
-  assert.match(typingPlus[1], /\n  backdrop-filter: blur\(16px\) saturate\(140%\);/)
+test('the field and Brain share one backdrop while idle and typing', () => {
+  const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
+  assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
+  for (const prefix of ['-webkit-', '']) {
+    assert.ok(shared.split('\n').includes(`  ${prefix}backdrop-filter: blur(var(--composer-backdrop-blur));`))
+  }
+  assert.match(css, /--composer-backdrop-blur: 0\.8px;/)
+  assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
+  assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
+    'both themes take the tint from the page colour, with no separate dark value')
+  assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/,
+    'filling the editor must not select a different surface')
+  assert.doesNotMatch(css, /\.chat__input-row:has\(\.chat__pill:focus-within/,
+    'focusing the editor must not switch the Brain surface')
+  assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/,
+    'an expanded multi-line draft must not select a different surface')
 })
 
 test('every error card keeps its icon on the title line', () => {

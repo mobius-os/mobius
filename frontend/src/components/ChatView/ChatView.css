@@ -29,21 +29,19 @@
    ║      padding would drift the logo every keystroke.         ║
    ║                                                            ║
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
-   ║        - Frosted glass in both states: idle 8% surface     ║
-   ║          (Brain 6%) with blur(6px) saturate(140%); typing  ║
-   ║          45% (Brain 35%) with blur(16px) saturate(140%).   ║
-   ║          Text behind reads as a soft blur; the hint and    ║
-   ║          typed text stay fully readable.                   ║
-   ║        - backdrop-filter declared                          ║
-   ║          -webkit- first, standard last (the build keeps    ║
-   ║          the standard one; current Chrome ignores the      ║
+   ║        - Same background: the page colour at 60%           ║
+   ║          (--composer-backdrop-color).                      ║
+   ║        - Same backdrop-filter: blur(0.8px)                 ║
+   ║          (--composer-backdrop-blur), declared -webkit-     ║
+   ║          first, standard last (the build keeps the         ║
+   ║          standard one; current Chrome ignores the          ║
    ║          prefixed form).                                   ║
    ║        - Pill min-height 48px === + button 48×48.          ║
    ║        - Same hairline border-color.                       ║
    ║      Touching one without the other breaks the visual      ║
    ║      pairing — they read as one composer surface.          ║
-   ║      An expanded draft uses an opaque writing surface      ║
-   ║      so the chat underneath cannot compete with the draft. ║
+   ║      The material is the same for an empty field, a        ║
+   ║      draft and an expanded multi-line draft.               ║
    ║                                                            ║
    ║   5. Active `+` (popover open) is PURPLE FROSTED GLASS:    ║
    ║      `color-mix(srgb, --accent 75%, transparent)` — not    ║
@@ -2852,11 +2850,25 @@
   opacity: 0.5;
 }
 
-/* The pill: SEE-THROUGH surface — chat text behind it stays readable
-   as text, softened only by a 0.5px blur. The hairline border marks the
+/* The pill: SEE-THROUGH surface — chat text behind it stays visible,
+   dimmed and softened by the shared material below. The hairline border marks the
    field; the placeholder and typed text read over the content. ~48px tall to
    match a WhatsApp-style composer; send/mic buttons live INSIDE
    at 32×32. */
+/* One translucent material for the field and Brain button: the page colour at
+   60% with a 0.8px blur, in both themes. It is the same when the field is empty
+   and while typing, so chat text behind stays a dim, soft trace under both. */
+.chat__input-row {
+  --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
+  --composer-backdrop-blur: 0.8px;
+}
+.chat__pill,
+.chat__plus {
+  background-color: var(--composer-backdrop-color);
+  -webkit-backdrop-filter: blur(var(--composer-backdrop-blur));
+  backdrop-filter: blur(var(--composer-backdrop-blur));
+}
+
 .chat__pill {
   /* Everything inside the pill that is NOT the text area: the pill's own
      vertical padding here, and the attach tray + its gap once files are
@@ -2868,7 +2880,6 @@
      the text and the action buttons never shift when a file comes or goes. */
   --pill-pad: 4px;
   --pill-border: 1px;
-  --pill-surface-tint: var(--surface) 60%;
   --composer-input-floor: 48px;
   --composer-reserve: calc(
     var(--pill-pad) * 2
@@ -2879,47 +2890,17 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  /* Idle and empty: nearly clear frosted glass, so chat text passing behind
-     reads as a soft blur, still there but never sharp lines under the hint.
-     A focused or filled field takes a denser glass below. */
-  background: color-mix(in srgb, var(--surface) 8%, transparent);
   border: var(--pill-border) solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
   border-radius: 24px;
   padding: var(--pill-pad);
   min-height: 48px;
-  -webkit-backdrop-filter: blur(6px) saturate(140%);
-  backdrop-filter: blur(6px) saturate(140%);
   transition: border-color 0.2s, box-shadow 0.2s;
 }
 
-/* Once the field has focus, text or attached files (the editor shows
-   .cm-placeholder only while it is empty), the pill and its paired Brain
-   button become a denser glass: enough surface and a strong blur that message
-   lines behind dissolve into a soft blur and the draft stays fully readable
-   (13:1 or more in both themes), while the field still reads as glass. The
-   Brain button stays the more see-through of the pair. */
-.chat__pill:focus-within,
-.chat__pill:not(:has(.cm-placeholder)),
-.chat__pill--with-attach {
-  background: color-mix(in srgb, var(--surface) 45%, transparent);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
-  backdrop-filter: blur(16px) saturate(140%);
-}
-.chat__input-row:has(.chat__pill:focus-within, .chat__pill--with-attach) .chat__plus:not(:hover):not(.chat__plus--active),
-.chat__input-row:not(:has(.cm-placeholder)) .chat__plus:not(:hover):not(.chat__plus--active) {
-  background: color-mix(in srgb, var(--surface) 35%, transparent);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
-  backdrop-filter: blur(16px) saturate(140%);
-}
-
 /* Multi-line: pill grows downward and the send/mic anchor to the
-   bottom-right so the action stays near the cursor. */
+   bottom-right so the action stays near the cursor. An expanded draft keeps
+   the shared material above; it does not switch to a solid surface. */
 [data-composer-tall] { align-items: flex-end; }
-.chat__pill[data-composer-tall] {
-  background: color-mix(in srgb, var(--pill-surface-tint), var(--bg));
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
 [data-composer-tall] .chat__send,
 [data-composer-tall] .chat__stop,
 [data-composer-tall] .chat__steer,
@@ -3344,7 +3325,7 @@
 }
 
 /* Brain button: 48×48, matched 1:1 to the pill's min-height — same
-   frosted surface (6%, a step clearer than the pill's 8%), blur and hairline border so
+   surface, blur and hairline border so
    the two read as a unified pair. When the popover opens, the
    accent border marks the active state without obscuring the gauge. */
 .chat__plus {
@@ -3352,15 +3333,12 @@
   height: 48px;
   border-radius: 50%;
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
-  background: color-mix(in srgb, var(--surface) 6%, transparent);
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
   display: grid;
   place-items: center;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s, color 0.15s;
   flex-shrink: 0;
-  -webkit-backdrop-filter: blur(6px) saturate(140%);
-  backdrop-filter: blur(6px) saturate(140%);
 }
 
 .chat__plus:hover {
