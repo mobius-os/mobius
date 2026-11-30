@@ -273,6 +273,28 @@ def test_stopping_a_helper_releases_its_unfinished_exact_action(db, monkeypatch)
   assert reclaimed["state"] == "claimed" and reclaimed["owner_chat_id"] == second.id
 
 
+def test_completing_an_already_released_claim_is_refused(db):
+  """A completion that arrives after release must not report success while
+  dropping its outcome; repeating the release stays an idempotent replay."""
+  from app.agent_work_claims import stage_settle_goal_claims
+
+  owner, first, second = _fixture(db)
+  key = "github:mobius-os/mobius:pr:77:merge"
+  claim_work(db, owner_id=owner.id, chat_id=first.id, run_id="claim-run-first",
+             work_key=key, summary="Merge PR 77")
+  stage_settle_goal_claims(db, chat_id=first.id, goal_id="claim-goal-first",
+                           status="completed", result="Shipped")
+  db.commit()
+
+  with pytest.raises(ValueError, match="already released"):
+    finish_work(db, owner_id=owner.id, chat_id=first.id, work_key=key,
+                outcome="Merged as 0b44dc9d", release=False)
+  replay = finish_work(db, owner_id=owner.id, chat_id=first.id, work_key=key,
+                       outcome="Not done", release=True)
+  assert replay["state"] == "released"
+  assert "Merged" not in db.query(models.AgentWorkClaim).one().outcome
+
+
 # --- Claims settle with their owner's Goal -------------------------------
 
 KEY = "github:mobius-os/mobius:pr:1079:3134e050:merge"

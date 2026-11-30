@@ -715,6 +715,13 @@ def finish_work(
     )
   if row.owner_chat_id != chat_id:
     raise ValueError("Only the current claim owner can finish or release it.")
+  if row.released_at is not None and not release:
+    # Followers already saw the release and may have reclaimed the action.
+    raise ValueError(
+      "This claim was already released, so it cannot be recorded as completed: "
+      f"{claim_text(row.outcome, row.work_key, 'outcome')} Claim it again "
+      "before finishing it."
+    )
   if (
     row.completed_at is None and row.released_at is None
     and _stage_settle(
