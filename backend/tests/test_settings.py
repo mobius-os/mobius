@@ -451,6 +451,39 @@ def test_set_background_agents_persists_only_current_provider_rows(client, auth)
   assert resolved["fallback"]["provider"] == "codex"
 
 
+def test_set_background_agents_keeps_turned_off_provider_rows(client, auth):
+  """A save made while a connection is turned off keeps that provider's saved
+  row in place: Settings never saw it, so its placeholder must not win."""
+  from app.config import get_settings as _gs
+  from app import providers
+
+  data_dir = _gs().data_dir
+  mobius = {"provider": "mobius", "model": "evolve", "effort": "high", "enabled": True}
+  providers.write_agent_settings(data_dir, {
+    "background_agents": {"providers": [
+      mobius,
+      {"provider": "claude", "model": "claude-opus-4-8", "effort": "medium", "enabled": True},
+    ]},
+    "model_providers_enabled": {"mobius": False},
+  })
+  shown = client.get("/api/settings", headers=auth).json()["background_agents"]["providers"]
+  assert "mobius" not in [row["provider"] for row in shown]
+  rows = [
+    {"provider": "claude", "model": "claude-opus-4-8", "effort": "low", "enabled": True},
+    {"provider": "codex", "model": None, "effort": None, "enabled": False},
+    # Settings re-adds a hidden built-in as a disabled placeholder.
+    {"provider": "mobius", "model": None, "effort": None, "enabled": False},
+  ]
+  response = client.post(
+    "/api/settings", json={"background_agents": {"providers": rows}}, headers=auth,
+  )
+
+  assert response.status_code == 200, response.text
+  assert providers._load_agent_settings(data_dir)["background_agents"] == {
+    "providers": [mobius, rows[0], rows[1]],
+  }
+
+
 def test_set_background_agents_requires_one_enabled_provider(client, auth):
   response = client.post(
     "/api/settings",

@@ -135,6 +135,27 @@ def _background_agents_payload(update) -> dict:
   return {"providers": rows}
 
 
+def _keep_unselectable_background_rows(data_dir: str, stored, update: dict) -> dict:
+  """`update` with each stored row of a provider that is not selectable now
+  (a turned-off or not-installed connection) kept in its saved position.
+
+  Settings never sees those rows (`background_agent_settings` hides them), so
+  a save cannot have edited them; whatever it sent for that provider is a
+  placeholder that must not replace the owner's priority, model and effort.
+  """
+  rows = stored.get("providers") if isinstance(stored, dict) else None
+  kept = {
+    index: row for index, row in enumerate(rows if isinstance(rows, list) else [])
+    if isinstance(row, dict) and isinstance(row.get("provider"), str)
+    and not providers.provider_selectable(data_dir, row["provider"])
+  }
+  hidden = {row["provider"] for row in kept.values()}
+  merged = [row for row in update["providers"] if row["provider"] not in hidden]
+  for index in sorted(kept):
+    merged.insert(min(index, len(merged)), kept[index])
+  return {"providers": merged}
+
+
 def _agent_settings_payload(agent_settings) -> dict:
   out: dict[str, object] = {}
   if agent_settings is None:
@@ -405,6 +426,8 @@ def update_settings(
     or body.agent_settings is not None
   ):
     data_dir = get_app_settings().data_dir
+    if body.background_agents is not None:
+      providers.sync_app_model_providers(data_dir)
 
     def merge_settings(current: dict) -> dict:
       if body.skills_enabled is not None:
@@ -416,8 +439,10 @@ def update_settings(
           # that picker choice atomic for live model ids outside KNOWN_MODELS.
           current["provider"] = body.provider
       if body.background_agents is not None:
-        current["background_agents"] = _background_agents_payload(
-          body.background_agents,
+        current["background_agents"] = _keep_unselectable_background_rows(
+          data_dir,
+          current.get("background_agents"),
+          _background_agents_payload(body.background_agents),
         )
       return current
 
