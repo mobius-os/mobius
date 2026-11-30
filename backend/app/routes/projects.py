@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -27,7 +28,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app import chat_writer
 from app import (
   app_consent, auth, chat_queue, drawer_pins, fs_locks, github_auth, models,
-  project_builders, schemas,
+  project_builders, project_mutations, project_versions, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -661,18 +662,51 @@ async def _save_project_file(
   *,
   force: bool,
 ) -> dict:
+  """Save one file through the project's write path (``project_mutations``):
+  checked against the revision the editor replaces (unless the owner forces
+  it), the replaced version kept, and the change recorded."""
+  path = target.relative_to(root).as_posix()
+  actor, by = _change_actor(principal)
   async with fs_locks.source_dir_lock(str(root)):
-    saved = workspace_files.write_file(
-      root, target, content, expected_revision, force=force,
+    change = project_mutations.Change(
+      path=path, content=content,
+      base_revision=workspace_files.file_revision(target) if force else expected_revision,
+      expected_revision=expected_revision, check_expected=not force,
     )
-  project.updated_at = now_naive_utc()
-  change = _record_project_change(
-    db, project, principal, kind="file_saved",
-    path=saved["path"], revision=saved["revision"],
-  )
-  db.commit()
-  _publish_project_change(project.id, change)
-  return saved
+    try:
+      _txn, [outcome] = await asyncio.to_thread(
+        project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
+        actor_key=actor, display_name=by,
+      )
+    except project_mutations.ExpectedRevisionChanged as exc:
+      raise HTTPException(status_code=409, detail={
+        "code": "file_revision_conflict",
+        "message": "This file changed elsewhere. Your draft was not overwritten.",
+        "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
+        # Where the file is now, when it was renamed since it was opened.
+        **({"current_path": exc.moved_to} if exc.moved_to else {}),
+      }) from None
+  if outcome.result == project_mutations.REFUSED:
+    raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
+  _publish_landed(db, project.id, [outcome])
+  return {"ok": True, "path": outcome.path, "revision": outcome.revision}
+
+
+def _publish_landed(
+  db: Session, project_id: str, outcomes: list[project_mutations.Outcome],
+) -> None:
+  """Tell open shells about every change row a changeset recorded."""
+  ids = [
+    change_id for outcome in outcomes
+    for change_id in (outcome.move_change_id, outcome.change_id) if change_id is not None
+  ]
+  if not ids:
+    return
+  rows = db.query(models.ProjectChange).filter(
+    models.ProjectChange.id.in_(ids),
+  ).order_by(models.ProjectChange.id)
+  for row in rows:
+    _publish_project_change(project_id, row)
 
 
 def _artifacts_root(root: Path) -> Path:
@@ -2704,18 +2738,27 @@ async def delete_project_file(
   root, target = _resolve_project_path(project, path)
   if target == root:
     raise HTTPException(400, "The project root cannot be deleted.")
+  path = target.relative_to(root).as_posix()
   async with fs_locks.source_dir_lock(str(root)):
-    if target.is_dir():
-      shutil.rmtree(target)
-    elif target.is_file():
-      target.unlink()
-    else:
+    if target.is_file():
+      # One file goes through the write path: kept as a version, recorded.
+      actor, by = _change_actor(principal)
+      _txn, outcomes = await asyncio.to_thread(
+        project_mutations.apply_changes, project_id=str(project.id), root=root,
+        changes=[project_mutations.Change(
+          path=path, content=None, base_revision=workspace_files.file_revision(target),
+        )],
+        actor_key=actor, display_name=by,
+      )
+      _publish_landed(db, project.id, outcomes)
+      return {"ok": True}
+    if not target.is_dir():
       raise HTTPException(404, "File not found.")
+    # A folder is removed whole; every file in it is kept as a version first.
+    await asyncio.to_thread(project_versions.keep_tree, project.id, target)
+    shutil.rmtree(target)
   project.updated_at = now_naive_utc()
-  change = _record_project_change(
-    db, project, principal, kind="path_deleted",
-    path=target.relative_to(root).as_posix(),
-  )
+  change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
   db.commit()
   _publish_project_change(project.id, change)
   return {"ok": True}

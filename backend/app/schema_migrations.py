@@ -7458,6 +7458,22 @@ def _add_project_trust_and_repository(eng) -> None:
           "UPDATE projects SET github_repository = :slug WHERE id = :id"
         ), {"id": project_id, "slug": slug})
 
+def _add_project_change_base_and_txn(eng) -> None:
+  """Change rows name the revision a write replaced and the write-path
+  transaction they belong to (``project_mutations``); older rows stay NULL."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_changes" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("project_changes")}
+  with eng.begin() as conn:
+    if "base_revision" not in columns:
+      conn.execute(text("ALTER TABLE project_changes ADD COLUMN base_revision VARCHAR(64)"))
+    if "txn_id" not in columns:
+      conn.execute(text("ALTER TABLE project_changes ADD COLUMN txn_id VARCHAR(64)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_project_changes_txn_id ON project_changes (txn_id)"))
+
 
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
@@ -7592,6 +7608,7 @@ _SCHEMA_MIGRATIONS = (
   ("0109_channel_feeds", _add_channel_feeds),
   ("0110_schedule_state_out_of_app_data", _move_schedule_state_out_of_app_data),
   ("0111_project_trust_and_repository", _add_project_trust_and_repository),
+  ("0112_project_change_base_and_txn", _add_project_change_base_and_txn),
 )
 
 
