@@ -25,6 +25,30 @@ test('not connected: Sign in with Google (Google Cloud) leads, keys fold under o
   assert.doesNotMatch(html, /Connected|Disconnect|Reconnect/)
 })
 
+test('not connected: Cloud project setup is offered folded, between the sign-in and the keys', () => {
+  const html = text(render())
+  assert.match(html, /monthly Cloud credits.*New to Google Cloud\? Set up a project first, then sign in .*Connect with an API key instead/)
+  assert.doesNotMatch(html, /Turn on the Agent Platform API/, 'the steps stay folded until opened')
+})
+
+test('Cloud setup: three steps in order, each linking to Google’s own page for it', async () => {
+  const { CloudSetupSteps, CLOUD_SETUP_STEPS } = await import('../GoogleCloudSignIn.jsx')
+  assert.deepEqual(CLOUD_SETUP_STEPS.map(step => step.title), ['Create a project', 'Turn on billing for it', 'Turn on the Agent Platform API'])
+  const html = renderToStaticMarkup(createElement(CloudSetupSteps))
+  for (const step of CLOUD_SETUP_STEPS) {
+    assert.match(step.link, /^https:\/\/console\.cloud\.google\.com\//)
+    assert.ok(html.includes(`href="${step.link.replaceAll('&', '&amp;')}" target="_blank" rel="noopener noreferrer"`))
+  }
+})
+
+test('each key says what a first-time owner needs and links to that setup', () => {
+  const [studio, platform] = GEMINI_CONNECTIONS
+  assert.match(studio.help, /makes a project and a key for you.*needs billing/)
+  assert.equal(studio.setup.label, 'Set up billing')
+  assert.match(platform.help, /Express mode keys work without billing.*Agent Platform API turned on/)
+  assert.match(platform.setup.link, /enableapi\?apiid=aiplatform\.googleapis\.com$/)
+})
+
 test('connected: Reconnect and Disconnect… sit together, other ways fold away', () => {
   const html = text(render({ active: 'agent_platform' }))
   assert.match(html, /Reconnect Disconnect… Other ways to connect/)

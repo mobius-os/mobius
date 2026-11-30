@@ -1,11 +1,10 @@
 import { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { ExternalLink } from '@openai/apps-sdk-ui/components/Icon'
 import { api } from '../../api/client.js'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import { detailToMessage } from '../../lib/errorDetail.js'
 import { useProviderDisconnect } from './ProviderConnection.jsx'
-import GoogleCloudSignIn from './GoogleCloudSignIn.jsx'
+import GoogleCloudSignIn, { CloudSetupSteps, ENABLE_API_URL, GoogleLink } from './GoogleCloudSignIn.jsx'
 
 const CHECK_BODY = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] })
 
@@ -18,6 +17,8 @@ export const GEMINI_CONNECTIONS = [
   {
     id: 'ai_studio', key: 'gemini', label: 'AI Studio key', detail: 'Google AI Studio',
     link: 'https://aistudio.google.com/app/apikey', linkLabel: 'Open Google AI Studio',
+    help: 'First time? AI Studio makes a project and a key for you when you first open it. The free tier covers some models; Gemini 4 Neon needs billing on the project.',
+    setup: { link: 'https://aistudio.google.com/projects', label: 'Set up billing' },
     host: 'generativelanguage.googleapis.com', paths: ['/v1beta/models', '/v1beta/models/*'],
     check: { destination: 'generativelanguage.googleapis.com/v1beta/models?pageSize=1' },
   },
@@ -25,6 +26,8 @@ export const GEMINI_CONNECTIONS = [
     id: 'agent_platform', key: 'gemini-agent-platform', label: 'Agent Platform key',
     detail: 'Google Cloud project · Gemini Enterprise Agent Platform',
     link: 'https://console.cloud.google.com/apis/credentials', linkLabel: 'Open Google Cloud credentials',
+    help: 'Express mode keys work without billing for new accounts, for up to 90 days. Other projects need billing and the Agent Platform API turned on.',
+    setup: { link: ENABLE_API_URL, label: 'Turn on the API' },
     host: 'aiplatform.googleapis.com', paths: ['/v1/publishers/google/models', '/v1/publishers/google/models/*'],
     check: {
       destination: 'aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.8-flash:countTokens',
@@ -160,10 +163,11 @@ function KeyForm({ connection, switching, onConnected, onCancel }) {
       </label>
       <p className="pa__muted">
         {switching ? 'When Google accepts the key, it replaces the current connection. ' : ''}
-        <a className="pa__external-link" href={connection.link} target="_blank" rel="noopener noreferrer">
-          {connection.linkLabel}
-          <ExternalLink width={12} height={12} aria-hidden="true" focusable="false" />
-        </a>
+        {connection.help}
+      </p>
+      <p className="pa__muted gemini-connection__links">
+        <GoogleLink href={connection.link}>{connection.linkLabel}</GoogleLink>
+        <GoogleLink href={connection.setup.link}>{connection.setup.label}</GoogleLink>
       </p>
       <div className="provider-connection__actions">
         <button type="submit" className={PRIMARY} disabled={saving || !value.trim()}>
@@ -290,13 +294,20 @@ function Connected({ active, onConnected, onDisconnected }) {
 }
 
 function NotConnected({ onConnected }) {
-  const [keysOpen, setKeysOpen] = useState(false)
+  const [open, setOpen] = useState(null)
+  const toggle = (id) => setOpen(open === id ? null : id)
   return (
     <div className="gemini-connection">
       <GoogleCloudSignIn onConnected={onConnected} />
       <Disclosure
+        title="New to Google Cloud?" detail="Set up a project first, then sign in"
+        open={open === 'setup'} onToggle={() => toggle('setup')}
+      >
+        <CloudSetupSteps />
+      </Disclosure>
+      <Disclosure
         title="Connect with an API key instead" detail="AI Studio key or Agent Platform key"
-        open={keysOpen} onToggle={() => setKeysOpen(!keysOpen)}
+        open={open === 'keys'} onToggle={() => toggle('keys')}
       >
         <KeyChoices active={null} done={onConnected} />
       </Disclosure>

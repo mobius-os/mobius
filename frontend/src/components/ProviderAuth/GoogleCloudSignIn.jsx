@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import { ExternalLink } from '@openai/apps-sdk-ui/components/Icon'
 import { api } from '../../api/client.js'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import { detailToMessage } from '../../lib/errorDetail.js'
@@ -16,6 +17,38 @@ async function failureMessage(response, fallback) {
 const START_FAILED = 'Could not start Google’s sign-in.'
 const OUTLINE = 'settings__btn settings__btn--sm settings__btn--outline'
 const PRIMARY = 'settings__btn settings__btn--sm'
+
+/** Google's page that turns the Agent Platform API on for a project the owner picks. */
+export const ENABLE_API_URL = 'https://console.cloud.google.com/flows/enableapi?apiid=aiplatform.googleapis.com'
+
+/** What a Google Cloud project needs before Gemini can bill to it, each with Google's page for that step. */
+export const CLOUD_SETUP_STEPS = [
+  {
+    id: 'project', title: 'Create a project',
+    detail: 'Or use one you have. New accounts often already have “My First Project”.',
+    link: 'https://console.cloud.google.com/projectcreate', linkLabel: 'Create a project',
+  },
+  {
+    id: 'billing', title: 'Turn on billing for it',
+    detail: 'Gemini on Google Cloud is paid per use. AI Pro and Ultra Cloud credits count toward it.',
+    link: 'https://console.cloud.google.com/billing/linkedaccount', linkLabel: 'Open billing',
+  },
+  {
+    id: 'api', title: 'Turn on the Agent Platform API',
+    detail: 'Pick the same project and press Enable.',
+    link: ENABLE_API_URL, linkLabel: 'Turn on the API',
+  },
+]
+
+/** A link to one of Google's pages, opened in a new tab and marked as leaving Möbius. */
+export function GoogleLink({ href, children }) {
+  return (
+    <a className="pa__external-link" href={href} target="_blank" rel="noopener noreferrer">
+      {children}
+      <ExternalLink width={12} height={12} aria-hidden="true" focusable="false" />
+    </a>
+  )
+}
 
 /** What the Sign in button shows for each state of the prepared link. */
 export const SIGN_IN_BUTTON = {
@@ -83,6 +116,40 @@ function Step({ state, number, title, children }) {
         {children}
       </div>
     </li>
+  )
+}
+
+/** The Cloud project setup as numbered steps, for someone new to Google Cloud. */
+export function CloudSetupSteps() {
+  return (
+    <ol className="gemini-steps">
+      {CLOUD_SETUP_STEPS.map((step, index) => (
+        <Step key={step.id} state="plan" number={index + 1} title={step.title}>
+          <span className="pa__muted">{step.detail}</span>
+          <span className="pa__muted"><GoogleLink href={step.link}>{step.linkLabel}</GoogleLink></span>
+        </Step>
+      ))}
+    </ol>
+  )
+}
+
+/** The project's two requirements, opened from the project step when a chosen project is not ready. */
+function ProjectSetupHelp() {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className="gemini-setup-help">
+      <button type="button" className="gemini-connection__link" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? 'Hide how to set this up' : 'How to set this up'}
+      </button>
+      {open && (
+        <ol className="gemini-setup-help__list pa__muted">
+          {CLOUD_SETUP_STEPS.filter(step => step.id !== 'project').map(step => (
+            <li key={step.id}><GoogleLink href={step.link}>{step.title}</GoogleLink></li>
+          ))}
+          <li>Then press Connect.</li>
+        </ol>
+      )}
+    </div>
   )
 }
 
@@ -194,6 +261,7 @@ function ProjectStep({ projects, onConnected, onCancel }) {
               </>
             )}
           </span>
+          <ProjectSetupHelp />
           <div className="provider-connection__actions">
             <button type="submit" className={PRIMARY} disabled={busy || !project.trim()}>{busy ? 'Connecting…' : 'Connect'}</button>
             <button type="button" className={OUTLINE} disabled={busy} onClick={onCancel}>Cancel</button>

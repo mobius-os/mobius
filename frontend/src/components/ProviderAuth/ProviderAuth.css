@@ -490,6 +490,9 @@
   border: 0; padding: 0; background: none; font: inherit; cursor: pointer;
   color: var(--accent-text, var(--accent));
 }
+.gemini-connection__links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.gemini-setup-help { display: grid; gap: 6px; justify-items: start; }
+.gemini-setup-help__list { display: grid; gap: 4px; margin: 0; padding-left: 18px; list-style: decimal; }
 .gemini-connection__project { display: inline-grid; justify-items: end; }
 .gemini-connection__project-id,
 .gemini-project__id { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; color: var(--muted); }
