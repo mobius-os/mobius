@@ -121,6 +121,41 @@ def test_blocked_prompt_fails_the_response():
   assert events[-1]["response"]["error"]["code"] == "content_filter"
 
 
+def _ends(reason: str, *parts: dict) -> dict:
+  return {"candidates": [{"content": {"parts": list(parts)}, "finishReason": reason}]}
+
+
+@pytest.mark.parametrize("reason", ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS", "OTHER"])
+def test_a_tool_call_failure_reason_fails_the_response_and_names_it(reason):
+  events = _answer(ResponsesStream("gemini-test", {}), _ends(reason))
+  assert [e["type"] for e in events] == ["response.created", "response.failed"]
+  assert events[-1]["response"]["error"] == {
+    "code": "server_error", "message": f"Gemini stopped the answer ({reason})."}
+
+
+@pytest.mark.parametrize("reason, code", [("SAFETY", "content_filter"), ("MALFORMED_FUNCTION_CALL", "server_error")])
+def test_a_stop_after_partial_text_still_ends_the_response_as_failed(reason, code):
+  events = _answer(ResponsesStream("gemini-test", {}), _ends("", {"text": "Let me "}), _ends(reason))
+  assert events[-1]["type"] == "response.failed"
+  assert events[-1]["response"]["error"]["code"] == code and reason in events[-1]["response"]["error"]["message"]
+  assert [e["delta"] for e in events if e["type"] == "response.output_text.delta"] == ["Let me "], \
+    "the text already streamed is kept"
+
+
+def test_a_malformed_call_after_earlier_tool_calls_fails_instead_of_stopping_quietly():
+  call = {"functionCall": {"name": "shell", "args": {"cmd": "ls"}}}
+  events = _answer(ResponsesStream("gemini-test", {}), _ends("", call), _ends("MALFORMED_FUNCTION_CALL"))
+  assert events[-1]["type"] == "response.failed"
+  assert any(e["type"] == "response.output_item.done" and e["item"]["type"] == "function_call" for e in events)
+
+
+@pytest.mark.parametrize("reason", ["STOP", "MAX_TOKENS"])
+def test_a_whole_or_length_capped_answer_still_completes(reason):
+  events = _answer(ResponsesStream("gemini-test", {}), _ends(reason, {"text": "Done."}))
+  assert events[-1]["type"] == "response.completed"
+  assert events[-1]["response"]["output"][0]["content"][0]["text"] == "Done."
+
+
 @pytest.mark.parametrize("endpoint, allowed", [
   ("/models/gemini-test:streamGenerateContent", True),
   ("/models/../../v1/files:streamGenerateContent", False),

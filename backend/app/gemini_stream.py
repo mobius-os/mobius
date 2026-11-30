@@ -16,9 +16,16 @@ from typing import Any
 
 from app.gemini_request import NAMESPACE_SEPARATOR, SIGNATURE_MARKER
 
+# Finish reasons that end an answer in a content-policy block.
 _BLOCKED_FINISH = frozenset({
   "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY",
 })
+# The only finish reasons that are not a failure: the answer is whole, or the
+# token limit cut it off (the engine sees the end of the output either way).
+# Every other reason (MALFORMED_FUNCTION_CALL, UNEXPECTED_TOOL_CALL,
+# TOO_MANY_TOOL_CALLS, OTHER, ...) means Gemini gave up on the answer. Google's
+# "unspecified" default is not a finish at all.
+_COMPLETE_FINISH = frozenset({"STOP", "MAX_TOKENS", "FINISH_REASON_UNSPECIFIED"})
 
 
 def sse_event(event: dict[str, Any]) -> bytes:
@@ -67,7 +74,7 @@ class ResponsesStream:
     reasoning = self._reasoning_item()
     if reasoning:
       events.extend(self._add_done(reasoning))
-    if self.failure and not self.output:
+    if self.failure:
       failed = {**self._response("failed"), "error": self.failure}
       return events + [sse_event({"type": "response.failed", "response": failed})]
     done = {**self._response("completed"), "output": self.output, "usage": self.usage}
@@ -137,8 +144,11 @@ class ResponsesStream:
     return item
 
   def _note_finish(self, reason: Any) -> None:
-    if reason in _BLOCKED_FINISH:
-      self.failure = {"code": "content_filter", "message": f"Gemini stopped the answer ({reason})."}
+    """Record a finish reason that means the answer did not complete."""
+    if not isinstance(reason, str) or not reason or reason in _COMPLETE_FINISH:
+      return
+    code = "content_filter" if reason in _BLOCKED_FINISH else "server_error"
+    self.failure = {"code": code, "message": f"Gemini stopped the answer ({reason})."}
 
   def _add_done(self, item: dict[str, Any]) -> list[bytes]:
     added = self._item_event("response.output_item.added", item, len(self.output))
