@@ -233,7 +233,9 @@ class ProjectRemoteAction(BaseModel):
 
 class ProjectRemotePush(ProjectRemoteAction):
   confirmed: bool = False
-  # The origin branch the owner saw in the confirmation (``push_branch``).
+  # The destination the owner saw in the confirmation (``repository`` and
+  # ``push_branch``).
+  expected_repository: str | None = Field(default=None, min_length=3, max_length=200)
   expected_push_branch: str | None = Field(default=None, min_length=1, max_length=255)
 
 
@@ -590,6 +592,9 @@ def _project_collaboration_view(
     "members": members,
   }
   if principal.is_owner:
+    from app import project_agent_access
+    # Shared now, or since the owner last trusted it: see ``trust``.
+    payload["confined"] = project_agent_access.is_confined(db, project)
     payload["invites"] = [{
       "id": invite.id,
       "invitee_name": invite.invitee_name,
@@ -1331,6 +1336,7 @@ def import_github_project(
             source_app_id=None,
             template_snapshot_json=snapshot,
             artifacts_json=artifacts or None,
+            github_repository=body.repository,
           )
           db.add(project)
           place_and_commit_new_root(db, staging, root)
@@ -1870,9 +1876,31 @@ def revoke_project_member(
   member.revoked_at = now_naive_utc()
   member.token_epoch += 1
   db.commit()
-  # The project may have just become private: the owner's agents unlock.
+  # The project may have just become private. It stays confined until the
+  # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
   project_agent_access.sharing_changed(project_id)
+  return Response(status_code=204)
+
+
+@router.post(
+  "/{project_id}/trust", status_code=204,
+  dependencies=[Depends(reject_cross_site), Depends(require_account_owner_control)],
+)
+def trust_project(
+  project_id: str,
+  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  db: Session = Depends(get_db),
+):
+  """The owner trusts a project that has been shared again: its agents get
+  full access, and Möbius's Git reads its own settings, including any a
+  member's agent wrote while it was shared."""
+  from app import project_agent_access
+  project = _live_project(db, project_id)
+  try:
+    project_agent_access.trust(db, project)
+  except ValueError as exc:
+    raise HTTPException(409, str(exc)) from exc
   return Response(status_code=204)
 
 
@@ -2413,11 +2441,13 @@ def read_project_file(
 @contextlib.contextmanager
 def _project_git(db: Session, project: models.Project):
   """Möbius's Git in this project: the repository's own settings are
-  untrusted once the project is shared (``project_git``), and a refusal is an
-  owner-actionable 409."""
+  untrusted while the project is confined (``project_git``), and a refusal is
+  an owner-actionable 409."""
   from app import project_agent_access
   try:
-    with project_git.untrusted_settings(project_agent_access.is_shared(db, project.id)):
+    with project_git.untrusted_settings(
+      project_agent_access.is_confined(db, project), repository=project.github_repository,
+    ):
       yield
   except project_git.GitProjectError as exc:
     raise HTTPException(409, str(exc)) from exc
@@ -2521,8 +2551,14 @@ def connect_project_git_remote(
 ):
   project = _live_project(db, project_id)
   with _project_git(db, project):
+    repository = project_git.connect_github_remote(_project_root(project), body.repository)
+  # The owner's choice, kept outside the project's folder: a confined
+  # project's fetch and push reach only this repository.
+  project.github_repository = repository
+  db.commit()
+  with _project_git(db, project):
     return {
-      **project_git.connect_github_remote(_project_root(project), body.repository),
+      **project_git.project_remote_status(_project_root(project)),
       "github_connected": github_auth.get_token() is not None,
     }
 
@@ -2596,6 +2632,7 @@ def push_project_git_remote(
     return {
       **project_git.push_project(
         _project_root(project), body.expected_head, body.expected_push_branch,
+        body.expected_repository,
       ),
       "github_connected": True,
     }

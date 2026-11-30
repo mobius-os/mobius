@@ -4,12 +4,12 @@ Reads may project a project nested inside the platform repository. Writes are
 stricter: Projects can initialize or commit only when their own root is the
 repository root, so an owner action can never stage unrelated Möbius files.
 
-In a shared project (``untrusted_settings``) the repository's own settings
-are not the owner's: a project agent's room can write ``.git``
-(``project_agent_access``), and Git starts programs its settings name (hooks,
-the file-system monitor, filters, drivers, a submodule's ssh command, a local
-push URL's receiving hooks). So on a host that builds rooms, no process
-outside a room reads those settings:
+In a confined project (``untrusted_settings``: shared now, or since the
+owner last trusted it) the repository's own settings are not the owner's: a
+project agent's room can write ``.git`` (``project_agent_access``), and Git
+starts programs its settings name (hooks, the file-system monitor, filters,
+drivers, a submodule's ssh command, a local push URL's receiving hooks). So no
+process outside a room reads those settings:
 
 - every local command runs inside an agent room (``scripts/mobius_fence.py``):
   the repository writable only when the command writes, no network, and no
@@ -17,13 +17,12 @@ outside a room reads those settings:
   reaches no more than the agent that could have named it;
 - GitHub fetch and push run in a scratch repository the server creates
   (``github_contribution_git``, as contribution checkouts do): no system or
-  global settings, https only, the validated ``github.com`` address of the
-  project's origin, and the project's objects read through an alternates
-  file. A local command in the room then copies fetched refs into the
-  project.
-
-A host that cannot build rooms runs no project agent, so nothing but the
-owner and members (who cannot reach ``.git``) changes the repository there.
+  global settings, https only, and only the repository the owner connected or
+  imported (``Project.github_repository``), never one the room's origin names.
+  The project's objects are read through an alternates file. A local command
+  in the room then copies fetched refs into the project;
+- a host that cannot build rooms runs none of a confined project's Git: its
+  ``.git`` may have been written on a host that could, before its data moved.
 """
 
 from __future__ import annotations
@@ -87,17 +86,22 @@ class GitProjectError(RuntimeError):
 
 
 _untrusted = contextvars.ContextVar("project_git_untrusted", default=False)
+_pinned = contextvars.ContextVar("project_git_pinned_repository", default=None)
 # Switched off for every command in an untrusted repository; they would
 # otherwise run on a plain status read.
 _INERT_CONFIG = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
 @contextlib.contextmanager
-def untrusted_settings(untrusted: bool):
+def untrusted_settings(untrusted: bool, *, repository: str | None = None):
   """Within this block, treat the repository's own settings as untrusted
-  when ``untrusted`` (a shared project): see the module docstring."""
+  when ``untrusted`` (a confined project): see the module docstring.
+  ``repository`` is the GitHub repository its owner connected or imported,
+  the only one an untrusted repository's fetch and push reach."""
   token = _untrusted.set(untrusted)
+  pinned = _pinned.set(repository)
   try:
     yield
   finally:
+    _pinned.reset(pinned)
     _untrusted.reset(token)
 
 
@@ -107,7 +111,14 @@ _NETWORK_COMMANDS = frozenset({"fetch", "push", "pull", "ls-remote"})
 
 
 def _confined() -> bool:
-  return _untrusted.get() and _rooms_available()
+  if not _untrusted.get():
+    return False
+  if not _rooms_available():
+    raise GitProjectError(
+      "This project has been shared, and this Möbius cannot confine Git, so its "
+      "Git stays off here until you trust the project again."
+    )
+  return True
 
 
 def _git(cwd: Path, *args: str, writes: bool = False, reads: tuple[Path, ...] = ()) -> list[str]:
@@ -288,27 +299,48 @@ def _github_repository(remote_url: str) -> str | None:
   return repository if _GITHUB_REPOSITORY_RE.fullmatch(repository) else None
 
 
-def connect_github_remote(root: Path, repository: str) -> dict:
-  """Attach one validated GitHub origin without replacing an existing remote."""
+def connect_github_remote(root: Path, repository: str) -> str:
+  """Attach one validated GitHub origin and return its ``owner/name``. A
+  private project's existing remote is the owner's and is never replaced; a
+  confined project's origin is whatever its room wrote, so the owner's choice
+  replaces it."""
   context = _owned_context(root)
   repository = repository.strip().removesuffix(".git").strip("/")
   if not _GITHUB_REPOSITORY_RE.fullmatch(repository):
     raise GitProjectError("Use a GitHub repository in owner/name form.")
-  code, output, _truncated = _run_git(
-    context.repo, "config", "--get", "remote.origin.url", limit=4096,
-  )
-  if code == 0 and output.strip():
-    existing = _github_repository(output.decode("utf-8", "replace"))
-    if existing == repository:
-      return project_remote_status(root)
+  origin = _origin_url(context)
+  if origin and not _untrusted.get():
+    if _github_repository(origin) == repository:
+      return repository
     raise GitProjectError(
       "This project already has an origin. Remove or change it outside this flow first."
     )
   _run_git_write(
-    context.repo, "remote", "add", "origin",
+    context.repo, "remote", "set-url" if origin else "add", "origin",
     f"https://github.com/{repository}.git",
   )
-  return project_remote_status(root)
+  return repository
+
+
+def _origin_url(context: "_GitContext") -> str | None:
+  code, output, _truncated = _run_git(
+    context.repo, "config", "--get", "remote.origin.url", limit=4096,
+  )
+  value = output.decode("utf-8", "replace").strip() if code == 0 else ""
+  return value or None
+
+
+def _connected_repository(context: "_GitContext") -> str | None:
+  """The GitHub repository fetch and push reach. In a private project, its
+  origin's. In a confined one, the repository the owner connected, and only
+  while origin still names it: the room can rewrite origin, so a different
+  one shows the project as not connected until the owner connects it again."""
+  origin = _origin_url(context)
+  repository = _github_repository(origin) if origin else None
+  if not _untrusted.get():
+    return repository
+  pinned = _pinned.get()
+  return pinned if pinned is not None and repository == pinned else None
 
 
 def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str | None]:
@@ -385,13 +417,7 @@ def project_remote_status(root: Path) -> dict:
     }
   branch, head = _branch_and_head(context)
   status = project_status(root)
-  code, output, _truncated = _run_git(
-    context.repo, "config", "--get", "remote.origin.url", limit=4096,
-  )
-  repository = (
-    _github_repository(output.decode("utf-8", "replace"))
-    if code == 0 else None
-  )
+  repository = _connected_repository(context)
   upstream, push_branch = _branch_upstream(context, branch) if branch else (None, None)
   ahead = 0
   behind = 0
@@ -474,12 +500,14 @@ def push_project(
   root: Path,
   expected_head: str | None = None,
   expected_push_branch: str | None = None,
+  expected_repository: str | None = None,
 ) -> dict:
   """Publish the reviewed commit to the reviewed origin branch.
 
-  ``expected_push_branch`` is the destination the owner confirmed. Push never
-  force-pushes, and it pushes the verified commit rather than the moving branch
-  name, so a commit made after the check cannot ride along.
+  ``expected_repository`` and ``expected_push_branch`` are the destination
+  the owner confirmed. Push never force-pushes, and it pushes the verified
+  commit rather than the moving branch name, so a commit made after the check
+  cannot ride along.
   """
   context = _owned_context(root)
   status = project_remote_status(root)
@@ -497,6 +525,8 @@ def push_project(
     raise GitProjectError("Track a branch on the connected GitHub remote before pushing.")
   if expected_push_branch is not None and expected_push_branch != destination:
     raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
+  if expected_repository is not None and expected_repository != status["repository"]:
+    raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
   code, output, _truncated = _run_git(
     context.repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", limit=128,
   )
@@ -505,8 +535,8 @@ def push_project(
     raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
   _fetch_origin(context)
   refreshed = project_remote_status(root)
-  reviewed = (branch, status["head"], destination)
-  if (refreshed["branch"], refreshed["head"], refreshed["push_branch"]) != reviewed:
+  reviewed = (status["repository"], branch, status["head"], destination)
+  if (refreshed["repository"], refreshed["branch"], refreshed["head"], refreshed["push_branch"]) != reviewed:
     raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
   if refreshed["behind"]:
     raise GitProjectError("GitHub has newer commits. Pull and review them before pushing.")
@@ -571,14 +601,16 @@ def _room_refs(repo: Path) -> dict[str, str]:
 @contextlib.contextmanager
 def _github_scratch(context: "_GitContext"):
   """A scratch repository the server creates, reading the project's objects
-  through an alternates file, with the validated GitHub address of the
-  project's origin and a runner for Git in it. No process that can reach
-  GitHub reads the project's settings, hooks or attributes."""
+  through an alternates file, with the address of the repository the owner
+  connected and a runner for Git in it. No process that can reach GitHub
+  reads the project's settings, hooks or attributes, and the room's origin
+  never chooses where the owner's GitHub sign-in goes."""
   from app.github_contribution_git import _git_env, _run_cmd, _server_scratch
-  code, output, _truncated = _run_git(context.repo, "config", "--get", "remote.origin.url", limit=4096)
-  repository = _github_repository(output.decode("utf-8", "replace")) if code == 0 else None
+  repository = _connected_repository(context)
   if repository is None:
-    raise GitProjectError("Connect a GitHub repository before synchronizing.")
+    raise GitProjectError(
+      "Connect this project's GitHub repository again to confirm where it syncs."
+    )
   code, output, _truncated = _run_git(
     context.repo, "rev-parse", "--path-format=absolute", "--git-path", "objects", limit=4096,
   )

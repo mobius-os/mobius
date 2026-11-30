@@ -2,7 +2,8 @@
 for Projects, decided by whether the project is shared.
 
   private ... the owner's agent has full access, as in any of their chats
-  shared .... (anyone else is a member) every agent chat runs locked down: an
+  confined .. (anyone else is a member, or has been since the owner last
+              trusted the project) every agent chat runs locked down: an
               Edit room on the project's files, with the web and questions
               to the owner
 
@@ -15,13 +16,15 @@ the Agent Gateway as its only way to its model, and a key
 agent bearer narrowed to the room's allow-list. A project has no app
 credential, so the key names the project, and it stops working the moment
 the project's access differs from its grant (``deps``). When a project
-becomes shared or private, its running agent turns that started under the
-other access are stopped.
+becomes confined or is trusted again, its running agent turns that started
+under the other access are stopped.
 
 The room can write the project's ``.git`` folder, which members cannot reach
-through the file API. Möbius's own Git runs in that folder, so in a shared
+through the file API. Möbius's own Git runs in that folder, so in a confined
 project it never starts a program the repository's settings name
-(``project_git``).
+(``project_git``). What the room wrote stays after the last member leaves, so
+a project stays confined until its owner, with it private again, explicitly
+trusts its files and Git settings (``trust``).
 
 Not covered yet: the project's builds, and an app Apply from a linked app's
 project, still run as the backend user on files the agent (or a member)
@@ -58,10 +61,41 @@ def is_shared(db: Any, project_id: str) -> bool:
   ).first() is not None
 
 
+def is_confined(db: Any, project: Any) -> bool:
+  """Whether the project's agents run in rooms and its Git distrusts the
+  repository's own settings: while it is shared, and afterwards until the
+  owner trusts it again. A membership that ended before the owner last
+  trusted the project no longer counts."""
+  from sqlalchemy import or_
+  from app import models
+  query = db.query(models.ProjectMember.id).filter(
+    models.ProjectMember.project_id == str(project.id),
+  )
+  if project.trusted_at is not None:
+    query = query.filter(or_(
+      models.ProjectMember.revoked_at.is_(None),
+      models.ProjectMember.revoked_at >= project.trusted_at,
+    ))
+  return query.first() is not None
+
+
+def trust(db: Any, project: Any) -> None:
+  """The owner trusts a private project's files and Git settings again:
+  its agents get full access and Möbius's Git reads its settings. Whatever a
+  member's agent wrote while it was shared, including ``.git``, is trusted
+  from now on."""
+  from app.timeutil import now_naive_utc
+  if is_shared(db, project.id):
+    raise ValueError("Remove everyone else from this project before trusting it again.")
+  project.trusted_at = now_naive_utc()
+  db.commit()
+  sharing_changed(str(project.id))
+
+
 def role_for(db: Any, project: Any) -> AgentRole | None:
-  """The role a project's agents run confined by: None (full access) while
-  the project is private."""
-  if project is None or not is_shared(db, project.id):
+  """The role a project's agents run confined by: None (full access) unless
+  the project is confined."""
+  if project is None or not is_confined(db, project):
     return None
   return SHARED_APP_SOURCE_ROLE if _on_app_source(db, project) else SHARED_ROLE
 
@@ -101,10 +135,11 @@ async def stop_runs_outside_grant(db: Any, project_id: str) -> bool:
 
 
 def sharing_changed(project_id: str) -> None:
-  """For a synchronous route that just made a project shared or private:
-  stop its turns running under the other access. A turn that cannot be
-  stopped is still held to the new access by its key from its next request
-  (a locked-down one), or ends with its turn (a full-access one)."""
+  """For a synchronous route that just changed who shares a project, or
+  trusted it again: stop its turns running under the other access. A turn
+  that cannot be stopped is still held to the new access by its key from its
+  next request (a locked-down one), or ends with its turn (a full-access
+  one)."""
   from anyio import from_thread
   from app.database import SessionLocal
 

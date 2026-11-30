@@ -52,6 +52,11 @@ def _unshare(client, auth_headers, project_id, member_id):
   assert response.status_code == 204, response.text
 
 
+def _trust(client, auth_headers, project_id):
+  response = client.post(f"/api/projects/{project_id}/trust", headers=auth_headers)
+  assert response.status_code == 204, response.text
+
+
 def _chat_with_run(db, project_id, provider="claude"):
   chat = chat_writer.create_chat(
     id=str(uuid.uuid4()), title="Project chat", messages=[], project_id=project_id,
@@ -85,8 +90,33 @@ def test_a_private_project_keeps_full_access_and_a_shared_one_locks_down(client,
   member = _share(client, auth, project["id"])
   assert project_agent_access.role_for(db, row) == SHARED_ROLE
   assert SHARED_ROLE.role == "edit" and set(SHARED_ROLE.tools) == {"web", "ask"}
+  # What a member's agent wrote stays, so the project stays confined until
+  # its owner trusts it again.
   _unshare(client, auth, project["id"], member)
+  db.expire_all()
+  assert project_agent_access.role_for(db, row) == SHARED_ROLE
+  _trust(client, auth, project["id"])
+  db.expire_all()
   assert project_agent_access.role_for(db, row) is None
+  # Sharing it again confines it again.
+  member = _share(client, auth, project["id"])
+  db.expire_all()
+  assert project_agent_access.role_for(db, row) == SHARED_ROLE
+
+
+def test_a_project_is_trusted_again_only_by_its_owner_once_private(client, auth, db):
+  project = _project(client, auth)
+  member = _share(client, auth, project["id"])
+  view = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()
+  assert view["confined"] is True
+  response = client.post(f"/api/projects/{project['id']}/trust", headers=auth)
+  assert response.status_code == 409 and "Remove everyone" in response.json()["detail"]
+  _unshare(client, auth, project["id"], member)
+  view = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()
+  assert view["confined"] is True
+  _trust(client, auth, project["id"])
+  view = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()
+  assert view["confined"] is False
 
 
 def test_a_running_project_key_follows_the_projects_sharing(client, auth, db):
@@ -97,6 +127,8 @@ def test_a_running_project_key_follows_the_projects_sharing(client, auth, db):
   assert client.get("/api/agent-gateway/v1/models", headers=bearer).status_code == 200
   assert client.get("/api/apps/", headers=bearer).status_code == 403
   _unshare(client, auth, project["id"], member)
+  assert client.get("/api/agent-gateway/v1/models", headers=bearer).status_code == 200
+  _trust(client, auth, project["id"])
   assert client.get("/api/agent-gateway/v1/models", headers=bearer).status_code == 401
   # The owner's own bearer is still not a room key at the gateway.
   assert client.get("/api/agent-gateway/v1/models", headers=auth).status_code == 403
@@ -405,8 +437,12 @@ def test_a_room_check_that_cannot_run_refuses_shared_git_and_is_asked_again(
       project_git.GitProjectError, match="confine",
     ):
       project_git._git(repo, "status")
-    with project_git.untrusted_settings(True):
-      assert project_git._git(repo, "status")[0] == "git"
+    # The host's own "no rooms" is cached, and still refuses.
+    for _ in range(2):
+      with project_git.untrusted_settings(True), pytest.raises(
+        project_git.GitProjectError, match="cannot confine Git",
+      ):
+        project_git._git(repo, "status")
     assert not answers
   finally:
     project_git._rooms_available.cache_clear()
@@ -439,11 +475,43 @@ def test_one_shared_projects_git_room_ignores_settings_left_in_its_home(tmp_path
   assert "GIT_CONFIG_GLOBAL=/dev/null" in argv and argv.index("--") < argv.index("env")
 
 
-def test_without_rooms_no_agent_runs_so_shared_git_runs_as_usual(tmp_path, monkeypatch):
+def test_a_host_without_rooms_runs_none_of_a_confined_projects_git(tmp_path, monkeypatch):
+  """Its .git may have been written on a host with rooms before the data
+  moved; plain Git here would run what the room planted."""
   monkeypatch.setattr(project_git, "_rooms_available", lambda: False)
-  repo = _repo(tmp_path / "p")
-  with project_git.untrusted_settings(True):
-    assert project_git._git(repo, "status") == ["git", "-C", str(repo), "status"]
+  repo, marker = _repo(tmp_path / "p"), tmp_path / "ran"
+  _plant(repo, "core.fsmonitor", marker)
+  with project_git.untrusted_settings(True), pytest.raises(
+    project_git.GitProjectError, match="cannot confine Git",
+  ):
+    project_git.project_status(repo)
+  assert not marker.exists()
+  # A private project's Git runs as usual there.
+  assert project_git._git(repo, "status") == ["git", "-C", str(repo), "status"]
+
+
+def test_a_git_setting_planted_while_shared_never_runs_after_the_last_member_leaves(
+  client, auth, db,
+):
+  """The room can plant a file-system monitor in .git while the project is
+  shared; the Git panel's status read must not run it once the owner removes
+  everyone, only after the owner chooses to trust the project again."""
+  from app.routes.projects import _project_root
+  project = _project(client, auth)
+  client.put(f"/api/projects/{project['id']}/file?path=a.txt", headers=auth,
+             json={"content": "a\n"})
+  assert client.post(f"/api/projects/{project['id']}/git/init", headers=auth).status_code == 200
+  member = _share(client, auth, project["id"])
+  root = _project_root(db.get(models.Project, project["id"]))
+  marker = root.parent / f"{project['id']}-ran"
+  _plant(root, "core.fsmonitor", marker)
+  _unshare(client, auth, project["id"], member)
+  client.get(f"/api/projects/{project['id']}/git/status", headers=auth)
+  assert not marker.exists()
+  _trust(client, auth, project["id"])
+  client.get(f"/api/projects/{project['id']}/git/status", headers=auth)
+  assert marker.exists()
+  marker.unlink()
 
 
 @_needs_rooms
@@ -506,7 +574,7 @@ def test_a_local_push_address_planted_in_a_shared_project_never_receives_the_pus
   subprocess.run(["git", "-C", str(repo), "config", "remote.origin.pushurl", str(trap)], check=True)
   calls = _github(monkeypatch)
   context = project_git._owned_context(repo)
-  with project_git.untrusted_settings(True):
+  with project_git.untrusted_settings(True, repository="owner/project"):
     project_git._push_origin(context, _head(repo), "main")
   assert not marker.exists()
   [(argv, env)] = calls
@@ -539,7 +607,7 @@ def test_a_submodule_command_planted_in_a_shared_project_never_runs_on_fetch(
                   f"sh -c 'echo ran > {marker}'"], check=True)
   subprocess.run(["git", "-C", str(repo), "config", "fetch.recurseSubmodules", "yes"], check=True)
   calls = _github(monkeypatch, fetched=_head(repo))
-  with project_git.untrusted_settings(True):
+  with project_git.untrusted_settings(True, repository="owner/project"):
     project_git._fetch_origin(project_git._owned_context(repo))
   assert not marker.exists() and len(calls) == 1
   # What GitHub sent reached the project, through the room.
@@ -552,11 +620,39 @@ def test_a_fetch_drops_branches_github_no_longer_has(tmp_path, monkeypatch):
   repo = _connected(tmp_path / "p")
   subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/gone", _head(repo)], check=True)
   _github(monkeypatch, fetched=_head(repo))
-  with project_git.untrusted_settings(True):
+  with project_git.untrusted_settings(True, repository="owner/project"):
     project_git._fetch_origin(project_git._owned_context(repo))
   refs = subprocess.run(["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", "refs/remotes/origin/"],
                         capture_output=True, text=True, check=True).stdout.split()
   assert refs == ["refs/remotes/origin/main"]
+
+
+@_needs_rooms
+def test_a_redirected_origin_never_chooses_where_fetch_and_push_go(tmp_path, monkeypatch):
+  """The room can rewrite origin; the owner's GitHub sign-in still reaches only
+  the repository the owner connected, and the owner connecting it again puts
+  origin back."""
+  repo = _connected(tmp_path / "p")
+  subprocess.run(["git", "-C", str(repo), "remote", "set-url", "origin",
+                  "https://github.com/owner/private-elsewhere.git"], check=True)
+  calls = _github(monkeypatch, fetched=_head(repo))
+  context = project_git._owned_context(repo)
+  with project_git.untrusted_settings(True, repository="owner/project"):
+    assert project_git.project_remote_status(repo)["connected"] is False
+    with pytest.raises(project_git.GitProjectError, match="Connect"):
+      project_git._fetch_origin(context)
+    with pytest.raises(project_git.GitProjectError, match="Connect"):
+      project_git._push_origin(context, _head(repo), "main")
+    assert calls == []
+    assert project_git.connect_github_remote(repo, "owner/project") == "owner/project"
+    assert project_git.project_remote_status(repo)["repository"] == "owner/project"
+    project_git._fetch_origin(context)
+  [(argv, _env)] = calls
+  assert "https://github.com/owner/project.git" in argv
+  # With no repository the owner connected, nothing is reached at all.
+  with project_git.untrusted_settings(True), pytest.raises(project_git.GitProjectError):
+    project_git._fetch_origin(context)
+  assert len(calls) == 1
 
 
 def test_a_shared_project_on_an_apps_source_reads_it_only(client, auth, db):
