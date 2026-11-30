@@ -1,61 +1,107 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createElement } from 'react'
+import { act, createElement, useState } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import ArtifactPickerSection from '../ArtifactPickerSection.jsx'
+import { click, mount } from './mountedRender.js'
 
-test('artifact disclosure keeps its count with the heading and shows every app icon', () => {
-  const html = renderToStaticMarkup(createElement(ArtifactPickerSection, {
-    latestArtifact: {
-      key: 'app:8',
-      kind: 'app',
-      title: 'Reflection',
-      touchedAt: '2026-08-27T17:00:00Z',
-      app: { id: 8, name: 'Reflection', icon_url: '/api/apps/8/icon?v=1' },
-    },
-    otherArtifacts: [{
-      key: 'app:9',
-      kind: 'app',
-      title: 'Memory',
-      touchedAt: '2026-08-27T16:00:00Z',
-      app: { id: 9, name: 'Memory', icon_url: '/api/apps/9/icon?v=1' },
-    }],
-    expanded: true,
-    onToggle: () => {},
-    onOpenArtifact: () => {},
-    disclosureIcon: createElement('svg', { 'aria-hidden': 'true' }),
+const reflection = {
+  key: 'app:8',
+  kind: 'app',
+  title: 'Reflection',
+  touchedAt: '2026-08-27T17:00:00Z',
+  app: { id: 8, name: 'Reflection', icon_url: '/api/apps/8/icon?v=1' },
+}
+const page = {
+  key: 'artifact:plan',
+  kind: 'artifact',
+  title: 'Launch plan',
+  version: 3,
+}
+
+test('one artifact preserves its count and opens directly', () => {
+  const opened = []
+  const view = mount(createElement(ArtifactPickerSection, {
+    artifacts: [reflection],
+    onOpenArtifact: artifact => opened.push(artifact.key),
   }))
-
-  assert.match(
-    html,
-    /composer-popover__artifact-heading[^>]*>[\s\S]*?Latest artifacts[\s\S]*?class="composer-popover__eyebrow composer-popover__artifact-count"[^>]*aria-label="2 total artifacts"[^>]*>[\s\S]*?2/,
-  )
-  assert.match(html, /aria-label="Hide 1 older artifact; 2 total"/)
-  assert.match(html, /composer-popover__artifact-featured/)
-  assert.match(html, /composer-popover__artifact-disclosure composer-popover__artifact-disclosure--expanded/)
-  assert.match(html, /src="\/api\/apps\/8\/icon\?v=1&amp;size=128"/)
-  assert.match(html, /src="\/api\/apps\/9\/icon\?v=1&amp;size=128"/)
-  assert.match(html, />Memory</)
+  try {
+    assert.match(view.container.textContent, /Latest artifacts1/)
+    assert.ok(view.container.querySelector('[aria-label="1 total artifact"]'))
+    assert.equal(view.container.querySelector('[aria-expanded]'), null)
+    const row = view.container.querySelector('button')
+    assert.match(row.textContent, /Reflection/)
+    click(row)
+    assert.deepEqual(opened, ['app:8'])
+  } finally {
+    view.unmount()
+  }
 })
 
-test('a single latest artifact still reports the total count', () => {
+test('the horizontal strip contains apps and documents in their original order', () => {
   const html = renderToStaticMarkup(createElement(ArtifactPickerSection, {
-    latestArtifact: {
-      key: 'app:8',
-      kind: 'app',
-      title: 'Reflection',
-      touchedAt: '2026-08-27T17:00:00Z',
-      app: { id: 8, name: 'Reflection' },
-    },
-    otherArtifacts: [],
+    artifacts: [{ ...reflection, unseen: true }, page],
     expanded: false,
-    onToggle: () => {},
-    onOpenArtifact: () => {},
   }))
 
-  assert.match(html, /Latest artifacts/)
-  assert.match(html, /aria-label="1 total artifact"[^>]*>1</)
-  assert.match(html, /composer-popover__artifact-featured/)
-  assert.match(html, /composer-popover__artifact-disclosure-slot/)
+  assert.match(html, /<h2[^>]*>.*Artifacts <span[^>]*>2<\/span><\/h2>/)
+  assert.match(html, /icon-strip__grid--row/)
+  assert.match(html, /aria-label="Reflection, new app update".*src="\/api\/apps\/8\/icon\?v=1&amp;size=128".*aria-label="Launch plan, document, version 3"/)
+  assert.match(html, /composer-popover__artifact-tile-dot/)
+  assert.match(html, /composer-popover__document-tile/)
+})
+
+test('Show all wraps overflowing tiles without opening one; each tile opens its own artifact', () => {
+  const previousObserver = globalThis.ResizeObserver
+  let resize
+  let observed
+  let width = 60
+  globalThis.ResizeObserver = class {
+    constructor(callback) { resize = callback }
+    observe(row) {
+      observed = row
+      Object.assign(row, { clientWidth: width, scrollWidth: 114, scrollLeft: 0 })
+      resize()
+    }
+    disconnect() {}
+  }
+  const opened = []
+  function Picker() {
+    const [expanded, setExpanded] = useState(false)
+    return createElement(ArtifactPickerSection, {
+      artifacts: [reflection, page],
+      expanded,
+      onToggle: () => setExpanded(current => !current),
+      onOpenArtifact: artifact => opened.push(artifact.key),
+    })
+  }
+  let view
+  try {
+    view = mount(createElement(Picker))
+    const { container } = view
+    const row = container.querySelector('ul')
+    const toggle = () => container.querySelector('[aria-expanded]')
+    assert.match(toggle().textContent, /Show all/)
+    assert.equal(toggle().getAttribute('aria-controls'), row.id)
+    click(toggle())
+    assert.equal(toggle().getAttribute('aria-expanded'), 'true')
+    assert.match(toggle().textContent, /Show less/)
+    assert.ok(row.matches('.icon-strip__grid--expanded'))
+    assert.deepEqual(opened, [])
+
+    click(container.querySelector('[aria-label="Launch plan, document, version 3"]'))
+    assert.deepEqual(opened, ['artifact:plan'])
+    assert.equal(toggle().getAttribute('aria-expanded'), 'true')
+
+    click(toggle())
+    assert.ok(row.matches('.icon-strip__grid--row'))
+    act(() => { width = 300; observed.clientWidth = width; resize() })
+    assert.equal(toggle(), null, 'Show all is not needed when all the tiles fit')
+    click(container.querySelector('[aria-label="Reflection, app"]'))
+    assert.deepEqual(opened, ['artifact:plan', 'app:8'])
+  } finally {
+    view?.unmount()
+    globalThis.ResizeObserver = previousObserver
+  }
 })

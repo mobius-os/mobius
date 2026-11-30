@@ -42,41 +42,9 @@
   min-width: 0;
 }
 
-.composer-popover__artifact-disclosure,
 .composer-popover__artifact-disclosure-slot {
   width: 44px;
   min-height: 44px;
-}
-
-.composer-popover__artifact-disclosure {
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.composer-popover__artifact-disclosure svg {
-  transition: transform 0.16s ease;
-}
-
-.composer-popover__artifact-disclosure--expanded svg {
-  transform: rotate(180deg);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .composer-popover__artifact-disclosure:hover {
-    background: var(--surface-2);
-    color: var(--text);
-  }
-}
-
-.composer-popover__artifact-disclosure:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
 }
 
 .composer-popover__artifact-latest {
@@ -105,15 +73,58 @@
   box-shadow: none;
 }
 
-.composer-popover__artifact-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding-top: 3px;
+.composer-popover__artifact-strip {
+  position: relative;
+  min-width: 0;
+  --icon-strip-base: var(--surface);
+  --icon-strip-hover: var(--surface-2);
 }
 
-.composer-popover__artifact-list .composer-popover__row {
-  padding-left: 10px;
+.composer-popover__artifact-strip .icon-strip__grid--row {
+  /* Each edge fades over as many pixels as the row can still scroll that way
+     (capped by updateArtifactStripEdges), so the fade grows and shrinks continuously. */
+  --fade-start: 0px;
+  --fade-end: 0px;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+}
+
+.composer-popover__artifact-title {
+  display: inline-flex;
+  align-items: baseline;
+}
+
+.icon-strip__icon.composer-popover__document-tile {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 1px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* A surface-colored halo separates the status mark from the artwork. */
+.composer-popover__artifact-tile-dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--surface);
+  display: grid;
+  place-items: center;
+}
+.composer-popover__artifact-tile-dot::after {
+  content: "";
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 
 .composer-popover__artifact-update-dot {
