@@ -622,6 +622,62 @@ each minted token to the key's redaction set.
 3. **`oauth2_refresh`**, then any per-provider signers that are actually
    asked for.
 
+## Locked keys and the vault password
+
+The master key sits beside the store, so it protects a copy of `keys.json`
+but nothing from a process running as the server's user. A **locked** key
+is protected from that too, as long as it is locked.
+
+- **The lock.** `lock.json` holds an X25519 key pair: the public half in
+  plain text, the private half wrapped with AES-GCM under a key that
+  Argon2id derives from the owner's vault password (`LOCK_KDF`, about
+  0.2 s and 128 MiB per guess, one guess at a time). Changing the password
+  rewraps the same private half, so no locked key is resealed.
+- **Sealing.** A locked key's secret parts are sealed to the public half
+  (an ephemeral X25519 exchange, HKDF, AES-GCM, with the same associated
+  data as master-sealed parts). So any trusted caller, agents included, can
+  lock a key or replace a locked key's value without the password, and
+  nothing opens it without the password. Plain parts stay plain. A locked
+  key is always written as store version 4.
+- **Unlocking.** `POST /keys/<name>/unlock` with the password opens the
+  key's parts into vault memory for `UNLOCK_SECS` (one hour), keyed by each
+  seal's nonce, so a replaced value or a deleted and recreated key never
+  matches a stale unlock. The vault's main loop drops expired unlocks, and a
+  restart locks everything. `for_good` reseals under the master key instead.
+  `relock` ends an unlock early.
+- **New keys.** Once a password is set, every new key starts locked, whoever
+  saves it (Settings, an agent, `store-key.py`, an app's own secret, an
+  approved request). The owner confirms a new key with the password wherever
+  they paste it: the Settings form (`password` on the save) and every key
+  request card that creates one (`password` on the approval, required once a
+  password is set), both checked before anything is written.
+- **Who.** Only the owner's own session sets the password or unlocks
+  (`routes/keys.py`). The password is typed in Settings › Keys or on the
+  Unlock card Möbius draws (`key_request_cards.unlock_card_payload`): an
+  agent's `request_key` for a key it may use but which is locked saves that
+  card, the owner's browser sends the password straight to the unlock route,
+  and the card's answer counts as Unlock only once the vault shows the key
+  open. Agents never read a locked key, even while it is unlocked; they borrow
+  it. A borrow of a locked key answers 423 with `ask` text pointing the agent
+  to `request_key`. A look-alike card an agent writes itself
+  (`request_secret`) remains the phishing risk; the card and Settings tell
+  the owner where the password belongs.
+- **Keys pages.** Once a password is set, Settings › Keys opens only after
+  it (`POST /lock/check`, audited), for 10 minutes in that tab's memory. It is
+  a screen lock against someone else at the owner's browser, not a server
+  boundary: agents never use those pages, and locked keys are what keep values
+  from them.
+- **Forgotten password.** It cannot be recovered. Without the current
+  password, a new one can be set only while no key is locked: delete the
+  locked keys, set a new password, add them again.
+
+What it does not cover: while a key is unlocked its value is in the vault's
+memory, which root can read, and server code changed to capture the password
+as the owner submits it would see the password. So a determined agent with
+root can still wait for an unlock. While a key is locked, nothing opens it:
+not reveal, a copy of the vault folder with its master key, or a
+prompt-injected agent.
+
 ## Future work: sandbox for app server code
 
 App frames are fully outside the value's reach. App services and jobs still

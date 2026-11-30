@@ -2338,3 +2338,69 @@ def test_a_model_provider_never_sends_a_key_the_vault_signs_or_builds(client, au
   vault.put_key("signed-provider", {"parts": [{"name": "id", "value": "AKIDEXAMPLE", "secret": False},
                                               {"name": "value", "value": DUMMY}], "inject": inject, "grants": grants})
   assert _reveal(app, "signed-provider", "https://api.example.com/v1") is None
+
+
+# -- password-locked keys -------------------------------------------------------
+
+LOCK_PASSWORD = "correct horse battery"
+
+
+def _locked_shared(vault, monkeypatch):
+  monkeypatch.setattr(kv, "LOCK_KDF", {"name": "argon2id", "iterations": 1, "lanes": 1, "memory_kib": 8})
+  vault.put_key("shared", {"value": DUMMY, "inject": ASK["inject"],
+                           "grants": {"apps": [], "agents": True, "sites": [SITE]}})
+  vault.set_lock_password({"password": LOCK_PASSWORD}, actor="owner")
+
+
+def test_agents_lock_keys_but_only_the_owners_own_session_unlocks_them(client, auth, db, vault, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  agent = _agent_auth(db)
+  assert client.put("/api/keys/shared", json={"locked": True}, headers=agent).status_code == 200
+  for path, body in (("/api/keys/shared/unlock", {"password": LOCK_PASSWORD}),
+                     ("/api/keys/shared/unlock", {"password": LOCK_PASSWORD, "for_good": True})):
+    refused = client.post(path, json=body, headers=agent)
+    assert refused.status_code == 403 and "Only you can unlock" in refused.text
+  refused = client.put("/api/keys/lock/password", json={"password": "an agent's own choice"}, headers=agent)
+  assert refused.status_code == 403
+  assert client.put("/api/keys/shared", json={"locked": False}, headers=agent).status_code == 403
+  assert client.get("/api/keys", headers=auth).json()["lock"]["password_set"] is True
+  unlocked = client.post("/api/keys/shared/unlock", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert unlocked.status_code == 200 and unlocked.json()["unlocked_until"]
+
+
+def test_a_locked_key_tells_an_agent_to_ask_the_owner_and_is_never_revealed_to_it(
+  client, auth, db, vault, monkeypatch,
+):
+  _locked_shared(vault, monkeypatch)
+  vault.put_key("shared", {"locked": True})
+  agent = _agent_auth(db)
+  use = client.get("/api/keys/use/shared/api.example.com/v1/x", headers=agent)
+  assert use.status_code == 423 and "request_key" in use.json()["ask"] and "Unlock card" in use.json()["ask"]
+  assert DUMMY not in use.text
+  wrong = client.post("/api/keys/shared/unlock", json={"password": "not the password"}, headers=auth)
+  assert wrong.status_code == 403
+  assert client.post("/api/keys/shared/unlock", json={"password": LOCK_PASSWORD}, headers=auth).status_code == 200
+  assert client.get("/api/keys/use/shared/api.example.com/v1/x", headers=agent).status_code == 200
+  assert client.get("/api/keys/shared/value", headers=agent).status_code == 403
+  assert client.get("/api/keys/shared/value", headers=auth).json()["value"] == DUMMY
+  assert client.post("/api/keys/shared/relock", headers=agent).status_code == 200
+  assert client.get("/api/keys/use/shared/api.example.com/v1/x", headers=agent).status_code == 423
+
+
+def test_only_the_owner_confirms_a_new_key_with_the_vault_password(client, auth, db, vault, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  body = {"value": DUMMY, "inject": ASK["inject"], "password": LOCK_PASSWORD}
+  refused = client.put("/api/keys/fresh", json=body, headers=_agent_auth(db))
+  assert refused.status_code == 403 and "Only you" in refused.text
+  assert client.put("/api/keys/fresh", json={**body, "password": "wrong password"}, headers=auth).status_code == 403
+  assert client.put("/api/keys/fresh", json=body, headers=auth).status_code == 200
+  assert next(k for k in vault.list_keys() if k["name"] == "fresh")["locked"] is True
+
+
+def test_the_keys_pages_password_check_is_the_owners_own_and_audited(client, auth, db, vault, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  assert client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=_agent_auth(db)).status_code == 403
+  assert client.post("/api/keys/lock/check", json={"password": "not the password"}, headers=auth).status_code == 403
+  assert client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=auth).json() == {"ok": True}
+  outcomes = [(e["outcome"], e.get("reason")) for e in vault.usage(key="(vault)")][:2]
+  assert outcomes[0][0] == "opened Settings › Keys" and outcomes[1][0] == "denied"

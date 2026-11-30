@@ -41,6 +41,7 @@ import { questionActionCompleted } from './questionOpen.js'
 import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import KeyRequestDetails from './KeyRequestDetails.jsx'
+import { KeyUnlockDetails, KeyUnlockField } from './KeyUnlockDetails.jsx'
 import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
 
 
@@ -542,7 +543,7 @@ export default function QuestionCard({
               <div className="qcard__header"><InlineMarkdown text={q.header} /></div>
             )}
             <div className="qcard__text" id={questionTextId}><StandardMarkdown text={q.question} literalTags onInternalNav={onInternalNav} /></div>
-            {keyCard && !answered && <KeyRequestDetails card={keyCard} />}
+            {keyCard && !answered && (keyCard.unlock ? <KeyUnlockDetails card={keyCard} /> : <KeyRequestDetails card={keyCard} />)}
             {/* Single- vs multi-select was indistinguishable until you tapped
                 and watched whether a prior pick cleared. Surface it up front:
                 a caption (with a live count for multi) plus a per-option glyph
@@ -637,7 +638,9 @@ export default function QuestionCard({
               })}
             </div>}
             {keyCard?.state === 'pending' && keyCard.needsValue && !answered && chosenKeyOption === KEY_ALLOW && (
-              <KeyPasteField answer={keyCard.answer} disabled={inactive} />
+              keyCard.unlock
+                ? <KeyUnlockField card={keyCard} disabled={inactive} />
+                : <KeyPasteField answer={keyCard.answer} disabled={inactive} />
             )}
             {(!completedAction || respondedRestartAction)
               && !keyCard

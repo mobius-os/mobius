@@ -1177,6 +1177,14 @@ export const api = {
       body: JSON.stringify(ticket ? { ticket } : {}),
     }),
     forgetRequest: (requestId) => apiFetch(`/keys/requests/${encodeURIComponent(requestId)}`, { method: 'DELETE' }),
+    // The vault password: typed only here, in the owner's own session.
+    setPassword: (body) => apiFetch('/keys/lock/password', { method: 'PUT', body: JSON.stringify(body) }),
+    checkPassword: (password) => apiFetch('/keys/lock/check', { method: 'POST', body: JSON.stringify({ password }) }),
+    unlock: (name, password, forGood = false) => apiFetch(`/keys/${encodeURIComponent(name)}/unlock`, {
+      method: 'POST',
+      body: JSON.stringify({ password, ...(forGood ? { for_good: true } : {}) }),
+    }),
+    relock: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/relock`, { method: 'POST' }),
     usage: (name, limit = 8) => apiFetch(
       `/keys/usage?${new URLSearchParams({ key: name, limit: String(limit) })}`,
     ),
