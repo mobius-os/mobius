@@ -94,17 +94,16 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
-  function showRepairChat(chatId, kind = 'resolver') {
+  function showRepairChat(chatId) {
     if (!chatId || !activeRef.current) return
     if (!previewHostRef?.current) {
       onOpenChat?.(chatId)
       return
     }
     setReview(null)
-    update.followRepairChat?.(chatId, kind)
+    update.followRepairChat?.(chatId)
     setPreviewChatId(chatId)
   }
-  const showAgentRepair = chatId => showRepairChat(chatId, 'agent')
   async function resolveInPreview(agent) { showRepairChat(await update.resolve(agent)) }
   async function resumeInPreview() { showRepairChat(await update.resume()) }
   // Drops the in-flight update, then reviews the latest release from scratch.
@@ -164,8 +163,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       <div className="platform-updates__actions">
         {repairReason ? (
           <UpdateRepairAction platform={platform} rebuild={rebuild} error={update.error} errorCode={update.errorCode}
-            existingChatId={update.repairChat?.kind === 'agent' ? update.repairChat.chatId : null}
-            onRepairReady={onOpenChat ? showAgentRepair : undefined}
+            onRepairReady={onOpenChat ? showRepairChat : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
         ) : (
           <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} onClick={primary.act}>
@@ -176,6 +174,12 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
             disabled={busy} onClick={update.check}>
             {phase === 'checking' ? 'Checking recovery status…' : 'Check recovery status'}
+          </button>
+        )}
+        {!recoveryRequired && repairReason && (update.error || update.errorCode) && (
+          <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
+            disabled={busy} onClick={update.check}>
+            {phase === 'checking' ? 'Checking…' : 'Check again'}
           </button>
         )}
         {platform?.unfinished_update?.cancellable && !busy && !recoveryRequired && (
@@ -264,7 +268,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
-          onResolve={resolveInPreview} onRepairReady={onOpenChat ? showAgentRepair : undefined}
+          onResolve={resolveInPreview} onRepairReady={onOpenChat ? showRepairChat : undefined}
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}

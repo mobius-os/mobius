@@ -14,6 +14,9 @@ const vite = await createSsrRenderServer({ plugins: [{
       return null
     }`
     if (id.endsWith('/SettingsView/UpdateReviewModal.jsx')) return 'export default function Review() { return null }'
+    if (id.endsWith('/SettingsView/useUpdateAgentChoice.jsx')) return `export default function useChoice() {
+      return { chooseAgent: async () => ({ model: 'example-model' }) }
+    }`
   },
 }] })
 const { PlatformUpdatesView } = await vite.ssrLoadModule('/src/components/SettingsView/PlatformUpdates.jsx')
@@ -106,6 +109,8 @@ function controllerFixture(initialPlatform) {
   let platform = initialPlatform
   let holdStatus
   const calls = []
+  const repairRequests = new Map()
+  const sentRepairs = new Set()
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   globalThis.fetch = async (target, options) => {
     const path = String(target).split('/api').at(-1)
@@ -129,8 +134,19 @@ function controllerFixture(initialPlatform) {
     if (path === '/platform/update-progress') return reply({})
     if (path === '/admin/rebuild') return reply({ state: 'idle' })
     if (path === '/version') return reply({})
-    if (path.startsWith('/chats/repair-1?')) {
-      return reply({ title: 'Update repair', messages: [], offset: 0, total: 0 })
+    if (path === '/chats' && options?.method === 'POST') {
+      const { recovery_request_id: id } = JSON.parse(options.body)
+      assert.ok(id)
+      if (!repairRequests.has(id)) repairRequests.set(id, `agent-${repairRequests.size + 1}`)
+      return reply({ id: repairRequests.get(id) })
+    }
+    if (/^\/chats\/agent-\d+\/messages$/.test(path)) {
+      sentRepairs.add(`${path}:${JSON.parse(options.body).cid}`)
+      return reply({})
+    }
+    const preview = path.match(/^\/chats\/(repair-1|agent-\d+)\?/)
+    if (preview) {
+      return reply({ title: `Update repair ${preview[1]}`, messages: [], offset: 0, total: 0 })
     }
     throw new Error(`Unexpected fixture request: ${path}`)
   }
@@ -143,7 +159,7 @@ function controllerFixture(initialPlatform) {
   const view = mount(h(QueryClientProvider, { client },
     h('div', { ref: node => { if (node) node.clientWidth = 1400; hostRef.current = node } },
       h('div', { className: 'settings' }, h(Controller)))))
-  return { view, client, update: () => update, calls,
+  return { view, client, update: () => update, calls, repairRequests, sentRepairs,
     setPlatform: value => { platform = value },
     holdStatus: () => {
       let release
@@ -174,7 +190,7 @@ test('a newly created repair stays followed after its preview closes', async () 
 
 test('an older repair-event status read cannot overwrite Check or its cached result', async () => {
   const { update, holdStatus, client } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
-  await act(async () => { update().followRepairChat('repair-1', 'resolver') })
+  await act(async () => { update().followRepairChat('repair-1') })
   const release = holdStatus()
   await act(async () => { notifyChatRun('repair-1') })
   await act(async () => { await update().check() })
@@ -184,20 +200,39 @@ test('an older repair-event status read cannot overwrite Check or its cached res
   assert.equal(client.getQueryData(platformStatusQueries.current.key).state, 'up_to_date')
 })
 
-test('opening and closing an agent repair keeps an error-only blocker and its chat reachable', async () => {
-  const { view, update, button, calls } = controllerFixture({ state: 'ready' })
+test('the same error-only blocker reopens its chat and offers a visible recheck', async () => {
+  const { view, update, button, repairRequests, sentRepairs } = controllerFixture({ state: 'ready' })
   await act(async () => { await update().execute({ plan_id: 'example' }, 'apply') })
-  assert.ok(button('Ask Möbius'))
-  await act(async () => { update().followRepairChat('repair-1', 'agent') })
-  click(button('Open chat'))
-  await find(view, 'Update repair')
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
   click(view.container.querySelector('[aria-label="Close conversation preview"]'))
   assert.equal(update().error, 'Example apply error')
-  assert.ok(button('Open chat'))
-  assert.ok(!calls.includes('/platform/conflict-resolver-chat'), 'reopening does not start a new repair')
-  await act(async () => { await update().check() })
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  assert.equal(repairRequests.size, 1, 'reopening uses the same repair identity')
+  assert.equal(sentRepairs.size, 1, 'reopening does not create a second message')
+  click(button('Check again'))
+  await act(async () => {})
   assert.equal(update().error, '')
   assert.ok(button('Check for updates'), 'a fresh successful check retires the error-only affordance')
+})
+
+test('a different update target asks for a new repair instead of opening the old chat', async () => {
+  const { view, update, button, setPlatform, repairRequests, sentRepairs } = controllerFixture({
+    state: 'ready', unfinished_update: { target_sha: 'first-target' },
+  })
+  await act(async () => { await update().execute({ plan_id: 'example' }, 'apply') })
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  setPlatform({ state: 'ready', unfinished_update: { target_sha: 'second-target' } })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.equal(button('Open chat'), undefined)
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-2')
+  assert.equal(repairRequests.size, 2)
+  assert.equal(sentRepairs.size, 2)
 })
 
 test('an unrenderable preview leaves Settings available with a direct repair link', async () => {

@@ -76,7 +76,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [progress, setProgress] = useState(null)
   const [reconnect, setReconnect] = useState(null)
   const [slow, setSlow] = useState(false)
-  const [repairChat, setRepairChat] = useState(null)
+  const [repairChatId, followRepairChat] = useState(null)
   const pending = useRef(false)
   // Reads and confirmed action results share a sequence. A passive request
   // can be in flight when Check, Apply, or a replacement commits newer state.
@@ -120,14 +120,9 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     void refreshRebuild()
   }, [refreshPlatform, refreshRebuild])
 
-  const followRepairChat = useCallback((chatId, kind) => {
-    setRepairChat(previous => previous?.chatId === chatId && previous.kind === kind
-      ? previous : { chatId, kind })
-  }, [])
   const forgetRepairChat = useCallback(chatId => {
-    setRepairChat(previous => previous?.chatId === chatId ? null : previous)
+    followRepairChat(previous => previous === chatId ? null : previous)
   }, [])
-  const repairChatId = repairChat?.chatId
   useEffect(() => {
     if (!active || !repairChatId) return undefined
     // The repair outlives its preview. Reopening the system stream also
@@ -430,6 +425,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    repairChat, followRepairChat, forgetRepairChat,
+    followRepairChat, forgetRepairChat,
   }
 }
