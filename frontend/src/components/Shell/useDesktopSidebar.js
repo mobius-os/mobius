@@ -2,8 +2,12 @@ import { useCallback, useEffect, useState } from 'react'
 
 export const DESKTOP_SIDEBAR_QUERY = '(min-width: 1024px)'
 export const DESKTOP_SIDEBAR_STORAGE_KEY = 'mobius:desktop-sidebar-open:v1'
-export const DESKTOP_SIDEBAR_WIDTH_STORAGE_KEY = 'mobius:desktop-sidebar-width:v1'
-export const DESKTOP_SIDEBAR_DEFAULT_WIDTH = 360
+// v2 widths are native CSS px. v1 widths were saved while the desktop shell
+// ran at a root zoom of 0.9, so a v1 value is read once at its on-screen size.
+export const DESKTOP_SIDEBAR_WIDTH_STORAGE_KEY = 'mobius:desktop-sidebar-width:v2'
+const LEGACY_ZOOMED_WIDTH_STORAGE_KEY = 'mobius:desktop-sidebar-width:v1'
+const LEGACY_ZOOM = 0.9
+export const DESKTOP_SIDEBAR_DEFAULT_WIDTH = 324
 export const DESKTOP_SIDEBAR_MIN_WIDTH = 240
 export const DESKTOP_SIDEBAR_MAX_WIDTH = 560
 export const DESKTOP_RAIL_WIDTH = 58
@@ -61,9 +65,15 @@ export function writeDesktopSidebarOpen(storage, open) {
 export function readDesktopSidebarWidth(storage) {
   try {
     const stored = storage?.getItem(DESKTOP_SIDEBAR_WIDTH_STORAGE_KEY)
-    return stored == null || stored === ''
-      ? DESKTOP_SIDEBAR_DEFAULT_WIDTH
-      : clampDesktopSidebarWidth(stored)
+    if (stored != null && stored !== '') return clampDesktopSidebarWidth(stored)
+    const legacy = Number(storage?.getItem(LEGACY_ZOOMED_WIDTH_STORAGE_KEY))
+    if (legacy > 0) {
+      const width = clampDesktopSidebarWidth(legacy * LEGACY_ZOOM)
+      writeDesktopSidebarWidth(storage, width)
+      storage?.removeItem?.(LEGACY_ZOOMED_WIDTH_STORAGE_KEY)
+      return width
+    }
+    return DESKTOP_SIDEBAR_DEFAULT_WIDTH
   } catch {
     return DESKTOP_SIDEBAR_DEFAULT_WIDTH
   }
