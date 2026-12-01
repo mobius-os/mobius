@@ -5,7 +5,7 @@ import { api } from '../../api/client.js'
 import { platformStatusQueries, versionQueries } from '../../hooks/queries.js'
 import { rebuildIsActive, rebuildRequestOutcome } from '../../lib/containerRebuild.js'
 import { observedApplyResult, waitForApplyOutcome } from '../../lib/platformApplyObservation.js'
-import { platformStatusFromApply, platformStatusUnavailable } from '../../lib/platformUpdateState.js'
+import { platformStatusFromApply, platformStatusUnavailable, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 import { restartCanReload, restartPollDecision } from '../../lib/restartReadiness.js'
 import { inspectShellUpdate, releaseWaitingShellUpdate } from '../../lib/shellUpdate.js'
 import { subscribeChatRun } from '../../lib/chatRunEvents.js'
@@ -93,9 +93,12 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     try {
       const body = await responseBody(await api.platform.status())
       if (!body || typeof body.state !== 'string') throw new Error('Unreadable update status')
-      if (read !== platformRead.current) return null
-      setPlatform(body)
-      cachePlatform(body)
+      // Only the latest read may paint, but a recovery waiter still needs
+      // the successful response it requested, rather than a false outage.
+      if (read === platformRead.current) {
+        setPlatform(body)
+        cachePlatform(body)
+      }
       return body
     } catch {
       if (read !== platformRead.current) return null
@@ -124,14 +127,18 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     void refreshRebuild()
   }, [refreshPlatform, refreshRebuild])
 
-  const followRepairChat = useCallback((chatId, fingerprint = null) => {
+  const followRepairChat = useCallback((chatId, fingerprint = null, preview = null) => {
     setRepair(previous => previous?.chatId === chatId && previous.fingerprint === fingerprint
-      ? previous : { chatId, fingerprint })
+      && previous.preview === preview && !previous.unavailable
+      ? previous : { chatId, fingerprint, preview })
   }, [])
   const forgetRepairChat = useCallback(chatId => {
-    setRepair(previous => previous?.chatId === chatId ? null : previous)
+    setRepair(previous => previous?.chatId === chatId && !previous.unavailable
+      ? { ...previous, unavailable: true } : previous)
   }, [])
-  const repairChatId = repair?.chatId
+  const repairChatId = repair?.unavailable ? null : repair?.chatId
+  const repairPreview = failedUpdate?.preview || repair?.preview
+  const reviewedRepairKind = failedUpdate?.kind || (reviewedUpdateUsesContainerRebuild(repairPreview) ? 'rebuild' : 'apply')
   useEffect(() => {
     if (!active || !repairChatId) return undefined
     // The repair outlives its preview. Reopening the system stream also
@@ -144,13 +151,15 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   useEffect(() => {
     // A chat event is a reason to read status, not proof the repair worked.
     // Retire this error only after the actual reviewed target is current.
-    const target = failedUpdate?.preview.target_sha
+    const target = repairPreview?.target_sha
     if (!target || busy || platform?.status_unavailable || platform?.state !== 'up_to_date'
-      || platform.unfinished_update || platform.contained_upstream_sha !== target) return
-    if (rebuild?.state === 'needs_recovery' || (failedUpdate.kind === 'rebuild'
+      || platform.unfinished_update || platform.activation?.required_actions?.length
+      || platform.contained_upstream_sha !== target) return
+    if (rebuild?.state === 'needs_recovery' || (reviewedRepairKind === 'rebuild'
       && (rebuild?.status_unavailable || rebuild?.state !== 'succeeded' || rebuild.expected_sha !== target))) return
-    clearError()
-  }, [busy, clearError, failedUpdate, platform, rebuild])
+    if (failedUpdate) clearError()
+    setRepair(previous => previous?.preview?.target_sha === target ? null : previous)
+  }, [busy, clearError, failedUpdate, platform, rebuild, repairPreview, reviewedRepairKind])
 
   useEffect(() => {
     if (!active) return
@@ -445,13 +454,13 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   }
 
   const currentTarget = platform?.unfinished_update?.target_sha
-  const repairPreview = failedUpdate && (!currentTarget || currentTarget === failedUpdate.preview.target_sha)
-    ? failedUpdate.preview : null
+  const currentRepairPreview = repairPreview && (!currentTarget || currentTarget === repairPreview.target_sha)
+    ? repairPreview : null
 
   return {
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    followRepairChat, forgetRepairChat, repairPreview, repair,
+    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair,
   }
 }

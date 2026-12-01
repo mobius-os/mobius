@@ -110,12 +110,14 @@ test('hiding Settings closes the preview and does not revive it when returning',
 
 const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
 const reviewedTarget = 'b'.repeat(40)
-function controllerFixture(initialPlatform) {
+function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false } = {}) {
   let platform = initialPlatform
   let holdStatus
+  let applySent = false
   const calls = []
   const repairRequests = new Map()
   const sentRepairs = new Set()
+  const missingChats = new Set()
   const sessionValues = new Map()
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
     getItem: key => sessionValues.get(key) ?? null,
@@ -143,19 +145,23 @@ function controllerFixture(initialPlatform) {
     if (path === '/platform/check') return reply({ state: 'up_to_date' })
     if (path.startsWith('/platform/update-preview?')) return reply({
       actionable: true, plan_id: 'reviewed-plan', target_sha: reviewedTarget,
-      current_sha: 'a'.repeat(40), activation: { level: 'live', required_actions: [] },
+      current_sha: 'a'.repeat(40), activation,
     })
     if (path === '/platform/apply') {
       assert.equal('preview' in JSON.parse(options.body), false, 'repair evidence never changes the Apply request')
-      return reply({ detail: 'Example apply error' }, 409)
+      applySent = true
+      return reply({ detail: 'Example apply error' }, lostApply ? 503 : 409)
     }
-    if (path === '/platform/update-progress') return reply({})
+    if (path === '/platform/update-progress') return reply(lostApply && applySent
+      ? { plan_id: 'lost', phase: 'failed', active: false, error: 'Conflict found', updated_at: 2 }
+      : { updated_at: 1 })
     if (path === '/admin/rebuild') return reply({ state: 'idle' })
     if (path === '/version') return reply({})
     if (path === '/chats' && options?.method === 'POST') {
       const { recovery_request_id: id } = JSON.parse(options.body)
       assert.ok(id)
       if (!repairRequests.has(id)) repairRequests.set(id, `agent-${repairRequests.size + 1}`)
+      if (missingChats.has(repairRequests.get(id))) return reply({}, 409)
       return reply({ id: repairRequests.get(id) })
     }
     if (/^\/chats\/agent-\d+\/messages$/.test(path)) {
@@ -164,6 +170,7 @@ function controllerFixture(initialPlatform) {
     }
     const preview = path.match(/^\/chats\/(repair-1|agent-\d+)\?/)
     if (preview) {
+      if (missingChats.has(preview[1])) return reply({}, 404)
       return reply({ title: `Update repair ${preview[1]}`, messages: [], offset: 0, total: 0 })
     }
     throw new Error(`Unexpected fixture request: ${path}`)
@@ -177,7 +184,7 @@ function controllerFixture(initialPlatform) {
   const view = mount(h(QueryClientProvider, { client },
     h('div', { ref: node => { if (node) node.clientWidth = 1400; hostRef.current = node } },
       h('div', { className: 'settings' }, h(Controller)))))
-  return { view, client, update: () => update, calls, repairRequests, sentRepairs,
+  return { view, client, update: () => update, calls, repairRequests, sentRepairs, missingChats,
     setPlatform: value => { platform = value },
     holdStatus: () => {
       let release
@@ -281,6 +288,47 @@ test('a failed Apply and Settings share the reviewed repair until its target is 
   await act(async () => { notifyChatRun('agent-1') })
   assert.equal(update().error, '')
   assert.ok(button('Check for updates'), 'the reviewed target no longer offers the previous repair')
+})
+
+test('a repair started before Apply remains the one read-only chat Settings can open', async () => {
+  const { view, button, calls, sentRepairs, missingChats } = controllerFixture({
+    state: 'ready', available: true, contained_upstream_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  const closePreview = () => click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  await find(view, 'Update repair agent-1')
+  closePreview()
+  assert.ok(!calls.includes('/platform/apply'))
+  const creates = () => calls.filter(path => path === '/chats').length
+  assert.equal(creates(), 1)
+
+  missingChats.add('agent-1')
+  click(button('Open chat'))
+  await find(view, 'This update chat is no longer available.')
+  closePreview()
+  assert.equal(creates(), 1, 'opening a missing chat must not send anything')
+  assert.equal(sentRepairs.size, 1)
+
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-2')
+  assert.equal(sentRepairs.size, 2, 'only a deliberate Ask starts a replacement')
+})
+
+test('lost Apply recovery can use a successful status read superseded for display', async () => {
+  const { update, holdStatus, calls } = controllerFixture({ state: 'ready' }, { lostApply: true })
+  await act(async () => {})
+  const release = holdStatus()
+  let action
+  await act(async () => { action = update().execute({ plan_id: 'lost' }, 'apply') })
+  assert.equal(calls.filter(path => path === '/platform/status').length, 2, 'the recovery status read is in flight')
+  await act(async () => { update().refreshUpdateStatus() })
+  let result
+  await act(async () => { release({ state: 'conflict' }); result = await action })
+  assert.deepEqual(result, { ok: false, state: 'conflict' })
+  assert.equal(update().platform.state, 'ready', 'only the newer status paints')
 })
 
 test('an unrenderable preview leaves Settings available with a direct repair link', async () => {

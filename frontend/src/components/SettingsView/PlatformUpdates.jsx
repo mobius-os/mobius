@@ -62,7 +62,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const missingVersionLabel = versionPlatform ? 'Unavailable' : 'Checking…'
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
-    : !conflict && platformUpdateRepairReason({ platform, rebuild, error: update.error, errorCode: update.errorCode })
+    : !conflict && platformUpdateRepairReason({ preview: update.repairPreview, platform, rebuild, error: update.error, errorCode: update.errorCode })
 
   useEffect(() => {
     if (!confirmRestart || busy) return
@@ -94,14 +94,14 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
-  function showRepairChat(chatId, fingerprint) {
+  function showRepairChat(chatId, fingerprint, preview) {
     if (!chatId || !activeRef.current) return
     if (!previewHostRef?.current) {
       onOpenChat?.(chatId)
       return
     }
     setReview(null)
-    update.followRepairChat?.(chatId, fingerprint)
+    update.followRepairChat?.(chatId, fingerprint, preview)
     setPreviewChatId(chatId)
   }
   async function resolveInPreview(agent) { showRepairChat(await update.resolve(agent)) }
@@ -269,7 +269,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
-          onResolve={resolveInPreview} onRepairReady={onOpenChat ? showRepairChat : undefined}
+          onResolve={resolveInPreview} confirmedRepair={update.repair}
+          onRepairReady={onOpenChat ? showRepairChat : undefined}
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
