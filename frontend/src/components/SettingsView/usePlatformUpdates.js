@@ -57,6 +57,8 @@ async function reloadShell() {
 
 const REPAIR_LINK_KEY = 'mobius:platform-update-repair-link'
 const repairAdmissions = new Set()
+let issuedAdmission = 0
+let latestConfirmation = 0
 
 function readRepairLink() {
   try {
@@ -162,11 +164,19 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
 
   // The pane can unmount while an already requested repair is admitted.
   // Persist only the linkage and tell whichever Settings view is mounted now.
-  const followRepairChat = useCallback((chatId, fingerprint = null, context = null) => {
-    const { preview, targetSha, operation, kind } = context || {}
-    const accepted = { chatId, fingerprint, preview, targetSha, operation, kind }
-    if (targetSha) saveRepairLink(accepted)
-    for (const receive of repairAdmissions) receive(accepted)
+  const beginRepairAdmission = useCallback((context = null) => {
+    const sequence = ++issuedAdmission
+    return (chatId, fingerprint = null) => {
+      // The request can be accepted, but an older response must not
+      // replace the newer link or reopen the superseded preview.
+      if (sequence < latestConfirmation) return false
+      latestConfirmation = sequence
+      const { preview, targetSha, operation, kind } = context || {}
+      const accepted = { chatId, fingerprint, preview, targetSha, operation, kind }
+      if (targetSha) saveRepairLink(accepted)
+      for (const receive of repairAdmissions) receive(accepted)
+      return true
+    }
   }, [])
   useEffect(() => {
     const receive = accepted => {
@@ -541,6 +551,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing,
+    beginRepairAdmission, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing,
   }
 }

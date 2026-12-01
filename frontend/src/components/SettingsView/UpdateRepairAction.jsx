@@ -5,7 +5,7 @@ import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
-export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, restartTarget, disabled, buttonRef, confirmedRepair, onRepairAccepted, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, restartTarget, disabled, buttonRef, confirmedRepair, beginRepairAdmission, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   // Recovery belongs to the blocked replacement, not to an unrelated Apply
   // review. Use the same evidence for the prompt, fingerprint and chat link.
@@ -32,7 +32,6 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
   const { repair, repairActive, attempt } = useAgentRepair({
     surfaceKey: 'platform-update', fingerprint,
     prompt: buildPlatformUpdateRepairPrompt(rollbackTarget ? { ...evidence, rollback_target: rollbackTarget } : evidence),
-    onRepairAccepted: onRepairAccepted ? chatId => onRepairAccepted(chatId, fingerprint, context) : undefined,
   })
   const previousChatId = confirmedRepair?.fingerprint === fingerprint ? confirmedRepair.chatId
     : attempt?.phase === 'agent-directed' ? attempt.chatId : null
@@ -42,7 +41,10 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
     if (reopenChatId) return onRepairReady(reopenChatId)
     const agent = attempt?.agent || await chooseAgent()
     if (!agent) return
-    await repair({ agent, archiveOnGoalComplete: true, onRepairReady })
+    await repair({
+      agent, archiveOnGoalComplete: true, onRepairReady,
+      onRepairAccepted: beginRepairAdmission?.(context),
+    })
   }
   return <>
     <button ref={buttonRef} type="button" className={className} disabled={disabled || repairActive} onClick={start}>

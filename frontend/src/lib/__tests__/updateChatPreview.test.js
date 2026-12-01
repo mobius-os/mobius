@@ -113,8 +113,10 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   let holdStatus
   let holdRebuild
   let holdSend
+  let holdResolver
   let applySent = false
   const calls = []
+  const opened = []
   const repairRequests = new Map()
   const sentRepairs = new Set()
   const prompts = []
@@ -146,11 +148,12 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       }
       const id = missingChats.has('repair-1') ? 'repair-2' : 'repair-1'
       platform = { ...platform, conflict_chat_id: id }
+      if (holdResolver) { const held = holdResolver; holdResolver = null; return held }
       return reply({ chat_id: id })
     }
     if (path === '/platform/check') return reply(platform.available || platform.unfinished_update ? platform : { state: 'up_to_date' })
     if (path.startsWith('/platform/update-preview?')) return reply({
-      actionable: true, plan_id: 'reviewed-plan', target_sha: reviewedTarget,
+      actionable: true, plan_id: 'reviewed-plan', target_sha: platform.checked_target_sha || reviewedTarget,
       current_sha: 'a'.repeat(40), activation,
     })
     if (path === '/platform/apply') {
@@ -193,15 +196,20 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   let update
   function Controller({ active }) {
     update = usePlatformUpdates({ active, chooseAgent: async () => ({ model: 'example-model' }) })
-    return h(PlatformUpdatesView, { update, active, previewHostRef: hostRef, onOpenChat() {} })
+    return h(PlatformUpdatesView, { update, active, previewHostRef: hostRef, onOpenChat: id => opened.push(id) })
   }
   const settings = (shown, active = true) => h(QueryClientProvider, { client },
     h('div', { ref: node => { if (node) node.clientWidth = 1400; hostRef.current = node } },
       h('div', { className: 'settings' }, shown && h(Controller, { active }))))
   const view = mount(settings(true))
-  return { view, settings, client, update: () => update, calls, repairRequests, sentRepairs, prompts, missingChats,
+  return { view, settings, client, update: () => update, calls, opened, repairRequests, sentRepairs, prompts, missingChats,
     setPlatform: value => { platform = { checked_target_sha: reviewedTarget, ...value } },
     setRebuild: value => { rebuild = value },
+    holdResolver: () => {
+      let release
+      holdResolver = new Promise(resolve => { release = resolve })
+      return id => release(reply({ chat_id: id }))
+    },
     holdSend: () => {
       let release
       holdSend = new Promise(resolve => { release = resolve })
@@ -255,7 +263,7 @@ test('Settings follows and releases the server-bound resolver without opening it
 
 test('an older repair-event status read cannot overwrite Check or its cached result', async () => {
   const { update, holdStatus, client } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
-  await act(async () => { update().followRepairChat('repair-1') })
+  await act(async () => { update().beginRepairAdmission()('repair-1') })
   const release = holdStatus()
   await act(async () => { notifyChatRun('repair-1') })
   await act(async () => { await update().check() })
@@ -516,9 +524,9 @@ test('a saved replacement repair still requires matching rebuild completion afte
   })
   await act(async () => {})
   await act(async () => {
-    update().followRepairChat('agent-1', 'confirmed-replacement', {
+    update().beginRepairAdmission({
       targetSha: reviewedTarget, operation: 'finish', kind: 'rebuild',
-    })
+    })('agent-1', 'confirmed-replacement')
   })
   view.rerender(settings(false))
   setPlatform({ state: 'up_to_date', installed_release_sha: reviewedTarget, contained_upstream_sha: reviewedTarget })
@@ -604,6 +612,55 @@ test('repair admission can finish after Settings unmounts without opening a prev
   click(button('Open chat'))
   await find(view, 'Update repair agent-1')
   assert.equal(sentRepairs.size, 1)
+})
+
+test('a resolver response cannot navigate after its Settings pane unmounts', async () => {
+  const { view, settings, button, holdResolver, calls, opened } = controllerFixture({ state: 'conflict' })
+  await act(async () => {})
+  const acceptResolver = holdResolver()
+  click(button('Finish update'))
+  await act(async () => {})
+  assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
+  view.rerender(settings(false))
+  await act(async () => { acceptResolver('repair-1') })
+  assert.deepEqual(opened, [])
+  view.rerender(settings(true))
+  await act(async () => {})
+  assert.ok(button('Finish in chat'))
+  assert.equal(view.container.querySelector('[role=dialog]'), null)
+})
+
+test('an older delayed admission cannot overwrite or reopen a newer confirmed repair', async () => {
+  const { view, settings, update, button, holdSend, sentRepairs, setPlatform } = controllerFixture({
+    state: 'available', available: true, installed_release_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const acceptOlder = holdSend()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  assert.equal(sentRepairs.size, 1)
+  click(view.container.querySelector('.urm__close'))
+
+  const targetB = 'c'.repeat(40)
+  setPlatform({ state: 'available', available: true, checked_target_sha: targetB })
+  await act(async () => { await update().check() })
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-2')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  await act(async () => { acceptOlder() })
+  assert.equal(view.container.querySelector('[role=dialog]'), null)
+  assert.equal(update().repair?.targetSha, targetB)
+
+  view.rerender(settings(false))
+  view.rerender(settings(true))
+  await act(async () => {})
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-2')
+  assert.equal(sentRepairs.size, 2)
 })
 
 test('a pinned restart refusal offers scoped repair rather than hiding the new error', async () => {

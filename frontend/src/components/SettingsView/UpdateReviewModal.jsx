@@ -48,7 +48,7 @@ export function RetiredLocalCopies({ copies }) {
 export default function UpdateReviewModal({
   intent = 'update', platform, rebuild, onClose, onApply, onRebuild, onResolve, onChooseAgent,
   applying, rebuilding, resolving, observing, applyError, applyErrorCode, onRefreshReview, applyProgress,
-  restoreFocusRef, inertBoundaryRef, confirmedRepair, onRepairAccepted, onRepairReady,
+  restoreFocusRef, inertBoundaryRef, confirmedRepair, beginRepairAdmission, onRepairReady,
 }) {
   const [preview, setPreview] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -255,7 +255,7 @@ export default function UpdateReviewModal({
           : needsAgent && hasPlan ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={handleFixWithAgent} disabled={busy || loading}>{parking ? 'Preparing…' : resolving ? 'Opening chat…' : 'Fix with an agent'}</button>
           : repairReason ? <>
-            <UpdateRepairAction preview={preview} platform={{ ...platform, state: resultState || platform?.state }} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} disabled={busy || loading} buttonRef={resultActionRef} confirmedRepair={confirmedRepair} onRepairAccepted={onRepairAccepted} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
+            <UpdateRepairAction preview={preview} platform={{ ...platform, state: resultState || platform?.state }} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} disabled={busy || loading} buttonRef={resultActionRef} confirmedRepair={confirmedRepair} beginRepairAdmission={beginRepairAdmission} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
           </>
           : hasResult ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={resultState === 'conflict' ? onResolve : requestClose} disabled={busy}>

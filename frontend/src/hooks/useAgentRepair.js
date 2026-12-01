@@ -26,7 +26,6 @@ export default function useAgentRepair({
   fingerprint = errorRecoveryFingerprint(surfaceKey, surfaceKey, ''),
   prompt,
   repairTransport,
-  onRepairAccepted,
 }) {
   const stored = useMemo(
     () => (fingerprint ? readErrorRecoveryAttempt({ surfaceKey, fingerprint }) : null),
@@ -38,22 +37,25 @@ export default function useAgentRepair({
   const attempt = live?.fingerprint === fingerprint ? live.attempt : stored
   const [repairActive, setRepairActive] = useState(false)
   const [startupError, setStartupError] = useState(null)
-  const controllerRef = useRef(null)
+  const activeRunRef = useRef(null)
+  const mountedRef = useRef(true)
 
   const cancel = useCallback(() => {
-    const controller = controllerRef.current
-    controllerRef.current = null
-    controller?.abort()
+    const run = activeRunRef.current
+    activeRunRef.current = null
+    run?.controller.abort()
   }, [])
 
-  // In-place update repair admission belongs to the confirmed action, not
-  // to the pane that offered it. Detach UI updates on unmount, but let that
-  // expressly opted-in request finish and report its accepted result.
-  const detachedAdmission = !!onRepairAccepted
-  useEffect(() => () => {
-    if (detachedAdmission) controllerRef.current = null
-    else cancel()
-  }, [cancel, detachedAdmission])
+  // The explicitly opted-in admission may finish when its pane unmounts.
+  // Never start from a detached action or hand a response back to its UI.
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (activeRunRef.current?.detachedAdmission) activeRunRef.current = null
+      else cancel()
+    }
+  }, [cancel])
 
   useEffect(() => {
     if (!fingerprint) return undefined
@@ -69,10 +71,11 @@ export default function useAgentRepair({
     return () => window.removeEventListener('pageshow', onPageShow)
   }, [cancel, fingerprint, surfaceKey])
 
-  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, onRepairReady } = {}) => {
-    if (!fingerprint || controllerRef.current) return
+  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, onRepairAccepted, onRepairReady } = {}) => {
+    if (!mountedRef.current || !fingerprint || activeRunRef.current) return
     const controller = new AbortController()
-    controllerRef.current = controller
+    const run = { controller, detachedAdmission: !!onRepairAccepted }
+    activeRunRef.current = run
     setRepairActive(true)
     setStartupError(null)
     try {
@@ -93,29 +96,30 @@ export default function useAgentRepair({
         previousAttempt: attempt,
         signal: controller.signal,
         onAttempt: next => {
-          if (controllerRef.current === controller) setLive({ fingerprint, attempt: next })
+          if (activeRunRef.current === run) setLive({ fingerprint, attempt: next })
         },
         prompt,
         agent,
         archiveOnGoalComplete,
       })
-      if (!controller.signal.aborted) onRepairAccepted?.(result.chatId, fingerprint)
-      if (controllerRef.current === controller && !controller.signal.aborted) {
+      if (controller.signal.aborted) return
+      const accepted = onRepairAccepted?.(result.chatId, fingerprint)
+      if (accepted !== false && activeRunRef.current === run) {
         if (onRepairReady) onRepairReady(result.chatId, fingerprint)
         else window.location.assign(result.href)
       }
     } catch (error) {
       // Loading the client can fail before the shared runner records an attempt.
-      if (controllerRef.current === controller && !controller.signal.aborted && error?.name !== 'AbortError') {
+      if (activeRunRef.current === run && !controller.signal.aborted && error?.name !== 'AbortError') {
         setStartupError({ fingerprint, message: 'Couldn’t open the chat. Try again.' })
       }
     } finally {
-      if (controllerRef.current === controller) {
-        controllerRef.current = null
+      if (activeRunRef.current === run) {
+        activeRunRef.current = null
         setRepairActive(false)
       }
     }
-  }, [attempt, fingerprint, onRepairAccepted, prompt, repairTransport, surfaceKey])
+  }, [attempt, fingerprint, prompt, repairTransport, surfaceKey])
 
   const markRefreshed = useCallback(() => {
     if (fingerprint) writeRefreshedRecoveryAttempt({ surfaceKey, fingerprint })

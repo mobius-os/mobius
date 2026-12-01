@@ -1,5 +1,5 @@
 /** One next action for updating Möbius, with visible versions and a direct restart control. */
-import { lazy, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { BASE } from '../../api/client.js'
 import { repairChatHref } from '../../lib/errorRecovery.js'
@@ -35,6 +35,11 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const actionRef = useRef(null)
   const activeRef = useRef(active)
   activeRef.current = active
+  const mountedRef = useRef(true)
+  useLayoutEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const restoreFocus = useRef(false)
   const armedAt = useRef(0)
   const level = platformActivationLevel(platform)
@@ -115,13 +120,14 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
   function openRepairPreview(chatId, opener = actionRef.current) {
-    if (!chatId) return
+    if (!chatId || !mountedRef.current) return
     setReview(null)
     if (!activeRef.current) return
-    if (!previewHostRef?.current) {
+    if (!previewHostRef) {
       onOpenChat?.(chatId)
       return
     }
+    if (!previewHostRef.current) return
     setChatPreview({ id: chatId, opener: { current: opener } })
   }
   function openPreviewFromRepair(chatId) { openRepairPreview(chatId) }
@@ -192,7 +198,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           <UpdateRepairAction preview={update.repairPreview} platform={platform} rebuild={rebuild} error={cardError} errorCode={cardErrorCode}
             restartTarget={update.restartRefused && !recoveryRequired ? unfinished.target_sha : null}
             confirmedRepair={update.repair}
-            onRepairAccepted={update.followRepairChat}
+            beginRepairAdmission={update.beginRepairAdmission}
             onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
         ) : (
@@ -305,7 +311,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
           onResolve={resolveInPreview} confirmedRepair={update.repair}
-          onRepairAccepted={update.followRepairChat}
+          beginRepairAdmission={update.beginRepairAdmission}
           onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
