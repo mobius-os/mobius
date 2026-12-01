@@ -3759,6 +3759,7 @@ def _app_chat_summary(chat: models.Chat, usage: dict, shows_requests: bool) -> d
       _coerce_agent_settings(chat.agent_settings_json).get("owner_visible"),
     ),
     "created_by_app_id": chat.created_by_app_id,
+    "agent_access": chat.agent_access,
     "created_at": chat.created_at.isoformat() if chat.created_at else None,
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,
     "activity_at": chat.activity_at.isoformat() if chat.activity_at else None,
@@ -3901,6 +3902,9 @@ def create_app_chat(
     "id": chat.id,
     "title": chat.title,
     "created_by_app_id": chat.created_by_app_id,
+    # Echoed so an app can confirm the limit holds before sending a turn: a
+    # Möbius without per-chat access ignores the field and omits this.
+    "agent_access": chat.agent_access,
   }
 
 

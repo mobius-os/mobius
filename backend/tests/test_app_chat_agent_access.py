@@ -216,3 +216,19 @@ async def test_a_full_access_apps_narrowed_chat_runs_in_a_room(
   claims = auth.decode_access_token(call["base_env"]["AGENT_TOKEN"])
   assert claims["scope"] == "app" and claims["agent_role"] == "tools"
   assert set(claims["agent_tools"]) == {"review-bot.queue_review", "web"}
+
+
+def test_creating_an_app_chat_echoes_its_access_so_the_app_can_confirm_it(
+  client, owner_token, db, monkeypatch
+):
+  app_id, token = _make_app(client, owner_token, "slack-confirm")
+  bearer = {"Authorization": f"Bearer {token}"}
+  created = client.post("/api/app-chats", json={
+    "title": "Thread", "scope": "slack:T1:C1:4.0:limited", "agent_access": LIMITED,
+  }, headers=bearer)
+  assert created.status_code == 201, created.text
+  assert created.json()["agent_access"] == LIMITED
+  # The scoped start then binds that chat and keeps its access.
+  _accept_first_turns(monkeypatch)
+  started = _start(client, token, "slack:T1:C1:4.0:limited", agent_access=LIMITED)
+  assert started.status_code == 200 and started.json()["chat_id"] == created.json()["id"]
