@@ -13,7 +13,6 @@ settles twice). There is no executor that acts by itself on an answer.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -140,8 +139,9 @@ async def settle_deletions(question_id: str, workspace: Workspace, action: dict,
 
   # Under the workspace's lock, so no publish already under way can clear
   # the new confirmation or scan a file while it is being restored.
+  from app import settled
   async with workspace.lock:
-    record = await asyncio.to_thread(settle)
+    record = await settled.run_settled(settle)
   if record["state"] == "confirmed":
     await agent_workspaces.step(workspace, take_in=False)
   return record
