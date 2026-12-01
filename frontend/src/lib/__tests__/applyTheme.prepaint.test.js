@@ -64,3 +64,12 @@ test('pre-paint updates theme-color and color-scheme metadata', () => {
   assert.ok(PREPAINT_SRC.includes('meta[name=\"color-scheme\"]'))
   assert.ok(PREPAINT_SRC.includes("mode === 'light' ? 'light dark' : 'dark light'"))
 })
+
+test('the shell and app frames scale the UI font to the x-height its sizes were tuned for', () => {
+  const shell = readFileSync(join(frontendRoot, 'src', 'index.css'), 'utf8')
+  const frame = readFileSync(join(frontendRoot, 'public', 'app-frame.html'), 'utf8')
+  const body = shell.match(/\nbody \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(body, /font-size-adjust: var\(--font-size-adjust, 0\.546\);/)
+  assert.match(frame, /font-family: var\(--font\);\s*font-size-adjust: var\(--font-size-adjust, 0\.546\);/,
+    'mini-apps match the shell, and a theme can opt both out with one token')
+})
