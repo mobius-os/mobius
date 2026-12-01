@@ -42,6 +42,8 @@ function platformStatus(state = 'available', overrides = {}) {
     seed_required: false,
     conflict_paths: state === 'conflict' ? ['frontend/src/example.js'] : [],
     conflict_chat_id: null,
+    checked_target_sha: state === 'available' || state === 'conflict' ? preview.target_sha : null,
+    rollback_target_sha: state === 'rolled_back' ? preview.target_sha : null,
     ...overrides,
   }
 }
@@ -732,12 +734,12 @@ test('a conflict result closes to truthful repair state when status reads fail',
   await result.getByRole('button', { name: 'Not now' }).click()
   await expect(result).toHaveCount(0)
   await expect(page.getByText('Update blocked', { exact: true })).toBeVisible()
-  // After the dialog, the Settings conflict action finishes the update (#1395).
+  // A stale conflict has to be reread before starting a resolver.
   await expect(page.locator('.platform-updates')
-    .getByRole('button', { name: 'Finish update', exact: true })).toBeFocused()
+    .getByRole('button', { name: 'Recheck status', exact: true })).toBeFocused()
 })
 
-test('a rollback result keeps an explicit repair action when status reads fail', async ({ page }) => {
+test('a rollback result offers a status recheck before repair when status reads fail', async ({ page }) => {
   const state = { current: 'available', failStatus: false }
   await mockPlatform(page, state)
   await page.route('**/api/platform/apply', route => {
@@ -761,11 +763,11 @@ test('a rollback result keeps an explicit repair action when status reads fail',
 
   const result = page.getByRole('dialog', { name: 'Update rolled back' })
   await expect(result).toBeVisible()
-  await expect(result.getByRole('button', { name: 'Fix with an agent' })).toBeFocused()
+  await expect(result.getByRole('button', { name: 'Recheck status' })).toBeFocused()
   await result.getByRole('button', { name: 'Not now' }).click()
   await expect(result).toHaveCount(0)
   await expect(page.getByText('Update needs repair', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Ask Möbius', exact: true })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Recheck status', exact: true })).toBeFocused()
 })
 
 for (const [label, body] of [

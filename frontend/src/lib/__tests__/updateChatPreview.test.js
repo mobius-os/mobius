@@ -114,7 +114,7 @@ test('hiding Settings closes the preview and does not revive it when returning',
 
 const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
 const reviewedTarget = 'b'.repeat(40)
-function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, missingResolverReply = false, previewTarget = null } = {}) {
+function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false } = {}) {
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let rebuild = { state: 'idle' }
   let holdStatus
@@ -162,11 +162,17 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     if (path === '/platform/check') return reply(platform.available || platform.unfinished_update ? platform : { state: 'up_to_date' })
     if (path.startsWith('/platform/update-preview?')) return reply({
       actionable: true, plan_id: 'reviewed-plan', target_sha: previewTarget || platform.checked_target_sha || reviewedTarget,
-      current_sha: 'a'.repeat(40), activation,
+      current_sha: 'a'.repeat(40), activation, conflict_paths: overlaps ? ['overlap.js'] : [],
     })
+    if (path === '/platform/park-for-agent') {
+      platform = { ...platform, state: 'conflict', available: false,
+        unfinished_update: { stage: 'resolve', action: 'restart', target_sha: reviewedTarget } }
+      return reply(platform.unfinished_update)
+    }
     if (path === '/platform/apply') {
       assert.equal('preview' in JSON.parse(options.body), false, 'repair evidence never changes the Apply request')
       applySent = true
+      if (conflictApply) return reply({ state: 'conflict', upstream_commit: reviewedTarget, conflict_paths: ['overlap.js'] })
       return reply({ detail: 'Example apply error' }, lostApply ? 503 : 409)
     }
     if (path === '/platform/update-progress') return reply(lostApply && applySent
@@ -283,6 +289,43 @@ test('a confirmed resolver reopens read-only before its binding appears in statu
   assert.ok(button('Check for updates'), 'older snapshots cannot restore the binding')
 })
 
+test('a status read started before Park cannot discard its confirmed resolver', async () => {
+  const { view, update, button, calls, holdResolver, holdStatus } = controllerFixture({
+    state: 'available', available: true,
+  }, { overlaps: true })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const stale = holdStatus()
+  await act(async () => { void update().refreshUpdateStatus() })
+  const confirm = holdResolver()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
+  await act(async () => { stale({ state: 'available', available: true, checked_target_sha: reviewedTarget }); confirm('repair-1') })
+  await find(view, 'Update repair repair-1')
+})
+
+test('the conflict result dialog rechecks when it cannot verify a new resolver', async () => {
+  const { view, button, calls, setPlatform, holdStatus } = controllerFixture({
+    state: 'available', available: true,
+  }, { conflictApply: true })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const failRead = holdStatus()
+  click(button('Apply update'))
+  await act(async () => { failRead({}, 503) })
+  const dialog = view.container.querySelector('[aria-labelledby="urm-title"]')
+  const recheck = dialog.querySelectorAll('button').find(node => node.textContent === 'Recheck status')
+  assert.ok(recheck)
+  setPlatform({ state: 'conflict' })
+  click(recheck)
+  await act(async () => {})
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+  assert.ok(button('Resolve in chat'))
+})
+
 test('a late resolver reply does not reopen a conflict already cleared by status', async () => {
   const { view, update, button, holdResolver, holdStatus, setPlatform } = controllerFixture({ state: 'conflict' })
   await act(async () => {})
@@ -331,6 +374,7 @@ test('a stalled rebuild read does not block resolver status or Check', async () 
 
 test('an older repair-event status read cannot overwrite Check or its cached result', async () => {
   const { update, holdStatus, client } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
+  await act(async () => {})
   await act(async () => {
     const admission = update().beginRepairAdmission('resolver-fixture')
     admission.accept('repair-1')
@@ -880,6 +924,24 @@ test('an unmounted controller cannot send a goal after its pending chat creation
   await act(async () => {})
   await act(async () => { acceptCreate('agent-1') })
   assert.equal(sentRepairs.size, 0)
+  assert.ok(button('Ask Möbius'))
+})
+
+test('returning to Settings cannot start a repair before its fresh status arrives', async () => {
+  const { view, settings, button, repairRequests, sentRepairs, holdStatus, setPlatform } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  await act(async () => { view.rerender(settings(true, false)) })
+  const target = 'c'.repeat(40)
+  setPlatform({ state: 'rolled_back', available: true, rollback_target_sha: target })
+  const fresh = holdStatus()
+  await act(async () => { view.rerender(settings(true)) })
+  assert.equal(button('Ask Möbius'), undefined)
+  assert.ok(button('Recheck status'))
+  assert.equal(repairRequests.size, 0)
+  assert.equal(sentRepairs.size, 0)
+  await act(async () => { fresh({ state: 'rolled_back', available: true, rollback_target_sha: target }) })
   assert.ok(button('Ask Möbius'))
 })
 

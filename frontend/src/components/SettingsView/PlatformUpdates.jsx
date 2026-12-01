@@ -132,7 +132,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     setChatPreview({ id: chatId, opener: { current: opener } })
   }
   function openPreviewFromRepair(chatId) { openRepairPreview(chatId) }
-  async function resolveInPreview(agent) { openRepairPreview(await update.resolve(agent)) }
+  async function resolveInPreview(agent, parked) { openRepairPreview(await update.resolve(agent, parked)) }
   async function resumeInPreview(event) {
     const opener = event.currentTarget
     openRepairPreview(await update.resume(), opener)
@@ -318,7 +318,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
-          onResolve={resolveInPreview} activationTarget={update.activationTarget} confirmedRepair={update.repair} unavailableChatId={update.unavailableChatId}
+          onResolve={resolveInPreview} resolverNeedsRecheck={update.resolverNeedsRecheck} activationTarget={update.activationTarget} confirmedRepair={update.repair} unavailableChatId={update.unavailableChatId}
           beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs} recheckRepairStatus={update.recheckRepairStatus} repairAdmissionBlock={update.repairAdmissionBlock}
           onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}

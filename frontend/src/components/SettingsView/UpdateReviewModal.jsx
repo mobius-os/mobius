@@ -49,7 +49,7 @@ export default function UpdateReviewModal({
   intent = 'update', platform, rebuild, onClose, onApply, onRebuild, onResolve, onChooseAgent,
   blockedByRecovery = false, canContinueReview,
   applying, rebuilding, resolving, observing, applyError, applyErrorCode, repairFailure, onRefreshReview, applyProgress,
-  restoreFocusRef, inertBoundaryRef, activationTarget, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, onRepairReady,
+  restoreFocusRef, inertBoundaryRef, activationTarget, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck, onRepairReady,
 }) {
   const [preview, setPreview] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -113,8 +113,12 @@ export default function UpdateReviewModal({
         throw new Error(detail?.message || (typeof detail === 'string' && detail)
           || 'Couldn’t prepare this update for an agent. Check its status before trying again.')
       }
+      const parked = await response.json().catch(() => null)
+      if (parked?.stage !== 'resolve' || parked.target_sha !== preview.target_sha) {
+        throw new Error('Möbius didn’t confirm the reviewed update. Recheck before starting a resolver.')
+      }
       if (mountedRef.current) {
-        const resolution = onResolve(agent)
+        const resolution = onResolve(agent, parked)
         setParking(false)
         await resolution
       }
@@ -262,6 +266,8 @@ export default function UpdateReviewModal({
           : repairReason ? <>
             <UpdateRepairAction preview={preview} observedPlatform={platform} platform={{ ...platform, state: resultState || platform?.state }} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} failure={repairFailure} disabled={busy || loading} buttonRef={resultActionRef} activationTarget={activationTarget} confirmedRepair={confirmedRepair} unavailableChatId={unavailableChatId} beginRepairAdmission={beginRepairAdmission} pendingRepairs={pendingRepairs} recheckRepairStatus={recheckRepairStatus} repairAdmissionBlock={repairAdmissionBlock} onRefreshPlan={loadPreview} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
           </>
+          : resultState === 'conflict' && resolverNeedsRecheck ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
+            onClick={recheckRepairStatus} disabled={busy}>Recheck status</button>
           : hasResult ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={resultState === 'conflict' ? onResolve : requestClose} disabled={busy}>
             {resultState === 'conflict' ? (resolving ? 'Opening…' : 'Resolve in chat') : 'Done'}
