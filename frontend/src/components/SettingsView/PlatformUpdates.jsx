@@ -66,7 +66,12 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
     : !conflict && !settling && !restartNeeded && !finishingWithRestart
-      && platformUpdateRepairReason({ preview: update.repairPreview, platform, rebuild, error: cardError, errorCode: cardErrorCode })
+      && platformUpdateRepairReason({ platform, rebuild, error: cardError, errorCode: cardErrorCode })
+  // A review is useful for identifying its chat, not for deciding what the
+  // release needs now. With no current blocker, keep that chat secondary.
+  const previousRepair = !repairReason && !conflict && !settling && !restartNeeded && onOpenChat
+    && update.repairPreview && update.repair?.preview === update.repairPreview
+    && !update.repair.unavailable ? update.repair : null
 
   useEffect(() => {
     if (!confirmRestart || busy) return
@@ -93,6 +98,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }, [review, busy, platform, confirmRestart])
 
   function openReview(intent = 'update') {
+    if (previewChatId) closePreview()
     update.clearError()
     setConfirmRestart(null)
     setReview(intent)
@@ -100,11 +106,11 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   function closeReview() { restoreFocus.current = true; setReview(null) }
   function showRepairChat(chatId, fingerprint, preview) {
     if (!chatId || !activeRef.current) return
+    setReview(null)
     if (!previewHostRef?.current) {
       onOpenChat?.(chatId)
       return
     }
-    setReview(null)
     update.followRepairChat?.(chatId, fingerprint, preview)
     setPreviewChatId(chatId)
   }
@@ -172,6 +178,12 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         ) : (
           <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} onClick={primary.act}>
             {busy ? (phase === 'checking' ? 'Checking…' : phase === 'restarting' ? 'Restarting…' : phase === 'cancelling' ? 'Cancelling…' : 'Updating…') : primary.label}
+          </button>
+        )}
+        {previousRepair && (
+          <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
+            disabled={busy} onClick={() => showRepairChat(previousRepair.chatId, previousRepair.fingerprint, previousRepair.preview)}>
+            Open chat
           </button>
         )}
         {recoveryRequired && (

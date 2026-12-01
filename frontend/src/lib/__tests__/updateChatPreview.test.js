@@ -11,12 +11,6 @@ Object.assign(window, { setTimeout, clearTimeout })
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'update-preview-transcript-fixture',
   transform(_source, id) {
-    // The test DOM does not parse highlighted HTML. Keep code on the real
-    // Markdown renderer's plain-text path and still exercise app-block parsing.
-    if (id.endsWith('/ChatView/markdown/highlight.js')) return `
-      export const highlightSync = () => null
-      export const highlightCode = async () => null
-    `
     if (id.endsWith('/SettingsView/useUpdateAgentChoice.jsx')) return `export default function useChoice() {
       return { chooseAgent: async () => ({ model: 'example-model' }) }
     }`
@@ -319,9 +313,12 @@ test('a repair started before Apply remains the one read-only chat Settings can 
   assert.equal(creates(), 1, 'opening a missing chat must not send anything')
   assert.equal(sentRepairs.size, 1)
 
-  click(button('Ask Möbius'))
+  assert.equal(button('Open chat'), undefined)
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
   await find(view, 'Update repair agent-2')
-  assert.equal(sentRepairs.size, 2, 'only a deliberate Ask starts a replacement')
+  assert.equal(sentRepairs.size, 2, 'only a fresh review and deliberate repair start a replacement')
 })
 
 test('lost Apply recovery can use a successful status read superseded for display', async () => {
@@ -338,7 +335,7 @@ test('lost Apply recovery can use a successful status read superseded for displa
   assert.equal(update().platform.state, 'ready', 'only the newer status paints')
 })
 
-test('a parked repair stays primary, but a newly selected release supersedes it once unparked', async () => {
+test('a parked repair stays reachable, but a newly selected release supersedes it once unparked', async () => {
   const parked = { stage: 'resolve', target_sha: reviewedTarget }
   const { view, update, button, setPlatform } = controllerFixture({
     state: 'available', available: true, contained_upstream_sha: 'a'.repeat(40), unfinished_update: parked,
@@ -383,6 +380,29 @@ test('a same-release restart to finish takes precedence over the earlier blocker
   assert.equal(button('Ask Möbius'), undefined)
 })
 
+test('a same-release rebuild remains the primary action and review replaces an open dock', async () => {
+  const { view, button, setPlatform } = controllerFixture({
+    state: 'available', available: true, contained_upstream_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-1')
+  setPlatform({
+    state: 'ready',
+    activation: { level: 'image_rebuild', required_actions: ['image_rebuild'] },
+    unfinished_update: { stage: 'finish', action: 'rebuild', target_sha: reviewedTarget },
+  })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.ok(button('Finish update'))
+  assert.equal(button('Ask Möbius'), undefined)
+  click(button('Finish update'))
+  assert.equal(view.container.querySelector('.integrated-chat-layer'), null)
+  assert.equal(view.container.querySelectorAll('[role="dialog"]').length, 1)
+  assert.ok(view.container.querySelector('.urm'))
+})
+
 test('a deleted resolver offers an explicit new chat instead of opening the same dead ID', async () => {
   const { view, button, calls, missingChats } = controllerFixture({
     state: 'conflict', conflict_chat_id: 'repair-1',
@@ -424,9 +444,11 @@ test('an unrenderable preview leaves Settings available with a direct repair lin
   assert.equal(view.container.querySelector('[role="alert"]'), null)
 })
 
-test('a passive app block in a real assistant message renders as text, not an app', async () => {
+test('a repair preview treats app blocks, app links and remote images as text', async () => {
   const appBlock = { app: 'example', title: 'Interactive card', intent: 'open:example', session: true }
-  const body = ['Readable reply', '', '```mobius-app', JSON.stringify(appBlock), '```'].join('\n')
+  const body = ['Readable reply', '', '```mobius-app', JSON.stringify(appBlock), '```', '',
+    '[Open saved page](/shell/?app=pages&intent=artifact:example)', '',
+    '![External photo](https://media.example.test/preview.png)'].join('\n')
   useChatFetch({ messages: [
     { id: 'owner', role: 'user', content: 'Owner message\n<app_state>hidden context</app_state>' },
     { id: 'assistant', role: 'assistant', blocks: [{ type: 'text', content: body }] },
@@ -436,9 +458,13 @@ test('a passive app block in a real assistant message renders as text, not an ap
   const panel = await find(view, 'Readable reply')
   assert.match(panel.textContent, /Owner message/)
   assert.doesNotMatch(panel.textContent, /hidden context/)
-  assert.match(panel.querySelector('code').textContent, /Interactive card/)
+  assert.match(panel.textContent, /Interactive card/)
+  assert.match(panel.textContent, /Open saved page/)
+  assert.match(panel.textContent, /External photo/)
   assert.equal(panel.querySelector('.md-app-block'), null)
   assert.equal(panel.querySelector('iframe'), null)
+  assert.equal(panel.querySelector('img'), null)
+  assert.deepEqual(panel.querySelectorAll('a').map(link => link.className), ['integrated-chat__open'])
 })
 
 test('a routine unpinned restart leaves Review update available for batching', async () => {

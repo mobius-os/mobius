@@ -742,6 +742,11 @@
   margin-right: var(--integrated-chat-dock-width);
 }
 
+.settings__update-chat-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* The portal includes its own link. Offer this one only if the panel fails. */
 .settings__update-chat-fallback { display: none; }
 .settings__update-chat-preview:has(> [role="alert"]) > .settings__update-chat-fallback {

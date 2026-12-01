@@ -3,7 +3,6 @@ import { useEffect, useMemo } from 'react'
 import { BASE } from '../../api/client.js'
 import { repairChatHref } from '../../lib/errorRecovery.js'
 import IntegratedChatPanel from '../ChatView/IntegratedChatPanel.jsx'
-import { StandardMarkdown } from '../ChatView/markdown/BlockRenderer.jsx'
 import { stripAugmentation } from '../ChatView/msgText.js'
 import { useChatPreview } from '../ChatView/useChatPreview.js'
 
@@ -15,11 +14,11 @@ function readableMessage(message, index) {
   const owner = message.role === 'user'
   const text = parts.filter(part => typeof part === 'string').map(part => owner ? stripAugmentation(part) : part)
     .filter(part => part.trim())
-  return text.length ? [{ key: message.cid || message.id || index, role: message.role, owner, text }] : []
+  return text.length ? [{ key: message.cid || message.id || index, role: message.role, text }] : []
 }
 
-// Use the ordinary Markdown renderer without enabling app blocks. The full
-// chat owns app actions, cards, and tool details; a preview never mounts them.
+// Render text only. Even ordinary Markdown can mount live app cards and
+// load remote media; the full chat owns those surfaces and tool details.
 function UpdateTranscript({ conversation, awaitingOwner }) {
   const messages = conversation.data?.messages
   const readable = useMemo(() => (messages || []).flatMap(readableMessage), [messages])
@@ -37,11 +36,9 @@ function UpdateTranscript({ conversation, awaitingOwner }) {
     </div>}
     {awaitingOwner && <p className="integrated-chat__notice">Open chat to reply.</p>}
     {readable.length > 0
-      ? <ul className="chat__list">{readable.map(({ key, role, owner, text }) =>
+      ? <ul className="chat__list">{readable.map(({ key, role, text }) =>
         <li key={key} className={`chat__msg chat__msg--${role}`}>
-          {text.map((part, i) => <div key={i} className={`chat__text chat__text--${role}`}>
-            <StandardMarkdown text={part} writtenByOwner={owner} literalTags={owner} allowAppBlocks={false} />
-          </div>)}
+          {text.map((part, i) => <div key={i} className={`chat__text chat__text--${role} settings__update-chat-text`}>{part}</div>)}
         </li>)}</ul>
       : !conversation.isPending && !conversation.isError && <p className="integrated-chat__notice">No text messages yet.</p>}
   </>
