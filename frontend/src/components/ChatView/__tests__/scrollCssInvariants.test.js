@@ -155,8 +155,8 @@ test('the handoff stack respects measured keyboard room and owns the only helper
 
 test('the field and Brain share one see-through frost while empty and while typing', () => {
   const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
-  assert.match(shared, /backdrop-filter: blur\(var\(--composer-backdrop-blur\)\);/)
   assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/, 'typing keeps the see-through field')
+  assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/, 'an expanded multi-line draft keeps the same material')
   assert.doesNotMatch(css, /\.chat__pill::before/, 'the field border and focus line stay on top')
   assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
   assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
