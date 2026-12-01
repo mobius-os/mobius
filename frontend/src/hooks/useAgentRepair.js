@@ -21,17 +21,27 @@ import {
  * `markRefreshed` records a manual refresh so a still-broken reload escalates
  * to the agent.
  */
+const passiveRetryStorage = {
+  getItem: key => globalThis.sessionStorage.getItem(key),
+  removeItem() {}, // Observing a blocker must not change another attempt.
+}
+
 export default function useAgentRepair({
   surfaceKey,
   fingerprint = errorRecoveryFingerprint(surfaceKey, surfaceKey, ''),
   prompt,
   repairTransport,
   admissionPending = false,
+  legacySurfaceKey,
 }) {
-  const stored = useMemo(
-    () => (fingerprint ? readErrorRecoveryAttempt({ surfaceKey, fingerprint }) : null),
-    [fingerprint, surfaceKey, admissionPending],
-  )
+  const readAttempt = useCallback(() => {
+    if (!fingerprint) return null
+    if (!legacySurfaceKey) return readErrorRecoveryAttempt({ surfaceKey, fingerprint })
+    const storage = passiveRetryStorage
+    return readErrorRecoveryAttempt({ storage, surfaceKey, fingerprint })
+      || readErrorRecoveryAttempt({ storage, surfaceKey: legacySurfaceKey, fingerprint })
+  }, [fingerprint, legacySurfaceKey, surfaceKey])
+  const stored = useMemo(() => readAttempt(), [readAttempt, admissionPending])
   // What the ledger holds for this failure since that read: the attempt a
   // running repair persisted, or the re-read after a bfcache restore.
   const [live, setLive] = useState(null)
@@ -64,13 +74,13 @@ export default function useAgentRepair({
       if (!event.persisted) return
       cancel()
       setLive({
-        fingerprint, attempt: readErrorRecoveryAttempt({ surfaceKey, fingerprint }),
+        fingerprint, attempt: readAttempt(),
       })
       setRepairActive(false)
     }
     window.addEventListener('pageshow', onPageShow)
     return () => window.removeEventListener('pageshow', onPageShow)
-  }, [cancel, fingerprint, surfaceKey])
+  }, [cancel, fingerprint, readAttempt])
 
   const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, admission, onRepairReady } = {}) => {
     if (!mountedRef.current || !fingerprint || activeRunRef.current) {
@@ -97,9 +107,7 @@ export default function useAgentRepair({
         base,
         surfaceKey,
         fingerprint,
-        previousAttempt: admission
-          ? readErrorRecoveryAttempt({ surfaceKey, fingerprint }) || attempt : attempt,
-        storage: admission?.retryStorage,
+        previousAttempt: admission ? readAttempt() || attempt : attempt,
         signal: controller.signal,
         onAttempt: next => {
           if (activeRunRef.current === run) setLive({ fingerprint, attempt: next })
@@ -126,7 +134,7 @@ export default function useAgentRepair({
         setRepairActive(false)
       }
     }
-  }, [attempt, fingerprint, prompt, repairTransport, surfaceKey])
+  }, [attempt, fingerprint, prompt, readAttempt, repairTransport, surfaceKey])
 
   const markRefreshed = useCallback(() => {
     if (fingerprint) writeRefreshedRecoveryAttempt({ surfaceKey, fingerprint })

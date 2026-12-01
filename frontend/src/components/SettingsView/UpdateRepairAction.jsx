@@ -5,7 +5,7 @@ import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
-export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, restartTarget, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, restartTarget, activationTarget, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   // Recovery belongs to the blocked replacement, not to an unrelated Apply
   // review. Use the same evidence for the prompt, fingerprint and chat link.
@@ -19,20 +19,28 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
   const rollbackTarget = platform?.state === 'rolled_back' && !recovery
     && (!review?.target_sha || review.target_sha === platform.rollback_target_sha)
     ? platform.rollback_target_sha : null
+  const installedBlocker = !recovery && !rollbackTarget && !restartTarget
+    && (!review || (review.operation === 'finish' && review.target_sha === activationTarget))
+    ? activationTarget : null
+  const replacementTarget = !rollbackTarget && !installedBlocker && !restartTarget && !review
+    && ['needs_recovery', 'failed', 'rolled_back'].includes(evidence.replacement?.state)
+    ? evidence.replacement.expected_sha : null
   const fingerprint = rollbackTarget
     ? errorRecoveryFingerprint('platform-update', JSON.stringify({ rollbackTarget }))
-    : platformUpdateRepairFingerprint(evidence)
-  const replacementTarget = !rollbackTarget && !review ? evidence.replacement?.expected_sha : null
+    : installedBlocker ? errorRecoveryFingerprint('platform-update', JSON.stringify({
+      installedBlocker, actions: [...platform.activation.required_actions].sort(),
+    })) : platformUpdateRepairFingerprint(evidence)
   const context = {
-    preview: review, targetSha: rollbackTarget || review?.target_sha || replacementTarget || restartTarget,
-    operation: replacementTarget ? 'replacement' : restartTarget ? 'finish' : review?.operation,
+    preview: review, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacementTarget || restartTarget,
+    operation: replacementTarget ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation,
     kind: restartTarget ? 'restart'
-      : !rollbackTarget && (reviewedUpdateUsesContainerRebuild(review) || evidence.replacement) ? 'rebuild' : 'apply',
+      : !rollbackTarget && !installedBlocker && (reviewedUpdateUsesContainerRebuild(review) || replacementTarget) ? 'rebuild' : 'apply',
   }
   const admissionPending = !!pendingRepairs?.has(fingerprint)
   const { repair, repairActive, attempt } = useAgentRepair({
-    surfaceKey: 'platform-update', fingerprint, admissionPending,
-    prompt: buildPlatformUpdateRepairPrompt(rollbackTarget ? { ...evidence, rollback_target: rollbackTarget } : evidence),
+    surfaceKey: `platform-update:${fingerprint}`, legacySurfaceKey: 'platform-update', fingerprint, admissionPending,
+    prompt: buildPlatformUpdateRepairPrompt(rollbackTarget ? { ...evidence, rollback_target: rollbackTarget }
+      : installedBlocker ? { ...evidence, installed_release: installedBlocker, replacement: null } : evidence),
   })
   const previousChatId = confirmedRepair?.fingerprint === fingerprint ? confirmedRepair.chatId
     : attempt?.phase === 'agent-directed' ? attempt.chatId : null

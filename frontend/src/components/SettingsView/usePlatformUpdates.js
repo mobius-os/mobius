@@ -5,7 +5,7 @@ import { api } from '../../api/client.js'
 import { platformStatusQueries, versionQueries } from '../../hooks/queries.js'
 import { rebuildIsActive, rebuildRequestOutcome } from '../../lib/containerRebuild.js'
 import { observedApplyResult, waitForApplyOutcome } from '../../lib/platformApplyObservation.js'
-import { platformStatusFromApply, platformStatusUnavailable } from '../../lib/platformUpdateState.js'
+import { platformStatusFromApply, platformStatusUnavailable, requiresAgentActivation } from '../../lib/platformUpdateState.js'
 import { restartCanReload, restartPollDecision } from '../../lib/restartReadiness.js'
 import { inspectShellUpdate, releaseWaitingShellUpdate } from '../../lib/shellUpdate.js'
 import { subscribeChatRun } from '../../lib/chatRunEvents.js'
@@ -86,6 +86,11 @@ function saveRepairLink(repair) {
 
 // A parked or rolled-back target takes priority over a release waiting
 // behind it. A finish review instead falls back to the installed release.
+function installedActivationTarget(platform) {
+  return !platform?.status_unavailable && requiresAgentActivation(platform?.activation)
+    ? platform.installed_release_sha : null
+}
+
 function currentReviewTarget(platform, operation) {
   return platform?.unfinished_update?.target_sha
     || (platform?.state === 'rolled_back' ? platform.rollback_target_sha : null)
@@ -182,12 +187,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       finish() {
         if (pendingRepairAdmissions.delete(fingerprint)) publishRepairAdmissions()
       },
-      retryStorage: {
-        setItem(key, value) {
-          // A newer attempt owns the retry slot even if it has not succeeded.
-          if (sequence === issuedAdmission) sessionStorage.setItem(key, value)
-        },
-      },
       accept(chatId, fingerprint = null) {
         // The request can be accepted, but an older response must not
         // replace the newer link or reopen the superseded preview.
@@ -220,9 +219,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       ? { ...previous, unavailable: true } : previous)
   }, [])
   // A saved link is not evidence that the same release is still current.
+  const activationTarget = installedActivationTarget(platform)
   const observedRepairTarget = repair?.operation === 'replacement'
     ? (rebuild?.status_unavailable ? null : rebuild?.expected_sha)
-    : (platform?.status_unavailable ? null : currentReviewTarget(platform, repair?.operation))
+    : repair?.operation === 'activation' ? activationTarget
+      : (platform?.status_unavailable ? null : currentReviewTarget(platform, repair?.operation))
   const currentRepair = !repair?.targetSha || observedRepairTarget === repair.targetSha ? repair : null
   // Hide the link while status is unknown, but keep listening: the stream
   // reconnect or finishing run can be what restores authoritative status.
@@ -576,6 +577,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    beginRepairAdmission, pendingRepairs, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, unavailableChatId,
+    beginRepairAdmission, pendingRepairs, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, unavailableChatId, activationTarget,
   }
 }

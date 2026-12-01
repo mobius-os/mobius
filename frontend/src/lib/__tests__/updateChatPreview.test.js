@@ -694,6 +694,61 @@ test('an older delayed admission cannot overwrite or reopen a newer confirmed re
   assert.equal(sentRepairs.size, 2)
 })
 
+test('viewing a blocked release does not erase another release’s uncertain send identity', async () => {
+  const { view, update, button, holdSend, sentRepairs, repairRequests, setPlatform } = controllerFixture({
+    state: 'available', available: true, checked_target_sha: reviewedTarget,
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  const openReview = async () => {
+    click(button('Review update'))
+    await act(async () => {})
+  }
+  const closeReview = () => click(view.container.querySelector('.urm__close'))
+  await openReview()
+  const refuseSend = holdSend()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  await act(async () => { refuseSend(503) })
+  closeReview()
+
+  setPlatform({ state: 'available', available: true, checked_target_sha: 'c'.repeat(40) })
+  await act(async () => { await update().check() })
+  await openReview()
+  assert.ok(button('Fix with an agent'))
+  closeReview()
+
+  setPlatform({ state: 'available', available: true, checked_target_sha: reviewedTarget })
+  await act(async () => { await update().check() })
+  await openReview()
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(repairRequests.size, 1)
+  assert.equal(sentRepairs.size, 1)
+})
+
+test('card-started host maintenance reopens the installed release after retry expiry', async t => {
+  const installed = 'a'.repeat(40)
+  const { view, settings, update, button, sentRepairs, setRebuild } = controllerFixture({
+    state: 'activation_needed', available: true, checked_target_sha: reviewedTarget,
+    installed_release_sha: installed, contained_upstream_sha: installed,
+    activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] },
+  })
+  setRebuild({ state: 'succeeded', expected_sha: installed })
+  await act(async () => {})
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(update().repair?.targetSha, installed)
+  assert.equal(update().repair?.operation, 'activation', 'an old replacement is not the current blocker')
+  view.rerender(settings(false))
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + 11 * 60 * 1000)
+  view.rerender(settings(true))
+  await act(async () => {})
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(sentRepairs.size, 1)
+})
+
 test('a late detached reply cannot replace the newer failed attempt’s retry identity', async () => {
   const { view, update, button, holdSend, sentRepairs, repairRequests, setPlatform } = controllerFixture({
     state: 'available', available: true, installed_release_sha: 'a'.repeat(40),
