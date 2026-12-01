@@ -502,9 +502,9 @@ export function AnsweredBlock({ answers, unanswered = [], attachments = [], chat
 function UnansweredTrace({ asked, onInternalNav }) {
   const [open, setOpen] = useState(false)
   const detailId = useId()
-  const iconKind = toolActivityIcon('owner_input')
+  const iconKind = toolActivityIcon('AskControl')
   return (
-    <div className="chat__tool chat__tool--done owner-requests__unanswered">
+    <div className="chat__tool chat__tool--done chat__tool--compact owner-requests__unanswered">
       <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={detailId} onClick={() => setOpen(value => !value)}>
         <span className="chat__tool-icon" data-tool-kind={iconKind} aria-hidden="true"><ActivityTypeIcon kind={iconKind} /></span>
         <span className="chat__tool-name">
