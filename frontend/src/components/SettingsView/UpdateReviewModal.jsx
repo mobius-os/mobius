@@ -49,7 +49,7 @@ export default function UpdateReviewModal({
   intent = 'update', platform, rebuild, onClose, onApply, onRebuild, onResolve, onChooseAgent,
   blockedByRecovery = false, canContinueReview,
   applying, rebuilding, resolving, observing, applyError, applyErrorCode, repairFailure, onRefreshReview, applyProgress,
-  restoreFocusRef, inertBoundaryRef, activationTarget, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, appliedResolverBlock, captureParkRequest, onRepairReady,
+  restoreFocusRef, inertBoundaryRef, activationTarget, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, appliedResolverBlock, captureParkRequest, captureReviewStage, onRepairReady,
 }) {
   const [preview, setPreview] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -72,6 +72,7 @@ export default function UpdateReviewModal({
   const applyElapsed = useElapsedWhile(applying)
 
   const loadPreview = useCallback(async () => {
+    const selectedRepairStage = captureReviewStage?.()
     setLoading(true); setLoadError(''); setPreview(null); onRefreshReview?.()
     try {
       const response = await api.platform.updatePreview({ intent })
@@ -83,10 +84,10 @@ export default function UpdateReviewModal({
       if (typeof body?.actionable !== 'boolean' || !Array.isArray(body?.activation?.required_actions)) {
         throw new Error('The server has not loaded these update controls yet. Close this review and use Restart server in Settings.')
       }
-      setPreview(body)
+      setPreview({ ...body, selectedRepairStage })
     } catch (error) { setLoadError(error.message || 'Couldn’t verify this update.') }
     finally { setLoading(false) }
-  }, [intent, onRefreshReview])
+  }, [intent, onRefreshReview, captureReviewStage])
   useEffect(() => { loadPreview() }, [loadPreview])
 
   const requestClose = useCallback(() => { if (!inFlight) onClose() }, [inFlight, onClose])
@@ -269,7 +270,7 @@ export default function UpdateReviewModal({
           : needsAgent && hasPlan ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={handleFixWithAgent} disabled={busy || loading}>{parking ? 'Preparing…' : resolving ? 'Opening chat…' : 'Fix with an agent'}</button>
           : repairReason ? <>
-            <UpdateRepairAction preview={preview} observedPlatform={platform} platform={{ ...platform, state: resultState || platform?.state }} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} failure={repairFailure} disabled={busy || loading} buttonRef={resultActionRef} activationTarget={activationTarget} confirmedRepair={confirmedRepair} unavailableChatId={unavailableChatId} beginRepairAdmission={beginRepairAdmission} pendingRepairs={pendingRepairs} recheckRepairStatus={recheckRepairStatus} repairAdmissionBlock={repairAdmissionBlock} onRefreshPlan={loadPreview} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
+            <UpdateRepairAction preview={preview} selectedRepairStage={applyAttemptedRef.current ? undefined : preview.selectedRepairStage} observedPlatform={platform} platform={{ ...platform, state: resultState || platform?.state }} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} failure={repairFailure} disabled={busy || loading} buttonRef={resultActionRef} activationTarget={activationTarget} confirmedRepair={confirmedRepair} unavailableChatId={unavailableChatId} beginRepairAdmission={beginRepairAdmission} pendingRepairs={pendingRepairs} recheckRepairStatus={recheckRepairStatus} repairAdmissionBlock={repairAdmissionBlock} onRefreshPlan={loadPreview} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
           </>
           : resolverBlock === 'missing' ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={requestClose} disabled={busy}>Back to Updates</button>

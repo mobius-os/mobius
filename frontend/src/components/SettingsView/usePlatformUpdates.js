@@ -210,6 +210,9 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const verifiedRebuildScope = useRef(null)
   const sourceVerified = useCallback(() => !!activeScope.current
     && verifiedPlatformScope.current === activeScope.current && !latestPlatform.current?.status_unavailable, [latestPlatform])
+  const deploymentVerified = useCallback(() => !!activeScope.current
+    && verifiedRebuildScope.current === activeScope.current && !latestRebuild.current?.status_unavailable, [latestRebuild])
+  const captureReviewStage = useCallback(() => updateRepairStage(latestPlatform.current), [latestPlatform])
   useLayoutEffect(() => {
     activeScope.current = active ? {} : null
     return () => { activeScope.current = null }
@@ -287,16 +290,18 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     const replacement = latestRebuild.current
     // Source and deployment reads stay independent, but a deployment
     // outage cannot prove that source repair is safe to start.
-    if (!sourceVerified() || verifiedRebuildScope.current !== activeScope.current
-      || replacement?.status_unavailable) return 'unverified'
+    if (!sourceVerified() || !deploymentVerified()) return 'unverified'
     if (rebuildIsActive(replacement)) return 'changed'
     if ((!canContinueReview()) !== Boolean(context?.replacementRecovery)) return 'changed'
     if (context?.operation === 'replacement') return sameReplacement(replacement, context.replacement) ? null : 'changed'
+    if (context?.reviewOnly && source?.state === 'up_to_date' && !source.unfinished_update
+      && !source.activation?.required_actions?.length
+      && context.targetSha && [source.installed_release_sha, source.contained_upstream_sha].includes(context.targetSha)) return 'changed'
     if (context?.failure && context.failure !== latestFailure.current) return 'changed'
     if (context?.stage !== undefined && (!context.stage || context.stage !== updateRepairStage(source))) return 'changed'
     if (context?.targetSha && observedTarget(source, replacement, context.operation) !== context.targetSha) return 'changed'
     return null
-  }, [canContinueReview, latestFailure, latestPlatform, latestRebuild, sourceVerified])
+  }, [canContinueReview, deploymentVerified, latestFailure, latestPlatform, latestRebuild, sourceVerified])
   // A response to an already-sent goal can be recorded after its pane closes,
   // but no new writes or automatic preview belong to that closed visit.
   const beginRepairAdmission = useCallback((fingerprint, context = null) => {
@@ -368,9 +373,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     if (!expected) return 'missing'
     if (resolverStatusUnverified) return 'unverified'
     if (!sameResolverEpisode(expected, resolverEpisode(platform))) return 'changed'
+    if (!deploymentVerified() && (!platform?.conflict_chat_id || platform.conflict_chat_id === unavailableChatId)) return 'unverified'
     return null
   }
-  const resolverWriteNeedsRecheck = resolverStatusUnverified || !resolverEpisode(platform)
+  const resolverWriteNeedsRecheck = resolverStatusUnverified || !deploymentVerified() || !resolverEpisode(platform)
   const resolverNeedsRecheck = resolverWriteNeedsRecheck && !resolverChatId
   useEffect(() => {
     if (!active) return undefined
@@ -634,8 +640,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   function captureParkRequest(preview) {
     const scope = activeScope.current
     const context = {
-      stage: updateRepairStage(latestPlatform.current),
-      targetSha: preview.target_sha, operation: preview.operation,
+      stage: preview.selectedRepairStage === undefined ? captureReviewStage() : preview.selectedRepairStage,
+      reviewOnly: true, targetSha: preview.target_sha, operation: preview.operation,
     }
     return async () => {
       if (!scope || scope !== activeScope.current || pending.current || repairAdmissionBlock(context)) {
@@ -686,7 +692,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
           conflict_chat_id: null, status_unavailable: false, unfinished_update: parked }))
       }
     }
-    if (!canContinueReview() || rebuildIsActive(latestRebuild.current)) return null
     const selected = latestPlatform.current
     const expected = resolverEpisode(selected)
     const pinned = expectedResolver !== undefined
@@ -697,12 +702,14 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     const previousId = chatId === unavailableChatId ? chatId : null
     const existing = !previousId && chatId
     if (existing && !resume) return existing
-    if (!sourceVerified() || !expected) return null
+    const canWrite = () => scope === activeScope.current && sourceVerified() && deploymentVerified()
+      && canContinueReview() && !rebuildIsActive(latestRebuild.current)
+    if (!canWrite() || !expected) return null
     pending.current = true
     try {
       const agent = existing ? null : selectedAgent?.model ? selectedAgent : await chooseAgent()
-      if ((!existing && !agent) || scope !== activeScope.current || !canContinueReview() || !sourceVerified()
-        || rebuildIsActive(latestRebuild.current) || resolverEpisode(latestPlatform.current)?.resolver_episode !== expected.resolver_episode
+      if ((!existing && !agent) || !canWrite()
+        || resolverEpisode(latestPlatform.current)?.resolver_episode !== expected.resolver_episode
         || !resolverIsCurrent(selected, latestPlatform.current, existing, previousId)) return null
       setPhase('resolving'); clearError()
       try {
@@ -814,7 +821,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, failure, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    recheckRepairStatus, repairAdmissionBlock, appliedResolverBlock, resolverNeedsRecheck, resolverWriteNeedsRecheck, resolverStatusUnverified, captureParkRequest, clearLegacyConflict,
+    recheckRepairStatus, repairAdmissionBlock, appliedResolverBlock, resolverNeedsRecheck, resolverWriteNeedsRecheck, resolverStatusUnverified, captureParkRequest, captureReviewStage, clearLegacyConflict,
     beginRepairAdmission, pendingRepairs, canContinueReview, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,
   }
 }

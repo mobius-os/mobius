@@ -367,6 +367,22 @@ test('a stale available read during Park triggers one exact reconciliation befor
   assert.equal(calls.filter(path => path === '/platform/park-for-agent').length, 1)
 })
 
+test('a resolver picker cannot dispatch after deployment status goes offline', async () => {
+  let choose
+  const picker = new Promise(resolve => { choose = resolve })
+  const { update, button, calls, holdRebuild } = controllerFixture({ state: 'conflict' }, {
+    chooseResolverAgent: () => picker,
+  })
+  await act(async () => {})
+  click(button('Finish update'))
+  await act(async () => {})
+  const failRead = holdRebuild()
+  await act(async () => { await update().refreshUpdateStatus(); failRead({}, 503) })
+  await act(async () => { choose({ model: 'example-model' }) })
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+  assert.ok(button('Recheck status'))
+})
+
 test('a Park picker from a previous Settings visit cannot write after returning', async () => {
   let choose
   const picker = new Promise(resolve => { choose = resolve })
@@ -576,6 +592,26 @@ for (const surface of ['review', 'card']) {
     assert.ok(button(surface === 'review' ? 'Fix with an agent' : 'Ask Möbius'))
   })
 }
+
+test('an older host-maintenance review cannot start a repair after the release completes', async () => {
+  const { update, button, calls, setPlatform, repairRequests, sentRepairs } = controllerFixture({
+    state: 'available', available: true, checked_target_sha: reviewedTarget,
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  assert.ok(button('Fix with an agent'))
+  setPlatform({ state: 'up_to_date', installed_release_sha: reviewedTarget, contained_upstream_sha: reviewedTarget })
+  await act(async () => { await update().refreshUpdateStatus() })
+  assert.equal(button('Fix with an agent'), undefined)
+  const reads = calls.filter(path => path === '/platform/status').length
+  click(button('Recheck status'))
+  await act(async () => {})
+  assert.equal(calls.filter(path => path === '/platform/status').length, reads + 1)
+  assert.equal(repairRequests.size, 0)
+  assert.equal(sentRepairs.size, 0)
+  assert.equal(button('Fix with an agent'), undefined)
+})
 
 test('a review for a different release offers reconciliation, not a dead repair button', async () => {
   const previewTarget = 'c'.repeat(40)

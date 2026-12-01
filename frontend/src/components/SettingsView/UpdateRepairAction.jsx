@@ -6,7 +6,7 @@ import { replacementRepairIdentity, updateRepairStage } from './usePlatformUpdat
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
-export default function UpdateRepairAction({ preview, platform, observedPlatform = platform, rebuild, error, errorCode, failure, restartTarget, activationTarget, replacementRecovery, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, onRefreshPlan, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, observedPlatform = platform, selectedRepairStage, rebuild, error, errorCode, failure, restartTarget, activationTarget, replacementRecovery, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, onRefreshPlan, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   // Recovery belongs to the blocked replacement, not to an unrelated Apply
   // review. Use the same evidence for the prompt, fingerprint and chat link.
@@ -31,8 +31,10 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
     : installedBlocker ? errorRecoveryFingerprint('platform-update', JSON.stringify({
       installedBlocker, actions: [...platform.activation.required_actions].sort(),
     })) : legacyFingerprint
+  const reviewOnly = selectedRepairStage !== undefined
   const context = {
-    stage: updateRepairStage(observedPlatform),
+    stage: reviewOnly ? selectedRepairStage : updateRepairStage(observedPlatform),
+    reviewOnly,
     // A transient error is only the blocker when there is no independently
     // actionable rollback, activation requirement, or replacement failure.
     failure: !rollbackTarget && !installedBlocker && !replacement && (error || errorCode) ? failure : null,
