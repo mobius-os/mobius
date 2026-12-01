@@ -1,7 +1,7 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
-import { isAnswerRecord, ownerBlockPlace, ownerRequestsOf, restartPressOutcome, withOwnerBlock } from './ownerRequests.js'
+import { isAnswerRecord, ownerBlockPlace, ownerRequestsOf, restartPressOutcome, withOwnerBlock, withRecordsInPlace } from './ownerRequests.js'
 import {
   chatCompactingKind,
   compactionNotice,
@@ -4272,6 +4272,12 @@ export default function ChatView({
     return data
   }, [chatId, commitMessages, readOwnerRequests, attachStartedTurn, bridgeHook, setServerRunningState])
 
+  // A request with the owner's typed text left the list: read the list once
+  // to confirm before that text moves (a late snapshot can lack it).
+  const confirmOwnerRequestsClosed = useCallback(() => {
+    void readOwnerRequests().catch(() => {})
+  }, [readOwnerRequests])
+
   // What the owner typed or attached for a request closed under them (by
   // another tab or participant, or the agent) joins the message box, after
   // what is already there; focus follows only from the entry they were in.
@@ -6103,25 +6109,6 @@ export default function ChatView({
   // in the line the answer kept.
   const questionPending = questionFollowHandoff != null
   const turnStarting = turnActive || questionPending
-  // Where the block of open requests sits (ownerBlockPlace): at the end at
-  // rest; while a turn runs, where the conversation ended before it.
-  const { moves: ownerBlockMoves, after: ownerBlockAfter } = ownerBlockPlace({
-    messages: displayedMessages,
-    keyOf: (msg, i) => messageKey(msg, offset + i),
-    rest: ownerBlockRestRef.current?.chatId === chatId ? ownerBlockRestRef.current.key : undefined,
-    turnStarting,
-    engaged: ownerBlockEngaged,
-    isTurnStart: msg => isOwnerUserMessage(msg) || isContinuationMessage(msg),
-  })
-  useLayoutEffect(() => {
-    if (ownerBlockMoves) {
-      const last = displayedMessages.length - 1
-      ownerBlockRestRef.current = { chatId, key: last >= 0 ? messageKey(displayedMessages[last], offset + last) : null }
-    } else if (ownerBlockRestRef.current?.chatId !== chatId && ownerBlockAfter != null && ownerBlockAfter >= 0) {
-      // Opened mid-turn: keep the place found for this turn.
-      ownerBlockRestRef.current = { chatId, key: messageKey(displayedMessages[ownerBlockAfter], offset + ownerBlockAfter) }
-    }
-  })
   // The settled footer reply's end (see replyFooters). It is state set from a
   // committed render's layout effect, so a discarded render cannot name a
   // reply, and it updates before paint. Kept with its chat, so switching
@@ -6138,6 +6125,27 @@ export default function ChatView({
   const runningRoot = turnActive
     ? assistantReplyRoot({ role: 'assistant', id: activeAssistantMessageId || streamAssistantMessageId })
     : null
+  // Where the block of open requests sits (ownerBlockPlace): at the end at
+  // rest; while a turn runs, where the conversation ended before it.
+  const { moves: ownerBlockMoves, after: ownerBlockAfter } = ownerBlockPlace({
+    messages: displayedMessages,
+    matches: (msg, i, key) => messageMatchesKey(msg, offset + i, key),
+    rest: ownerBlockRestRef.current?.chatId === chatId ? ownerBlockRestRef.current.key : undefined,
+    turnStarting,
+    engaged: ownerBlockEngaged,
+    isTurnStart: msg => isOwnerUserMessage(msg) || isContinuationMessage(msg),
+    runningRoot,
+    rootOf: assistantReplyRoot,
+  })
+  useLayoutEffect(() => {
+    // A window detached from the latest rows is not where the block sits.
+    if (hasUnloadedNewer) return
+    const at = ownerBlockMoves ? displayedMessages.length - 1 : ownerBlockAfter
+    if (at == null) return
+    // Remembered at rest, and wherever a turn placed it, so an owner still in
+    // the block when that turn ends keeps it there.
+    ownerBlockRestRef.current = { chatId, key: at >= 0 ? messageKey(displayedMessages[at], offset + at) : null }
+  })
   const footers = useMemo(() => replyFooters({
     messages: peerTimeline.messages, replyGroups, liveIndex: footerLiveIndex,
     lastVisibleIndex: lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot,
@@ -6288,6 +6296,7 @@ export default function ChatView({
       onEngagedChange={setOwnerBlockEngaged}
       onHeldAnswers={setOwnerBlockHeldCids}
       onRescue={rescueOwnerDraft}
+      onConfirmClosed={confirmOwnerRequestsClosed}
     />
   )
   const appendedReply = replyGroups.get(messages.length)
@@ -6478,7 +6487,7 @@ export default function ChatView({
           {/* One keyed list, so the block of open requests keeps its state
               when it moves from its place in the conversation to the end. */}
           {[
-          ...withOwnerBlock(displayedMessages.map((msg, i) => {
+          ...withOwnerBlock(withRecordsInPlace(displayedMessages, displayedMessages.map((msg, i) => {
             // Every row's output starts with its peer slot, so the branch
             // divider rides there, before the first row after the copied history.
             const peerRows = [
@@ -6487,21 +6496,21 @@ export default function ChatView({
             ]
             const replyGroup = replyGroups.get(i)
             if (replyGroup) return i === replyGroup.start
-              ? [peerRows, renderAssistantReply(replyGroup)] : []
+              ? [...peerRows, renderAssistantReply(replyGroup)] : []
             const projectedMsg = peerTimeline.messages[i] || msg
             if (projectedMsg.hidden) {
               // An owner answer's hidden continuation keeps the answered
               // block, where it was asked; not while this tab's block still
               // shows those answers as sent.
-              return isAnswerRecord(projectedMsg) && !ownerBlockHeldCids.includes(projectedMsg.cid) ? [peerRows, (
+              return isAnswerRecord(projectedMsg) && !ownerBlockHeldCids.includes(projectedMsg.cid) ? [...peerRows, (
                 <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className="chat__msg chat__msg--assistant owner-requests-record" data-key={messageKey(msg, offset + i)}>
                   <AnsweredBlock answers={projectedMsg.owner_answers} unanswered={projectedMsg.owner_unanswered}
                     attachments={projectedMsg.attachments} chatId={chatId} onInternalNav={internalNav} />
                 </li>
-              )] : [peerRows]
+              )] : [...peerRows]
             }
             const ownerBatch = ownerMessageBatch(displayedMessages, i)
-            if (ownerBatch && !ownerBatch.first) return [peerRows]
+            if (ownerBatch && !ownerBatch.first) return [...peerRows]
             const renderedMsg = ownerBatch
               ? combineOwnerMessagesForDisplay(
                   peerTimeline.messages.slice(ownerBatch.start, ownerBatch.end + 1),
@@ -6522,7 +6531,7 @@ export default function ChatView({
             const userCid = ownerUserMessage ? cidOf(renderedMsg) : null
             const copyText = ownerUserMessage ? messageCopyText(renderedMsg) : ''
             const hasMessageMeta = Boolean(copyText || (ownerUserMessage && renderedMsg.ts))
-            return [peerRows, (
+            return [...peerRows, (
             <li
               key={userCid || msg.id || msg.ts || `${msg.role}-${i}`}
               className={`chat__msg chat__msg--${markerRow ? 'marker' : msg.role}`}
@@ -6548,7 +6557,7 @@ export default function ChatView({
               />
             </li>
           )]
-          }), ownerBlockAfter, ownerBlock),
+          }), assistantReplyRoot), ownerBlockAfter, ownerBlock),
           ...(activeMirrorMsgIdx < 0 && activeAssistantSurface
             ? [activeAssistantSurface]
             : []),

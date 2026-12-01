@@ -2302,8 +2302,17 @@ async def answer_owner_requests(
   from app.owner_input_requests import RequestError
   try:
     async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
-      if not is_chat_running(chat_id) and not await _model_available_for_queued_start(chat):
+      running = is_chat_running(chat_id)
+      if not running and not await _model_available_for_queued_start(chat):
         raise _model_selection_required_conflict()
+      if running:
+        # Answered while that run writes below the block: its record belongs
+        # where the block was then, not after the run's reply.
+        run = (db.query(models.ChatRun.id)
+               .filter(models.ChatRun.chat_id == chat_id, models.ChatRun.status == "running")
+               .order_by(models.ChatRun.started_at.desc()).first())
+        if run is not None:
+          user_msg["answered_during_run"] = run.id
       try:
         result = await await_ack(get_writer().submit(AppendPending(
           chat_id=chat_id, run_token="", user_msg=user_msg, front=True,

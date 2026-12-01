@@ -429,6 +429,10 @@ async def test_a_full_answer_on_an_idle_chat_settles_every_request_and_starts_th
     assert requests.open_requests(session, chat_id) == []
     assert {row.status for row in session.query(models.OwnerInputRequest)} == {"answered"}
   assert len(scheduled) == 1
+  with SessionLocal() as session:
+    carried = [m for m in [*inputs.transcript(chat_id)[1], *(session.get(models.Chat, chat_id).pending_messages or [])]
+               if m.get("owner_answers")]
+  assert carried and all("answered_during_run" not in m for m in carried), "an idle answer stays where it was asked"
 
 
 @pytest.mark.asyncio
@@ -451,6 +455,9 @@ async def test_an_answer_while_another_turn_runs_queues_its_continuation(
     row = session.get(models.Chat, chat_id)
     queued = list(row.pending_messages or [])
     assert len(queued) == 1 and queued[0]["hidden"] is True
+    # Its record names the run that wrote below the block, so the transcript
+    # keeps it where the block was then, not after that run's reply.
+    assert queued[0]["answered_during_run"] == "busy-turn"
     assert session.query(models.OwnerInputRequest).filter_by(
       key="release-target").one().status == "answered"
     assert session.get(models.ChatRun, "busy-turn").status == "running"

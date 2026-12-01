@@ -30,16 +30,18 @@ function mount(requests, { answer = () => ({ status: 'started' }), press = () =>
   const presses = []
   const rescued = []
   const held = []
+  const confirms = { count: 0 }
   const props = {
     chatId: 'panel-chat', requests, turnActive: false,
     onSubmitAnswers: async body => { sent.push(structuredClone(body)); return answer(body) },
     onPressRestart: async entry => { presses.push(entry.id); return press(entry) },
     onRescue: rescue => rescued.push({ ...rescue, files: rescue.files.map(file => file.name) }),
     onHeldAnswers: cids => held.push(cids),
+    onConfirmClosed: () => { confirms.count += 1 },
   }
   const panel = renderHook(OwnerRequestsPanel, props)
   return {
-    panel, sent, presses, rescued, held,
+    panel, sent, presses, rescued, held, confirms,
     tree: () => panel.result.current,
     show: next => { Object.assign(props, next); panel.rerender(props) },
   }
@@ -321,8 +323,21 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
     assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
     assert.deepEqual(view.rescued, [])
-    // Answered in another tab (or withdrawn): the entry leaves the page, so
-    // what was typed and attached for it moves to the message box at once.
+    // One late or racing list without it (or an unflagged empty list): the
+    // entry stays, still editable, and the chat confirms with one read.
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [])
+    assert.equal(view.confirms.count, 1)
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual', 'still shown where it was')
+    view.show({ requests: [tone, regions] })
+    assert.deepEqual(view.rescued, [])
+    view.show({ requests: [] })
+    view.show({ requests: [], hidden: true })
+    view.show({ requests: [tone, regions], hidden: false })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    // Answered in another tab (or withdrawn): two lists in a row lack it; what
+    // was typed and attached for it moves to the message box.
+    view.show({ requests: [regions] })
     view.show({ requests: [regions] })
     assert.deepEqual(view.rescued, [{ text: 'Casual', files: Array.from({ length: 20 }, (_, i) => `page-${i}.pdf`), focus: false }])
     assert.equal(entryNode(view, 'r-tone'), undefined)
@@ -484,9 +499,25 @@ test('focus follows rescued text to the message box only from the entry the owne
     row().props.onFocus({ target: { closest: () => ({ dataset: { requestId: 'r-regions' } }) } })
     // Withdrawn by the agent: not the entry the owner was in.
     view.show({ requests: [regions] })
+    view.show({ requests: [regions] })
     assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
     // Resolved under the owner's caret.
     view.show({ requests: [] })
+    view.show({ requests: [] })
     assert.deepEqual(view.rescued.at(-1), { text: 'Europe first', files: [], focus: true })
+  } finally { view.panel.unmount() }
+})
+
+test('an answer whose response was lost is not moved to the message box when its request closes', async () => {
+  const view = mount([tone, regions], { answer: () => { throw new Error('network') } })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    // It most likely landed: the request closes, nothing is moved.
+    view.show({ requests: [regions] })
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [])
+    assert.equal(view.confirms.count, 0)
   } finally { view.panel.unmount() }
 })

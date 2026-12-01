@@ -24,7 +24,7 @@ export const isEditable = state => ANSWERABLE.has(state)
 const LEAVES_AFTER_TURN = new Set([SENT, SECRET_DONE])
 
 export function initialOwnerRequestsLocal(drafts = {}, files = []) {
-  return { drafts, files, held: {}, changed: {}, notes: {}, submitting: false, error: '', cid: null, turnActive: false }
+  return { drafts, files, held: {}, changed: {}, notes: {}, unsent: {}, submitting: false, error: '', cid: null, turnActive: false }
 }
 
 // A restart's one option: picked, the shared Submit sends it as a press of
@@ -223,8 +223,11 @@ export function ownerRequestsReducer(state, action) {
       }
       // A refusal is final for these answers; a lost response may be retried
       // with the same cid, which the server answers without a second write.
-      const cid = action.code === 'failed' || action.code === 'offline' ? state.cid : null
-      return { ...state, held: withoutHeld(state, ids), changed, submitting: false, error: action.code, cid }
+      // Such answers most likely landed: while their drafts are unchanged,
+      // their requests closing is no reason to move them to the message box.
+      const lost = action.code === 'failed' || action.code === 'offline'
+      const unsent = lost ? Object.fromEntries(ids.map(id => [id, state.drafts[id]]).filter(([, draft]) => draft)) : {}
+      return { ...state, held: withoutHeld(state, ids), changed, unsent, submitting: false, error: action.code, cid: lost ? state.cid : null }
     }
     case 'press': {
       const { [action.entry.id]: _note, ...notes } = state.notes
@@ -281,15 +284,30 @@ export function rescuedDrafts(ids, drafts, files) {
   const rescued = []
   const texts = []
   const moved = []
+  const waiting = []
   for (const id of ids) {
     const text = String(drafts[id]?.text || '').trim()
-    const own = (files || []).filter(file => file.group === id && file.status === 'done')
+    const own = (files || []).filter(file => file.group === id && (file.status === 'done' || file.status === 'uploading'))
     if (!text && !own.length) continue
     rescued.push(id)
     if (text) texts.push(text)
-    moved.push(...own)
+    for (const file of own) (file.status === 'done' ? moved : waiting).push(file)
   }
-  return { ids: rescued, text: texts.join('\n\n'), files: moved }
+  return { ids: rescued, text: texts.join('\n\n'), files: moved, waiting }
+}
+
+/** The open requests with the ones that left the list but are still shown
+ * while their closing is confirmed (`lingering`: id -> { request, index }),
+ * each at its place. */
+export function withLingering(requests, lingering) {
+  const list = (requests || []).filter(request => request?.id)
+  if (!lingering?.size) return list
+  const open = new Set(list.map(request => request.id))
+  const shown = [...list]
+  for (const { request, index } of [...lingering.values()].sort((a, b) => a.index - b.index)) {
+    if (!open.has(request.id)) shown.splice(Math.min(index, shown.length), 0, request)
+  }
+  return shown
 }
 
 function plainOptions(options) {
@@ -334,7 +352,9 @@ export function answeredBlockView(answers, unanswered = [], attachments = []) {
       request,
       state: SENT,
       answer: { selected: chosen, text: typeof item.text === 'string' ? item.text : '' },
-      files: (Array.isArray(attachments) ? attachments : []).filter(file => names.includes(file?.name)),
+      // A file names the request it answers; older records only its name.
+      files: (Array.isArray(attachments) ? attachments : []).filter(file => names.includes(file?.name)
+        && (!file.request_id || !asked?.id || file.request_id === asked.id)),
     }
   })
   const answered = new Set(entries.map(entry => entry.id))
@@ -354,32 +374,73 @@ export function answeredBlockView(answers, unanswered = [], attachments = []) {
  * carrying `owner_answers`). */
 export const isAnswerRecord = msg => Boolean(msg?.hidden) && Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0
 
+/** The row a turn's block follows when that turn's first reply row is
+ * `first`: the row before the messages that started it (the owner's words,
+ * an answer's record, a continuation), then past the records of answers
+ * given there. -1 is before every row. */
+function beforeTurn(messages, first) {
+  let after = first - 1
+  while (after >= 0 && messages[after]?.role === 'user') after -= 1
+  return pastRecords(messages, after)
+}
+
+function pastRecords(messages, after) {
+  while (after + 1 < messages.length && isAnswerRecord(messages[after + 1])) after += 1
+  return after
+}
+
 /**
  * Where the block of open requests sits in the conversation `messages`.
  * At rest (no turn starting or running, and the owner not in the block:
- * focus inside it or a press on it) it is the end, `{ moves: true, after:
- * null }`, and the caller remembers the key of the last row as `rest`. Once
- * a turn starts it stays after that row, and after the records of answers
- * given right there, so the turn writes below it; when the turn ends it
- * moves to the new end, but not while the owner is in it. `rest` is
- * `undefined` when the chat was opened mid-turn: the block then sits before
- * the message that started the turn (`isTurnStart`). `after` is the index
- * of the row the block follows (-1: before every row), or null for the end.
+ * focus inside it or a press held on it) it is the end, `{ moves: true,
+ * after: null }`, and the caller remembers the last row as `rest`. While a
+ * turn runs it sits where the conversation ended before that turn, after the
+ * records of answers given there, so the turn writes below it: before the
+ * first row of the running run (`rootOf(msg) === runningRoot`), which holds
+ * however the turn started (a message, a queued message right after another
+ * turn, an answer) and wherever it was opened; until that run has a row, after
+ * the remembered row (`matches(msg, i, rest)`, any identity the row carries).
+ * When the turn ends it moves to the new end, but not while the owner is in
+ * it: it stays after the row it followed (`rest`). `rest` is undefined when
+ * nothing was remembered: a turn then places it before its last starting
+ * message (`isTurnStart`). `after` is the index of the row the block follows
+ * (-1: before every row), or null for the end.
  */
-export function ownerBlockPlace({ messages, keyOf, rest, turnStarting, engaged, isTurnStart }) {
+export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged, isTurnStart, runningRoot = null, rootOf = () => null }) {
   if (!turnStarting && !engaged) return { moves: true, after: null }
+  const first = runningRoot ? messages.findIndex(msg => rootOf(msg) === runningRoot) : -1
+  if (first >= 0) return { moves: false, after: beforeTurn(messages, first) }
   let after = null
   if (rest !== undefined) {
-    after = rest === null ? -1 : messages.findIndex((msg, i) => keyOf(msg, i) === rest)
+    after = rest === null ? -1 : messages.findIndex((msg, i) => matches(msg, i, rest))
     if (rest !== null && after < 0) after = null
   } else if (turnStarting) {
     const start = messages.findLastIndex(msg => isTurnStart(msg))
     after = start >= 0 ? start - 1 : null
   }
-  if (after != null) {
-    while (after + 1 < messages.length && isAnswerRecord(messages[after + 1])) after += 1
-  }
-  return { moves: false, after }
+  return { moves: false, after: after == null ? null : pastRecords(messages, after) }
+}
+
+/**
+ * The transcript's rows (one array per message) with each answer record
+ * that was sent while a run was writing (`answered_during_run`) moved to the
+ * place its block had then: before that run's first row. Other records stay
+ * where they are, which is where their block was.
+ */
+export function withRecordsInPlace(messages, rows, rootOf) {
+  let placed = rows
+  messages.forEach((msg, i) => {
+    const run = isAnswerRecord(msg) && typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
+    if (!run) return
+    const first = messages.findIndex(other => rootOf(other) === run)
+    if (first < 0 || first > i) return
+    const target = beforeTurn(messages, first)
+    if (target >= i) return
+    if (placed === rows) placed = [...rows]
+    placed[target < 0 ? 0 : target] = target < 0 ? [...rows[i], ...placed[0]] : [...placed[target], ...rows[i]]
+    placed[i] = []
+  })
+  return placed
 }
 
 /** The transcript's rows (one array per message) with the block after row

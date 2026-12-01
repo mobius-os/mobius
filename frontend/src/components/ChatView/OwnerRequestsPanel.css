@@ -37,6 +37,12 @@
   margin: -8px 16px 16px;
 }
 
+/* An answered entry greys out, in the block while its turn runs and in the
+   record it leaves where it was asked; its layout does not change. */
+.owner-requests__entry[data-state="sent"] {
+  opacity: 0.55;
+}
+
 /* The record an answer leaves where its block was asked: the block, read-only. */
 .owner-requests__by {
   padding: 12px 16px 0;

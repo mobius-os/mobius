@@ -17,7 +17,7 @@ import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENT,
   UPDATED, answerAttachments, answerItems, answeredBlockView, heldAnswerCids, initialOwnerRequestsLocal, isEditable,
-  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, takesFiles,
+  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, takesFiles, withLingering,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -84,10 +84,12 @@ function newCid() {
  * owner had typed or attached for an entry closed by anything but their own
  * submit here (another tab or participant, the agent), so nothing typed is
  * dropped with it; `focus` is whether the owner was in that entry.
+ * `onConfirmClosed()` asks the chat to read its open requests once, when an
+ * entry with such text left the list, before that text is moved.
  */
 export default function OwnerRequestsPanel({
   chatId, requests, hidden = false, turnActive, onSubmitAnswers, onPressRestart, onInternalNav,
-  onEngagedChange, onHeldAnswers, onRescue,
+  onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed,
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
@@ -149,53 +151,71 @@ export default function OwnerRequestsPanel({
   useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
   // A request this panel showed that left the open list closed elsewhere
   // (answered in another tab or by another participant, withdrawn or
-  // resolved by the agent): what the owner typed or attached for it moves to
-  // the chat's message box at once, since the entry is gone from view, and
-  // only then is its draft dropped. Anything else of it (picks) goes once two
-  // lists in a row lack it, so one late or racing snapshot cannot drop a live
-  // draft. Never on a list that is only `hidden` by a barring card.
-  const shownIdsRef = useRef(new Set())
+  // resolved by the agent) goes once two lists in a row lack it, so one late
+  // or racing snapshot cannot drop a live draft. One with text or files the
+  // owner typed or attached stays on the block meanwhile, still editable,
+  // and the chat is asked to read the list once (`onConfirmClosed`); once
+  // closed, that text and those files move to the message box. Never on a
+  // list that is only `hidden` by a barring card, and never for the owner's
+  // own submission whose response was lost (it most likely landed).
+  const shownRef = useRef(new Map())
   const missingRef = useRef(new Set())
+  const [lingering, setLingering] = useState(() => new Map())
+  // Files still uploading for a closed request: moved when they land.
+  const rescueGroupsRef = useRef(new Set())
   useLayoutEffect(() => {
     // A hidden list restarts the count: an empty list just before it was
     // most likely the same barring card, reported without the flag.
-    if (hidden) { missingRef.current.clear(); return }
-    const open = new Set((requests || []).map(request => request?.id))
-    for (const id of open) { shownIdsRef.current.add(id); missingRef.current.delete(id) }
-    const gone = []
-    for (const id of shownIdsRef.current) {
-      if (open.has(id) || local.held[id]) continue
-      gone.push(id)
-    }
-    const rescue = rescuedDrafts(gone, local.drafts, filesRef.current)
-    const rescued = new Set(rescue.ids)
-    const closed = gone.filter(id => rescued.has(id) || missingRef.current.has(id))
-    for (const id of gone) if (!rescued.has(id)) missingRef.current.add(id)
+    if (hidden) { missingRef.current.clear(); setLingering(prev => (prev.size ? new Map() : prev)); return }
+    const list = (requests || []).filter(request => request?.id)
+    const open = new Set(list.map(request => request.id))
+    list.forEach((request, index) => { shownRef.current.set(request.id, { request, index }); missingRef.current.delete(request.id) })
+    const gone = [...shownRef.current.keys()].filter(id => !open.has(id) && !local.held[id])
+    const typed = new Set(rescuedDrafts(gone, local.drafts, filesRef.current).ids
+      .filter(id => !(local.unsent[id] && local.unsent[id] === local.drafts[id])))
+    const closed = gone.filter(id => missingRef.current.has(id))
+    const waiting = gone.filter(id => typed.has(id) && !missingRef.current.has(id))
+    for (const id of gone) missingRef.current.add(id)
+    const nextLingering = new Map(waiting.map(id => [id, shownRef.current.get(id)]))
+    setLingering(prev => (prev.size === nextLingering.size && [...prev.keys()].every(id => nextLingering.has(id)) ? prev : nextLingering))
+    if (waiting.length) onConfirmClosed?.()
+    if (!closed.length) return
+    const rescue = rescuedDrafts(closed.filter(id => typed.has(id)), local.drafts, filesRef.current)
     if (rescue.ids.length) {
       // Focus follows only from the entry the owner was in, which has just
       // left the page and taken focus with it.
       const active = typeof document === 'undefined' ? null : document.activeElement
-      const focus = rescued.has(focusedEntryRef.current) && (!active || active === document.body)
+      const focus = rescue.ids.includes(focusedEntryRef.current) && (!active || active === document.body)
       if (focus) focusedEntryRef.current = null
       onRescue?.({ text: rescue.text, files: rescue.files, focus })
+      for (const file of rescue.waiting) rescueGroupsRef.current.add(file.group)
     }
-    if (!closed.length) return
-    for (const id of closed) { shownIdsRef.current.delete(id); missingRef.current.delete(id) }
+    for (const id of closed) { shownRef.current.delete(id); missingRef.current.delete(id) }
     dispatch({ type: 'closed', ids: closed })
     // Dropped locally (or moved to the message box); the server discards
-    // unsent uploads on its own.
+    // unsent uploads on its own. An upload still on its way is kept until it
+    // lands, then moved too.
     const dropped = new Set(closed)
-    if (filesRef.current.some(file => dropped.has(file.group))) {
-      restoreFiles(filesRef.current.filter(file => !dropped.has(file.group)))
-    }
+    const kept = file => !dropped.has(file.group) || (rescueGroupsRef.current.has(file.group) && file.status === 'uploading')
+    if (filesRef.current.some(file => !kept(file))) restoreFiles(filesRef.current.filter(kept))
   }, [requests, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per list, not per held change
+  useLayoutEffect(() => {
+    if (!rescueGroupsRef.current.size) return
+    const groups = rescueGroupsRef.current
+    const landed = local.files.filter(file => groups.has(file.group) && file.status === 'done')
+    const settled = local.files.filter(file => groups.has(file.group) && file.status !== 'uploading')
+    if (!settled.length) return
+    if (landed.length) onRescue?.({ text: '', files: landed, focus: false })
+    for (const group of groups) if (!local.files.some(file => file.group === group && file.status === 'uploading')) groups.delete(group)
+    restoreFiles(filesRef.current.filter(file => !settled.includes(file)))
+  }, [local.files]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per upload change
   // Focus can leave without a blur: the entry or the whole block it was in
   // left the page. Then the owner is no longer in the block.
   useLayoutEffect(() => {
     if (!engagedRef.current || pressRef.current || typeof document === 'undefined') return
     if (!rowRef.current?.contains?.(document.activeElement)) reportEngaged()
   })
-  const { entries, submit } = ownerRequestsView(requests, local)
+  const { entries, submit } = ownerRequestsView(withLingering(requests, lingering), local)
   if (!entries.length) return null
 
   function attach(list, request) {
