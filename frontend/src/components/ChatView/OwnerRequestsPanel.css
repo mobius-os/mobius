@@ -1,5 +1,5 @@
 /* The owner-requests panel builds on the grouped question card
-   (QuestionCard.css), drawn as a list: no box, a thin rule down its side,
+   (QuestionCard.css), drawn as a list inside one thin rounded outline:
    each answer a numbered row between hairlines, the owner's own reply the
    last row, a text-style Submit. Every rule here is scoped to the panel and
    the record it leaves, so other cards keep their look. */
@@ -8,10 +8,9 @@
   /* A quiet tone derived from the theme, for what is shown but not active. */
   --owner-faint: color-mix(in srgb, var(--muted) 62%, var(--bg));
   margin: 10px 0;
-  padding: 2px 0 2px 14px;
-  border: 0;
-  border-left: 2px solid var(--border);
-  border-radius: 0;
+  padding: 16px 16px 12px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
   background: none;
   overflow: visible;
 }
