@@ -314,6 +314,10 @@ def test_only_an_editing_project_room_offers_the_removal_tools(tmp_path):
 
   assert set(DELETION_TOOL_NAMES) <= set(room("edit").control_tools)
   assert not set(DELETION_TOOL_NAMES) & set(room("read").control_tools)
+  # Only an editing room is marked as an agent's copy, for Codex's step notes.
+  edit, read = room("edit"), room("read")
+  assert edit.env("k")["MOBIUS_PROJECT_COPY"] == "1" and "MOBIUS_PROJECT_COPY" in edit.fence_args()
+  assert "MOBIUS_PROJECT_COPY" not in read.env("k") and "MOBIUS_PROJECT_COPY" not in read.fence_args()
 
 
 @pytest.mark.asyncio

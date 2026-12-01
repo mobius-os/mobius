@@ -479,6 +479,7 @@ def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
   monkeypatch.setenv("CHAT_ID", "codex-chat")
+  monkeypatch.setenv("MOBIUS_PROJECT_COPY", "1")  # set in an editing project room
   calls = []
 
   def fake_call(method, path, payload=None, **_):
@@ -495,3 +496,24 @@ def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
   printed = json.loads(out.getvalue().strip().splitlines()[-1])
   assert printed == {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "Others changed n.txt (Mo)."}}
   assert ("GET", "/api/project-agent/codex-chat/notes") in calls
+
+
+def test_the_codex_hook_asks_nothing_outside_a_project_copy(monkeypatch):
+  import importlib.util
+  import io
+  import sys
+  script = Path(__file__).resolve().parents[1] / "scripts" / "codex_owner_card_hook.py"
+  spec = importlib.util.spec_from_file_location("codex_owner_card_hook_plain", script)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  monkeypatch.setenv("CHAT_ID", "codex-chat")
+  monkeypatch.delenv("MOBIUS_PROJECT_COPY", raising=False)
+  calls = []
+  monkeypatch.setattr(module, "_agent_api_call", lambda *args, **kwargs: calls.append(args))
+  monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+    "hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "apply_patch", "tool_response": "ok",
+  })))
+  out = io.StringIO()
+  monkeypatch.setattr(sys, "stdout", out)
+  module.main()
+  assert calls == [] and out.getvalue().strip() == "{}"

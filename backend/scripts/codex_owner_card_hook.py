@@ -37,6 +37,10 @@ def project_changes_context(payload: dict) -> str | None:
   model's context after this tool call. None when there is nothing to say."""
   if payload.get("hook_event_name") != "PostToolUse" or payload.get("agent_id"):
     return None
+  # Only an agent working in its own copy of a shared project has anything
+  # to publish (project_agent_access.PROJECT_COPY_ENV).
+  if os.environ.get("MOBIUS_PROJECT_COPY") != "1":
+    return None
   _load_turn_identity(str(payload.get("session_id") or ""))
   chat_id = os.environ.get("CHAT_ID")
   if not chat_id:

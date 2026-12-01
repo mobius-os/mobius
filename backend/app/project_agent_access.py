@@ -185,6 +185,10 @@ def system_prompt(
   return prompt
 
 
+# Set in an editing project agent's room: it works in its own copy.
+PROJECT_COPY_ENV = "MOBIUS_PROJECT_COPY"
+
+
 @dataclass(frozen=True)
 class ProjectRoom(Room):
   """An app room (``agent_roles.Room``) whose files are a project's. One that
@@ -198,6 +202,20 @@ class ProjectRoom(Room):
       from app.platform_tools import DELETION_TOOL_NAMES
       tools = (*tools, *DELETION_TOOL_NAMES)
     return tools
+
+  def fence_args(self) -> list[str]:
+    args = super().fence_args()
+    if self.role.spec.data != "write":
+      return args
+    return [*args[:-1], "--keep-env", PROJECT_COPY_ENV, "--"]
+
+  def env(self, key: str) -> dict[str, str]:
+    """An editing agent's own copy is marked, so Codex's tool hook asks for
+    what changed after each step (``routes/project_agent``) only there."""
+    env = super().env(key)
+    if self.role.spec.data == "write":
+      env[PROJECT_COPY_ENV] = "1"
+    return env
 
 
 def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
