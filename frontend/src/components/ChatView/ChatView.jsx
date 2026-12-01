@@ -2,8 +2,8 @@ import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import {
-  isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, ownerBlockPlace, ownerRequestsOf, restartPressOutcome, withAsked,
-  withOwnerBlock, withRecordsInPlace, withTraces,
+  isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, ownerBlockPlace, ownerRequestsOf, recordPlaces, replyHostAt,
+  restartPressOutcome, withAsked, withOwnerBlock, withRecordsInPlace, withTraces,
 } from './ownerRequests.js'
 import {
   chatCompactingKind,
@@ -6146,10 +6146,12 @@ export default function ChatView({
     rootOf: assistantReplyRoot,
   }
   const ownerBlockNatural = ownerBlockPlace(ownerBlockPlacing)
-  // The owner wrote instead of answering on the block: while their turn runs
-  // or is queued it steps aside, at its place, into one folded line; it is
-  // offered again, live, at the end once those turns are over. Derived from
-  // the transcript and the queue, so a reload mid-turn shows the same.
+  // The owner wrote instead of answering on the block, or a turn they did not
+  // start by answering on it runs (a wait, a helper's result): while it runs
+  // or is queued the block steps aside, at its place, into one folded line,
+  // unless the owner is in it; it is offered again, live, at the end once
+  // those turns are over. Derived from the transcript, the queue and what
+  // this view sent, so a reload mid-turn shows the same.
   // A window detached from the latest rows cannot tell; it keeps what it knew.
   const ownerAside = hasUnloadedNewer ? ownerAsideRef.current?.chatId === chatId : ownerBlockAside({
     messages: displayedMessages,
@@ -6157,6 +6159,8 @@ export default function ChatView({
     turnStarting,
     ownerQueued: !queueHeld && pendingQueue.pendingMessages.some(isOwnerPendingMessage),
     isOwnerMessage: isOwnerUserMessage,
+    answering: ownerBlockHeldCids.length > 0,
+    engaged: ownerBlockEngaged,
   })
   const { moves: ownerBlockMoves, after: ownerBlockAfter } = ownerAside
     ? ownerBlockPlace({ ...ownerBlockPlacing, aside: true }) : ownerBlockNatural
@@ -6185,9 +6189,10 @@ export default function ChatView({
       return
     }
     ownerAsideRef.current = null
-    // Stepping back: the line stays where the block was; the block goes live
-    // at the end.
-    if (was?.chatId === chatId && was.asked.length && was.key !== undefined) {
+    // Stepping back once the turns are over: the line stays where the block
+    // was; the block goes live at the end. Back while a turn still runs (its
+    // answer's record arrived), the block is simply live again in place.
+    if (was?.chatId === chatId && was.asked.length && was.key !== undefined && !turnStarting) {
       setOwnerAsideTraces(prev => {
         const traces = prev.chatId === chatId ? prev.traces : []
         return traces.some(trace => trace.id === was.id) ? prev
@@ -6251,7 +6256,7 @@ export default function ChatView({
   // A DB refresh may commit the steer before its cut reaches this socket.
   // Keep the identity-owned active row in its transcript slot through that
   // handoff; moving it to the tail would paint the owner message above it.
-  const renderAssistantReply = group => {
+  const renderAssistantReply = (group, footerPart = ownerFooterApart.has(group) ? 'apart' : 'inside') => {
     if (!group) return null
     const activeIndex = showActiveAssistantSurface
       ? group.rows.findIndex(row => row.index === (activeMirrorMsgIdx >= 0 ? activeMirrorMsgIdx : messages.length))
@@ -6264,7 +6269,8 @@ export default function ChatView({
     const groupFooter = footers.byGroup.get(group)
     const last = active || group.lastVisibleIndex === lastVisibleMessageIndex
     return <AssistantReply
-      key={group.rows[0].key}
+      key={footerPart === 'only' ? `${group.rows[0].key}:footer` : group.rows[0].key}
+      footerPart={footerPart}
       replyGroup={group}
       activeRowIndex={activeIndex}
       activeMirrorMsg={active ? projectedActiveMirrorMsg : tail.message}
@@ -6356,7 +6362,7 @@ export default function ChatView({
   )
   // The render the block steps back in already draws its line as left
   // behind (the effect above keeps it), so the line is never remounted.
-  const ownerAsideEnding = !ownerAside && !hasUnloadedNewer && ownerAsideRef.current?.chatId === chatId
+  const ownerAsideEnding = !ownerAside && !hasUnloadedNewer && !turnStarting && ownerAsideRef.current?.chatId === chatId
     && ownerAsideRef.current.asked.length && ownerAsideRef.current.key !== undefined ? ownerAsideRef.current : null
   const ownerLeftTraces = ownerAsideTraces.chatId === chatId ? ownerAsideTraces.traces : []
   const ownerTraceRows = (ownerAsideEnding && !ownerLeftTraces.some(trace => trace.id === ownerAsideEnding.id)
@@ -6365,7 +6371,29 @@ export default function ChatView({
     found: trace.key === null || displayedMessages.some((msg, i) => messageMatchesKey(msg, offset + i, trace.key)),
     node: <AsideTrace key={`owner-aside:${trace.id}`} rowKey={`owner-aside:${trace.id}`} asked={trace.asked} onInternalNav={internalNav} />,
   })).filter(trace => trace.found)
-  if (ownerAsideTrace && ownerBlockAfter != null) ownerTraceRows.push({ after: ownerBlockAfter, node: ownerAsideTrace })
+  // At rest the block follows the last row, inside its message.
+  const ownerBlockAt = ownerBlockAfter ?? (ownerBlockMoves && !turnStarting && !hasUnloadedNewer && displayedMessages.length
+    ? displayedMessages.length - 1 : null)
+  if (ownerAsideTrace && ownerBlockAt != null) ownerTraceRows.push({ after: ownerBlockAt, node: ownerAsideTrace })
+  // What the chat places after a reply (the block, an answered block, the
+  // line one left) is part of that message, as the request card was: the
+  // reply's footer (time, Copy, Branch, References) follows them, drawn apart
+  // after the last of them (AssistantReply's footerPart).
+  const ownerRecordPlaces = recordPlaces(displayedMessages, assistantReplyRoot)
+  const ownerPlacedAt = [
+    ownerBlockAt,
+    ...ownerTraceRows.map(trace => trace.after),
+    ...displayedMessages.flatMap((msg, i) => {
+      const projected = peerTimeline.messages[i] || msg
+      return isAnswerRecord(projected) && !ownerBlockHeldCids.includes(projected.cid) ? [ownerRecordPlaces.get(i) ?? i] : []
+    }),
+  ]
+  const ownerFooterApart = new Map()
+  for (const at of ownerPlacedAt) {
+    const host = replyHostAt(displayedMessages, at, replyGroups)
+    if (host && footers.byGroup.get(host.group)?.state != null) ownerFooterApart.set(host.group, host.tail)
+  }
+  const ownerFooterRows = new Map([...ownerFooterApart].map(([group, tail]) => [tail, renderAssistantReply(group, 'only')]))
   const appendedReply = replyGroups.get(messages.length)
   const activeAssistantSurface = activeMirrorMsgIdx < 0 && appendedReply?.start === messages.length
     ? renderAssistantReply(appendedReply) : null
@@ -6624,7 +6652,7 @@ export default function ChatView({
               />
             </li>
           )]
-          }), assistantReplyRoot), ownerTraceRows), ownerBlockAfter, ownerBlock),
+          }), assistantReplyRoot), ownerTraceRows), ownerBlockAt, ownerBlock, ownerFooterRows),
           ...(activeMirrorMsgIdx < 0 && activeAssistantSurface
             ? [activeAssistantSurface]
             : []),
@@ -6688,8 +6716,8 @@ export default function ChatView({
               </li>
             )
           })(),
-          ownerBlockAfter == null && ownerAsideTrace,
-          ownerBlockAfter == null && ownerBlock,
+          ownerBlockAt == null && ownerAsideTrace,
+          ownerBlockAt == null && ownerBlock,
           ]}
         </ul>
         </PeerTimelineContext.Provider>

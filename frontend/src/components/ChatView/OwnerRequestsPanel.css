@@ -258,41 +258,22 @@
   font-weight: 400;
 }
 
-/* Submit: a text button with a count of what is answered beside it. */
+/* Submit: the card's primary button (QuestionCard.css .qcard__submit: the
+   accent fill, its hover and its disabled dimming), at the bottom right
+   where a thumb reaches it, a full touch target tall. */
 .owner-requests__foot {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 14px;
-  margin-top: 10px;
+  justify-content: flex-end;
+  margin-top: 14px;
 }
 .qcard.owner-requests .qcard__submit {
   width: auto;
+  min-width: 112px;
   min-height: 44px;
   margin: 0;
-  padding: 0;
-  border-radius: 4px;
-  background: none;
-  color: var(--text);
+  padding: 0 18px;
+  border-radius: 10px;
   font-size: 15px;
-  font-weight: 600;
-  text-decoration: underline;
-  text-decoration-thickness: 1px;
-  text-underline-offset: 5px;
-}
-.qcard.owner-requests .qcard__submit:hover:not(:disabled) {
-  background: none;
-  text-decoration-thickness: 2px;
-}
-/* A disabled control is exempt from text contrast (WCAG 1.4.3). */
-.qcard.owner-requests .qcard__submit:disabled {
-  color: var(--owner-faint);
-  text-decoration: none;
-  opacity: 1;
-}
-.owner-requests__count {
-  color: var(--muted);
-  font-size: 13px;
 }
 
 /* A refusal follows the shared Submit, so the button just pressed stays put. */
@@ -424,4 +405,21 @@
 }
 .chat__asked-tag {
   color: var(--muted);
+}
+
+/* The block, an answered block and the line one left belong to the message
+   that asked: close under its text, its footer (time, Copy, Branch,
+   References) close under them, and the reply that carries on after an
+   answer close under that, as one response (ChatView places them; see
+   AssistantReply's footerPart). */
+.chat__list > .chat__reply + :is(.owner-requests-row, .owner-requests-record),
+.chat__list > :is(.owner-requests-row, .owner-requests-record) + :is(.owner-requests-row, .owner-requests-record) {
+  margin-block-start: calc(4px - var(--chat-list-gap));
+}
+.chat__list > :is(.owner-requests-row, .owner-requests-record) + .chat__reply--foot {
+  margin-block-start: calc(0px - var(--chat-list-gap));
+}
+.chat__list > :is(.owner-requests-row, .owner-requests-record)
+  + :is(.chat__reply, .chat__msg--peer, .chat__msg--pending-reply):not(.chat__reply--foot) {
+  margin-block-start: calc(8px - var(--chat-list-gap));
 }

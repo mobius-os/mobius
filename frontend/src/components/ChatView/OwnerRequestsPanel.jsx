@@ -327,7 +327,6 @@ export default function OwnerRequestsPanel({
             <button type="button" className="qcard__submit" disabled={!submit.ready} onClick={submitAnswers}>
               {submit.label}
             </button>
-            {submit.total > 0 && <span className="owner-requests__count">{submit.count} of {submit.total} answered</span>}
           </div>
           {local.error && <div className="qcard__submit-error owner-requests__error" role="status">{SUBMIT_ERRORS[local.error]}</div>}
         </>
@@ -544,6 +543,11 @@ export function AnsweredBlock({ answers, unanswered = [], attachments = [], chat
         ))}
       </div>
       {view.unanswered.length > 0 && <UnansweredTrace asked={view.unanswered} onInternalNav={onInternalNav} />}
+      {/* The block's own foot as it was once sent, so the record is the
+          block greyed, at the same size. */}
+      <div className="owner-requests__foot">
+        <button type="button" className="qcard__submit" disabled>Submitted</button>
+      </div>
     </section>
   )
 }
