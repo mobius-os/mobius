@@ -541,7 +541,7 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
   await expect.poll(() => parkCount).toBe(1)
   expect(resolverCount).toBe(0)
 
-  // The resolver's confirmed chat must open even if the follow-up status read stalls.
+  // The confirmed resolver can be previewed even if the follow-up status read stalls.
   await page.route('**/api/platform/status', async route => {
     await status.promise
     return route.fulfill({ status: 200, contentType: 'application/json',
@@ -549,8 +549,14 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
   })
   park.resolve()
   await expect.poll(() => resolverCount).toBe(1)
+  const chatPreview = page.getByRole('dialog', { name: 'Update repair', exact: true })
+  const fullChat = page.locator('[data-chat-id="resolver-chat"]')
+  await expect(chatPreview).toBeVisible()
+  await expect(fullChat).not.toBeVisible()
+  await chatPreview.getByRole('link', { name: 'Open chat', exact: true }).click()
   // Internal shell navigation is workspace-owned, not a URL change.
-  await expect(page.locator('[data-chat-id="resolver-chat"]')).toBeVisible()
+  await expect(fullChat).toBeVisible()
+  await expect(chatPreview).toHaveCount(0)
   status.resolve()
   expect(state.agentRequests).toEqual([
     { path: '/api/platform/park-for-agent', body: {
