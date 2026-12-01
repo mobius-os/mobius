@@ -334,3 +334,7 @@ test('every Settings layout scrolls its last rows clear of the device bottom bar
     assert.match(padding, /var\(\s*--shell-bottom-inset,\s*env\(safe-area-inset-bottom,\s*0px\)\s*\)/)
   }
 })
+
+test('AI providers shows the Möbius logo through the shared colour mark, not a Settings-only override', () => {
+  assert.doesNotMatch(css, /\.csp__mobius-logo/)
+})
