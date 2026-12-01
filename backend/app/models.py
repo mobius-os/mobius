@@ -2000,9 +2000,6 @@ class ProjectChange(Base):
   # The revision a write replaced, when the writer knew it. Both are readable
   # from ``project_versions``; NULL for older rows and new files.
   base_revision = Column(String(64), nullable=True)
-  # The write-path transaction this change was part of (``project_mutations``):
-  # every file of one multi-file change shares it.
-  txn_id = Column(String(64), nullable=True, index=True)
   actor_key = Column(String(72), nullable=False)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)

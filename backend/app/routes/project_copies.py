@@ -60,15 +60,15 @@ class CopyToken(StrictBody):
   token: str = Field(pattern=r'^[A-Za-z0-9_-]{43}$')
 
 
-def eligible(path: str, excluded: frozenset[str] = EXCLUDED) -> bool:
+def eligible(path: str) -> bool:
   rel = PurePosixPath(path)
   if not path or any(ord(char) < 32 or ord(char) == 127 for char in path) or ':' in path or len(path) > 2048 or '\\' in path or '\x00' in path or rel.is_absolute() or path != rel.as_posix() or any(p in {'.', '..'} for p in rel.parts):
     return False
   for part in rel.parts:
     lower = part.lower()
-    if lower in excluded or lower.startswith('.env.') or lower.endswith(DATA_SUFFIXES + PEM_SUFFIXES):
+    if lower in EXCLUDED or lower.startswith('.env.') or lower.endswith(DATA_SUFFIXES + PEM_SUFFIXES):
       return False
-  # The shared rule names credential files; private folders are excluded above.
+  # The shared rule names credential files; private folders are EXCLUDED above.
   return not is_credential_file(rel.name)
 
 

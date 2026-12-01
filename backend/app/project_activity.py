@@ -19,7 +19,6 @@ def append_project_change(
   prior_path: str | None = None,
   revision: str | None = None,
   base_revision: str | None = None,
-  txn_id: str | None = None,
   actor_key: str,
   display_name: str,
 ) -> models.ProjectChange:
@@ -31,7 +30,6 @@ def append_project_change(
     prior_path=prior_path,
     revision=revision,
     base_revision=base_revision,
-    txn_id=txn_id,
     actor_key=actor_key,
     display_name=display_name,
   )

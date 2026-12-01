@@ -673,7 +673,7 @@ async def _save_project_file(
       expected_revision=expected_revision, check_expected=not force,
     )
     try:
-      _txn, [outcome] = await settled.run_settled(
+      [outcome] = await settled.run_settled(
         project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
         actor_key=actor, display_name=by,
       )
@@ -695,10 +695,7 @@ def _publish_landed(
   db: Session, project_id: str, outcomes: list[project_mutations.Outcome],
 ) -> None:
   """Tell open shells about every change row a changeset recorded."""
-  ids = [
-    change_id for outcome in outcomes
-    for change_id in (outcome.move_change_id, outcome.change_id) if change_id is not None
-  ]
+  ids = [outcome.change_id for outcome in outcomes if outcome.change_id is not None]
   if not ids:
     return
   rows = db.query(models.ProjectChange).filter(
@@ -2742,7 +2739,7 @@ async def delete_project_file(
     if target.is_file():
       # One file goes through the write path: kept as a version, recorded.
       actor, by = _change_actor(principal)
-      _txn, outcomes = await settled.run_settled(
+      outcomes = await settled.run_settled(
         project_mutations.apply_changes, project_id=str(project.id), root=root,
         changes=[project_mutations.Change(
           path=path, content=None, base_revision=workspace_files.file_revision(target),
