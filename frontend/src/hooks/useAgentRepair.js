@@ -71,10 +71,10 @@ export default function useAgentRepair({
     return () => window.removeEventListener('pageshow', onPageShow)
   }, [cancel, fingerprint, surfaceKey])
 
-  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, onRepairAccepted, onRepairReady } = {}) => {
+  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, admission, onRepairReady } = {}) => {
     if (!mountedRef.current || !fingerprint || activeRunRef.current) return
     const controller = new AbortController()
-    const run = { controller, detachedAdmission: !!onRepairAccepted }
+    const run = { controller, detachedAdmission: !!admission }
     activeRunRef.current = run
     setRepairActive(true)
     setStartupError(null)
@@ -94,6 +94,7 @@ export default function useAgentRepair({
         surfaceKey,
         fingerprint,
         previousAttempt: attempt,
+        storage: admission?.retryStorage,
         signal: controller.signal,
         onAttempt: next => {
           if (activeRunRef.current === run) setLive({ fingerprint, attempt: next })
@@ -103,7 +104,7 @@ export default function useAgentRepair({
         archiveOnGoalComplete,
       })
       if (controller.signal.aborted) return
-      const accepted = onRepairAccepted?.(result.chatId, fingerprint)
+      const accepted = admission?.accept(result.chatId, fingerprint)
       if (accepted !== false && activeRunRef.current === run) {
         if (onRepairReady) onRepairReady(result.chatId, fingerprint)
         else window.location.assign(result.href)

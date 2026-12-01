@@ -213,7 +213,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     holdSend: () => {
       let release
       holdSend = new Promise(resolve => { release = resolve })
-      return () => release(reply({}))
+      return status => release(reply({}, status))
     },
     holdRebuild: () => {
       let release
@@ -263,7 +263,7 @@ test('Settings follows and releases the server-bound resolver without opening it
 
 test('an older repair-event status read cannot overwrite Check or its cached result', async () => {
   const { update, holdStatus, client } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
-  await act(async () => { update().beginRepairAdmission()('repair-1') })
+  await act(async () => { update().beginRepairAdmission().accept('repair-1') })
   const release = holdStatus()
   await act(async () => { notifyChatRun('repair-1') })
   await act(async () => { await update().check() })
@@ -526,7 +526,7 @@ test('a saved replacement repair still requires matching rebuild completion afte
   await act(async () => {
     update().beginRepairAdmission({
       targetSha: reviewedTarget, operation: 'finish', kind: 'rebuild',
-    })('agent-1', 'confirmed-replacement')
+    }).accept('agent-1', 'confirmed-replacement')
   })
   view.rerender(settings(false))
   setPlatform({ state: 'up_to_date', installed_release_sha: reviewedTarget, contained_upstream_sha: reviewedTarget })
@@ -659,6 +659,62 @@ test('an older delayed admission cannot overwrite or reopen a newer confirmed re
   view.rerender(settings(true))
   await act(async () => {})
   click(button('Open chat'))
+  await find(view, 'Update repair agent-2')
+  assert.equal(sentRepairs.size, 2)
+})
+
+test('a late detached reply cannot replace the newer failed attempt’s retry identity', async () => {
+  const { view, update, button, holdSend, sentRepairs, repairRequests, setPlatform } = controllerFixture({
+    state: 'available', available: true, installed_release_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  const openReview = async () => {
+    click(button('Review update'))
+    await act(async () => {})
+  }
+  const closeReview = () => click(view.container.querySelector('.urm__close'))
+  await openReview()
+  const acceptOlder = holdSend()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  closeReview()
+
+  setPlatform({ state: 'available', available: true, checked_target_sha: 'c'.repeat(40) })
+  await act(async () => { await update().check() })
+  await openReview()
+  const refuseNewer = holdSend()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  await act(async () => { refuseNewer(503) })
+  assert.match(view.container.textContent, /the same request will be reused/)
+  closeReview()
+  await act(async () => { acceptOlder() })
+
+  await openReview()
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-2')
+  assert.equal(repairRequests.size, 2, 'retry reuses the already created chat')
+  assert.equal(sentRepairs.size, 2, 'retry reuses the newer message identity')
+})
+
+test('a deleted chat remembered only by the retry ledger offers a deliberate replacement', async () => {
+  const { view, settings, button, missingChats, sentRepairs } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  view.rerender(settings(false))
+  sessionStorage.removeItem('mobius:platform-update-repair-link')
+  missingChats.add('agent-1')
+  view.rerender(settings(true))
+  await act(async () => {})
+  click(button('Open chat'))
+  await find(view, 'This update chat is no longer available.')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  assert.equal(sentRepairs.size, 1)
+  assert.equal(button('Open chat'), undefined)
+  click(button('Ask Möbius'))
   await find(view, 'Update repair agent-2')
   assert.equal(sentRepairs.size, 2)
 })

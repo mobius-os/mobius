@@ -5,7 +5,7 @@ import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
-export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, restartTarget, disabled, buttonRef, confirmedRepair, beginRepairAdmission, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, restartTarget, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   // Recovery belongs to the blocked replacement, not to an unrelated Apply
   // review. Use the same evidence for the prompt, fingerprint and chat link.
@@ -35,7 +35,9 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
   })
   const previousChatId = confirmedRepair?.fingerprint === fingerprint ? confirmedRepair.chatId
     : attempt?.phase === 'agent-directed' ? attempt.chatId : null
-  const reopenChatId = onRepairReady && !(confirmedRepair?.unavailable && confirmedRepair.chatId === previousChatId)
+  const unavailable = unavailableChatId === previousChatId
+    || (confirmedRepair?.unavailable && confirmedRepair.chatId === previousChatId)
+  const reopenChatId = onRepairReady && !unavailable
     ? previousChatId : null
   const start = async () => {
     if (reopenChatId) return onRepairReady(reopenChatId)
@@ -43,7 +45,7 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
     if (!agent) return
     await repair({
       agent, archiveOnGoalComplete: true, onRepairReady,
-      onRepairAccepted: beginRepairAdmission?.(context),
+      admission: beginRepairAdmission?.(context),
     })
   }
   return <>

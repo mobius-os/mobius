@@ -197,7 +197,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         {repairReason ? (
           <UpdateRepairAction preview={update.repairPreview} platform={platform} rebuild={rebuild} error={cardError} errorCode={cardErrorCode}
             restartTarget={update.restartRefused && !recoveryRequired ? unfinished.target_sha : null}
-            confirmedRepair={update.repair}
+            confirmedRepair={update.repair} unavailableChatId={update.unavailableChatId}
             beginRepairAdmission={update.beginRepairAdmission}
             onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
@@ -310,7 +310,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
-          onResolve={resolveInPreview} confirmedRepair={update.repair}
+          onResolve={resolveInPreview} confirmedRepair={update.repair} unavailableChatId={update.unavailableChatId}
           beginRepairAdmission={update.beginRepairAdmission}
           onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
