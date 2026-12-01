@@ -3,6 +3,7 @@ import useAgentRepair from '../../hooks/useAgentRepair.js'
 import { errorRecoveryFingerprint } from '../../lib/errorRecovery.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
+import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
 export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, disabled, buttonRef, confirmedRepair, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
@@ -24,7 +25,12 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
     : attempt?.phase === 'agent-directed' ? attempt.chatId : null
   const reopenChatId = onRepairReady && !(confirmedRepair?.unavailable && confirmedRepair.chatId === previousChatId)
     ? previousChatId : null
-  const openConfirmedChat = onRepairReady ? chatId => onRepairReady(chatId, fingerprint, preview) : undefined
+  const replacementTarget = !rollbackTarget && !preview ? evidence.replacement?.expected_sha : null
+  const openConfirmedChat = onRepairReady ? chatId => onRepairReady(chatId, fingerprint, {
+    preview, targetSha: rollbackTarget || preview?.target_sha || replacementTarget,
+    operation: replacementTarget ? 'replacement' : preview?.operation,
+    kind: !rollbackTarget && (reviewedUpdateUsesContainerRebuild(preview) || evidence.replacement) ? 'rebuild' : 'apply',
+  }) : undefined
   const start = async () => {
     if (reopenChatId) return openConfirmedChat(reopenChatId)
     const agent = attempt?.agent || await chooseAgent()

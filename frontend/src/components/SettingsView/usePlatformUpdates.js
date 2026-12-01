@@ -5,7 +5,7 @@ import { api } from '../../api/client.js'
 import { platformStatusQueries, versionQueries } from '../../hooks/queries.js'
 import { rebuildIsActive, rebuildRequestOutcome } from '../../lib/containerRebuild.js'
 import { observedApplyResult, waitForApplyOutcome } from '../../lib/platformApplyObservation.js'
-import { platformStatusFromApply, platformStatusUnavailable, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
+import { platformStatusFromApply, platformStatusUnavailable } from '../../lib/platformUpdateState.js'
 import { restartCanReload, restartPollDecision } from '../../lib/restartReadiness.js'
 import { inspectShellUpdate, releaseWaitingShellUpdate } from '../../lib/shellUpdate.js'
 import { subscribeChatRun } from '../../lib/chatRunEvents.js'
@@ -69,8 +69,8 @@ function saveRepairLink(repair) {
   try {
     if (!repair?.targetSha) sessionStorage.removeItem(REPAIR_LINK_KEY)
     else {
-      const { chatId, fingerprint, targetSha, operation, unavailable } = repair
-      sessionStorage.setItem(REPAIR_LINK_KEY, JSON.stringify({ chatId, fingerprint, targetSha, operation, unavailable }))
+      const { chatId, fingerprint, targetSha, operation, kind, unavailable } = repair
+      sessionStorage.setItem(REPAIR_LINK_KEY, JSON.stringify({ chatId, fingerprint, targetSha, operation, kind, unavailable }))
     }
   } catch { /* The current mounted view still has the link. */ }
 }
@@ -155,29 +155,35 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     void refreshRebuild()
   }, [refreshPlatform, refreshRebuild])
 
-  const followRepairChat = useCallback((chatId, fingerprint = null, preview = null) => {
+  const followRepairChat = useCallback((chatId, fingerprint = null, context = null) => {
+    const { preview, targetSha, operation, kind } = context || {}
     setRepair(previous => previous?.chatId === chatId && previous.fingerprint === fingerprint
       && (!preview || previous.preview === preview) && !previous.unavailable
-      ? previous : { chatId, fingerprint, preview, targetSha: preview?.target_sha, operation: preview?.operation })
-  }, [])
+      ? previous : { chatId, fingerprint, preview, targetSha, operation, kind })
+    // Admission may already have started work. Read once now rather than
+    // waiting for an event that could precede subscription.
+    refreshUpdateStatus()
+  }, [refreshUpdateStatus])
   const forgetRepairChat = useCallback(chatId => {
     setRepair(previous => previous?.chatId === chatId && !previous.unavailable
       ? { ...previous, unavailable: true } : previous)
   }, [])
   useEffect(() => { saveRepairLink(repair) }, [repair])
   // A saved link is not evidence that the same release is still current.
-  const currentRepair = !repair?.targetSha || (!platform?.status_unavailable
-    && currentReviewTarget(platform, repair.operation) === repair.targetSha) ? repair : null
-  const repairChatId = currentRepair?.unavailable ? null : currentRepair?.chatId
+  const observedRepairTarget = repair?.operation === 'replacement'
+    ? (rebuild?.status_unavailable ? null : rebuild?.expected_sha)
+    : (platform?.status_unavailable ? null : currentReviewTarget(platform, repair?.operation))
+  const currentRepair = !repair?.targetSha || observedRepairTarget === repair.targetSha ? repair : null
+  // Hide the link while status is unknown, but keep listening: the stream
+  // reconnect or finishing run can be what restores authoritative status.
+  const repairChatId = repair?.unavailable || (observedRepairTarget && !currentRepair) ? null : repair?.chatId
   const repairPreview = failedUpdate?.preview || repair?.preview
-  const reviewedRepairKind = failedUpdate?.kind || (reviewedUpdateUsesContainerRebuild(repairPreview) ? 'rebuild' : 'apply')
+  const reviewedRepairKind = failedUpdate?.kind || repair?.kind || 'apply'
   useEffect(() => {
     if (!active || !repairChatId) return undefined
     // The repair outlives its preview. Reopening the system stream also
     // refreshes status if a repair finished during a disconnect.
-    const unsubscribe = subscribeChatRun(repairChatId, refreshUpdateStatus)
-    refreshUpdateStatus()
-    return unsubscribe
+    return subscribeChatRun(repairChatId, refreshUpdateStatus)
   }, [active, repairChatId, refreshUpdateStatus])
 
   useEffect(() => {

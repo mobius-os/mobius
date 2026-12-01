@@ -7,7 +7,7 @@ import { stripAugmentation } from '../ChatView/msgText.js'
 import { useChatPreview } from '../ChatView/useChatPreview.js'
 
 function readableMessage(message, index) {
-  if (message.hidden || !['user', 'assistant'].includes(message.role)) return []
+  if (message.hidden || message.kind === 'compaction' || !['user', 'assistant'].includes(message.role)) return []
   const parts = message.blocks?.length
     ? message.blocks.filter(block => block?.type === 'text').map(block => block.content)
     : [message.content]

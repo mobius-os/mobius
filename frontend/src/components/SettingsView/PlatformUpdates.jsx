@@ -122,9 +122,9 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     }
     setChatPreview({ id: chatId, opener: { current: opener } })
   }
-  function showRepairChat(chatId, fingerprint, preview, opener) {
+  function showRepairChat(chatId, fingerprint, context, opener) {
     if (!chatId || !activeRef.current) return
-    update.followRepairChat?.(chatId, fingerprint, preview)
+    update.followRepairChat?.(chatId, fingerprint, context)
     openRepairPreview(chatId, opener)
   }
   async function resolveInPreview(agent) { showRepairChat(await update.resolve(agent)) }

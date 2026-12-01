@@ -194,7 +194,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     holdStatus: () => {
       let release
       holdStatus = new Promise(resolve => { release = resolve })
-      return body => release(reply(body))
+      return (body, status) => release(reply(body, status))
     },
     button: label => view.container.querySelectorAll('button').find(node => node.textContent === label) }
 }
@@ -436,6 +436,65 @@ test('returning to Settings can reopen the confirmed repair for the same release
   assert.ok(button('Review update'))
 })
 
+test('a status outage hides the saved link but stream reconnection can refresh it', async () => {
+  const { view, button, holdStatus, calls } = controllerFixture({
+    state: 'available', available: true, installed_release_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-1')
+
+  const failRead = holdStatus()
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  await act(async () => { failRead({}, 503) })
+  assert.equal(button('Open chat'), undefined)
+  const statusReads = () => calls.filter(path => path === '/platform/status').length
+  const before = statusReads()
+  await act(async () => { notifyChatRunsReopened() })
+  assert.equal(statusReads(), before + 1)
+  assert.ok(button('Open chat'))
+})
+
+test('a card-started rollback still has its confirmed chat after the repair ledger expires', async t => {
+  const { view, settings, button, sentRepairs } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  view.rerender(settings(false))
+  const now = Date.now()
+  t.mock.method(Date, 'now', () => now + 11 * 60 * 1000)
+  view.rerender(settings(true))
+  await act(async () => {})
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(sentRepairs.size, 1)
+})
+
+test('a saved replacement repair still requires matching rebuild completion after returning', async () => {
+  const { view, settings, update, setPlatform, setRebuild } = controllerFixture({
+    state: 'activation_needed', installed_release_sha: reviewedTarget,
+    unfinished_update: { stage: 'finish', action: 'replace', target_sha: reviewedTarget },
+  })
+  await act(async () => {})
+  await act(async () => {
+    update().followRepairChat('agent-1', 'confirmed-replacement', {
+      targetSha: reviewedTarget, operation: 'finish', kind: 'rebuild',
+    })
+  })
+  view.rerender(settings(false))
+  setPlatform({ state: 'up_to_date', installed_release_sha: reviewedTarget, contained_upstream_sha: reviewedTarget })
+  view.rerender(settings(true))
+  await act(async () => {})
+  assert.equal(update().repair?.chatId, 'agent-1', 'code status alone does not prove replacement')
+  setRebuild({ state: 'succeeded', expected_sha: reviewedTarget })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.equal(update().repair, null)
+})
+
 test('lost Apply recovery can use a successful status read superseded for display', async () => {
   const { update, holdStatus, calls } = controllerFixture({ state: 'ready' }, { lostApply: true })
   await act(async () => {})
@@ -596,12 +655,13 @@ test('a repair preview treats app blocks, app links and remote images as text', 
   useChatFetch({ messages: [
     { id: 'owner', role: 'user', content: 'Owner message\n<app_state>hidden context</app_state>' },
     { id: 'assistant', role: 'assistant', blocks: [{ type: 'text', content: body }] },
-  ], total: 2 })
+    { id: 'machine', role: 'assistant', kind: 'compaction', content: 'Machine briefing' },
+  ], total: 3 })
   const { view, button } = fixture(1400)
   click(button('Finish in chat'))
   const panel = await find(view, 'Readable reply')
   assert.match(panel.textContent, /Owner message/)
-  assert.doesNotMatch(panel.textContent, /hidden context/)
+  assert.doesNotMatch(panel.textContent, /hidden context|Machine briefing/)
   assert.match(panel.textContent, /Interactive card/)
   assert.match(panel.textContent, /Open saved page/)
   assert.match(panel.textContent, /External photo/)
