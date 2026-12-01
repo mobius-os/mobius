@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  AnsweredBlock, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, editor, elements, fakeForm, option, renderHook,
+  AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, editor, elements, fakeForm, option, renderHook,
   submit, text, tick,
 } from './ownerCardHarness.js'
 
@@ -584,4 +584,81 @@ test('Submit is followed by a count of what is answered', () => {
     assert.equal(count(), JSON.stringify([1, ' of ', 2, ' answered']))
     assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers', 'the label keeps its wording')
   } finally { view.panel.unmount() }
+})
+
+test('stepped aside for a chat message, the block keeps every pick, typed reply and file for when it is offered again', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([regions, tone, publish])
+  try {
+    click(option(view.tree(), 'US'))
+    type(view, 'How formal?', 'Casual')
+    editor(view.tree(), 'Publish the notes?').props.onPasteFiles([new File(['abc'], 'notes.pdf', { type: 'application/pdf' })])
+    await tick(); await tick()
+    // The owner sent a chat message instead: the turn it started runs.
+    view.show({ collapsed: true, turnActive: true })
+    assert.equal(view.tree(), null, 'nothing answerable is drawn; the chat draws the folded line')
+    assert.deepEqual(view.sent, [], 'nothing is settled')
+    // The agent worked; the requests stay open and the turn ends.
+    view.show({ requests: [regions, tone, publish] })
+    view.show({ collapsed: false, turnActive: false })
+    assert.equal(entryNode(view, 'r-regions').props['data-state'], 'drafted')
+    assert.equal(option(view.tree(), 'US').props['aria-checked'], true)
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    assert.deepEqual(filesOf(view, 'r-publish').props.files.map(file => file.name), ['notes.pdf'])
+    assert.equal(submit(view.tree()).props.children, 'Submit', 'all three answered, ready to send')
+    assert.equal(submit(view.tree()).props.disabled, false)
+    assert.deepEqual(view.rescued, [], 'nothing was moved to the message box')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('a request the agent resolved from the chat message is simply not offered again', () => {
+  const view = mount([regions, tone])
+  try {
+    view.show({ collapsed: true, turnActive: true })
+    view.show({ requests: [tone] })
+    view.show({ requests: [tone] })
+    view.show({ collapsed: false, turnActive: false })
+    assert.equal(entryNode(view, 'r-regions'), undefined)
+    assert.ok(entryNode(view, 'r-tone'))
+  } finally { view.panel.unmount() }
+})
+
+test('stepped aside, what this tab already sent stays drawn read-only, without Submit', async () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [regions], turnActive: true })
+    view.show({ collapsed: true })
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
+    assert.equal(entryNode(view, 'r-regions'), undefined, 'the open one is folded')
+    assert.equal(submit(view.tree()), undefined)
+  } finally { view.panel.unmount() }
+})
+
+test('the folded line names what was asked and opens to it, read-only', () => {
+  const asked = [
+    { id: 'r-p', kind: 'approval', prompt: 'Publish the notes?', context: '', options: [{ id: '0', label: 'Publish (Recommended)' }] },
+    { id: 'r-r', kind: 'restart', prompt: 'Restart Möbius now?', context: '', options: [] },
+  ]
+  const line = renderHook(AsideTrace, { rowKey: 'owner-aside:1', asked })
+  try {
+    const row = line.result.current
+    assert.equal(row.props['data-key'], 'owner-aside:1')
+    const trace = elements(row).find(node => typeof node.type === 'function')
+    const inner = renderHook(trace.type, trace.props)
+    try {
+      const header = byClass(inner.result.current, 'chat__tool-header')[0]
+      assert.match(text(header), /2 asked, not answered here/)
+      assert.equal(header.props['aria-expanded'], false)
+      click(header)
+      const open = inner.result.current
+      assert.match(text(open), /Publish the notes\?/)
+      assert.match(text(open), /Restart/)
+      assert.equal(elements(open).some(node => node.props?.onChange || node.props?.role === 'radio'), false, 'nothing answerable')
+    } finally { inner.unmount() }
+  } finally { line.unmount() }
+  assert.equal(renderHook(AsideTrace, { rowKey: 'k', asked: [] }).result.current, null)
 })

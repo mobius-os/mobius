@@ -4,8 +4,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
-  answeredBlockView, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord, ownerBlockPlace,
-  ownerRequestsReducer, rescuedDrafts, withLingering, withOwnerBlock, withRecordsInPlace,
+  answeredBlockView, askedItem, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord, isOwnerPendingMessage,
+  ownerBlockAside, ownerBlockPlace, ownerRequestsReducer, rescuedDrafts, withAsked, withLingering, withOwnerBlock,
+  withRecordsInPlace, withTraces,
 } from '../ownerRequests.js'
 
 const matches = (msg, i, key) => msg.id === key || msg.cid === key
@@ -166,4 +167,103 @@ test('a lost response marks its answers unsent while their drafts are unchanged'
   local = ownerRequestsReducer(local, { type: 'submit', cid: 'c', entries: [] })
   local = ownerRequestsReducer(local, { type: 'submit_refused', code: 'request_changed' })
   assert.deepEqual(local.unsent, {})
+})
+
+// The owner wrote a chat message instead of answering on the block: while the
+// turns their messages start run or wait in the queue, the block steps aside.
+const wait = id => ({ id, role: 'user', kind: 'continuation' })
+const isOwnerMessage = msg => msg.role === 'user' && !msg.hidden && msg.kind !== 'continuation'
+const aside = (messages, more) => {
+  const placing = { messages, matches, rootOf, isTurnStart, rest: undefined, turnStarting: true, engaged: false, ...more }
+  const natural = ownerBlockPlace(placing)
+  const stepped = ownerBlockAside({ messages, after: natural.after, turnStarting: placing.turnStarting, ownerQueued: more?.ownerQueued, isOwnerMessage })
+  return { stepped, place: stepped ? ownerBlockPlace({ ...placing, aside: true }) : natural }
+}
+
+test('a turn the owner’s message started steps the block aside at its place, at once', () => {
+  // Just sent: the message is there, the run has no row yet.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), owner('u2')], { rest: 'a1' }), { stepped: true, place: { moves: false, after: 1 } })
+  // The reply streams below it.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), owner('u2'), reply('r2:assistant:1')], { rest: 'a1', runningRoot: 'r2' }),
+    { stepped: true, place: { moves: false, after: 1 } })
+})
+
+test('a reload mid-turn steps the block aside the same way', () => {
+  // Nothing remembered: the running run's first row places it.
+  const messages = [owner('u1'), reply('a1'), owner('u2'), reply('r2:assistant:1')]
+  assert.deepEqual(aside(messages, { runningRoot: 'r2' }), { stepped: true, place: { moves: false, after: 1 } })
+  // Nor a run row yet: before the owner's message.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), owner('u2')]), { stepped: true, place: { moves: false, after: 1 } })
+})
+
+test('a turn not started by the owner leaves the block live in place', () => {
+  // A wait finishing, a helper's result, a scheduled run: a continuation.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), wait('w'), reply('r2:assistant:1')], { rest: 'a1', runningRoot: 'r2' }),
+    { stepped: false, place: { moves: false, after: 1 } })
+  // An answer on the block itself.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), record('ans'), reply('r2:assistant:1')], { rest: 'a1', runningRoot: 'r2' }),
+    { stepped: false, place: { moves: false, after: 2 } })
+  // At rest nothing steps aside, even with the owner's messages below the
+  // place an owner still in the block kept.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), owner('u2'), reply('a2')], { rest: 'a1', turnStarting: false, engaged: true }),
+    { stepped: false, place: { moves: false, after: 1 } })
+  assert.equal(ownerBlockAside({ messages: [owner('u1')], after: null, turnStarting: true, isOwnerMessage }), false)
+})
+
+test('a queued or steering message of the owner’s steps it aside too, and it keeps its place through the turns they start', () => {
+  // Queued behind a wait's turn: the block stays where it was, folded.
+  const waiting = [owner('u1'), reply('a1'), wait('w'), reply('r2:assistant:1')]
+  assert.deepEqual(aside(waiting, { rest: 'a1', runningRoot: 'r2', ownerQueued: true }), { stepped: true, place: { moves: false, after: 1 } })
+  // Steered into it: the owner's row is inside the run.
+  const steered = [...waiting, owner('steer'), reply('r2:assistant:2')]
+  assert.deepEqual(aside(steered, { rest: 'a1', runningRoot: 'r2' }), { stepped: true, place: { moves: false, after: 1 } })
+  // Between two turns, the queue not yet taken: still aside, still there.
+  const between = [owner('u1'), reply('a1'), owner('u2'), reply('r2:assistant:1')]
+  assert.deepEqual(aside(between, { rest: 'a1', turnStarting: false, ownerQueued: true }), { stepped: true, place: { moves: false, after: 1 } })
+  // The queued message's own turn: where the owner first wrote, not before it.
+  const next = [...between, owner('u3'), reply('r3:assistant:1')]
+  assert.deepEqual(aside(next, { rest: 'a1', runningRoot: 'r3' }), { stepped: true, place: { moves: false, after: 1 } })
+  // Over: the block is offered at the new end.
+  assert.deepEqual(aside(next, { rest: 'a1', turnStarting: false }), { stepped: false, place: { moves: true, after: null } })
+})
+
+test('only the owner’s own pending messages count', () => {
+  assert.equal(isOwnerPendingMessage({ role: 'user', content: 'hi', cid: 'c1', queued: true }), true)
+  for (const row of [
+    { role: 'user', hidden: true }, { role: 'user', recoveryAvailable: true }, { role: 'user', held: true },
+    { role: 'user', kind: 'continuation' }, { role: 'user', kind: 'side_question' }, { role: 'user', _initiated_by_app_id: 4 },
+    null,
+  ]) assert.equal(isOwnerPendingMessage(row), false, JSON.stringify(row))
+})
+
+test('the folded line lists what was asked there, read-only, and keeps what it listed', () => {
+  const publish = { id: 'r-p', kind: 'approval', revision: 1, prompt: 'Publish?', options: [{ id: '0', label: 'Publish (Recommended)', description: 'x' }] }
+  const restart = { id: 'r-r', kind: 'restart', revision: 1, prompt: 'Restart now?', options: [] }
+  const secret = { id: 'r-s', kind: 'secret', revision: 1, prompt: 'k', secure_input: { title: 'Mail key', description: 'For mail' } }
+  const listed = withAsked([], [publish, restart])
+  assert.deepEqual(listed, [
+    { id: 'r-p', kind: 'approval', prompt: 'Publish?', context: '', options: [{ id: '0', label: 'Publish (Recommended)', description: 'x' }] },
+    { id: 'r-r', kind: 'restart', prompt: 'Restart now?', context: '', options: [] },
+  ])
+  // The agent resolved one from the owner's message; one more was asked.
+  assert.deepEqual(withAsked(listed, [secret]).map(item => item.id), ['r-p', 'r-r', 'r-s'])
+  assert.equal(askedItem(secret).prompt, 'Mail key')
+  // Reworded: the latest wording.
+  assert.equal(withAsked(listed, [{ ...publish, prompt: 'Publish now?' }])[0].prompt, 'Publish now?')
+})
+
+test('a folded line sits after its row, before the block placed after the same row', () => {
+  const rows = [['p0', 'r0'], [], ['p2', 'r2']]
+  assert.deepEqual(withOwnerBlock(withTraces(rows, [{ after: 0, node: 'T' }]), 0, 'B'), ['p0', 'r0', 'T', 'B', 'p2', 'r2'])
+  assert.deepEqual(withOwnerBlock(withTraces(rows, [{ after: 0, node: 'T' }, { after: 2, node: 'U' }]), null, 'B'), ['p0', 'r0', 'T', 'p2', 'r2', 'U'])
+  assert.deepEqual(withTraces(rows, [{ after: -1, node: 'T' }]).flat(), ['T', 'p0', 'r0', 'p2', 'r2'])
+  assert.equal(withTraces(rows, []), rows)
+})
+
+test('the chat steps the block aside from its transcript and queue, and leaves the line where it was', () => {
+  const source = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
+  assert.match(source, /ownerQueued: !queueHeld && pendingQueue\.pendingMessages\.some\(isOwnerPendingMessage\)/)
+  assert.match(source, /isOwnerMessage: isOwnerUserMessage/)
+  assert.match(source, /ownerBlockPlace\(\{ \.\.\.ownerBlockPlacing, aside: true \}\)/)
+  assert.match(source, /collapsed=\{ownerAside\}/)
 })
