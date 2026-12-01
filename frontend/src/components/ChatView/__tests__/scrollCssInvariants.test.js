@@ -153,17 +153,11 @@ test('the handoff stack respects measured keyboard room and owns the only helper
   assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
 })
 
-test('the field and Brain share one see-through frost on a layer behind their content', () => {
-  // The field's filter sits on ::before, never on the element that holds the
-  // live editor.
-  const host = css.match(/\n\.chat__pill \{\n  position: relative;([^}]*)\}/)?.[1] || ''
-  assert.ok(host, 'the field hosts its frost layer')
-  assert.doesNotMatch(host, /backdrop-filter/)
-  const shared = css.match(/\n\.chat__pill::before \{([^}]*)\}/)?.[1] || ''
-  // The + button holds no editor and keeps the same material on itself, so its
-  // hover and open-state backgrounds stay visible.
-  const plus = css.match(/\n\.chat__plus \{\n  background-color: var\(--composer-backdrop-color\);([^}]*)\}/)?.[1] || ''
-  assert.match(plus, /backdrop-filter: blur\(var\(--composer-backdrop-blur\)\);/)
+test('the field and Brain share one see-through frost while empty and while typing', () => {
+  const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
+  assert.match(shared, /backdrop-filter: blur\(var\(--composer-backdrop-blur\)\);/)
+  assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/, 'typing keeps the see-through field')
+  assert.doesNotMatch(css, /\.chat__pill::before/, 'the field border and focus line stay on top')
   assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
   assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
   // Strong enough to dissolve chat text behind into a wash; a light blur leaves

@@ -41,8 +41,8 @@
    ║        - Same hairline border-color.                       ║
    ║      Touching one without the other breaks the visual      ║
    ║      pairing — they read as one composer surface.          ║
-   ║      The field's frost is a ::before layer behind its      ║
-   ║      editor, the same while empty and while typing.        ║
+   ║      The material is the same for an empty field, a        ║
+   ║      draft and an expanded multi-line draft.               ║
    ║                                                            ║
    ║   5. Active `+` (popover open) is PURPLE FROSTED GLASS:    ║
    ║      `color-mix(srgb, --accent 75%, transparent)` — not    ║
@@ -2833,28 +2833,10 @@
 @media (hover: hover) and (pointer: fine) {
   .chat__input-row { --composer-backdrop-blur: 6px; }
 }
-/* The + button carries the frost itself. The field carries it on a ::before
-   layer behind its content, so the backdrop filter never wraps the live
-   editor. Blurred square patches seen over typed text are not yet traced to a
-   cause; this keeps the filter off the editor's element either way. */
+.chat__pill,
 .chat__plus {
   background-color: var(--composer-backdrop-color);
   backdrop-filter: blur(var(--composer-backdrop-blur));
-}
-.chat__pill {
-  position: relative;
-  isolation: isolate;
-  background-color: transparent;
-}
-.chat__pill::before {
-  content: "";
-  position: absolute;
-  inset: calc(-1 * var(--pill-border, 1px)); /* under the border, so the corners frost too */
-  z-index: -1;
-  border-radius: inherit;
-  background-color: var(--composer-backdrop-color);
-  backdrop-filter: blur(var(--composer-backdrop-blur));
-  pointer-events: none;
 }
 
 .chat__pill {
