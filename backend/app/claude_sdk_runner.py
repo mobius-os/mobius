@@ -97,6 +97,7 @@ from app.platform_tools import (
   APPROVAL_TOOL_NAME,
   ASK_PARENT_TOOL_NAME,
   CONTROL_SERVER_NAME,
+  DELETION_CONFIRMATION_TOOL_NAME,
   KEY_TOOL_NAME,
   QUESTION_TOOL_NAME,
   RESTART_TOOL_NAME,
@@ -266,6 +267,7 @@ _CLAUDE_TURN_END_TOOLS = (
   f"mcp__{CONTROL_SERVER_NAME}__{ASK_PARENT_TOOL_NAME}",
   f"mcp__{CONTROL_SERVER_NAME}__{QUESTION_TOOL_NAME}",
   f"mcp__{CONTROL_SERVER_NAME}__{RESTART_TOOL_NAME}",
+  f"mcp__{CONTROL_SERVER_NAME}__{DELETION_CONFIRMATION_TOOL_NAME}",
   f"mcp__{CONTROL_SERVER_NAME}__{SECRET_TOOL_NAME}",
   f"mcp__{CONTROL_SERVER_NAME}__{KEY_TOOL_NAME}",
   "Bash",
@@ -1336,6 +1338,39 @@ async def run_claude_sdk_turn(
       },
     }
 
+  # In a shared project's agent workspace, publishes what the tool changed
+  # and tells the agent which files others changed since its last tool call,
+  # so its next step reads them again instead of working from what it read
+  # before (agent_workspaces.step_note).
+  async def project_changes_hook(
+    hook_input: dict[str, Any],
+    tool_use_id: str | None,
+    context: dict[str, Any],
+  ) -> dict[str, Any]:
+    del tool_use_id, context
+    if hook_input.get("agent_id"):
+      return {"continue_": True}
+    from app import agent_workspaces
+    if agent_workspaces.active(chat_id) is None:
+      return {"continue_": True}
+    try:
+      # Reading a file, or editing it in place, works on what it holds now:
+      # the next write of it is not from an older version it remembered.
+      tool, given = hook_input.get("tool_name"), hook_input.get("tool_input") or {}
+      if tool in ("Read", "Edit", "MultiEdit", "NotebookEdit") and isinstance(given, dict):
+        path = given.get("file_path") or given.get("notebook_path")
+        if isinstance(path, str):
+          await asyncio.to_thread(agent_workspaces.note_read, chat_id, path)
+      note = await agent_workspaces.step_note(chat_id)
+    except Exception:
+      log.warning("project changes note failed for chat %s", chat_id, exc_info=True)
+      note = None
+    if not note:
+      return {"continue_": True}
+    return {"continue_": True, "hookSpecificOutput": {
+      "hookEventName": "PostToolUse", "additionalContext": note,
+    }}
+
   async def goal_brief_after_compaction_hook(
     hook_input: dict[str, Any],
     tool_use_id: str | None,
@@ -1680,6 +1715,7 @@ async def run_claude_sdk_turn(
         "PostToolUse": [
           HookMatcher(matcher="WebSearch", hooks=[websearch_sources_hook]),
           HookMatcher(matcher=None, hooks=[goal_brief_after_compaction_hook]),
+          HookMatcher(matcher=None, hooks=[project_changes_hook]),
           HookMatcher(matcher=None, hooks=[turn_end_hook]),
           HookMatcher(matcher=None, hooks=[visible_answer_after_step_hook]),
         ],

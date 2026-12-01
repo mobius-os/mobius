@@ -1,0 +1,497 @@
+"""Owner agents in shared projects: their own copies publishing through the gateway."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import hashlib
+import os
+import subprocess
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+from app import agent_workspaces, models, project_mutations as pm, project_versions, project_writes
+
+
+def _rev(text: str) -> str:
+  return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _project(client, auth, *, shared=True, files=None):
+  project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
+  for path, text in (files or {"app.py": "one\ntwo\nthree\nfour\nfive\n", "README.md": "# Team\n"}).items():
+    assert client.put(f"/api/projects/{project}/file?path={path}", headers=auth,
+                      json={"content": text, "expected_revision": None}).status_code == 200
+  member_headers = None
+  if shared:
+    invite = client.post(f"/api/projects/{project}/invites", headers=auth,
+                         json={"invitee_name": "Mo", "role": "editor"}).json()
+    body = client.post("/api/projects/invites/redeem", json={
+      "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Mo"}).json()
+    member_headers = {"Authorization": f"Bearer {body['access_token']}"}
+  return project, member_headers
+
+
+def _agent_chat(db, project, chat_id, title):
+  from app.chat_writer import create_chat
+  db.add(create_chat(id=chat_id, title=title, project_id=project, messages=[]))
+  db.commit()
+
+
+def _root(db, project) -> Path:
+  from app.routes.projects import _project_root
+  db.expire_all()
+  return _project_root(db.get(models.Project, project))
+
+
+def _ws(db, project, chat_id, title="Agent"):
+  chat_id = f"{chat_id}-{project[:8]}"  # chat ids are unique, as in real use
+  _agent_chat(db, project, chat_id, title)
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  assert ws is not None
+  return ws
+
+
+def _step(ws, **kwargs):
+  return asyncio.run(agent_workspaces.step(ws, **kwargs))
+
+
+def _rows(db, project):
+  db.expire_all()
+  rows = db.query(models.ProjectChange).filter_by(project_id=project).order_by(models.ProjectChange.id).all()
+  db.rollback()
+  return rows
+
+
+def _clashes(db, project):
+  db.expire_all()
+  rows = db.query(models.ProjectEditClash).filter_by(project_id=project).all()
+  db.rollback()
+  return rows
+
+
+# -- the gateway ---------------------------------------------------------------------
+
+def test_a_changeset_lands_as_one_transaction_with_one_id_on_every_row(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  txn, outcomes = pm.apply_changes(
+    project_id=project, root=root, actor_key="owner", display_name="test",
+    changes=[
+      pm.Change("app.py", b"ONE\ntwo\nthree\nfour\nfive\n", _rev("one\ntwo\nthree\nfour\nfive\n")),
+      pm.Change("new/file.txt", b"new\n", None),
+      pm.Change("README.md", None, _rev("# Team\n")),
+    ],
+  )
+  assert [o.result for o in outcomes] == [pm.APPLIED, pm.APPLIED, pm.APPLIED]
+  rows = [r for r in _rows(db, project) if r.txn_id == txn]
+  assert sorted((r.kind, r.path) for r in rows) == [
+    ("file_saved", "app.py"), ("file_saved", "new/file.txt"), ("path_deleted", "README.md")]
+  assert not (root / "README.md").exists()
+
+
+def test_the_same_change_twice_is_a_no_op(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  change = pm.Change("app.py", b"changed\n", _rev("one\ntwo\nthree\nfour\nfive\n"))
+  pm.apply_changes(project_id=project, root=root, changes=[change], actor_key="owner", display_name="test")
+  before = len(_rows(db, project))
+  _txn, [again] = pm.apply_changes(project_id=project, root=root, changes=[change], actor_key="owner", display_name="test")
+  assert again.result == pm.UNCHANGED and len(_rows(db, project)) == before
+
+
+def test_removing_a_file_someone_edited_since_keeps_their_edit(client, auth, db):
+  project, mo = _project(client, auth)
+  root = _root(db, project)
+  assert client.put(f"/api/projects/{project}/file?path=README.md", headers=mo, json={
+    "content": "# Team, by Mo\n", "expected_revision": _rev("# Team\n"), "opened_revision": _rev("# Team\n"),
+  }).status_code == 200
+  _txn, [outcome] = pm.apply_changes(
+    project_id=project, root=root, actor_key="owner", display_name="test",
+    changes=[pm.Change("README.md", None, _rev("# Team\n"))],
+  )
+  assert outcome.result == pm.KEPT and (root / "README.md").read_text() == "# Team, by Mo\n"
+
+
+def test_a_change_whose_base_is_not_held_asks_for_it(client, auth, db):
+  project, _mo = _project(client, auth)
+  with pytest.raises(pm.BaseMissing):
+    pm.apply_changes(
+      project_id=project, root=_root(db, project), actor_key="owner", display_name="test",
+      changes=[pm.Change("app.py", b"x\n", _rev("never seen\n"))],
+    )
+
+
+def test_a_multi_file_publication_that_fails_part_way_changes_nothing(client, auth, db, monkeypatch):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+
+  def broken(*args, **kwargs):
+    raise RuntimeError("database is unavailable")
+
+  real_record = project_writes._record
+  monkeypatch.setattr(project_writes, "_record", broken)
+  with pytest.raises(RuntimeError):
+    pm.apply_changes(project_id=project, root=root, actor_key="owner", display_name="test", txn_id="txn-fail",
+                     changes=[pm.Change("a.txt", b"a\n", None), pm.Change("b.txt", b"b\n", None)])
+  monkeypatch.setattr(project_writes, "_record", real_record)
+  assert not [r for r in _rows(db, project) if r.txn_id == "txn-fail"]  # nobody saw half of it
+  assert not (root / "a.txt").exists() and not (root / "b.txt").exists()
+
+
+# -- workspaces ------------------------------------------------------------------------
+
+def test_a_project_only_the_owner_works_on_gets_no_workspace(client, auth, db):
+  project, _mo = _project(client, auth, shared=False)
+  _agent_chat(db, project, f"solo-{project[:8]}", "Solo")
+  assert asyncio.run(agent_workspaces.prepare(f"solo-{project[:8]}")) is None
+
+
+def test_a_workspace_is_a_real_copy_with_its_own_history(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  assert client.post(f"/api/projects/{project}/git/init", headers=auth).status_code == 200
+  (root / "local-only.log").write_text("log\n")
+  ws = _ws(db, project, "agent-a")
+  assert (ws.folder / "app.py").read_text() == (root / "app.py").read_text()
+  assert (ws.folder / "local-only.log").exists()
+  for name in ("app.py", "README.md"):
+    mine, theirs = os.stat(ws.folder / name), os.stat(root / name)
+    assert mine.st_ino != theirs.st_ino and mine.st_nlink == 1  # copied, never hard-linked
+  assert (ws.folder / ".git").is_dir() and (ws.folder / ".git").resolve() != (root / ".git").resolve()
+  head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+  assert subprocess.run(["git", "-C", str(ws.folder), "rev-parse", "HEAD"], capture_output=True, text=True).stdout == head
+
+
+def test_two_agents_editing_unrelated_files_both_land_without_anyone_merging(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  a, b = _ws(db, project, "agent-a", "Claude"), _ws(db, project, "agent-b", "Codex")
+  (a.folder / "app.py").write_text("one\ntwo\nthree\nfour\nfive\n# backend auth by A\n")
+  (b.folder / "README.md").write_text("# Team\nFrontend auth by B\n")
+  _step(a)
+  _step(b)
+  assert (root / "app.py").read_text().endswith("# backend auth by A\n")
+  assert (root / "README.md").read_text() == "# Team\nFrontend auth by B\n"
+  _step(a)
+  assert (a.folder / "README.md").read_text() == "# Team\nFrontend auth by B\n"  # taken in
+  credit = {(r.path, r.actor_key, r.display_name) for r in _rows(db, project) if r.actor_key.startswith("agent:")}
+  assert credit == {("app.py", a.actor_key, "Claude"), ("README.md", b.actor_key, "Codex")}
+  assert _clashes(db, project) == []
+
+
+def test_two_agents_editing_different_sections_of_one_file_are_combined(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  a, b = _ws(db, project, "agent-a"), _ws(db, project, "agent-b")
+  (a.folder / "app.py").write_text("ONE by A\ntwo\nthree\nfour\nfive\n")
+  (b.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by B\n")
+  _step(a)
+  report = _step(b)
+  assert [o.result for o in report.published] == [pm.MERGED]
+  assert (root / "app.py").read_text() == "ONE by A\ntwo\nthree\nfour\nFIVE by B\n"
+  assert (b.folder / "app.py").read_text() == "ONE by A\ntwo\nthree\nfour\nFIVE by B\n"
+  assert "Combined" in report.note()
+  assert _clashes(db, project) == []
+
+
+def test_two_agents_editing_the_same_lines_keep_both_versions_and_record_the_clash(client, auth, db):
+  project, mo = _project(client, auth)
+  root = _root(db, project)
+  a = _ws(db, project, "agent-a", "Claude")
+  # Mo (a person) edits line two; then the agent, from its older copy, too.
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": "one\ntwo by Mo\nthree\nfour\nfive\n",
+    "expected_revision": _rev("one\ntwo\nthree\nfour\nfive\n"),
+    "opened_revision": _rev("one\ntwo\nthree\nfour\nfive\n"),
+  }).status_code == 200
+  (a.folder / "app.py").write_text("one\ntwo by agent\nthree\nfour\nfive\n")
+  report = _step(a)
+  assert [o.result for o in report.published] == [pm.CLASH]
+  assert (root / "app.py").read_text() == "one\ntwo by agent\nthree\nfour\nfive\n"
+  [clash] = _clashes(db, project)
+  assert project_versions.read(project, clash.replaced_revision) == b"one\ntwo by Mo\nthree\nfour\nfive\n"
+  assert clash.replaced_actor.startswith("member:")
+  assert project_versions.read(project, _rev("one\ntwo by Mo\nthree\nfour\nfive\n")) is not None
+  assert "Same lines" in report.note()
+
+
+def test_a_long_command_writing_in_one_workspace_cannot_overwrite_what_another_publishes(client, auth, db):
+  """Agent A runs a formatter that rewrites app.py over time; meanwhile agent
+  B publishes an edit of app.py. A's command only ever touches A's copy; when
+  A publishes, B's edit is combined in, not overwritten."""
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  a, b = _ws(db, project, "agent-a"), _ws(db, project, "agent-b")
+  formatter = subprocess.Popen(
+    ["bash", "-c", (
+      f"for i in 1 2 3; do printf 'one\\ntwo\\nthree\\nfour\\nfive\\n# formatted pass %s\\n' $i > {a.folder}/app.py; sleep 0.2; done"
+    )],
+  )
+  (b.folder / "app.py").write_text("one by B\ntwo\nthree\nfour\nfive\n")
+  _step(b)
+  assert (root / "app.py").read_text() == "one by B\ntwo\nthree\nfour\nfive\n"
+  assert formatter.wait(timeout=20) == 0
+  assert (root / "app.py").read_text() == "one by B\ntwo\nthree\nfour\nfive\n"  # untouched by the command
+  _step(a)
+  assert (root / "app.py").read_text() == "one by B\ntwo\nthree\nfour\nfive\n# formatted pass 3\n"
+
+
+def test_incoming_changes_reach_files_the_agent_has_not_changed_and_wait_for_the_others(client, auth, db):
+  project, mo = _project(client, auth)
+  a = _ws(db, project, "agent-a")
+  for path, old, new in (("README.md", "# Team\n", "# Team by Mo\n"),
+                         ("app.py", "one\ntwo\nthree\nfour\nfive\n", "one\ntwo\nthree\nfour\nfive by Mo\n")):
+    assert client.put(f"/api/projects/{project}/file?path={path}", headers=mo, json={
+      "content": new, "expected_revision": _rev(old), "opened_revision": _rev(old)}).status_code == 200
+  # The agent is in the middle of editing app.py when the step runs.
+  (a.folder / "app.py").write_text("one by agent\ntwo\nthree\nfour\nfive\n")
+  report = asyncio.run(agent_workspaces.step(a, take_in=False))
+  assert [o.result for o in report.published] == [pm.MERGED]
+  report = _step(a)
+  assert report.incoming == ["README.md", "app.py"]
+  assert (a.folder / "README.md").read_text() == "# Team by Mo\n"
+  assert (a.folder / "app.py").read_text() == "one by agent\ntwo\nthree\nfour\nfive by Mo\n"
+  assert "Read them again" in report.note()
+
+
+def test_publication_is_idempotent_across_a_lost_bookkeeping_write(client, auth, db, monkeypatch):
+  project, _mo = _project(client, auth)
+  a = _ws(db, project, "agent-a")
+  (a.folder / "app.py").write_text("published once\n")
+  real = agent_workspaces._write_bases
+  calls = {"n": 0}
+
+  def lose_first(ws, bases, *rest):
+    calls["n"] += 1
+    if calls["n"] == 1:
+      raise OSError("crash before the bases were saved")
+    real(ws, bases, *rest)
+
+  monkeypatch.setattr(agent_workspaces, "_write_bases", lose_first)
+  with pytest.raises(OSError):
+    _step(a)
+  monkeypatch.setattr(agent_workspaces, "_write_bases", real)
+  before = len(_rows(db, project))
+  report = _step(a)
+  assert [o.result for o in report.published] == [pm.UNCHANGED]
+  assert len(_rows(db, project)) == before
+  assert len([r for r in _rows(db, project) if r.revision == _rev("published once\n")]) == 1
+
+
+def test_a_background_process_writing_after_its_tool_call_is_published(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  chat_id = f"agent-bg-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+
+  async def run():
+    async with agent_workspaces.session(chat_id) as ws:
+      subprocess.Popen(["bash", "-c", f"sleep 0.5; echo generated > {ws.folder}/gen.txt"])
+      deadline = time.monotonic() + 20
+      while time.monotonic() < deadline and not (root / "gen.txt").exists():
+        await asyncio.sleep(0.2)
+
+  asyncio.run(run())
+  assert (root / "gen.txt").read_text() == "generated\n"
+  [row] = [r for r in _rows(db, project) if r.path == "gen.txt"]
+  assert row.actor_key == f"agent:{chat_id}"
+
+
+# -- isolation (the room itself is tested in test_project_agent_access) -----------------
+
+def _run(ws, script: str) -> int:
+  return subprocess.run(["bash", "-c", script], cwd=ws.folder, capture_output=True, timeout=60).returncode
+
+
+def test_destructive_git_in_a_workspace_touches_nobody_else(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  assert client.post(f"/api/projects/{project}/git/init", headers=auth).status_code == 200
+  a, b = _ws(db, project, "agent-a"), _ws(db, project, "agent-b")
+  history = subprocess.run(["git", "-C", str(root), "log", "--format=%H"], capture_output=True, text=True).stdout
+  assert _run(a, (
+    f"cd {a.folder} && git reset -q --hard && git branch -m wrecked && git reflog expire --expire=now --all "
+    "&& git gc -q --prune=now && rm -rf .git"
+  )) == 0
+  assert not (a.folder / ".git").exists()
+  assert subprocess.run(["git", "-C", str(root), "log", "--format=%H"], capture_output=True, text=True).stdout == history
+  assert subprocess.run(["git", "-C", str(b.folder), "log", "--format=%H"], capture_output=True, text=True).stdout == history
+
+
+def test_removing_many_files_at_once_waits_for_the_owner_and_everything_else_publishes(client, auth, db):
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(8)}
+  project, _mo = _project(client, auth, files=files)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-rm")
+  for i in range(6):
+    (ws.folder / f"f{i}.txt").unlink()
+  (ws.folder / "f7.txt").write_text("edited\n")
+  report = _step(ws)
+  held = [f"f{i}.txt" for i in range(6)]
+  assert report.held_deletions == held and "request_deletion_confirmation" in report.note()
+  assert all((root / path).exists() for path in held)
+  assert (root / "f7.txt").read_text() == "edited\n"  # the rest still published
+  assert _step(ws).held_deletions == held              # stays held, step after step
+  agent_workspaces.confirm_deletions(ws, held)
+  assert _step(ws).held_deletions == []
+  assert not any((root / path).exists() for path in held)
+
+
+def test_keeping_held_removals_puts_the_files_back_in_the_workspace(client, auth, db):
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(6)}
+  project, _mo = _project(client, auth, files=files)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-keep")
+  for i in range(5):
+    (ws.folder / f"f{i}.txt").unlink()
+  assert len(_step(ws).held_deletions) == 5
+  restored = agent_workspaces.restore_held_deletions(ws, agent_workspaces.held_deletions(ws))
+  assert sorted(restored) == [f"f{i}.txt" for i in range(5)]
+  assert (ws.folder / "f0.txt").read_text() == "file 0\n"
+  report = _step(ws)
+  assert report.held_deletions == [] and all((root / f"f{i}.txt").exists() for i in range(6))
+
+
+def test_removing_a_few_files_publishes_as_before(client, auth, db):
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(8)}
+  project, _mo = _project(client, auth, files=files)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-few")
+  for i in range(2):
+    (ws.folder / f"f{i}.txt").unlink()
+  assert _step(ws).held_deletions == []
+  assert not (root / "f0.txt").exists() and not (root / "f1.txt").exists()
+
+
+def test_a_chat_purged_past_recovery_takes_its_copy_with_it(client, auth, db):
+  from app.chat_retention import _purge_chat_storage
+  project, _mo = _project(client, auth)
+  kept, gone = _ws(db, project, "agent-kept"), _ws(db, project, "agent-gone")
+  _purge_chat_storage(gone.chat_id)
+  assert kept.folder.exists() and not gone.folder.parent.exists()
+
+
+# -- an agent always continues from the latest authoritative version ------------------
+
+FILE = "one\ntwo\nthree\nfour\nfive\n"
+
+
+def test_after_combining_the_publishing_agents_workspace_holds_the_combined_file(client, auth, db):
+  """Claude publishes first; Codex publishes an edit of another section and
+  the gateway combines them. Before Codex's next tool call (the step that
+  follows this one) its workspace already holds the combined file, and the
+  next step has nothing left to publish."""
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  claude, codex = _ws(db, project, "claude", "Claude"), _ws(db, project, "codex", "Codex")
+  (claude.folder / "app.py").write_text("ONE by Claude\ntwo\nthree\nfour\nfive\n")
+  (codex.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Codex\n")
+  _step(claude)
+  report = _step(codex)
+  combined = "ONE by Claude\ntwo\nthree\nfour\nFIVE by Codex\n"
+  assert [(o.path, o.result) for o in report.published] == [("app.py", pm.MERGED)]
+  assert (root / "app.py").read_text() == combined
+  assert (codex.folder / "app.py").read_text() == combined
+  assert _step(codex).published == []  # converged: nothing republished
+  assert _step(claude).incoming == ["app.py"] and (claude.folder / "app.py").read_text() == combined
+
+
+def test_after_a_clash_the_other_persons_brought_back_edit_reaches_the_workspace(client, auth, db):
+  from app import edit_clashes
+  project, mo = _project(client, auth)
+  claude = _ws(db, project, "claude", "Claude")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": "one\ntwo by Mo\nthree\nfour\nfive\n", "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  (claude.folder / "app.py").write_text("one\ntwo by Claude\nthree\nfour\nfive\n")
+  _step(claude)
+  [clash] = _clashes(db, project)
+  db.query(models.ProjectEditClash).filter_by(id=clash.id).update({"state": edit_clashes.REPLACED})
+  db.commit()
+  assert client.post(f"/api/projects/{project}/clashes/{clash.id}", headers=mo, json={"action": "restore"}).status_code == 200
+  report = _step(claude)
+  assert report.incoming == ["app.py"]
+  assert (claude.folder / "app.py").read_text() == "one\ntwo by Mo\nthree\nfour\nfive\n"
+
+
+def test_a_background_publish_is_followed_by_the_combined_file_at_the_next_tool_boundary(client, auth, db):
+  """The watcher publishes between tool calls without touching the files a
+  running command may be writing; the combined result arrives at the step
+  after the next tool call."""
+  project, _mo = _project(client, auth)
+  claude, codex = _ws(db, project, "claude"), _ws(db, project, "codex")
+  (claude.folder / "app.py").write_text("ONE by Claude\ntwo\nthree\nfour\nfive\n")
+  _step(claude)
+  (codex.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Codex\n")
+  background = asyncio.run(agent_workspaces.step(codex, take_in=False))
+  assert [o.result for o in background.published] == [pm.MERGED]
+  assert (codex.folder / "app.py").read_text() == "one\ntwo\nthree\nfour\nFIVE by Codex\n"  # untouched mid-command
+  boundary = _step(codex)
+  assert boundary.incoming == ["app.py"]
+  assert (codex.folder / "app.py").read_text() == "ONE by Claude\ntwo\nthree\nfour\nFIVE by Codex\n"
+
+
+def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_silently_stale(client, auth, db):
+  project, mo = _project(client, auth)
+  claude = _ws(db, project, "claude")
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": "one\ntwo\nthree\nfour\nfive by Mo\n", "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  # The agent's command changed the file after this step's publish ran.
+  (claude.folder / "app.py").write_text("one by Claude\ntwo\nthree\nfour\nfive\n")
+  incoming, waiting = agent_workspaces._take_in(claude)
+  assert incoming == [] and waiting == ["app.py"]
+  note = agent_workspaces.StepReport(waiting=waiting).note()
+  assert "app.py" in note and "combined when your changes publish" in note
+  # ...and the very next step publishes, combines and brings the result in.
+  report = _step(claude)
+  assert (claude.folder / "app.py").read_text() == "one by Claude\ntwo\nthree\nfour\nfive by Mo\n"
+  assert report.waiting == []
+
+
+# -- Codex hears of others' changes through its tool hook ------------------------------
+
+def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
+  """Notes come from the agent's own copy (agent_workspaces.step_note); a chat
+  with none has nothing to be told."""
+  from app import auth as auth_module
+  owner = db.query(models.Owner).first()
+  token = auth_module.create_agent_token("codex-chat", owner.username, token_epoch=owner.token_epoch)
+  headers = {"Authorization": f"Bearer {token}"}
+  assert client.get("/api/project-agent/someone-else/notes", headers=headers).status_code == 403
+  mine = client.get("/api/project-agent/codex-chat/notes", headers=headers)
+  assert mine.status_code == 200 and mine.json() == {"note": None}
+  # A plain owner token is not an agent run.
+  assert client.get("/api/project-agent/codex-chat/notes", headers=auth).status_code == 403
+
+
+def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
+  import importlib.util
+  import io
+  import sys
+  from pathlib import Path
+  script = Path(__file__).resolve().parents[1] / "scripts" / "codex_owner_card_hook.py"
+  spec = importlib.util.spec_from_file_location("codex_owner_card_hook_under_test", script)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  monkeypatch.setenv("CHAT_ID", "codex-chat")
+  calls = []
+
+  def fake_call(method, path, payload=None, **_):
+    calls.append((method, path))
+    return {"note": "Others changed n.txt (Mo)."}
+
+  monkeypatch.setattr(module, "_agent_api_call", fake_call)
+  monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+    "hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "apply_patch", "tool_response": "ok",
+  })))
+  out = io.StringIO()
+  monkeypatch.setattr(sys, "stdout", out)
+  module.main()
+  printed = json.loads(out.getvalue().strip().splitlines()[-1])
+  assert printed == {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "Others changed n.txt (Mo)."}}
+  assert ("GET", "/api/project-agent/codex-chat/notes") in calls
