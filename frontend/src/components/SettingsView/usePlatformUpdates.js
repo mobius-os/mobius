@@ -55,6 +55,34 @@ async function reloadShell() {
   } catch { return false }
 }
 
+const REPAIR_LINK_KEY = 'mobius:platform-update-repair-link'
+
+function readRepairLink() {
+  try {
+    const link = JSON.parse(sessionStorage.getItem(REPAIR_LINK_KEY))
+    if (typeof link?.chatId === 'string' && typeof link.targetSha === 'string') return link
+  } catch { /* Settings still works without session storage. */ }
+  return null
+}
+
+function saveRepairLink(repair) {
+  try {
+    if (!repair?.targetSha) sessionStorage.removeItem(REPAIR_LINK_KEY)
+    else {
+      const { chatId, fingerprint, targetSha, operation, unavailable } = repair
+      sessionStorage.setItem(REPAIR_LINK_KEY, JSON.stringify({ chatId, fingerprint, targetSha, operation, unavailable }))
+    }
+  } catch { /* The current mounted view still has the link. */ }
+}
+
+// A parked or rolled-back target takes priority over a release waiting
+// behind it. A finish review instead falls back to the installed release.
+function currentReviewTarget(platform, operation) {
+  return platform?.unfinished_update?.target_sha
+    || (platform?.state === 'rolled_back' ? platform.rollback_target_sha : null)
+    || (operation === 'finish' ? platform?.installed_release_sha : platform?.checked_target_sha)
+}
+
 export default function usePlatformUpdates({ active, refreshToken, chooseAgent }) {
   const queryClient = useQueryClient()
   const versionQuery = versionQueries.current.useQuery()
@@ -77,7 +105,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [reconnect, setReconnect] = useState(null)
   const [slow, setSlow] = useState(false)
   const [failedUpdate, setFailedUpdate] = useState(null)
-  const [repair, setRepair] = useState(null)
+  const [repair, setRepair] = useState(readRepairLink)
   const pending = useRef(false)
   // Reads and confirmed action results share a sequence. A passive request
   // can be in flight when Check, Apply, or a replacement commits newer state.
@@ -129,14 +157,18 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
 
   const followRepairChat = useCallback((chatId, fingerprint = null, preview = null) => {
     setRepair(previous => previous?.chatId === chatId && previous.fingerprint === fingerprint
-      && previous.preview === preview && !previous.unavailable
-      ? previous : { chatId, fingerprint, preview })
+      && (!preview || previous.preview === preview) && !previous.unavailable
+      ? previous : { chatId, fingerprint, preview, targetSha: preview?.target_sha, operation: preview?.operation })
   }, [])
   const forgetRepairChat = useCallback(chatId => {
     setRepair(previous => previous?.chatId === chatId && !previous.unavailable
       ? { ...previous, unavailable: true } : previous)
   }, [])
-  const repairChatId = repair?.unavailable ? null : repair?.chatId
+  useEffect(() => { saveRepairLink(repair) }, [repair])
+  // A saved link is not evidence that the same release is still current.
+  const currentRepair = !repair?.targetSha || (!platform?.status_unavailable
+    && currentReviewTarget(platform, repair.operation) === repair.targetSha) ? repair : null
+  const repairChatId = currentRepair?.unavailable ? null : currentRepair?.chatId
   const repairPreview = failedUpdate?.preview || repair?.preview
   const reviewedRepairKind = failedUpdate?.kind || (reviewedUpdateUsesContainerRebuild(repairPreview) ? 'rebuild' : 'apply')
   useEffect(() => {
@@ -151,15 +183,15 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   useEffect(() => {
     // A chat event is a reason to read status, not proof the repair worked.
     // Retire this error only after the actual reviewed target is current.
-    const target = repairPreview?.target_sha
+    const target = repairPreview?.target_sha || repair?.targetSha
     if (!target || busy || platform?.status_unavailable || platform?.state !== 'up_to_date'
       || platform.unfinished_update || platform.activation?.required_actions?.length
       || platform.contained_upstream_sha !== target) return
     if (rebuild?.state === 'needs_recovery' || (reviewedRepairKind === 'rebuild'
       && (rebuild?.status_unavailable || rebuild?.state !== 'succeeded' || rebuild.expected_sha !== target))) return
     if (failedUpdate) clearError()
-    setRepair(previous => previous?.preview?.target_sha === target ? null : previous)
-  }, [busy, clearError, failedUpdate, platform, rebuild, repairPreview, reviewedRepairKind])
+    setRepair(previous => previous?.targetSha === target ? null : previous)
+  }, [busy, clearError, failedUpdate, platform, rebuild, repair, repairPreview, reviewedRepairKind])
 
   useEffect(() => {
     if (!active) return
@@ -451,13 +483,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     finally { pending.current = false; setPhase('idle') }
   }
 
-  // A parked update takes priority over a release waiting behind it. Without
-  // one, match an incoming review to the selected release, or a finish
-  // review to the installed release it was completing. A source rollback
-  // names the failed release, which can differ from the latest release.
-  const currentTarget = platform?.unfinished_update?.target_sha
-    || (platform?.state === 'rolled_back' ? platform.rollback_target_sha : null)
-    || (repairPreview?.operation === 'finish' ? platform?.installed_release_sha : platform?.checked_target_sha)
+  const currentTarget = currentReviewTarget(platform, repairPreview?.operation)
   const currentRepairPreview = repairPreview?.target_sha && currentTarget === repairPreview.target_sha ? repairPreview : null
   const finish = platform?.unfinished_update
   // Once this exact Apply target is installed and the server is offering
@@ -474,6 +500,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair, obsoleteReviewError, resolverChatMissing,
+    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, resolverChatMissing,
   }
 }

@@ -184,10 +184,11 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     update = usePlatformUpdates({ active: true, chooseAgent: async () => ({ model: 'example-model' }) })
     return h(PlatformUpdatesView, { update, previewHostRef: hostRef, onOpenChat() {} })
   }
-  const view = mount(h(QueryClientProvider, { client },
+  const settings = shown => h(QueryClientProvider, { client },
     h('div', { ref: node => { if (node) node.clientWidth = 1400; hostRef.current = node } },
-      h('div', { className: 'settings' }, h(Controller)))))
-  return { view, client, update: () => update, calls, repairRequests, sentRepairs, missingChats,
+      h('div', { className: 'settings' }, shown && h(Controller))))
+  const view = mount(settings(true))
+  return { view, settings, client, update: () => update, calls, repairRequests, sentRepairs, missingChats,
     setPlatform: value => { platform = { checked_target_sha: reviewedTarget, ...value } },
     setRebuild: value => { rebuild = value },
     holdStatus: () => {
@@ -403,6 +404,36 @@ test('a repair started before Apply remains the one read-only chat Settings can 
   click(button('Fix with an agent'))
   await find(view, 'Update repair agent-2')
   assert.equal(sentRepairs.size, 2, 'only a fresh review and deliberate repair start a replacement')
+})
+
+test('returning to Settings can reopen the confirmed repair for the same release without sending again', async () => {
+  const { view, settings, button, setPlatform, holdStatus, calls, sentRepairs } = controllerFixture({
+    state: 'available', available: true, installed_release_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-1')
+  click(view.container.querySelector('.integrated-chat__open'))
+  view.rerender(settings(false))
+  const resumeStatus = holdStatus()
+  view.rerender(settings(true))
+  assert.equal(button('Open chat'), undefined, 'the query cache alone must not revive the link')
+  await act(async () => {
+    resumeStatus({ state: 'available', available: true, checked_target_sha: reviewedTarget })
+  })
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(calls.filter(path => path === '/chats').length, 1)
+  assert.equal(sentRepairs.size, 1)
+
+  view.rerender(settings(false))
+  setPlatform({ state: 'available', available: true, checked_target_sha: 'c'.repeat(40) })
+  view.rerender(settings(true))
+  await act(async () => {})
+  assert.equal(button('Open chat'), undefined, 'a different release must not revive the link')
+  assert.ok(button('Review update'))
 })
 
 test('lost Apply recovery can use a successful status read superseded for display', async () => {

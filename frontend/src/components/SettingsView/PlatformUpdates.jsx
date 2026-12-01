@@ -74,7 +74,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   // A review is useful for identifying its chat, not for deciding what the
   // release needs now. With no current blocker, keep that chat secondary.
   const previousRepair = !repairReason && !conflict && !settling && !finishingWithRestart && onOpenChat
-    && update.repairPreview && update.repair?.preview === update.repairPreview
+    && update.repair?.targetSha
     && !update.repair.unavailable ? update.repair : null
 
   useEffect(() => {
@@ -113,15 +113,19 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
-  function showRepairChat(chatId, fingerprint, preview, opener = actionRef.current) {
+  function openRepairPreview(chatId, opener = actionRef.current) {
     if (!chatId || !activeRef.current) return
     setReview(null)
     if (!previewHostRef?.current) {
       onOpenChat?.(chatId)
       return
     }
-    update.followRepairChat?.(chatId, fingerprint, preview)
     setChatPreview({ id: chatId, opener: { current: opener } })
+  }
+  function showRepairChat(chatId, fingerprint, preview, opener) {
+    if (!chatId || !activeRef.current) return
+    update.followRepairChat?.(chatId, fingerprint, preview)
+    openRepairPreview(chatId, opener)
   }
   async function resolveInPreview(agent) { showRepairChat(await update.resolve(agent)) }
   async function resumeInPreview(event) {
@@ -198,7 +202,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         )}
         {previousRepair && (
           <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
-            disabled={busy} onClick={event => showRepairChat(previousRepair.chatId, previousRepair.fingerprint, previousRepair.preview, event.currentTarget)}>
+            disabled={busy} onClick={event => openRepairPreview(previousRepair.chatId, event.currentTarget)}>
             Open chat
           </button>
         )}
