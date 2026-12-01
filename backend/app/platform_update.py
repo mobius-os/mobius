@@ -398,6 +398,8 @@ class PlatformStatus(TypedDict):
   # the owner straight to it. None unless ``state == "conflict"`` AND the id was
   # recorded.
   conflict_chat_id: str | None
+  legacy_conflict: NotRequired[bool]
+  clearable_legacy_episode: NotRequired[str | None]
   # Backlog signal for an in-flight update: true when ``unfinished_update``
   # is pinned to a release (resolving, prepared/finishing or settling) and
   # the selected release strictly descends it. It stays false for an ordinary
@@ -4003,7 +4005,18 @@ def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
   _completed_resolver_path(repo).unlink(missing_ok=True)
 
 
-def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
+def _clearable_legacy_episode(repo: Path, flag: dict) -> str | None:
+  """Only an orphan marker, never a candidate or native merge, can be cleared."""
+  if (not flag or flag.get("upstream") or flag.get("overlay") or flag.get("chat_id")
+      or read_prepared_update() is not None or _overlay_candidate_path(repo).exists()
+      or _reconcile_in_progress(repo)):
+    return None
+  return flag.get("resolver_episode")
+
+
+def cancel_unfinished_update(
+  repo: Path = PLATFORM_REPO, *, legacy_episode: str | None = None,
+) -> None:
   """Drop an update that has not been swapped in yet.
 
   Until the swap the live checkout is untouched, whether the update is parked
@@ -4012,6 +4025,12 @@ def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
   booted and its late edits must merge back instead.
   """
   with _reconcile_flock():
+    if legacy_episode is not None:
+      flag = _read_conflict_flag() or {}
+      if _clearable_legacy_episode(repo, flag) != legacy_episode:
+        raise PlatformUpdateError("The legacy update record changed. Recheck status before clearing it.")
+      CONFLICT_FLAG.unlink()
+      return
     pending = unfinished_update(repo)
     if pending is None:
       return
@@ -6068,6 +6087,8 @@ def platform_status(
       upstream_checked_at=upstream_checked_at,
       seed_required=False,
       conflict_paths=paths, conflict_chat_id=flag.get("chat_id"),
+      legacy_conflict=not bool(flag.get("upstream")),
+      clearable_legacy_episode=_clearable_legacy_episode(repo, flag),
       newer_updates_available=newer_available,
       rollback_target_sha=None, rollback_error=None,
       recovery_refs=recovery_refs,
@@ -6646,12 +6667,14 @@ def _apply_platform_update_sync(
           else None
         )
         chat_id = existing_chat_id
-        _write_conflict_flag(
-          target,
-          res.conflict_paths or existing_conflict.get("paths") or [],
-          existing_chat_id,
-          overlay=res.overlay,
-        )
+        paths = res.conflict_paths or existing_conflict.get("paths") or []
+        current_flag = _read_conflict_flag() or {}
+        # A repeated Apply can return the parked conflict without touching its
+        # candidate. Do not republish the same binding and invalidate its episode.
+        if (not current_flag or current_flag.get("upstream") != target
+            or current_flag.get("paths") != paths or current_flag.get("chat_id") != existing_chat_id
+            or current_flag.get("overlay") != res.overlay):
+          _write_conflict_flag(target, paths, existing_chat_id, overlay=res.overlay)
         state = PlatformUpdateState.CONFLICT
       elif res.status == "rolled_back":
         state = PlatformUpdateState.ROLLED_BACK

@@ -2931,6 +2931,29 @@ async def test_apply_conflict_waits_for_owner_before_opening_chat(
   assert flag["paths"] == ["backend/app/main.py"]
 
 
+def test_only_the_observed_orphan_legacy_conflict_can_be_cleared(clone_env):
+  _origin, platform = clone_env
+  served = _served_sha(platform)
+  pu._write_conflict_flag(None, ["backend/app/main.py"])
+  before = pu.platform_status(platform)
+  assert before["legacy_conflict"] and before["unfinished_update"] is None
+  episode = before["clearable_legacy_episode"]
+  assert episode
+
+  pu._write_conflict_flag(None, ["backend/app/main.py"], overlay={"mode": "net"})
+  assert pu.platform_status(platform)["clearable_legacy_episode"] is None
+  with pytest.raises(pu.PlatformUpdateError, match="The legacy update record changed"):
+    pu.cancel_unfinished_update(platform, legacy_episode=episode)
+  assert pu.CONFLICT_FLAG.exists()
+
+  pu._write_conflict_flag(None, ["backend/app/main.py"])
+  current = pu.platform_status(platform)["clearable_legacy_episode"]
+  assert current and current != episode
+  pu.cancel_unfinished_update(platform, legacy_episode=current)
+  assert not pu.CONFLICT_FLAG.exists()
+  assert _served_sha(platform) == served
+
+
 @pytest.mark.asyncio
 async def test_platform_conflict_resolver_chat_is_click_gated(
   monkeypatch, clone_env,
@@ -6206,11 +6229,14 @@ def test_a_parked_update_is_the_only_one_until_it_finishes(clone_env):
   plan = _apply_plan(current, pinned, platform)
   plan.pop("repo")
 
-  assert pu.park_update_for_agent(**plan, repo=platform) == {
+  parked = pu.park_update_for_agent(**plan, repo=platform)
+  assert parked == {
     "target_sha": pinned, "stage": "resolve", "action": "replace",
-    "cancellable": True,
+    "cancellable": True, "resolver_target_sha": pinned,
+    "resolver_episode": parked["resolver_episode"],
   }
-  assert pu.platform_status(platform)["unfinished_update"]["target_sha"] == pinned
+  assert len(parked["resolver_episode"]) == 64
+  assert pu.platform_status(platform)["unfinished_update"] == parked
 
   newer = _advance_origin(origin, edits={"release.txt": "newer\n"})
   pu._fetch(platform)

@@ -1,7 +1,7 @@
 /** Owns update requests and reconnects; durable rebuild state stays with its controller. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { api } from '../../api/client.js'
+import { api, apiFetch } from '../../api/client.js'
 import { platformStatusQueries, versionQueries } from '../../hooks/queries.js'
 import { rebuildIsActive, rebuildRequestOutcome } from '../../lib/containerRebuild.js'
 import { observedApplyResult, waitForApplyOutcome } from '../../lib/platformApplyObservation.js'
@@ -356,7 +356,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const boundResolverId = confirmedResolver?.id || platform?.conflict_chat_id
   const resolverChatMissing = !!(boundResolverId && boundResolverId === unavailableChatId)
   const resolverChatId = resolverChatMissing ? null : boundResolverId
-  const resolverWriteNeedsRecheck = repairStatusUnverified || !sourceVerified() || !resolverEpisode(platform)
+  const resolverStatusUnverified = repairStatusUnverified || !sourceVerified()
+  const resolverWriteNeedsRecheck = resolverStatusUnverified || !resolverEpisode(platform)
   const resolverNeedsRecheck = resolverWriteNeedsRecheck && !resolverChatId
   useEffect(() => {
     if (!active) return undefined
@@ -687,6 +688,21 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const resolve = (selectedAgent, parked, parkRequest) => openResolver({ selectedAgent, parked, parkRequest })
   const resume = () => openResolver({ resume: true })
 
+  async function clearLegacyConflict(episode) {
+    if (pending.current || busy || !episode || !sourceVerified()
+      || episode !== latestPlatform.current?.clearable_legacy_episode) return
+    pending.current = true
+    setPhase('cancelling'); clearError()
+    try {
+      await responseBody(await apiFetch(`/platform/unfinished-update?legacy_episode=${encodeURIComponent(episode)}`, { method: 'DELETE' }))
+    } catch (cause) {
+      setError(cause.message || 'Could not clear this old update record.')
+    } finally {
+      await refreshPlatform()
+      pending.current = false; setPhase('idle')
+    }
+  }
+
   // Until an update is swapped in the live source is untouched, so dropping it
   // is always safe; it is the exit from a resolver that cannot finish.
   async function cancel() {
@@ -754,7 +770,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, failure, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck, resolverWriteNeedsRecheck, captureParkRequest,
+    recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck, resolverWriteNeedsRecheck, resolverStatusUnverified, captureParkRequest, clearLegacyConflict,
     beginRepairAdmission, pendingRepairs, canContinueReview, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,
   }
 }

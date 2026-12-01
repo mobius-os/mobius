@@ -167,8 +167,11 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     update.restart()
   }
 
+  const legacyRecovery = platform?.legacy_conflict && !resolverId
   const primary = conflict
-    ? update.resolverNeedsRecheck
+    ? legacyRecovery && platform.clearable_legacy_episode && !update.resolverStatusUnverified
+      ? { label: 'Clear old update record', act: () => update.clearLegacyConflict(platform.clearable_legacy_episode) }
+      : update.resolverNeedsRecheck
       ? { label: 'Recheck status', act: update.recheckRepairStatus }
       : { label: update.resolverChatMissing ? 'Start a new chat'
       : resolverId ? 'Finish in chat' : 'Finish update', act: resolveInPreview }
@@ -210,7 +213,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
             onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
         ) : (
-          <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} onClick={primary.act}>
+          <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat && !legacyRecovery)} onClick={primary.act}>
             {busy ? (phase === 'checking' ? 'Checking…' : phase === 'restarting' ? 'Restarting…' : phase === 'cancelling' ? 'Cancelling…' : 'Updating…') : primary.label}
           </button>
         )}
@@ -259,7 +262,12 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           )}
         </div>
       )}
-      {conflict && update.resolverNeedsRecheck && !review && <p role="status" className="platform-updates__description">
+      {legacyRecovery && !review && <p role="status" className="platform-updates__description">
+        This older update did not record its target. {platform.clearable_legacy_episode
+          ? 'Clear the old record to check for updates again. This leaves your installed code unchanged.'
+          : 'Use your deployment’s recovery tools to inspect it before trying another update.'}
+      </p>}
+      {conflict && !legacyRecovery && update.resolverNeedsRecheck && !review && <p role="status" className="platform-updates__description">
         Möbius couldn’t verify which update still needs a resolver. Recheck before starting a chat.
       </p>}
       {packageWarning && !review && (

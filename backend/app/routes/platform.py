@@ -373,13 +373,17 @@ async def park_platform_update_for_agent(
   status_code=204,
 )
 async def cancel_unfinished_platform_update(
+  legacy_episode: str | None = None,
   _: models.Owner = Depends(get_current_owner_for_full_access_control),
 ) -> None:
   """Drop an update that has not been swapped in; the live checkout never changed."""
   try:
     # A replacement that already ended must not keep the update bound.
-    await deployment_control.release_ended_binding()
-    await asyncio.to_thread(platform_update.cancel_unfinished_update)
+    if legacy_episode is None:
+      await deployment_control.release_ended_binding()
+      await asyncio.to_thread(platform_update.cancel_unfinished_update)
+    else:
+      await asyncio.to_thread(platform_update.cancel_unfinished_update, legacy_episode=legacy_episode)
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code, detail={"code": exc.code, "message": exc.message},

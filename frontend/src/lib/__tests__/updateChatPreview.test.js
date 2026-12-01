@@ -115,7 +115,7 @@ test('hiding Settings closes the preview and does not revive it when returning',
 const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
 const reviewedTarget = 'b'.repeat(40)
 function resolverFixtureStatus(status) {
-  if (status.state !== 'conflict') return status
+  if (status.state !== 'conflict' || status.legacy_conflict) return status
   const unfinished = status.unfinished_update || { stage: 'resolve', action: 'restart', target_sha: status.checked_target_sha || reviewedTarget }
   return { ...status, unfinished_update: { resolver_episode: 'd'.repeat(64), resolver_target_sha: unfinished.target_sha, ...unfinished } }
 }
@@ -152,6 +152,12 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
         return held
       }
       return reply(resolverFixtureStatus(platform))
+    }
+    if (path.startsWith('/platform/unfinished-update?legacy_episode=')) {
+      assert.equal(options.method, 'DELETE')
+      assert.equal(path.split('=')[1], platform.clearable_legacy_episode)
+      platform = { state: 'up_to_date' }
+      return reply({}, 204)
     }
     if (path === '/platform/conflict-resolver-chat') {
       const request = JSON.parse(options.body)
@@ -318,6 +324,19 @@ test('a status read started before Park cannot discard its confirmed resolver', 
   assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
   await act(async () => { stale({ state: 'available', available: true, checked_target_sha: reviewedTarget }); confirm('repair-1') })
   await find(view, 'Update repair repair-1')
+})
+
+test('a legacy conflict offers explicit marker recovery rather than starting an agent', async () => {
+  const { button, calls } = controllerFixture({
+    state: 'conflict', legacy_conflict: true, clearable_legacy_episode: 'e'.repeat(64),
+  })
+  await act(async () => {})
+  assert.equal(button('Finish update'), undefined)
+  click(button('Clear old update record'))
+  await act(async () => {})
+  assert.ok(calls.includes(`/platform/unfinished-update?legacy_episode=${'e'.repeat(64)}`))
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+  assert.ok(button('Check for updates'))
 })
 
 test('a late Park reply cannot replace a newer parked release or start its resolver', async () => {
