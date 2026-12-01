@@ -573,6 +573,8 @@ ROOM_ENV = (
   "CHAT_ID",
   "MOBIUS_RUN_TOKEN",
   "MOBIUS_RUN_MARKER",
+  # The chat's deliverables inbox, the one place a room hands over files.
+  "MOBIUS_GENERATED_DIR",
   # A helper defaults to its parent's provider and model (spawn_agent).
   "MOBIUS_AGENT_PROVIDER",
   "MOBIUS_AGENT_MODEL",
@@ -629,6 +631,11 @@ class Room:
   config: Path  # settings Möbius writes for the runtime; read-only inside
   data: Path | None  # the app's files, read-only or writable by role
   url: str  # this server as the room reaches it (room_url)
+  # The chat's deliverables inbox ($MOBIUS_GENERATED_DIR), writable. Safe to
+  # open: the room may leave only ordinary files there, and Möbius copies
+  # out only flat regular files, never following a link
+  # (generated_files._freeze_file).
+  outbox: Path
 
   @classmethod
   def for_run(
@@ -638,6 +645,7 @@ class Room:
     chat_dir: Path,
     scratch: Path,
     storage_dir: Path,
+    outbox: Path,
   ) -> "Room":
     home = chat_dir / "agent-rooms" / role.grant
     for sub in (".claude", ".codex"):
@@ -650,7 +658,7 @@ class Room:
     if role.spec.data is not None:
       storage_dir.mkdir(parents=True, exist_ok=True)
       data = storage_dir
-    return cls(role, home, tmp, config, data, room_url())
+    return cls(role, home, tmp, config, data, room_url(), outbox)
 
   @property
   def cwd(self) -> Path:
@@ -706,6 +714,7 @@ class Room:
     ]
     if self.data is not None:
       args += ["--rw" if self.role.spec.data == "write" else "--ro", str(self.data)]
+    args += ["--rw", str(self.outbox)]
     for name in ROOM_ENV:
       args += ["--keep-env", name]
     return [*args, "--"]

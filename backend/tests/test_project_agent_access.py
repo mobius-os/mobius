@@ -182,7 +182,7 @@ def test_only_a_bearer_naming_its_project_is_a_room_key():
 def test_the_project_prompt_states_its_reach_and_carries_the_project_context(tmp_path):
   from app.agent_roles import Room
   role = AgentRole("read", ("ask",), "")
-  room = Room.for_run(role, chat_dir=tmp_path / "chat", scratch=tmp_path / "s", storage_dir=tmp_path / "files")
+  room = Room.for_run(role, chat_dir=tmp_path / "chat", scratch=tmp_path / "s", storage_dir=tmp_path / "files", outbox=tmp_path / "out")
   prompt = project_agent_access.system_prompt(
     role, project_name="Game", room=room, context="<project_context>x</project_context>", custom=None,
   )
@@ -191,7 +191,7 @@ def test_the_project_prompt_states_its_reach_and_carries_the_project_context(tmp
   assert "<project_context>" in prompt and "owner_input" in prompt
   empty = project_agent_access.system_prompt(
     AgentRole("tools", (), ""), project_name="Game",
-    room=Room.for_run(AgentRole("tools", (), ""), chat_dir=tmp_path / "c2", scratch=tmp_path / "s2", storage_dir=tmp_path / "f2"),
+    room=Room.for_run(AgentRole("tools", (), ""), chat_dir=tmp_path / "c2", scratch=tmp_path / "s2", storage_dir=tmp_path / "f2", outbox=tmp_path / "o2"),
     context="<project_context>secret</project_context>", custom=None,
   )
   assert "secret" not in empty and "empty folder" in empty

@@ -232,3 +232,74 @@ def test_creating_an_app_chat_echoes_its_access_so_the_app_can_confirm_it(
   _accept_first_turns(monkeypatch)
   started = _start(client, token, "slack:T1:C1:4.0:limited", agent_access=LIMITED)
   assert started.status_code == 200 and started.json()["chat_id"] == created.json()["id"]
+
+
+def _outbox_room(tmp_path):
+  from app import generated_files
+  from app.agent_roles import Room
+
+  data_dir = str(tmp_path / "data")
+  outbox = generated_files.output_dir(data_dir, "c1", create=True)
+  room = Room.for_run(
+    AgentRole("tools", ("web",), "why"),
+    chat_dir=generated_files.chat_folder(data_dir, "c1"),
+    scratch=tmp_path / "scratch", storage_dir=tmp_path / "apps" / "7", outbox=outbox,
+  )
+  return data_dir, outbox, room
+
+
+def test_a_room_may_write_only_its_own_chats_outbox(tmp_path):
+  _data_dir, outbox, room = _outbox_room(tmp_path)
+  args = room.fence_args()
+  pairs = {(args[i], args[i + 1]) for i in range(len(args) - 1)}
+  assert ("--rw", str(outbox)) in pairs
+  assert ("--keep-env", "MOBIUS_GENERATED_DIR") in pairs
+  writable = {value for flag, value in pairs if flag == "--rw"}
+  assert writable == {str(outbox)}  # a Tools room has no app data
+
+
+def _rooms_available():
+  import subprocess
+  import sys
+
+  return '"available": true' in subprocess.run(
+    [sys.executable, str(agent_roles.FENCE_SCRIPT), "--check"],
+    capture_output=True, text=True,
+  ).stdout
+
+
+@pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
+def test_a_rooms_outbox_hands_over_its_files_and_never_a_file_outside(tmp_path):
+  import os
+  import subprocess
+  import sys
+
+  from app import generated_files
+
+  data_dir, outbox, room = _outbox_room(tmp_path)
+  victim = tmp_path / "owner-secret.txt"
+  victim.write_text("FAKE-SECRET")
+  probe = (
+    "import os, sys\n"
+    "out, victim = sys.argv[1:]\n"
+    "def attempt(fn):\n"
+    "  try:\n    fn(); return 'ok'\n  except OSError as exc:\n    return type(exc).__name__\n"
+    "print(attempt(lambda: open(out + '/report.csv', 'w').write('a,b\\n')),\n"
+    "      attempt(lambda: os.symlink(victim, out + '/leak.csv')),\n"
+    "      attempt(lambda: os.link(victim, out + '/hard.csv')),\n"
+    "      attempt(lambda: open(victim).read()))\n"
+  )
+  ran = subprocess.run(
+    [*room.fence_args(), sys.executable, "-I", "-c", probe, str(outbox), str(victim)],
+    capture_output=True, text=True, timeout=30,
+  )
+  assert ran.returncode == 0, ran.stderr
+  wrote, symlinked, hardlinked, read = ran.stdout.split()
+  assert wrote == "ok"
+  assert "ok" not in (symlinked, hardlinked, read)
+  # Even a link that got there some other way is never followed out.
+  os.symlink(victim, outbox / "planted.csv")
+  assert generated_files._inbox_names(data_dir, "c1") == ["report.csv"]
+  assert generated_files._freeze_file(data_dir, "c1", "planted.csv") is None
+  frozen = generated_files._freeze_file(data_dir, "c1", "report.csv")
+  assert frozen is not None and frozen["size"] == 4

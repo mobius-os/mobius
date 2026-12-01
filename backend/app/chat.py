@@ -6699,11 +6699,12 @@ async def _run_chat_impl_with_db(
   app_room = None
   if room_role is not None:
     from app.agent_roles import Room
-    from app.generated_files import chat_folder
+    from app.generated_files import chat_folder, output_dir
     from app.project_agent_access import ProjectRoom
     app_room = (ProjectRoom if room_project is not None else Room).for_run(
       room_role, chat_dir=chat_folder(settings.data_dir, chat_id),
       scratch=scratch,
+      outbox=output_dir(settings.data_dir, chat_id, create=True),
       # A project's room works on the project's folder.
       storage_dir=Path(app_context_env["PROJECT_ROOT"]) if room_project is not None
       else Path(app_context_env.get("APP_STORAGE_DIR")
