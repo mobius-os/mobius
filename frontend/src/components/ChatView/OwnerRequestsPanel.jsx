@@ -86,9 +86,14 @@ function newCid() {
  * dropped with it; `focus` is whether the owner was in that entry.
  * `onConfirmClosed()` asks the chat to read its open requests once, when an
  * entry with such text left the list, before that text is moved.
+ *
+ * `collapsed`: the block has stepped aside because the owner wrote a chat
+ * message instead (ownerBlockAside); the chat draws the line that stands for
+ * its open entries, and the panel shows only what this tab already sent or
+ * pressed. Drafts, picks and files stay as they were for when it is live again.
  */
 export default function OwnerRequestsPanel({
-  chatId, requests, hidden = false, turnActive, onSubmitAnswers, onPressRestart, onInternalNav,
+  chatId, requests, hidden = false, turnActive, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
   onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed,
 }) {
   const [saved] = useState(() => {
@@ -117,12 +122,16 @@ export default function OwnerRequestsPanel({
   const pressRef = useRef(false)
   const engagedRef = useRef(false)
   const focusedEntryRef = useRef(null)
+  const collapsedRef = useRef(collapsed)
+  collapsedRef.current = collapsed
+  // A block stepped aside holds nothing the owner is in.
   const reportEngaged = () => {
-    const engaged = pressRef.current || Boolean(rowRef.current?.contains?.(document.activeElement))
+    const engaged = !collapsedRef.current && (pressRef.current || Boolean(rowRef.current?.contains?.(document.activeElement)))
     if (engaged === engagedRef.current) return
     engagedRef.current = engaged
     onEngagedChange?.(engaged)
   }
+  useLayoutEffect(() => { reportEngaged() }, [collapsed]) // eslint-disable-line react-hooks/exhaustive-deps -- re-judged when it steps aside or back
   useEffect(() => () => { if (engagedRef.current) onEngagedChange?.(false) }, []) // eslint-disable-line react-hooks/exhaustive-deps -- on unmount only
   const onRowFocus = event => {
     focusedEntryRef.current = event.target?.closest?.('[data-request-id]')?.dataset?.requestId || null
@@ -215,7 +224,10 @@ export default function OwnerRequestsPanel({
     if (!engagedRef.current || pressRef.current || typeof document === 'undefined') return
     if (!rowRef.current?.contains?.(document.activeElement)) reportEngaged()
   })
-  const { entries, submit } = ownerRequestsView(withLingering(requests, lingering), local)
+  const view = ownerRequestsView(withLingering(requests, lingering), local)
+  const { submit } = view
+  // Stepped aside, only what this tab sent or pressed stays drawn, read-only.
+  const entries = collapsed ? view.entries.filter(entry => !foldsAside(entry)) : view.entries
   if (!entries.length) return null
 
   function attach(list, request) {
@@ -300,7 +312,7 @@ export default function OwnerRequestsPanel({
           </div>
         ))}
       </div>
-      {entries.some(entry => takesFiles(entry.request)) && (
+      {!collapsed && entries.some(entry => takesFiles(entry.request)) && (
         <input ref={fileInputRef} type="file" multiple className="qcard__file-input" aria-label="Attach files to your answer"
           onChange={event => {
             const list = Array.from(event.target.files || [])
@@ -309,7 +321,7 @@ export default function OwnerRequestsPanel({
             if (target) attach(list, target.request)
           }} />
       )}
-      {submit.visible && (
+      {submit.visible && !collapsed && (
         <>
           <div className="owner-requests__foot">
             <button type="button" className="qcard__submit" disabled={!submit.ready} onClick={submitAnswers}>
@@ -324,6 +336,9 @@ export default function OwnerRequestsPanel({
     </li>
   )
 }
+
+/** An entry still open, which a block stepped aside folds into its line. */
+const foldsAside = entry => isEditable(entry.state) || entry.state === SECRET_OPEN || entry.state === SECRET_CONSUMING
 
 function entryHead(entry) {
   // Only an approval is labelled: its choice is an authority, not an answer.
@@ -533,9 +548,28 @@ export function AnsweredBlock({ answers, unanswered = [], attachments = [], chat
   )
 }
 
+/**
+ * The line a block leaves when it steps aside for the owner's chat message:
+ * the requests it held, folded into one line in the tool-call style that opens
+ * to what each asked, read-only. `asked` is a list of askedItem values; `rowKey`
+ * keys it among the transcript's rows.
+ */
+export function AsideTrace({ rowKey, asked, onInternalNav }) {
+  if (!asked?.length) return null
+  return (
+    <li className="chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside" data-key={rowKey}>
+      <UnansweredTrace asked={asked} label={asked.length === 1 ? 'Asked, not answered here' : `${asked.length} asked, not answered here`}
+        onInternalNav={onInternalNav} />
+    </li>
+  )
+}
+
+// What kind of ask a folded entry was, where its prompt alone would not say.
+const TRACE_LABELS = { approval: 'Approval', restart: 'Restart', secret: 'Secure input' }
+
 /** The requests of a block not answered there, as one line in the tool-call
  * style that opens to what each asked. */
-function UnansweredTrace({ asked, onInternalNav }) {
+function UnansweredTrace({ asked, label, onInternalNav }) {
   const [open, setOpen] = useState(false)
   const detailId = useId()
   const iconKind = toolActivityIcon('AskControl')
@@ -544,13 +578,13 @@ function UnansweredTrace({ asked, onInternalNav }) {
       <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={detailId} onClick={() => setOpen(value => !value)}>
         <span className="chat__tool-icon" data-tool-kind={iconKind} aria-hidden="true"><ActivityTypeIcon kind={iconKind} /></span>
         <span className="chat__tool-name">
-          {asked.length === 1 ? 'Asked, not answered here' : `${asked.length} more asked, not answered here`}
+          {label || (asked.length === 1 ? 'Asked, not answered here' : `${asked.length} more asked, not answered here`)}
         </span>
       </button>
       <div id={detailId} className="chat__tool-detail chat__asked-detail" role="region" hidden={!open}>
         {open && asked.map(item => (
           <div key={item.id} className="chat__tool-section">
-            {item.kind === 'approval' && <span className="chat__tool-section-label">Approval</span>}
+            {TRACE_LABELS[item.kind] && <span className="chat__tool-section-label">{TRACE_LABELS[item.kind]}</span>}
             <div className="chat__asked-prompt"><StandardMarkdown text={item.prompt} literalTags onInternalNav={onInternalNav} /></div>
             {item.context && <div className="chat__asked-context">{item.context}</div>}
             {item.options.length > 0 && (

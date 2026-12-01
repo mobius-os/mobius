@@ -78,9 +78,9 @@ test('the block is placed into the rows as one keyed item', () => {
   assert.deepEqual(withOwnerBlock(rows, -1, 'B'), ['B', 'p0', 'r0', 'p2', 'r2'])
   assert.deepEqual(withOwnerBlock(rows, null, 'B'), ['p0', 'r0', 'p2', 'r2'], 'the caller adds it at the end')
   const source = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
-  assert.match(source, /\.\.\.withOwnerBlock\(withRecordsInPlace\(displayedMessages, displayedMessages\.map\([\s\S]*?\}\), assistantReplyRoot\), ownerBlockAfter, ownerBlock\),/)
+  assert.match(source, /\.\.\.withOwnerBlock\(withTraces\(withRecordsInPlace\(displayedMessages, displayedMessages\.map\([\s\S]*?\}\), assistantReplyRoot\), ownerTraceRows\), ownerBlockAfter, ownerBlock\),/)
   assert.doesNotMatch(source, /\[peerRows[,\]]/, 'peer rows join the keyed list, so a moving block remounts nothing after it')
-  assert.match(source, /ownerBlockAfter == null && ownerBlock,\n\s*\]\}\n\s*<\/ul>/, 'at rest it is the last item of the same list')
+  assert.match(source, /ownerBlockAfter == null && ownerAsideTrace,\n\s*ownerBlockAfter == null && ownerBlock,\n\s*\]\}\n\s*<\/ul>/, 'at rest it is the last item of the same list')
   assert.doesNotMatch(source, /OwnerAnswersItem|You answered/)
 })
 

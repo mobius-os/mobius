@@ -1,7 +1,10 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
-import OwnerRequestsPanel, { AnsweredBlock, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
-import { isAnswerRecord, ownerBlockPlace, ownerRequestsOf, restartPressOutcome, withOwnerBlock, withRecordsInPlace } from './ownerRequests.js'
+import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
+import {
+  isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, ownerBlockPlace, ownerRequestsOf, restartPressOutcome, withAsked,
+  withOwnerBlock, withRecordsInPlace, withTraces,
+} from './ownerRequests.js'
 import {
   chatCompactingKind,
   compactionNotice,
@@ -791,6 +794,11 @@ export default function ChatView({
   const [ownerBlockEngaged, setOwnerBlockEngaged] = useState(false)
   const [ownerBlockHeldCids, setOwnerBlockHeldCids] = useState(() => [])
   const ownerBlockRestRef = useRef(null)
+  // While the block has stepped aside for the owner's chat message
+  // (ownerBlockAside): its line's id, row and what it lists; and the lines
+  // earlier steps aside left in this view, each where its block was.
+  const ownerAsideRef = useRef(null)
+  const [ownerAsideTraces, setOwnerAsideTraces] = useState(() => ({ chatId, traces: [] }))
   // True while the list is empty only because a barring card hides it.
   const [ownerRequestsHidden, setOwnerRequestsHidden] = useState(() => Boolean(cached?.pending_question_id))
   // Acceptance and response activity may commit in either order. One explicit
@@ -6127,7 +6135,7 @@ export default function ChatView({
     : null
   // Where the block of open requests sits (ownerBlockPlace): at the end at
   // rest; while a turn runs, where the conversation ended before it.
-  const { moves: ownerBlockMoves, after: ownerBlockAfter } = ownerBlockPlace({
+  const ownerBlockPlacing = {
     messages: displayedMessages,
     matches: (msg, i, key) => messageMatchesKey(msg, offset + i, key),
     rest: ownerBlockRestRef.current?.chatId === chatId ? ownerBlockRestRef.current.key : undefined,
@@ -6136,7 +6144,27 @@ export default function ChatView({
     isTurnStart: msg => isOwnerUserMessage(msg) || isContinuationMessage(msg),
     runningRoot,
     rootOf: assistantReplyRoot,
+  }
+  const ownerBlockNatural = ownerBlockPlace(ownerBlockPlacing)
+  // The owner wrote instead of answering on the block: while their turn runs
+  // or is queued it steps aside, at its place, into one folded line; it is
+  // offered again, live, at the end once those turns are over. Derived from
+  // the transcript and the queue, so a reload mid-turn shows the same.
+  // A window detached from the latest rows cannot tell; it keeps what it knew.
+  const ownerAside = hasUnloadedNewer ? ownerAsideRef.current?.chatId === chatId : ownerBlockAside({
+    messages: displayedMessages,
+    after: ownerBlockNatural.after,
+    turnStarting,
+    ownerQueued: !queueHeld && pendingQueue.pendingMessages.some(isOwnerPendingMessage),
+    isOwnerMessage: isOwnerUserMessage,
   })
+  const { moves: ownerBlockMoves, after: ownerBlockAfter } = ownerAside
+    ? ownerBlockPlace({ ...ownerBlockPlacing, aside: true }) : ownerBlockNatural
+  const ownerAsideNow = ownerAside
+    ? (ownerAsideRef.current?.chatId === chatId ? ownerAsideRef.current : { chatId, id: Date.now().toString(36), asked: [] })
+    : null
+  const ownerAsideAsked = ownerAsideNow
+    ? withAsked(ownerAsideNow.asked, ownerRequestsHidden ? [] : ownerRequests) : []
   useLayoutEffect(() => {
     // A window detached from the latest rows is not where the block sits.
     if (hasUnloadedNewer) return
@@ -6145,6 +6173,27 @@ export default function ChatView({
     // Remembered at rest, and wherever a turn placed it, so an owner still in
     // the block when that turn ends keeps it there.
     ownerBlockRestRef.current = { chatId, key: at >= 0 ? messageKey(displayedMessages[at], offset + at) : null }
+  })
+  // Every commit, after the block's place is remembered; it adds a line once
+  // (by its id), so it never chains updates.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useLayoutEffect(() => {
+    if (hasUnloadedNewer) return
+    const was = ownerAsideRef.current
+    if (ownerAsideNow) {
+      ownerAsideRef.current = { ...ownerAsideNow, asked: ownerAsideAsked, key: ownerBlockRestRef.current?.chatId === chatId ? ownerBlockRestRef.current.key : undefined }
+      return
+    }
+    ownerAsideRef.current = null
+    // Stepping back: the line stays where the block was; the block goes live
+    // at the end.
+    if (was?.chatId === chatId && was.asked.length && was.key !== undefined) {
+      setOwnerAsideTraces(prev => {
+        const traces = prev.chatId === chatId ? prev.traces : []
+        return traces.some(trace => trace.id === was.id) ? prev
+          : { chatId, traces: [...traces, { id: was.id, key: was.key, asked: was.asked }] }
+      })
+    }
   })
   const footers = useMemo(() => replyFooters({
     messages: peerTimeline.messages, replyGroups, liveIndex: footerLiveIndex,
@@ -6297,8 +6346,26 @@ export default function ChatView({
       onHeldAnswers={setOwnerBlockHeldCids}
       onRescue={rescueOwnerDraft}
       onConfirmClosed={confirmOwnerRequestsClosed}
+      collapsed={ownerAside}
     />
   )
+  // The lines left where the block stepped aside: the one standing for it now,
+  // just before it, and those earlier turns left, each after its row.
+  const ownerAsideTrace = ownerAsideNow && (
+    <AsideTrace key={`owner-aside:${ownerAsideNow.id}`} rowKey={`owner-aside:${ownerAsideNow.id}`} asked={ownerAsideAsked} onInternalNav={internalNav} />
+  )
+  // The render the block steps back in already draws its line as left
+  // behind (the effect above keeps it), so the line is never remounted.
+  const ownerAsideEnding = !ownerAside && !hasUnloadedNewer && ownerAsideRef.current?.chatId === chatId
+    && ownerAsideRef.current.asked.length && ownerAsideRef.current.key !== undefined ? ownerAsideRef.current : null
+  const ownerLeftTraces = ownerAsideTraces.chatId === chatId ? ownerAsideTraces.traces : []
+  const ownerTraceRows = (ownerAsideEnding && !ownerLeftTraces.some(trace => trace.id === ownerAsideEnding.id)
+    ? [...ownerLeftTraces, ownerAsideEnding] : ownerLeftTraces).map(trace => ({
+    after: trace.key === null ? -1 : displayedMessages.findIndex((msg, i) => messageMatchesKey(msg, offset + i, trace.key)),
+    found: trace.key === null || displayedMessages.some((msg, i) => messageMatchesKey(msg, offset + i, trace.key)),
+    node: <AsideTrace key={`owner-aside:${trace.id}`} rowKey={`owner-aside:${trace.id}`} asked={trace.asked} onInternalNav={internalNav} />,
+  })).filter(trace => trace.found)
+  if (ownerAsideTrace && ownerBlockAfter != null) ownerTraceRows.push({ after: ownerBlockAfter, node: ownerAsideTrace })
   const appendedReply = replyGroups.get(messages.length)
   const activeAssistantSurface = activeMirrorMsgIdx < 0 && appendedReply?.start === messages.length
     ? renderAssistantReply(appendedReply) : null
@@ -6487,7 +6554,7 @@ export default function ChatView({
           {/* One keyed list, so the block of open requests keeps its state
               when it moves from its place in the conversation to the end. */}
           {[
-          ...withOwnerBlock(withRecordsInPlace(displayedMessages, displayedMessages.map((msg, i) => {
+          ...withOwnerBlock(withTraces(withRecordsInPlace(displayedMessages, displayedMessages.map((msg, i) => {
             // Every row's output starts with its peer slot, so the branch
             // divider rides there, before the first row after the copied history.
             const peerRows = [
@@ -6557,7 +6624,7 @@ export default function ChatView({
               />
             </li>
           )]
-          }), assistantReplyRoot), ownerBlockAfter, ownerBlock),
+          }), assistantReplyRoot), ownerTraceRows), ownerBlockAfter, ownerBlock),
           ...(activeMirrorMsgIdx < 0 && activeAssistantSurface
             ? [activeAssistantSurface]
             : []),
@@ -6621,6 +6688,7 @@ export default function ChatView({
               </li>
             )
           })(),
+          ownerBlockAfter == null && ownerAsideTrace,
           ownerBlockAfter == null && ownerBlock,
           ]}
         </ul>

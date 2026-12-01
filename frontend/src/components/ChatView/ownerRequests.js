@@ -419,8 +419,14 @@ function pastRecords(messages, after) {
  * message (`isTurnStart`). `after` is the index of the row the block follows
  * (-1: before every row), or null for the end.
  */
-export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged, isTurnStart, runningRoot = null, rootOf = () => null }) {
-  if (!turnStarting && !engaged) return { moves: true, after: null }
+export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged, aside = false, isTurnStart, runningRoot = null, rootOf = () => null }) {
+  // A block stepped aside (ownerBlockAside) keeps the place it had when the
+  // owner wrote, through every turn their messages start.
+  if (aside && rest !== undefined) {
+    const at = rest === null ? -1 : messages.findIndex((msg, i) => matches(msg, i, rest))
+    if (rest === null || at >= 0) return { moves: false, after: pastRecords(messages, at) }
+  }
+  if (!turnStarting && !engaged && !aside) return { moves: true, after: null }
   const first = runningRoot ? messages.findIndex(msg => rootOf(msg) === runningRoot) : -1
   if (first >= 0) return { moves: false, after: beforeTurn(messages, first) }
   let after = null
@@ -432,6 +438,63 @@ export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged
     after = start >= 0 ? start - 1 : null
   }
   return { moves: false, after: after == null ? null : pastRecords(messages, after) }
+}
+
+/**
+ * Whether the block steps aside because the owner wrote instead of answering
+ * on it: a message of theirs is queued or steering in this view
+ * (`ownerQueued`), or a turn is starting or running and one of their messages
+ * follows the block's place (`after`, as ownerBlockPlace gives it without
+ * stepping aside): the message that started the turn, or a steer into it. A
+ * turn started otherwise (an answer on the block, a wait, a helper's result,
+ * a scheduled run) leaves it live. Display only: no request is settled.
+ */
+export function ownerBlockAside({ messages, after, turnStarting, ownerQueued = false, isOwnerMessage }) {
+  if (ownerQueued) return true
+  if (!turnStarting || after == null) return false
+  for (let i = after + 1; i < messages.length; i += 1) if (isOwnerMessage(messages[i])) return true
+  return false
+}
+
+/** A pending (queued or steering) row that is the owner's own message and
+ * still on its way to a turn: not a hidden carrier, an app's or a guest's
+ * row, a failed send kept only for recovery, or a row a Stop holds. */
+export const isOwnerPendingMessage = msg => Boolean(msg) && !msg.hidden && !msg.recoveryAvailable && !msg.held
+  && msg.kind !== 'continuation' && msg.kind !== 'auto_continuation' && msg.kind !== 'side_question'
+  && msg._initiated_by_app_id == null && msg._browser_grant_id == null
+
+/** A request as the stepped-aside line lists it (what it asked, read-only). */
+export function askedItem(request) {
+  const secure = request?.kind === 'secret' ? request.secure_input || {} : null
+  return {
+    id: String(request?.id || ''),
+    kind: typeof request?.kind === 'string' ? request.kind : 'question',
+    prompt: String((secure && secure.title) || request?.prompt || ''),
+    context: String((secure && secure.description) || request?.context || ''),
+    options: plainOptions(request?.options),
+  }
+}
+
+/** What a stepped-aside line lists: everything it listed before (`asked`),
+ * each request updated to its latest wording, and the requests open now. */
+export function withAsked(asked, requests) {
+  const byId = new Map((asked || []).map(item => [item.id, item]))
+  for (const request of requests || []) if (request?.id) byId.set(String(request.id), askedItem(request))
+  return [...byId.values()]
+}
+
+/** The rows with each stepped-aside line (`traces`: `{ after, node }`, `after`
+ * as in withOwnerBlock, -1 before every row) after its row, before any block
+ * placed after the same row. */
+export function withTraces(rows, traces) {
+  if (!traces?.length) return rows
+  const placed = [...rows]
+  for (const { after, node } of traces) {
+    if (after == null || after >= placed.length) continue
+    if (after < 0) placed[0] = [node, ...(placed[0] || [])]
+    else placed[after] = [...placed[after], node]
+  }
+  return placed
 }
 
 /**
