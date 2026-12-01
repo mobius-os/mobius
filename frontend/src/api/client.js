@@ -1879,6 +1879,12 @@ export const api = {
       ...(body ? { body: JSON.stringify(body) } : {}),
     }),
     restart: () => apiFetch('/platform/restart', { method: 'POST' }),
+    // The owner's automatic update schedule, its next and last run.
+    autoUpdate: () => apiFetch('/platform/auto-update'),
+    saveAutoUpdate: (schedule) => apiFetch('/platform/auto-update', {
+      method: 'PUT',
+      body: JSON.stringify(schedule),
+    }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',
