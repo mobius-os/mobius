@@ -47,6 +47,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   // A new container is running the update and its replacement is not yet
   // confirmed; nothing else may start until it is.
   const settling = platform?.unfinished_update?.stage === 'settling'
+  const finishingWithRestart = unfinished?.action === 'restart' || (!unfinished && restartNeeded)
   const stall = platformUpdateStall(platform, rebuild)
   const packageWarning = platformPackageWarning(platform, rebuild)
   const available = platform?.available
@@ -64,7 +65,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const cardErrorCode = update.obsoleteReviewError ? '' : update.errorCode
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
-    : !conflict && platformUpdateRepairReason({ preview: update.repairPreview, platform, rebuild, error: cardError, errorCode: cardErrorCode })
+    : !conflict && !settling && !finishingWithRestart
+      && platformUpdateRepairReason({ preview: update.repairPreview, platform, rebuild, error: cardError, errorCode: cardErrorCode })
 
   useEffect(() => {
     if (!confirmRestart || busy) return
@@ -132,10 +134,11 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }
 
   const primary = conflict
-    ? { label: platform?.conflict_chat_id ? 'Finish in chat' : 'Finish update', act: resolveInPreview }
+    ? { label: update.resolverChatMissing ? 'Start a new chat'
+      : platform?.conflict_chat_id ? 'Finish in chat' : 'Finish update', act: resolveInPreview }
     : settling
       ? { label: phase === 'checking' ? 'Checking…' : 'Check again', act: check }
-    : unfinished?.action === 'restart'
+    : finishingWithRestart
       ? { label: confirmRestart === 'primary' ? 'Confirm restart' : 'Restart to finish', act: () => pressRestart('primary') }
     : unfinished
       ? { label: 'Finish update', act: () => openReview('finish') }
@@ -143,9 +146,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       ? { label: 'Review update', act: () => openReview() }
       : imageNeeded
         ? { label: 'Finish update', act: () => openReview('finish') }
-        : restartNeeded
-          ? { label: confirmRestart === 'primary' ? 'Confirm restart' : 'Restart to finish', act: () => pressRestart('primary') }
-          : { label: phase === 'checking' ? 'Checking…' : 'Check for updates', act: check }
+        : { label: phase === 'checking' ? 'Checking…' : 'Check for updates', act: check }
   const status = recoveryRequired || activeRebuild ? rebuildStatusLine(rebuild)
     : settling ? 'Confirming the new container…'
     : update.reconnecting ? 'Restarting Möbius…'

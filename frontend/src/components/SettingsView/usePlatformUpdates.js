@@ -372,40 +372,38 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     } finally { pending.current = false }
   }
 
-  // Return the confirmed chat to the caller; refreshing status must not
-  // delay showing a chat that already exists.
-  async function resolve(selectedAgent) {
-    if (pending.current || busy) return null
-    if (platform?.conflict_chat_id) return platform.conflict_chat_id
-    pending.current = true
-    try {
-      const agent = selectedAgent?.model ? selectedAgent : await chooseAgent()
-      if (!agent) return null
-      setPhase('resolving'); clearError()
-      const body = await responseBody(await api.platform.conflictResolverChat({ agent }))
-      if (body?.chat_id) return body.chat_id
-      setError('Möbius did not return a repair chat. Check the update status before trying again.')
-    } catch (cause) { setError(cause.message || 'Could not open the repair chat.') }
-    finally { pending.current = false; setPhase('idle') }
-    return null
-  }
+  const boundResolverId = platform?.conflict_chat_id
+  const resolverChatMissing = !!(boundResolverId && repair?.unavailable && repair.chatId === boundResolverId)
 
-  // A stalled resolver gets a new turn in its chat, or a new chat when it is gone.
-  async function resume() {
+  // Open a known resolver without a write. Starting or resuming is a separate
+  // explicit click, including when a preview proved the bound chat was deleted.
+  async function openResolver({ resume = false, selectedAgent } = {}) {
     if (pending.current || busy) return null
+    const existing = !resolverChatMissing && boundResolverId
+    if (existing && !resume) return existing
     pending.current = true
     try {
-      // An existing update keeps its owning chat and agent across recovery.
-      const agent = platform?.conflict_chat_id ? null : await chooseAgent()
-      if (!platform?.conflict_chat_id && !agent) return null
+      const agent = existing ? null : selectedAgent?.model ? selectedAgent : await chooseAgent()
+      if (!existing && !agent) return null
       setPhase('resolving'); clearError()
-      const body = await responseBody(await api.platform.conflictResolverChat({ resume: true, ...(agent ? { agent } : {}) }))
-      if (body?.chat_id) return body.chat_id
-      setError('Möbius did not return a repair chat. Check the update status before trying again.')
-    } catch (cause) { setError(cause.message || 'Could not resume this update.') }
-    finally { pending.current = false; setPhase('idle') }
+      try {
+        const body = await responseBody(await api.platform.conflictResolverChat({
+          ...(resume ? { resume: true } : {}), ...(agent ? { agent } : {}),
+        }))
+        if (body?.chat_id) return body.chat_id
+        setError('Möbius did not return a repair chat. Check the update status before trying again.')
+      } finally {
+        // Even a refused or incomplete reply may mean the server's state
+        // moved. Only read it; never automatically repeat the request.
+        void refreshPlatform({ preserveCurrentOnFailure: true })
+      }
+    } catch (cause) {
+      setError(cause.message || (resume ? 'Could not resume this update.' : 'Could not open the repair chat.'))
+    } finally { pending.current = false; setPhase('idle') }
     return null
   }
+  const resolve = selectedAgent => openResolver({ selectedAgent })
+  const resume = () => openResolver({ resume: true })
 
   // Until an update is swapped in the live source is untouched, so dropping it
   // is always safe; it is the exit from a resolver that cannot finish.
@@ -465,6 +463,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair, obsoleteReviewError,
+    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair, obsoleteReviewError, resolverChatMissing,
   }
 }

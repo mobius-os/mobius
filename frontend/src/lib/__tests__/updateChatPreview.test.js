@@ -110,7 +110,7 @@ test('hiding Settings closes the preview and does not revive it when returning',
 
 const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
 const reviewedTarget = 'b'.repeat(40)
-function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false } = {}) {
+function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, missingResolverReply = false } = {}) {
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let holdStatus
   let applySent = false
@@ -139,8 +139,13 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     if (path === '/platform/conflict-resolver-chat') {
       const request = JSON.parse(options.body)
       assert.equal(request.agent?.model, 'example-model')
-      platform = { ...platform, conflict_chat_id: 'repair-1' }
-      return reply({ chat_id: 'repair-1' })
+      if (missingResolverReply) {
+        platform = { state: 'available', available: true, checked_target_sha: reviewedTarget }
+        return reply({})
+      }
+      const id = missingChats.has('repair-1') ? 'repair-2' : 'repair-1'
+      platform = { ...platform, conflict_chat_id: id }
+      return reply({ chat_id: id })
     }
     if (path === '/platform/check') return reply(platform.available ? platform : { state: 'up_to_date' })
     if (path.startsWith('/platform/update-preview?')) return reply({
@@ -168,7 +173,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       sentRepairs.add(`${path}:${JSON.parse(options.body).cid}`)
       return reply({})
     }
-    const preview = path.match(/^\/chats\/(repair-1|agent-\d+)\?/)
+    const preview = path.match(/^\/chats\/(repair-[12]|agent-\d+)\?/)
     if (preview) {
       if (missingChats.has(preview[1])) return reply({}, 404)
       return reply({ title: `Update repair ${preview[1]}`, messages: [], offset: 0, total: 0 })
@@ -353,6 +358,52 @@ test('a parked repair stays primary, but a newly selected release supersedes it 
   await act(async () => { await update().check() })
   assert.ok(button('Review update'))
   assert.equal(button('Open chat'), undefined)
+})
+
+test('a same-release restart to finish takes precedence over the earlier blocker', async () => {
+  const { view, button, setPlatform } = controllerFixture({
+    state: 'available', available: true, contained_upstream_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-1')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  setPlatform({
+    state: 'restart_needed', available: true,
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget },
+  })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.ok(button('Restart to finish'))
+  assert.equal(button('Open chat'), undefined)
+  assert.equal(button('Ask Möbius'), undefined)
+})
+
+test('a deleted resolver offers an explicit new chat instead of opening the same dead ID', async () => {
+  const { view, button, calls, missingChats } = controllerFixture({
+    state: 'conflict', conflict_chat_id: 'repair-1',
+  })
+  missingChats.add('repair-1')
+  await act(async () => {})
+  click(button('Finish in chat'))
+  await find(view, 'This update chat is no longer available.')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+  click(button('Start a new chat'))
+  await find(view, 'Update repair repair-2')
+  assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
+})
+
+test('a resolver reply without a chat still reconciles Settings without trying again', async () => {
+  const { view, button, update, calls } = controllerFixture({ state: 'conflict' }, { missingResolverReply: true })
+  await act(async () => {})
+  click(button('Finish update'))
+  await act(async () => {})
+  assert.equal(update().platform.state, 'available')
+  assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
+  assert.equal(view.container.querySelector('[role="dialog"]'), null)
 })
 
 test('an unrenderable preview leaves Settings available with a direct repair link', async () => {
