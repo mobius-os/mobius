@@ -143,13 +143,13 @@
 }
 [data-theme="light"] .csp-row__icon { border-color: rgba(15, 18, 25, 0.10); }
 
+/* Möbius shows its own colour logo wherever provider marks appear, as Claude
+   shows its brand orange; only OpenAI's mark is monochrome by brand. */
 .csp__mobius-logo {
   display: block;
   width: 23px;
   height: 23px;
-  background: currentColor;
-  -webkit-mask: url('/icons/notification-badge.svg') center / contain no-repeat;
-  mask: url('/icons/notification-badge.svg') center / contain no-repeat;
+  background: url('/moebius.png') center / contain no-repeat;
 }
 
 /* Claude's own mark color (matches the composer's usage-gauge icon, which

@@ -157,7 +157,11 @@ test('the field and Brain share one backdrop while idle and typing', () => {
   const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
   assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
   assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
-  assert.match(css, /--composer-backdrop-blur: 0\.8px;/)
+  // Strong enough to dissolve chat text behind into a wash; a light blur leaves
+  // a smeared ghost that makes the glyph and typed words look blurred.
+  const blur = Number(css.match(/--composer-backdrop-blur: (\d+(?:\.\d+)?)px;/)?.[1])
+  assert.ok(blur >= 12, `composer blur ${blur}px is too light`)
+  assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
   assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
   assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
     'both themes take the tint from the page colour, with no separate dark value')
