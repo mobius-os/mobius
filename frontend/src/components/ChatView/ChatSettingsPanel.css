@@ -151,10 +151,17 @@
   height: 23px;
   background: url('/moebius.png') center / contain no-repeat;
 }
+/* The model sheet's small icon boxes are sized for 15px glyphs; the logo takes
+   the same size there instead of overflowing them. */
+.model-sheet__group-icon .csp__mobius-logo,
+.model-trigger__icon .csp__mobius-logo {
+  width: 15px;
+  height: 15px;
+}
 
 /* Claude's own mark color (matches the composer's usage-gauge icon, which
-   uses the same orange for Claude's hemisphere) instead of the plain
-   theme-text tint every other provider logo uses. */
+   uses the same orange for Claude's hemisphere) instead of the theme-text
+   tint; OpenAI's mark keeps the text colour and Möbius shows its colour logo. */
 .csp-row__icon--claude { color: #d97757; }
 
 .csp-row--selected .csp-row__icon {

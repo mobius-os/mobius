@@ -33,10 +33,10 @@
    ║          (--composer-backdrop-color).                      ║
    ║        - Same backdrop-filter: blur(16px), 6px with a      ║
    ║          desktop pointer (--composer-backdrop-blur).       ║
-   ║          Write only the                                    ║
-   ║          standard property: the build adds the -webkit-    ║
-   ║          form, and a hand-written one after it would       ║
-   ║          replace the standard one (Chrome ignores it).     ║
+   ║          Write only the standard property: the build       ║
+   ║          adds the -webkit- form, and a hand-written one    ║
+   ║          after it would replace the standard one (Chrome   ║
+   ║          ignores it).                                      ║
    ║        - Pill min-height 48px === + button 48×48.          ║
    ║        - Same hairline border-color.                       ║
    ║      Touching one without the other breaks the visual      ║
@@ -2566,8 +2566,8 @@
    in Drawer.css + the android-scroll-jank note). This paints on a cheap static
    layer. z-index -1 keeps it inside the foot's stacking context (z:5) so it sits
    ABOVE the scrolling message list (fading the text) but BEHIND the composer pill
-   (the pill's backdrop-blur stays crisp). `top` extends above the composer only so
-   the blur band below can share its box. The ramp is pinned to the field, not to a
+   (the pill's backdrop-blur stays crisp). `top` extends above the composer so the
+   ramp has room above the field. The ramp is pinned to the field, not to a
    percentage of the footer (which is taller on phones and covered the last content
    with black): clear all the way down to the pill's bottom edge, so the last reply
    line and its copy actions stay readable, 70% page colour where the safe area
