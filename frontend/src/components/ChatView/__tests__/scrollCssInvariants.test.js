@@ -164,10 +164,9 @@ test('the field and Brain share one see-through frost while empty and while typi
   // a smeared ghost that makes the glyph and typed words look blurred.
   const blur = Number(css.match(/--composer-backdrop-blur: (\d+(?:\.\d+)?)px;/)?.[1])
   assert.ok(blur >= 12, `composer blur ${blur}px is too light`)
-  // A wide desktop pane takes a lighter frost (the strong one reads as an
-  // opaque slab there), still well above the near-zero blur that ghosted text.
-  const desktop = Number(css.match(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__input-row \{ --composer-backdrop-blur: (\d+(?:\.\d+)?)px; \}/)?.[1])
-  assert.ok(desktop >= 4 && desktop < blur, `desktop composer blur ${desktop}px`)
+  // Desktop pointers carry the tint only: under the shell zoom Chrome drew
+  // ghost copies of nearby buttons with a backdrop filter on.
+  assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__pill,\s*\.chat__plus \{ backdrop-filter: none; \}\s*\}/)
   assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
   assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
   assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
