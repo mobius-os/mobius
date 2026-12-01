@@ -49,7 +49,7 @@ export default function UpdateReviewModal({
   intent = 'update', platform, rebuild, onClose, onApply, onRebuild, onResolve, onChooseAgent,
   blockedByRecovery = false, canContinueReview,
   applying, rebuilding, resolving, observing, applyError, applyErrorCode, repairFailure, onRefreshReview, applyProgress,
-  restoreFocusRef, inertBoundaryRef, activationTarget, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck, onRepairReady,
+  restoreFocusRef, inertBoundaryRef, activationTarget, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck, captureParkRequest, onRepairReady,
 }) {
   const [preview, setPreview] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -105,6 +105,7 @@ export default function UpdateReviewModal({
       const agent = await onChooseAgent()
       if (!agent || !mountedRef.current || canContinueReview?.() === false) return
       setParking(true)
+      const parkRequest = captureParkRequest?.()
       const response = await api.platform.parkForAgent({ plan_id: preview.plan_id,
         current_sha: preview.current_sha, target_sha: preview.target_sha, image_digest: preview.image_digest })
       if (!response.ok) {
@@ -118,9 +119,11 @@ export default function UpdateReviewModal({
         throw new Error('Möbius didn’t confirm the reviewed update. Recheck before starting a resolver.')
       }
       if (mountedRef.current) {
-        const resolution = onResolve(agent, parked)
+        const resolution = onResolve(agent, parked, parkRequest)
         setParking(false)
-        await resolution
+        if (!await resolution && mountedRef.current) {
+          setFixError('Möbius didn’t open a resolver for this update. Recheck before trying again.')
+        }
       }
     } catch (error) {
       if (mountedRef.current) setFixError(error instanceof TypeError

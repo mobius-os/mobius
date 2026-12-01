@@ -205,6 +205,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   // Reads and confirmed action results share a sequence. A passive request
   // can be in flight when Check, Apply, or a replacement commits newer state.
   const platformRead = useRef(0)
+  const observedPlatformRead = useRef(0)
   const rebuildRead = useRef(0)
   const busy = phase !== 'idle' || rebuildIsActive(rebuild) || !!reconnect
   const clearError = useCallback(() => {
@@ -220,6 +221,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       // Only the latest read may paint, but a recovery waiter still needs
       // the successful response it requested, rather than a false outage.
       if (read === platformRead.current) {
+        observedPlatformRead.current = read
         // A current server observation supersedes the admitted resolver
         // reply; stale reads and outages do not.
         setConfirmedResolver(confirmed => keepProvisionalResolver(confirmed, body))
@@ -231,6 +233,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       return body
     } catch {
       if (read !== platformRead.current) return null
+      observedPlatformRead.current = read
       // An unavailable read is not evidence to auto-open a new preview,
       // even if recovery keeps an admitted result visible on the card.
       latestPlatform.current = platformStatusUnavailable(latestPlatform.current)
@@ -344,7 +347,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const boundResolverId = confirmedResolver?.id || platform?.conflict_chat_id
   const resolverChatMissing = !!(boundResolverId && boundResolverId === unavailableChatId)
   const resolverChatId = resolverChatMissing ? null : boundResolverId
-  const resolverNeedsRecheck = (repairStatusUnverified || !sourceVerified()) && !resolverChatId
+  const resolverWriteNeedsRecheck = repairStatusUnverified || !sourceVerified()
+  const resolverNeedsRecheck = resolverWriteNeedsRecheck && !resolverChatId
   useEffect(() => {
     if (!active) return undefined
     // Follow the server-bound resolver even if its preview was never opened.
@@ -475,7 +479,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     const results = await Promise.allSettled([
       (async () => {
         const body = await responseBody(await api.platform.check())
-        ++platformRead.current
+        observedPlatformRead.current = ++platformRead.current
         setConfirmedResolver(confirmed => keepProvisionalResolver(confirmed, body))
         setRepairStatusUnverified(false)
         verifiedPlatformScope.current = scope
@@ -496,7 +500,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       })(),
     ])
     if (results[0].status === 'rejected') {
-      ++platformRead.current
+      observedPlatformRead.current = ++platformRead.current
       publishPlatform(current => platformStatusUnavailable(current))
     }
     const failure = results.find(result => result.status === 'rejected')
@@ -534,7 +538,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       }
       const state = body?.state
       if (['restart_needed', 'activation_needed', 'up_to_date', 'conflict', 'rolled_back'].includes(state)) {
-        ++platformRead.current
+        observedPlatformRead.current = ++platformRead.current
         latestPlatform.current = platformStatusFromApply(latestPlatform.current, body)
         setPlatform(current => platformStatusFromApply(current, body))
         await refreshPlatform({ preserveCurrentOnFailure: true })
@@ -602,21 +606,37 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
 
   // Open a known resolver without a write. Starting or resuming is a separate
   // explicit click, including when a preview proved the bound chat was deleted.
-  async function openResolver({ resume = false, selectedAgent, parked } = {}) {
+  function captureParkRequest() {
+    return { scope: activeScope.current, read: platformRead.current }
+  }
+
+  async function openResolver({ resume = false, selectedAgent, parked, parkRequest } = {}) {
     if (pending.current || busy) return null
     const scope = activeScope.current
     if (!scope || !canContinueReview()) return null
+    let parkedResolverId
     if (parked) {
-      // The response confirms the exact reviewed candidate. A read that
-      // started before Park cannot describe that accepted transition.
-      ++platformRead.current
-      setConfirmedResolver(null)
-      setRepairStatusUnverified(false)
-      verifiedPlatformScope.current = scope
-      publishPlatform(current => ({ ...current, state: 'conflict', available: false,
-        conflict_chat_id: null, status_unavailable: false, unfinished_update: parked }))
+      if (parkRequest?.scope !== scope) return null
+      if (observedPlatformRead.current > parkRequest.read) {
+        const observed = latestPlatform.current
+        // Newer verified evidence wins. Never replace its binding just
+        // because the earlier Park request finally returned.
+        if (observed?.status_unavailable || observed?.state !== 'conflict'
+          || observed.unfinished_update?.stage !== 'resolve'
+          || observed.unfinished_update.target_sha !== parked.target_sha) return null
+        parkedResolverId = observed.conflict_chat_id
+      } else {
+        // Reads already in flight when Park began cannot describe the
+        // accepted transition; invalidate them before continuing.
+        observedPlatformRead.current = ++platformRead.current
+        setConfirmedResolver(null)
+        setRepairStatusUnverified(false)
+        verifiedPlatformScope.current = scope
+        publishPlatform(current => ({ ...current, state: 'conflict', available: false,
+          conflict_chat_id: null, status_unavailable: false, unfinished_update: parked }))
+      }
     }
-    const existing = !parked && !resolverChatMissing && boundResolverId
+    const existing = parked ? parkedResolverId : !resolverChatMissing && boundResolverId
     if (existing && !resume) return existing
     if (!sourceVerified()) return null
     const selected = latestPlatform.current
@@ -650,7 +670,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     } finally { pending.current = false; setPhase('idle') }
     return null
   }
-  const resolve = (selectedAgent, parked) => openResolver({ selectedAgent, parked })
+  const resolve = (selectedAgent, parked, parkRequest) => openResolver({ selectedAgent, parked, parkRequest })
   const resume = () => openResolver({ resume: true })
 
   // Until an update is swapped in the live source is untouched, so dropping it
@@ -720,7 +740,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, failure, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck,
+    recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck, resolverWriteNeedsRecheck, captureParkRequest,
     beginRepairAdmission, pendingRepairs, canContinueReview, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,
   }
 }

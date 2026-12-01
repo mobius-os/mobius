@@ -122,6 +122,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   let holdSend
   let holdCreate
   let holdResolver
+  let holdPark
   let applySent = false
   const calls = []
   const opened = []
@@ -167,6 +168,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     if (path === '/platform/park-for-agent') {
       platform = { ...platform, state: 'conflict', available: false,
         unfinished_update: { stage: 'resolve', action: 'restart', target_sha: reviewedTarget } }
+      if (holdPark) { const held = holdPark; holdPark = null; return held }
       return reply(platform.unfinished_update)
     }
     if (path === '/platform/apply') {
@@ -220,6 +222,11 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   return { view, settings, client, update: () => update, calls, opened, repairRequests, sentRepairs, prompts, missingChats,
     setPlatform: value => { platform = { checked_target_sha: reviewedTarget, ...value } },
     setRebuild: value => { rebuild = value },
+    holdPark: () => {
+      let release
+      holdPark = new Promise(resolve => { release = resolve })
+      return pending => release(reply(pending))
+    },
     holdResolver: () => {
       let release
       holdResolver = new Promise(resolve => { release = resolve })
@@ -304,6 +311,47 @@ test('a status read started before Park cannot discard its confirmed resolver', 
   assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
   await act(async () => { stale({ state: 'available', available: true, checked_target_sha: reviewedTarget }); confirm('repair-1') })
   await find(view, 'Update repair repair-1')
+})
+
+test('a late Park reply cannot replace a newer parked release or start its resolver', async () => {
+  const { update, button, calls, holdPark, setPlatform } = controllerFixture({
+    state: 'available', available: true,
+  }, { overlaps: true })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const acceptPark = holdPark()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  assert.equal(calls.filter(path => path === '/platform/park-for-agent').length, 1)
+  const target = 'c'.repeat(40)
+  setPlatform({ state: 'conflict', unfinished_update: { stage: 'resolve', action: 'restart', target_sha: target } })
+  await act(async () => { await update().refreshUpdateStatus() })
+  await act(async () => { acceptPark({ stage: 'resolve', action: 'restart', target_sha: reviewedTarget }) })
+  assert.equal(update().platform.unfinished_update.target_sha, target)
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+})
+
+test('a known resolver stays openable but Resume rechecks after a status outage', async () => {
+  const { view, update, button, calls, holdStatus } = controllerFixture({
+    state: 'conflict', conflict_chat_id: 'repair-1', unfinished_update: {
+      stage: 'resolve', action: 'restart', target_sha: reviewedTarget, stalled: { actions: ['resume'] },
+    },
+  })
+  await act(async () => {})
+  assert.ok(button('Resume'))
+  const failRead = holdStatus()
+  await act(async () => { void update().recheckRepairStatus() })
+  await act(async () => { failRead({}, 503) })
+  assert.ok(button('Finish in chat'))
+  assert.equal(button('Resume'), undefined)
+  const reads = calls.filter(path => path === '/platform/status').length
+  click(button('Recheck status'))
+  await act(async () => {})
+  assert.equal(calls.filter(path => path === '/platform/status').length, reads + 1)
+  assert.ok(button('Resume'))
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+  assert.equal(view.container.querySelector('[role=dialog]'), null)
 })
 
 test('the conflict result dialog rechecks when it cannot verify a new resolver', async () => {
