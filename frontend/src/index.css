@@ -84,8 +84,8 @@ body,
    owner --font/--mono -- unlayered or in an owner layer -- always wins. */
 @layer mobius-defaults {
   :where(:root) {
-    --font: 'Inter', 'Inter Fallback', system-ui, -apple-system, sans-serif;
-    --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', monospace;
+    --font: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+    --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', Menlo, Consolas, 'Roboto Mono', 'Liberation Mono', monospace;
   }
 }
 
@@ -224,7 +224,7 @@ html, body, #root {
    Android gesture/navigation bar in edge-to-edge mode (viewport-fit=cover,
    Chrome 135+). Without an explicit root background, that strip falls back to
    the UA's `color-scheme: dark` canvas colour (~#121316), a hair lighter than
-   --bg (#0d0d0d) — which reads as a faint, uniform, every-screen tint on the
+   --bg (#000000) — which reads as a faint, uniform, every-screen tint on the
    gesture bar. body's inline background covers the first paint; this closes the
    gap for the root itself and any state where applyTheme's runtime write hasn't
    landed. Uses var(--bg) (already set pre-paint) so there's no theme flash. */
@@ -254,33 +254,6 @@ html, body {
     animation-iteration-count: 1 !important;
     transition-duration: 1ms !important;
     scroll-behavior: auto !important;
-  }
-}
-
-/* Reduced-motion fallback for border-arc spinners. The rule above pins
-   animation-duration to 1ms on everything, which freezes a rotating arc as a
-   lopsided static partial ring that no longer reads as "working." For these
-   three spinners we instead show a COMPLETE ring and pulse its OPACITY (a
-   reduced-motion-safe cue) so activity still registers without rotation.
-   This escapes the global 1ms clamp by specificity: a class selector (0,1,0)
-   outranks the universal selector (0,0,0), so with both marked !important the
-   longhands here win over `* { animation-*: ... !important }`. Overriding
-   animation-name to the opacity pulse also drops the rotate transform, and a
-   uniform border-color turns each arc into a full ring. */
-@media (prefers-reduced-motion: reduce) {
-  .canvas-loading__spinner,
-  .chat__tool-spin,
-  .chat__attach-card-spin {
-    border-color: color-mix(in srgb, var(--accent) 60%, transparent);
-    animation-name: rm-spinner-pulse !important;
-    animation-duration: 1.4s !important;
-    animation-timing-function: ease-in-out !important;
-    animation-iteration-count: infinite !important;
-  }
-
-  @keyframes rm-spinner-pulse {
-    0%, 100% { opacity: 0.35; }
-    50% { opacity: 1; }
   }
 }
 

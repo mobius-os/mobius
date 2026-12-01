@@ -1286,7 +1286,7 @@ def test_completed_helper_delivery_is_bounded_and_drains_in_batches(db):
 def test_background_helper_projection_owns_waiting_until_parent_wake(
   client, owner_token, db,
 ):
-  parent_id, _child_id, delegation_id = _seed_delegation(
+  parent_id, child_id, delegation_id = _seed_delegation(
     db, suffix="waiting-owner", child_status="running",
   )
   _seed_delegation(
@@ -1308,6 +1308,8 @@ def test_background_helper_projection_owns_waiting_until_parent_wake(
       "title": "Child",
       "provider": "claude",
       "status": "running",
+      # The owner previews the helper's own chat from its row.
+      "child_chat_id": child_id,
     }],
   }
 
@@ -4311,9 +4313,28 @@ def test_helper_retry_identity_is_owner_detail_only(client, owner_token, db):
   assert ordinary.status_code == 200, ordinary.text
   assert ordinary.json()["helper_delegation_id"] is None
   assert ordinary.json()["helper_parent_chat_id"] is None
+  assert ordinary.json()["helper_status"] is None
   embedded = _chat_detail_response(child, db=db, expose_session=False)
   assert embedded["helper_delegation_id"] is None
   assert embedded["helper_parent_chat_id"] is None
+  assert embedded["helper_status"] is None
+
+
+@pytest.mark.parametrize("child_status", ["running", "completed", "failed"])
+def test_helper_chat_detail_reports_the_parent_helper_read_status(
+  client, owner_token, db, child_status,
+):
+  """A helper chat's preview reads the status its parent's helper read reports."""
+  parent_id, child_id, delegation_id = _seed_delegation(
+    db, suffix=f"detail-status-{child_status}", child_status=child_status,
+  )
+  headers = {"Authorization": f"Bearer {owner_token}"}
+  detail = client.get(f"/api/chats/{child_id}?limit=20&compact=1", headers=headers)
+  helper = client.get(f"/api/chats/{parent_id}/helpers/{delegation_id}", headers=headers)
+  assert detail.status_code == 200, detail.text
+  assert helper.status_code == 200, helper.text
+  assert detail.json()["helper_status"] == helper.json()["status"]
+  assert detail.json()["helper_status"] is not None
 
 
 def test_nested_helper_detail_links_the_chat_its_refusal_names(

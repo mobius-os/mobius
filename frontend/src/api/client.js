@@ -1164,7 +1164,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
     revoke: (name) => apiFetch(`/keys/${encodeURIComponent(name)}`, { method: 'DELETE' }),
-    reveal: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/value`),
+    reveal: (name, part) => apiFetch(`/keys/${encodeURIComponent(name)}/value${part && part !== 'value' ? `?part=${encodeURIComponent(part)}` : ''}`),
     approve: (requestId, body = {}) => apiFetch(`/keys/requests/${encodeURIComponent(requestId)}/approve`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -1365,6 +1365,9 @@ export const api = {
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),
+    trust: (projectId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/trust`, { method: 'POST' },
+    ),
     heartbeat: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/presence`, { method: 'POST' },
     ),
@@ -1466,12 +1469,13 @@ export const api = {
         method: 'POST', body: JSON.stringify({ expected_head: expectedHead || null }),
       },
     ),
-    pushRemote: (projectId, expectedHead, expectedPushBranch) => apiFetch(
+    pushRemote: (projectId, expectedHead, expectedPushBranch, expectedRepository) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/push`, {
         method: 'POST',
         body: JSON.stringify({
           expected_head: expectedHead || null,
           expected_push_branch: expectedPushBranch || null,
+          expected_repository: expectedRepository || null,
           confirmed: true,
         }),
       },

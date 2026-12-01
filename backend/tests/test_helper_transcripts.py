@@ -114,6 +114,7 @@ def test_a_chat_opens_only_the_helper_conversations_it_recorded(client, auth, db
   assert response.status_code == 200, response.text
   assert response.json() == {
     "provider": "claude",
+    "status": "running",
     "truncated": False,
     "blocks": [
       {"type": "text", "content": "Review the diff", "role": "user"},
@@ -122,6 +123,13 @@ def test_a_chat_opens_only_the_helper_conversations_it_recorded(client, auth, db
       {"type": "text", "content": "No blockers."},
     ],
   }
+  # The newest lifecycle fact is the status, so a preview stops at the end.
+  _record(db, "helper-parent", None, {
+    "type": "task_done", "task_id": "a1claude", "status": "completed",
+    "provider_session_id": "sess-1",
+  })
+  done = client.get("/api/chats/helper-parent/helpers/a1claude", headers=auth)
+  assert done.json()["status"] == "completed"
 
   for chat_id, task_id in (
     ("helper-stranger", "a1claude"),  # another chat's helper
@@ -153,6 +161,15 @@ def test_codex_helper_conversation_is_the_child_rollout_without_forked_history(
      "output": "", "status": "running"},
     {"type": "text", "content": "Login audit clean."},
   ]
+  assert body["status"] == "running"
+  _record(db, "helper-parent", "root-run", {
+    "type": "agent_lifecycle", "provider": "codex",
+    "provider_session_id": "root-thread", "provider_agent_id": "child-thread",
+    "provider_activation_id": "call_abc", "parent_kind": "main",
+    "event_type": "agent_terminal", "state": "failed", "source": "runner",
+  })
+  failed = client.get("/api/chats/helper-parent/helpers/call_abc", headers=auth)
+  assert failed.json()["status"] == "failed"
 
 
 def test_huge_transcript_reads_only_its_newest_records(db, monkeypatch):

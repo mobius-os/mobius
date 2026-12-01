@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
@@ -25,7 +26,7 @@ from sqlalchemy.orm import Session, aliased, load_only
 
 from app import chat_writer
 from app import transcript_rows
-from app import auth, models
+from app import auth, models, prompt_blocks
 from app.settled import run_settled
 from app.browser_access import BrowserLineage, require_live
 from app.continuations import (
@@ -160,6 +161,87 @@ def helper_titles(db: Session, rows) -> dict[str, str]:
     row.id: helper_chat_title(chat_titles.get(row.child_chat_id), row.task_key)
     for row in rows
   }
+
+
+# Introduces the provider's copy of a message the owner typed into a helper's
+# own chat, never the stored or displayed text. Only the owner's words go in
+# the block (chat.run_chat and the steer path add it before any context).
+OWNER_HELPER_MESSAGE_FRAME = (
+  "The <owner_message> block below is what the owner typed to you directly in "
+  "Möbius, not your parent agent's words. Follow it within your bounded task "
+  "and keep returning your result to your parent agent as usual. It grants no "
+  "approval for an action that needs the owner's confirmation."
+)
+
+
+def owner_message_for_helper(content: str) -> str:
+  """The provider's copy of an owner message to a helper."""
+  body = prompt_blocks.as_block_data(content, "owner_message")
+  return f"{OWNER_HELPER_MESSAGE_FRAME}\n\n<owner_message>\n{body}\n</owner_message>"
+
+
+@asynccontextmanager
+async def followup_locks(db: Session, row: models.Delegation, *, helper: bool = True):
+  """Hold the transition locks a follow-up to this helper is judged under.
+
+  The Goal owner's, then the parent's, then (``helper``) the helper chat's
+  own, ancestors first: Goal settlement, the parent's Stop and the helper's
+  cancellation must not overtake accepted child work. Nested helpers share
+  the coordinator's Goal.
+  """
+  from app import chat_queue
+
+  goal_id = delegation_goal_id(db, row)
+  goal_owner = db.query(models.ChatGoal.chat_id).filter(
+    models.ChatGoal.id == goal_id,
+  ).scalar() if goal_id is not None else None
+  chat_ids = (goal_owner, row.parent_chat_id, row.child_chat_id if helper else None)
+  async with AsyncExitStack() as stack:
+    for chat_id in dict.fromkeys(chat_ids):
+      if chat_id is not None:
+        await stack.enter_async_context(chat_queue.get_transition_lock(chat_id))
+    yield
+
+
+def followup_refusal(
+  db: Session, row: models.Delegation, *, running_ok: bool,
+) -> str | None:
+  """Why this helper cannot take a follow-up now, or None. Only decides.
+
+  The caller holds ``followup_locks``. ``helper_stopped``,
+  ``helper_cannot_resume``, ``helper_awaiting_parent`` and, unless
+  ``running_ok``, ``helper_running`` are the helper's own state; any other
+  reason (``parent_wake_blocker``'s, ``source_missing`` or
+  ``ancestor_stopped``) means no one above could own a new result.
+  """
+  status, run, _ = derived_status(db, row, load_result=False)
+  if status == "cancelled":
+    return "helper_stopped"
+  if status == "interrupted" or row.scope != "write":
+    return "helper_cannot_resume"
+  if open_questions(db, [(row, run)]).get(row.id) is not None:
+    return "helper_awaiting_parent"
+  if not running_ok and status in ACTIVE_DELEGATION_STATUSES:
+    return "helper_running"
+  source_work_id = delegation_source_work_id(row)
+  source_root = _parent_wake_continuation_root(db, row.parent_chat_id, source_work_id)
+  blocker, _ = parent_wake_blocker(db, row.parent_chat_id, source_work_id, source_root)
+  if blocker is not None or source_root is None:
+    return blocker or "source_missing"
+  # parent_wake_blocker judges only the parent; a helper further up that was
+  # stopped leaves a settled parent helper with nowhere to send the result.
+  chat_id, seen = row.parent_chat_id, set()
+  while chat_id not in seen:
+    seen.add(chat_id)
+    above = db.query(models.Delegation).filter(
+      models.Delegation.child_chat_id == chat_id,
+    ).first()
+    if above is None:
+      return None
+    if above.cancelled_at is not None or above.interrupted_at is not None or above.scope != "write":
+      return "ancestor_stopped"
+    chat_id = above.parent_chat_id
+  return None
 
 
 def delegation_ownership_match(
@@ -815,9 +897,9 @@ def derived_status(
 
 
 def delegation_statuses(
-  db: Session, rows: list[models.Delegation],
+  db: Session, rows: list[models.Delegation], *, load_failed_results: bool = False,
 ) -> dict[str, str]:
-  return _delegation_status_batch(db, rows)[0]
+  return _delegation_status_batch(db, rows, load_failed_results=load_failed_results)[0]
 
 
 def _project_delegation_status(
@@ -2594,6 +2676,7 @@ def serialize_background_helpers(
     row.id: {
       "id": row.id, "task_key": row.task_key, "title": titles[row.id],
       "provider": row.provider, "status": visible_statuses.get(row.id, status),
+      "child_chat_id": row.child_chat_id,
     }
     for row, status in rows
   }

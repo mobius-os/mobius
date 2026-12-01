@@ -5604,6 +5604,51 @@ def _record_schedule_provenance(eng) -> None:
     os.replace(tmp, target)
 
 
+def _move_schedule_state_out_of_app_data(eng) -> None:
+  """Move each app's schedule declaration out of the app's own data tree.
+
+  ``choice.json`` and ``init-cron.sh`` lived in ``apps/<id>/schedule/``, which
+  the app's storage token, its Edit-role agents and Clear data all reach.
+  Reconciliation trusts them, so they now live in the platform-owned
+  ``app-schedules/<id>/`` (``app_cron.schedule_state_dir``). This runs once
+  from the ledger, never at every boot: afterwards the old folder is ordinary
+  app data, and adopting what an app wrote there would undo the move.
+
+  Each file is copied before the old one is removed, so an interrupted run
+  repeats safely. The data-folder copy replaces one already in
+  ``app-schedules/``: both exist only when an older backup was restored over
+  this layout, and the backup is the schedule being restored. Symlinks are
+  never followed, and anything else in the old folder stays as app data.
+  """
+  import shutil
+
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "apps" not in sa_inspect(eng).get_table_names():
+    return
+  data_dir = Path(os.environ.get("DATA_DIR", "/data"))
+  with eng.connect() as conn:
+    app_ids = conn.execute(text("SELECT id FROM apps")).scalars().all()
+  for app_id in app_ids:
+    old_dir = data_dir / "apps" / str(int(app_id)) / "schedule"
+    new_dir = data_dir / "app-schedules" / str(int(app_id))
+    if old_dir.is_symlink() or not old_dir.is_dir():
+      continue
+    for name in ("choice.json", "init-cron.sh"):
+      old = old_dir / name
+      if old.is_symlink() or not old.is_file():
+        continue
+      new_dir.mkdir(parents=True, exist_ok=True)
+      tmp = new_dir / f".{name}.migration.tmp"
+      shutil.copy2(old, tmp)
+      os.replace(tmp, new_dir / name)
+      old.unlink()
+    try:
+      old_dir.rmdir()
+    except OSError:
+      pass
+
+
 def _add_notification_seen_at(eng) -> None:
   """Keep old history, but do not count pre-upgrade rows as new arrivals."""
   from sqlalchemy import inspect as sa_inspect, text
@@ -7372,6 +7417,48 @@ def _add_channel_feeds(eng) -> None:
       ))
 
 
+def _add_project_trust_and_repository(eng) -> None:
+  """Keep a project that has been shared confined until the owner trusts it
+  again, and pin the GitHub repository its owner chose.
+
+  ``trusted_at`` starts empty: every project with a member, current or past,
+  stays confined until its owner trusts it again. A repository imported from
+  GitHub already recorded its owner/name when it was imported, so that becomes
+  its pinned repository; a repository connected later is pinned when the owner
+  next connects it."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  # GitHub's owner/name form, as imports validated it.
+  slug_form = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?/"
+    r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?$"
+  )
+  inspector = sa_inspect(eng)
+  if "projects" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("projects")}
+  with eng.begin() as conn:
+    if "trusted_at" not in columns:
+      conn.execute(text("ALTER TABLE projects ADD COLUMN trusted_at TIMESTAMP"))
+    if "github_repository" not in columns:
+      conn.execute(text("ALTER TABLE projects ADD COLUMN github_repository VARCHAR(256)"))
+    rows = conn.execute(text(
+      "SELECT id, template_snapshot_json FROM projects "
+      "WHERE project_type = 'github:repository' AND github_repository IS NULL"
+    )).all()
+    for project_id, raw in rows:
+      try:
+        template = json.loads(raw) if isinstance(raw, str) else raw
+      except (TypeError, ValueError):
+        continue
+      repository = template.get("repository") if isinstance(template, dict) else None
+      slug = repository.get("slug") if isinstance(repository, dict) else None
+      if isinstance(slug, str) and slug_form.fullmatch(slug):
+        conn.execute(text(
+          "UPDATE projects SET github_repository = :slug WHERE id = :id"
+        ), {"id": project_id, "slug": slug})
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7503,6 +7590,8 @@ _SCHEMA_MIGRATIONS = (
   ("0107_app_install_id", _add_app_install_ids),
   ("0108_chat_pending_revision", _add_chat_pending_revision),
   ("0109_channel_feeds", _add_channel_feeds),
+  ("0110_schedule_state_out_of_app_data", _move_schedule_state_out_of_app_data),
+  ("0111_project_trust_and_repository", _add_project_trust_and_repository),
 )
 
 

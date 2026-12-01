@@ -5502,6 +5502,72 @@ def test_autopilot_update_rechecks_current_source_before_push(
   ).exists()
 
 
+@pytest.mark.parametrize("public_change", ["title", "body", "screenshots"])
+def test_autopilot_grant_cannot_publish_pr_text_or_screenshots(
+  client, owner_token, monkeypatch, public_change,
+):
+  from app import contribution_autopilot
+  from app.database import SessionLocal
+
+  _write_token(login="octocat", user_id=42)
+  app_id, _app_token_value = _app_token(client, owner_token, github_access=True)
+  repo, record, diff_text = _prepared_real_review(
+    app_id, f"autopilot-public-text-{public_change}",
+  )
+  record.update({
+    "status": "open", "number": 58,
+    "url": "https://github.com/mobius-os/app-demo/pull/58",
+    "head_repository": "octocat/app-demo",
+  })
+  record["plan"]["action"] = "pr_update"
+  record["plan"]["pr_metadata"] = {
+    "old_title": record["plan"]["title"],
+    "old_body": record["plan"]["body_draft"],
+  }
+  if public_change == "title":
+    record["plan"]["title"] = record["title"] = "Unapproved new title"
+  elif public_change == "body":
+    record["plan"]["body_draft"] = "Unapproved new body."
+  else:
+    record["plan"]["screenshots"] = [{"name": "new"}]
+  _write_contribution(app_id, record["id"], record, diff_text)
+  session = SessionLocal()
+  try:
+    contribution_autopilot.stamp_grant(
+      session, app_id, record["id"], head_sha=record["plan"]["head_sha"],
+      target_repo=record["repo"], target_pr_number=58,
+      target_head_repository=record["head_repository"],
+      target_branch=record["branch"], target_repo_path=str(repo.resolve()),
+    )
+    run_id = contribution_autopilot.claim_for_round(
+      session, app_id, record["id"], attention_key="review:source-only",
+      event_at="2026-08-31T12:30:00Z",
+    )["run_id"]
+  finally:
+    session.close()
+  monkeypatch.setattr(github_routes, "_autopilot_live_target", lambda *_args: {
+    "error": None, "head_sha": record["plan"]["head_sha"],
+    "base_branch": "main", "base_sha": record["plan"]["base_sha"],
+    "title": record["plan"]["pr_metadata"]["old_title"],
+    "body": record["plan"]["pr_metadata"]["old_body"],
+  })
+  monkeypatch.setattr(
+    github_routes, "_submit_prepared_pr",
+    lambda *_a, **_k: pytest.fail("standing grant cannot publish public text"),
+  )
+  response = client.post(
+    f"/api/github/contributions/{app_id}/{record['id']}/update",
+    headers={"Authorization": f"Bearer {owner_token}"},
+    json={"run_id": run_id, "head_sha": record["plan"]["head_sha"],
+          "diff_sha256": record["plan"]["diff_sha256"]},
+  )
+  assert response.status_code == 422, response.text
+  assert response.json()["detail"]["code"] == "autopilot_public_text"
+  assert not github_routes.contribution_runtime.personal_attempt_path(
+    app_id, record["id"],
+  ).exists()
+
+
 @pytest.mark.parametrize("observe_between", [False, True])
 def test_autopilot_update_reconciles_exact_ambiguous_push_after_source_moves(
   client, owner_token, monkeypatch, observe_between,
@@ -9794,24 +9860,22 @@ def test_personal_pr_title_rejects_text_github_would_normalize():
     })
 
 
-def test_existing_pr_metadata_requires_exact_reviewed_desired_text():
+def test_existing_pr_metadata_requires_exact_reviewed_old_text():
   record = _reviewed_metadata_update()
   assert github_contributions._assert_reviewed_existing_pr_metadata(
     record,
     live_title="Reviewed title",
     live_body="Reviewed body.\n",
-  ) == "desired"
+  ) == "old"
 
 
-@pytest.mark.parametrize("witness", [None, "mismatch", "missing_plan_title"])
+@pytest.mark.parametrize("witness", [None, "missing_plan_title"])
 def test_existing_pr_metadata_requires_one_exact_reviewed_witness(witness):
   record = _reviewed_metadata_update()
   if witness is None:
     record["plan"].pop("pr_metadata")
   elif witness == "missing_plan_title":
     record["title"] = record["plan"].pop("title")
-  else:
-    record["plan"]["pr_metadata"]["old_body"] = "Earlier reviewed body.\n"
 
   with pytest.raises(ContributionSubmitError) as caught:
     github_contributions._assert_reviewed_existing_pr_metadata(
@@ -9832,7 +9896,7 @@ def test_existing_pr_metadata_requires_one_exact_reviewed_witness(witness):
   ],
 )
 def test_existing_pr_metadata_mismatch_blocks_without_edit(title, body):
-  """Neither a reviewed old witness nor later drift authorizes a text edit."""
+  """A later drift cannot authorize a text edit."""
   record = _reviewed_metadata_update()
 
   with pytest.raises(ContributionSubmitError) as caught:
@@ -9988,6 +10052,7 @@ def test_existing_pr_update_uses_verified_fork_even_with_upstream_permission(
     expected_base_sha,
     expected_title,
     expected_body,
+    reviewed_text=None,
   ):
     confirmations.append((
       upstream,
@@ -10032,6 +10097,131 @@ def test_existing_pr_update_uses_verified_fork_even_with_upstream_permission(
   assert patch["last_submit_push_sha"] == head
   assert patch["last_pushed_branch"] == f"octocat:{branch}"
   assert patch["publication_stage"] == "draft"
+
+
+def _existing_description_edit(tmp_path, monkeypatch, *, timeouts=0, lost=0):
+  """An open fork PR whose reviewed update also edits its description.
+
+  GitHub's text starts as the reviewed old text and becomes the new text only
+  when a PATCH lands; the first ``timeouts`` PATCHes time out unsent, and the
+  next ``lost`` land but lose their response.
+  """
+  record, diff_path, branch, head = _existing_fork_submission(tmp_path, monkeypatch)
+  record["plan"]["body_draft"] = "Reviewed new description."
+  monkeypatch.setattr(
+    "app.github_contributions._ensure_owner_fork_remote",
+    lambda *_a, **_k: "octocat/app-demo",
+  )
+  monkeypatch.setattr(
+    "app.github_contributions._push_topic_branch", lambda *_a, **_k: None,
+  )
+  monkeypatch.setattr(
+    "app.github_contribution_git._authoritative_upstream_branch_sha",
+    lambda *_a, **_k: head,
+  )
+  metadata = record["plan"]["pr_metadata"]
+  github = SimpleNamespace(
+    text=(metadata["old_title"], metadata["old_body"]), edits=[], timeouts=timeouts,
+    lost=lost,
+  )
+  def confirm(_repo, _upstream, _number, **kwargs):
+    expected = (kwargs["expected_title"], kwargs["expected_body"])
+    accepted = {expected, kwargs.get("reviewed_text")}
+    if expected != (None, None) and github.text not in accepted:
+      return None
+    return "https://github.com/mobius-os/app-demo/pull/58", "draft"
+  monkeypatch.setattr(github_contributions, "_confirm_existing_pr_update", confirm)
+  def gh(_repo, *args, **_kwargs):
+    assert args[:4] == (
+      "api", "--method", "PATCH", "repos/mobius-os/app-demo/pulls/58",
+    )
+    github.edits.append(args)
+    if github.timeouts:
+      github.timeouts -= 1
+      raise subprocess.TimeoutExpired("gh", 30)
+    github.text = (args[5].removeprefix("title="), args[7].removeprefix("body="))
+    if github.lost:
+      github.lost -= 1
+      raise subprocess.TimeoutExpired("gh", 30)
+    return _cp("{}")
+  monkeypatch.setattr("app.github_contribution_git._gh", gh)
+  events = []
+  def send(current=record, **kwargs):
+    return github_contributions._submit_prepared_pr(
+      current, diff_path, expected_existing_pr_number=58,
+      expected_existing_head_repository="octocat/app-demo",
+      expected_existing_head_sha=head,
+      attempt_event=lambda phase, request, _patch: events.append((phase, request)),
+      **kwargs,
+    )
+  edit = {
+    "action": "update_pr", "repo": "mobius-os/app-demo", "number": 58,
+    "url": "https://github.com/mobius-os/app-demo/pull/58",
+    "head_repository": "octocat/app-demo", "branch": branch,
+    "head_sha": head, "base_branch": "main",
+    "title": record["plan"]["title"], "body": "Reviewed new description.",
+  }
+  return SimpleNamespace(
+    record=record, github=github, events=events, send=send, edit=edit,
+  )
+
+
+def test_existing_pr_description_edit_is_receipted_after_push(tmp_path, monkeypatch):
+  update = _existing_description_edit(tmp_path, monkeypatch)
+  update.send()
+  assert update.github.text == (
+    update.record["plan"]["title"], "Reviewed new description.",
+  )
+  assert len(update.github.edits) == 1
+  assert ("pr_ambiguous", update.edit) in update.events
+  assert update.events[-1] == ("complete", update.edit)
+
+
+def test_a_timed_out_description_edit_is_sent_again_while_the_old_text_shows(
+  tmp_path, monkeypatch,
+):
+  """The PATCH is idempotent: a retry behind the old-text check is safe."""
+  update = _existing_description_edit(tmp_path, monkeypatch, timeouts=1)
+  with pytest.raises(ContributionSubmitError) as raised:
+    update.send()
+  assert raised.value.code == "update_unconfirmed"
+  assert update.events[-1] == ("pr_ambiguous", update.edit)
+  old = update.record["plan"]["pr_metadata"]
+  assert update.github.text == (old["old_title"], old["old_body"])
+  # The retry resumes from the signed receipt and the persisted push journal.
+  update.send(
+    {**update.record, **raised.value.record_patch},
+    prior_attempt_phase="pr_ambiguous",
+    prior_attempt_receipt={"effective_request": update.edit},
+  )
+  assert len(update.github.edits) == 2
+  assert update.github.text == (
+    update.record["plan"]["title"], "Reviewed new description.",
+  )
+  assert update.events[-1] == ("complete", update.edit)
+
+
+def test_a_landed_edit_whose_response_was_lost_completes_on_retry(
+  tmp_path, monkeypatch,
+):
+  """GitHub already shows the reviewed text: Update PR accepts it, not refresh."""
+  update = _existing_description_edit(tmp_path, monkeypatch, lost=1)
+  with pytest.raises(ContributionSubmitError) as raised:
+    update.send()
+  assert raised.value.code == "update_unconfirmed"
+  reviewed = (update.record["plan"]["title"], "Reviewed new description.")
+  assert update.github.text == reviewed
+  assert github_contributions._assert_reviewed_existing_pr_metadata(
+    update.record, live_title=reviewed[0], live_body=reviewed[1],
+  ) == "desired"
+  update.send(
+    {**update.record, **raised.value.record_patch},
+    prior_attempt_phase="pr_ambiguous",
+    prior_attempt_receipt={"effective_request": update.edit},
+  )
+  # The resend is the same idempotent edit, a no-op on GitHub's text.
+  assert len(update.github.edits) == 2 and update.github.text == reviewed
+  assert update.events[-1] == ("complete", update.edit)
 
 
 def test_push_pending_receipt_recovers_accepted_push_after_crash(
@@ -10909,6 +11099,7 @@ def test_existing_pr_update_uses_its_verified_fork_destination(
     expected_base_sha,
     expected_title,
     expected_body,
+    reviewed_text=None,
   ):
     confirmations.append((
       upstream,
@@ -14715,6 +14906,82 @@ def _successor_submission(tmp_path, monkeypatch, *, stack=None):
 
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
   return record, diff_path
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_successor_description_edit_uses_signed_exact_once_patch(
+  tmp_path, monkeypatch, confirmed,
+):
+  """Once the head and base are settled, the text edit follows them."""
+  record, diff_path = _successor_submission(tmp_path, monkeypatch)
+  record["plan"]["body_draft"] = "Reviewed successor description update."
+  url = "https://github.com/mobius-os/app-demo/pull/967"
+  checks = []
+  def confirm(_repo, _upstream, _number, **kwargs):
+    checks.append((kwargs["expected_body"], kwargs["base_branch"]))
+    return (url, "ready") if confirmed or len(checks) < 3 else None
+  monkeypatch.setattr(github_contributions, "_confirm_existing_pr_update", confirm)
+  edits = []
+  def gh(_repo, *args, **_kwargs):
+    edits.append(args)
+    return _cp("{}")
+  monkeypatch.setattr("app.github_contribution_git._gh", gh)
+  events = []
+  send = lambda: github_contributions._advance_merged_parent_successor(
+    record, diff_path, expected_number=967,
+    expected_head_repository="mobius-os/app-demo",
+    live_head_sha=_SUCCESSOR_NEW_HEAD,
+    live_base_branch=_SUCCESSOR_TARGET_BASE_BRANCH,
+    attempt_event=lambda phase, request, _patch: events.append((phase, request)),
+  )
+  if confirmed:
+    assert send()[0] == url
+  else:
+    with pytest.raises(ContributionSubmitError) as raised:
+      send()
+    assert raised.value.code == "update_unconfirmed"
+  # The settled head and base, the old text before the edit, then the new text.
+  assert [body for body, _base in checks] == [
+    "Reviewed merged-parent successor.",
+    "Reviewed merged-parent successor.",
+    "Reviewed successor description update.",
+  ]
+  assert all(base == _SUCCESSOR_TARGET_BASE_BRANCH for _body, base in checks)
+  assert len(edits) == 1
+  assert events[-1][0] == "pr_ambiguous"
+  assert events[-1][1]["body"] == "Reviewed successor description update."
+
+
+def test_successor_screenshot_failure_leaves_branch_and_base_untouched(
+  tmp_path, monkeypatch,
+):
+  record, diff_path = _successor_submission(tmp_path, monkeypatch)
+  record["plan"]["screenshots"] = [{"name": "header"}]
+  def refuse(*_a, record_patch, **_k):
+    raise ContributionSubmitError(
+      "Refused.", code="screenshot_private_fork", record_patch=record_patch,
+    )
+  monkeypatch.setattr(github_contributions, "_publish_reviewed_screenshots", refuse)
+  touched = []
+  for name in ("_push_stack_tip_with_lease", "_retarget_pr_base",
+               "_confirm_existing_pr_update"):
+    monkeypatch.setattr(
+      github_contributions, name,
+      lambda *_a, _name=name, **_k: touched.append(_name),
+    )
+  events = []
+  with pytest.raises(ContributionSubmitError) as raised:
+    github_contributions._advance_merged_parent_successor(
+      record, diff_path, expected_number=967,
+      expected_head_repository="mobius-os/app-demo",
+      live_head_sha=_SUCCESSOR_OLD_HEAD,
+      live_base_branch=_SUCCESSOR_OLD_BASE_BRANCH,
+      attempt_event=lambda *event: events.append(event),
+    )
+  assert raised.value.code == "screenshot_private_fork"
+  # Nothing was pushed, so no pushed-branch witness reaches the ledger.
+  assert raised.value.record_patch == {}
+  assert touched == [] and events == []
 
 
 def _capture_successor_confirmations(

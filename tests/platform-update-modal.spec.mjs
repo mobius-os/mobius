@@ -11,6 +11,7 @@ import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { emptyChatPage, installMockProviderUsage, runtimeSnapshot, testChatAgentSettings } from './_chatTestPrerequisites.mjs'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const SAVED_AGENT = { provider: 'claude', model: 'saved-update-model', effort: 'medium' }
@@ -146,12 +147,7 @@ async function openSettings(page, width = 900) {
   await installMockProviderUsage(page)
   await page.setViewportSize({ width, height: 800 })
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-      || document.querySelector('.chat__scroll')
-      || document.querySelector('.chat__form')),
-    { timeout: 10000 },
-  )
+  await waitForChatShell(page, { painted: false })
 
   const navigationToggle = page.getByLabel('Toggle navigation')
   if (await navigationToggle.getAttribute('aria-expanded') !== 'true') {
@@ -324,12 +320,7 @@ test('a staged update can review another release before one restart', async ({ p
 
   await page.setViewportSize({ width: 900, height: 800 })
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-      || document.querySelector('.chat__scroll')
-      || document.querySelector('.chat__form')),
-    { timeout: 10000 },
-  )
+  await waitForChatShell(page, { painted: false })
   const navigationToggle = page.getByLabel('Toggle navigation')
   if (await navigationToggle.getAttribute('aria-expanded') !== 'true') {
     await navigationToggle.click()
@@ -364,12 +355,7 @@ test('staged-update actions stack without overflow in a narrow settings pane', a
 
   await page.setViewportSize({ width: 360, height: 780 })
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-      || document.querySelector('.chat__scroll')
-      || document.querySelector('.chat__form')),
-    { timeout: 10000 },
-  )
+  await waitForChatShell(page, { painted: false })
   const navigationToggle = page.getByLabel('Toggle navigation')
   if (await navigationToggle.getAttribute('aria-expanded') !== 'true') {
     await navigationToggle.click()

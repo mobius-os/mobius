@@ -1019,6 +1019,31 @@ export default function useScrollMode({
       : modeRef.current
   }, [scrollRef, transitionMode])
 
+  // Every explicit reader request below (an attention nudge, jump-to-latest)
+  // is a programmatic scroll the reader asked for. Discard any pending settle
+  // and close the open gesture window so the resulting scroll event is not
+  // mistaken for a fresh human gesture that enables FOLLOW_BOTTOM, then adopt
+  // the mode under a newer reader intent. Closing that window means its own
+  // release will not run, so resume what the gesture held back (deferred
+  // layout, a hidden entry's reveal) here: whoever closes the window owns it.
+  const applyExplicitReaderMode = useCallback((
+    scrollEl,
+    proposedMode,
+    event,
+    writeEvent = event,
+  ) => {
+    discardPendingReaderSettleRef.current?.()
+    gestureWindowUntilRef.current = 0
+    readerIntentVersionRef.current += 1
+    const authorityVersion = readerIntentVersionRef.current
+    readerLocationExplicitRef.current = true
+    const mode = transitionMode(proposedMode, event)
+    writeMode(scrollEl, mode, writeEvent, authorityVersion)
+    lastAppliedModeRef.current = mode
+    persistMode()
+    resumeLayoutAfterGestureRef.current?.()
+  }, [persistMode, transitionMode, writeMode])
+
   // A sticky attention nudge (question or paused turn) is an explicit reader
   // request, but not a scroll gesture inside `.chat__scroll`. Route it through
   // the controller anyway:
@@ -1026,28 +1051,13 @@ export default function useScrollMode({
   // question/Resume card intersected the scroll viewport, even when the
   // absolutely positioned composer still covered its primary action. It also
   // left modeRef describing the old reading position. Anchor the true physical
-  // tail in hold mode instead, and close any gesture window from the scroll
-  // that exposed the nudge so the resulting programmatic scroll event cannot
-  // be mistaken for a second human gesture that enables FOLLOW_BOTTOM.
+  // tail in hold mode instead.
   const revealConversationTail = useCallback(() => {
     const scrollEl = scrollRef.current
     const nextMode = physicalBottomAnchorModeFromScroll(scrollEl)
     if (!scrollEl || !nextMode) return
-    discardPendingReaderSettleRef.current?.()
-    gestureWindowUntilRef.current = 0
-    readerIntentVersionRef.current += 1
-    const authorityVersion = readerIntentVersionRef.current
-    readerLocationExplicitRef.current = true
-    transitionMode(nextMode, 'reader:attention-nudge-tail')
-    writeMode(
-      scrollEl,
-      nextMode,
-      'reader:attention-nudge-tail',
-      authorityVersion,
-    )
-    lastAppliedModeRef.current = nextMode
-    persistMode()
-  }, [persistMode, scrollRef, transitionMode, writeMode])
+    applyExplicitReaderMode(scrollEl, nextMode, 'reader:attention-nudge-tail')
+  }, [applyExplicitReaderMode, scrollRef])
 
   // The question nudge is a stronger promise than the resume nudge: the reader
   // wants to READ the question, so land them at the TOP of the card (its
@@ -1055,9 +1065,7 @@ export default function useScrollMode({
   // action with the prompt scrolled off above. Anchor the card's top a small
   // gap below the usable viewport top; a card that fits stays fully visible,
   // and a taller one leaves its action one scroll down. Falls back to the tail
-  // reveal when the card node or its owning row can't be resolved. Same
-  // explicit-reader bookkeeping as revealConversationTail so the programmatic
-  // scroll is never mistaken for a fresh gesture that enables FOLLOW_BOTTOM.
+  // reveal when the card node or its owning row can't be resolved.
   const revealPendingQuestion = useCallback((cardEl) => {
     const scrollEl = scrollRef.current
     if (!scrollEl) return
@@ -1066,41 +1074,25 @@ export default function useScrollMode({
       revealConversationTail()
       return
     }
-    discardPendingReaderSettleRef.current?.()
-    gestureWindowUntilRef.current = 0
-    readerIntentVersionRef.current += 1
-    const authorityVersion = readerIntentVersionRef.current
-    readerLocationExplicitRef.current = true
-    transitionMode(nextMode, 'reader:attention-nudge-question-top')
-    writeMode(
-      scrollEl,
-      nextMode,
-      'reader:attention-nudge-question-top',
-      authorityVersion,
-    )
-    lastAppliedModeRef.current = nextMode
-    persistMode()
-  }, [persistMode, revealConversationTail, scrollRef, transitionMode, writeMode])
+    applyExplicitReaderMode(scrollEl, nextMode, 'reader:attention-nudge-question-top')
+  }, [applyExplicitReaderMode, revealConversationTail, scrollRef])
 
   // The jump-to-latest control: unlike the question/resume nudges (which only
   // reveal a card as a settled hold), tapping "jump to latest" is an explicit
   // request to RESUME following, matching use-stick-to-bottom's scrollToBottom.
   // It re-enters FOLLOW_BOTTOM so a live stream keeps glued afterward; on an
-  // idle chat it simply rests at the tail. Close any open gesture window so the
-  // resulting programmatic scroll is not mistaken for a fresh human gesture.
+  // idle chat it simply rests at the tail. 'reader:scroll-bottom' is the
+  // transition event that may enter FOLLOW_BOTTOM.
   const followLatest = useCallback(() => {
     const scrollEl = scrollRef.current
     if (!scrollEl) return
-    discardPendingReaderSettleRef.current?.()
-    gestureWindowUntilRef.current = 0
-    readerIntentVersionRef.current += 1
-    const authorityVersion = readerIntentVersionRef.current
-    readerLocationExplicitRef.current = true
-    const mode = transitionMode({ kind: 'FOLLOW_BOTTOM' }, 'reader:scroll-bottom')
-    writeMode(scrollEl, mode, 'reader:jump-to-latest', authorityVersion)
-    lastAppliedModeRef.current = mode
-    persistMode()
-  }, [persistMode, scrollRef, transitionMode, writeMode])
+    applyExplicitReaderMode(
+      scrollEl,
+      { kind: 'FOLLOW_BOTTOM' },
+      'reader:scroll-bottom',
+      'reader:jump-to-latest',
+    )
+  }, [applyExplicitReaderMode, scrollRef])
 
   useLayoutEffect(() => () => {
     clearTimeout(pendingGestureTimerRef.current)
@@ -1299,9 +1291,18 @@ export default function useScrollMode({
       syncLayout({ forceApply: true, authorityVersion })
       return true
     }
+    // The entry reveal (quiet edge or cap) yields to a reader who owns the
+    // viewport. Nothing else is guaranteed to ask again: a settled transcript
+    // produces no resize or mutation, and the cap fires once per mount. The
+    // reader yielding therefore resumes exactly the reveal it held back.
+    let revealAfterReaderYields = null
     const resumeLayoutAfterGesture = () => {
-      if (!deferredGestureLayoutPending) return
-      deferLayoutUntilReaderYields(currentAuthority())
+      if (deferredGestureLayoutPending) {
+        deferLayoutUntilReaderYields(currentAuthority())
+      }
+      const resumeReveal = revealAfterReaderYields
+      revealAfterReaderYields = null
+      resumeReveal?.()
     }
     resumeLayoutAfterGestureRef.current = resumeLayoutAfterGesture
 
@@ -1581,12 +1582,18 @@ export default function useScrollMode({
       revealTimer = setTimeout(() => {
         if (scrollRef.current !== scrollEl || !entryReady()) return
         // Authority-gate before resolving: if a reader gesture somehow owns the
-        // scroll, skip both the coordinate resolve and the reveal and let a
-        // later pass retry — a live gesture must never have its mode rewritten
-        // underneath it. (syncLayout re-checks the same gate; this only moves
-        // the skip ahead of the mode write, and the outcome when unowned — no
-        // reveal — is unchanged.)
-        if (!layoutOwnsScroll(authorityVersion)) return
+        // scroll, skip both the coordinate resolve and the reveal — a live
+        // gesture must never have its mode rewritten underneath it. (syncLayout
+        // re-checks the same gate; this only moves the skip ahead of the mode
+        // write.) The skipped reveal is still owed: a newer reader intent that
+        // has already yielded re-arms it under its own authority now, and an
+        // open gesture or touch resumes it when the reader yields.
+        if (!layoutOwnsScroll(authorityVersion)) {
+          if (layoutOwnsScroll()) requestRevealOnQuiet()
+          // A cap already owed keeps precedence over the quiet edge.
+          else revealAfterReaderYields ??= requestRevealOnQuiet
+          return
+        }
         // Rows may have finished painting only now; resolve the entry
         // coordinate from them so reveal never commits at the physical top.
         attemptEntryRestore()
@@ -1605,7 +1612,12 @@ export default function useScrollMode({
       // reveal with rows present still lands on the saved location, not the top.
       attemptEntryRestore()
       if (modeRef.current.kind === 'INITIAL') return
-      if (!syncLayout({ authorityVersion: currentAuthority() })) return
+      if (!syncLayout({ authorityVersion: currentAuthority() })) {
+        // The cap fires once per mount. A reader who owned the viewport at
+        // that moment must not leave the transcript hidden for good.
+        revealAfterReaderYields = forceReveal
+        return
+      }
       mountStabilizingRef.current = false
       revealedRef.current = true
       setRevealed(true)

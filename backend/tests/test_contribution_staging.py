@@ -352,9 +352,12 @@ def test_open_pr_restages_as_an_update_with_its_live_text(staging, monkeypatch):
   }
   monkeypatch.setattr(github_routes, "_autopilot_live_target", lambda *_: live)
 
-  refused = staging["stage"](title="New title")
-  assert refused.status_code == 422
-  assert refused.json()["detail"]["code"] == "stage_public_text"
+  changed_text = staging["stage"](title="New title")
+  assert changed_text.status_code == 200, changed_text.text
+  assert changed_text.json()["record"]["plan"]["title"] == "New title"
+  assert changed_text.json()["record"]["plan"]["pr_metadata"] == {
+    "old_title": "Maintainer title", "old_body": "Maintainer body",
+  }
 
   _commit(staging["worktree"], {"greet.py": REVISED}, "Say hello")
   response = staging["stage"]()

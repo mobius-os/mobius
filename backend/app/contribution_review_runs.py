@@ -20,6 +20,7 @@ from sqlalchemy import String, and_, cast, func, not_, or_, select, update
 from app import agent_work_claims, models
 from app.contribution_errors import ContributionSubmitError
 from app.contribution_review_effects import NotDispatched, graphql_mutation_result
+from app.github_contribution_contract import can_push_pull_head
 from app.terminal_output import readable_output
 
 
@@ -115,8 +116,9 @@ def inspect_target(gh, cwd: Path, item: dict, mode: str) -> dict:
     # needs rights on the target repository, never push rights to a PR's fork.
     if mode == "review_fix_merge":
       head_repo = read(gh, cwd, f"repos/{slug}")
-      if head_repo.get("id") != branch[0] or not merge_permission(head_repo):
-        raise HTTPException(403, "Scoped takeover requires push rights on this exact head repository.")
+      if head_repo.get("id") != branch[0] or not can_push_pull_head(head_repo, pull, repo):
+        raise HTTPException(403, "Scoped takeover requires push rights on this exact head branch: "
+                                 "on its repository, or edits by maintainers allowed on the pull request.")
       branch_identity["head_repo"] = head_repo["full_name"]
   return {
     **item, **branch_identity, "repo": repo["full_name"], "repo_id": repo["id"],

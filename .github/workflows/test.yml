@@ -810,8 +810,10 @@ jobs:
           fi
           echo "e2e passed"
 
-      - name: Upload Playwright test-results (on failure)
-        if: failure()
+      - name: Upload Playwright test-results (on failure or a kept first-attempt trace)
+        # A spec that fails its first attempt and passes its retry leaves the
+        # run green, so also upload whenever a first-failure trace was kept.
+        if: always() && (failure() || hashFiles('test-results/**/trace*.zip') != '')
         uses: actions/upload-artifact@v7
         with:
           name: playwright-test-results-${{ matrix.shard }}

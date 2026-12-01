@@ -1906,6 +1906,8 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0107_app_install_id",
     "0108_chat_pending_revision",
     "0109_channel_feeds",
+    "0110_schedule_state_out_of_app_data",
+    "0111_project_trust_and_repository",
   ]
   assert second == first
 
@@ -5061,3 +5063,34 @@ def test_existing_channels_keep_copying_notifications_after_the_feeds_upgrade(tm
     )).one()
   assert tuple(row) == (1, 0)
   eng.dispose()
+
+
+def test_project_trust_upgrade_pins_imported_repositories_and_trusts_none(tmp_path):
+  """Every project with a past member stays confined after the upgrade, and a
+  repository imported from GitHub keeps the owner/name it was imported from
+  as its pinned repository; a crash retry changes nothing."""
+  eng = create_engine(f"sqlite:///{tmp_path / 'project-trust.db'}")
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE projects (id VARCHAR(64) PRIMARY KEY, name VARCHAR(256) NOT NULL, "
+      "project_type VARCHAR(128) NOT NULL, root_path VARCHAR(1024) NOT NULL, "
+      "template_snapshot_json JSON NOT NULL)"
+    ))
+    for project_id, kind, template in (
+      ("imported", "github:repository", {"repository": {"slug": "owner/app"}}),
+      ("odd", "github:repository", {"repository": {"slug": "not a repository"}}),
+      ("blank", "blank", {"repository": {"slug": "owner/ignored"}}),
+    ):
+      conn.execute(text(
+        "INSERT INTO projects (id, name, project_type, root_path, template_snapshot_json) "
+        "VALUES (:id, :id, :kind, :id, :template)"
+      ), {"id": project_id, "kind": kind, "template": json.dumps(template)})
+
+  migrations._add_project_trust_and_repository(eng)
+  migrations._add_project_trust_and_repository(eng)
+
+  with eng.connect() as conn:
+    rows = dict(conn.execute(text(
+      "SELECT id, github_repository FROM projects WHERE trusted_at IS NULL"
+    )).all())
+  assert rows == {"imported": "owner/app", "odd": None, "blank": None}

@@ -2,6 +2,7 @@ import { fetchFreshShellList, letSystemStreamOwnListRefresh } from './shellListR
 import { invalidateEventFedCachesAfterReconnect } from './eventFedCaches.js'
 import { ownerStore, sessionStore } from '../../lib/workspaceStorage.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
+import { notifyChatRun, notifyChatRunsReopened } from '../../lib/chatRunEvents.js'
 import { openChatWithAppDraft, openExistingChat } from '../../lib/appChatNavigation.js'
 import { clearAppNavLocation } from '../../lib/appNavLocationStore.js'
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useMemo, useReducer, useRef } from 'react'
@@ -239,6 +240,7 @@ import { rememberRecentDestination } from '../../lib/recentSelections.js'
 import { isSharedBrowserRoute, sharedBrowserRoutePath, sharedBrowserStorageForGrant } from '../../lib/sharedBrowserWorkspace.js'
 import { KEYS_QUERY, useKeys } from '../SettingsView/keysQueries.js'
 import { appsWaitingForKeys } from '../../lib/keyRequestPlaces.js'
+import { hostEdgeSwipeBack } from '../../utils/installPlatform.js'
 
 const EMPTY_LIST = Object.freeze([])
 // Reconnect list reads order durable state ahead of buffered system events, so
@@ -3482,8 +3484,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
       if (ev.appId) void appSourceQueries.invalidate(queryClient, ev.appId)
       // An update (or a revoke) can change whether the app needs the owner's
-      // answer; the persisted consent status must not outlive that.
-      if (ev.appId) void appQueries.consent.invalidate(queryClient, ev.appId)
+      // answer; the persisted consent status and the project types offered
+      // while it waits must not outlive that.
+      if (ev.appId) void appQueries.consent.changed(queryClient, ev.appId)
       const placementRequest = workspaceRequestFromSystemEvent(ev)
       // app_updated is also the reinstall event for a tombstoned store app,
       // while app_created may carry an integer id freed by TTL purge and reused
@@ -3599,6 +3602,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (ev.type === 'chat_run_started') {
       if (ev.chatId) {
+        notifyChatRun(ev.chatId)
         markChatRunActivity(ev.chatId)
         markStreamingAcknowledged(ev.chatId)
         markChatRunState(ev.chatId, true)
@@ -3614,6 +3618,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     } else if (ev.type === 'chat_run_finished') {
       const chatId = ev.chatId
       if (chatId) {
+        notifyChatRun(chatId)
         // Finish is activity too: if start was missed during a reconnect, or
         // both events batch together, the active ChatView still fetches the
         // final durable transcript.
@@ -3726,6 +3731,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     reconcileNotifications()
     // App activity nudges do not replay, so each mounted app checks once now.
     observeSystemStreamReopened()
+    // Neither do run events, so a chat followed from outside reads once now.
+    notifyChatRunsReopened()
     // App/project refreshes own different state. They must not hold the chat
     // catch-up barrier open when an editor request or offline cache is stalled.
     void Promise.allSettled([
@@ -5051,16 +5058,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           </button>
           <button
             type="button"
-            className={`shell__rail-action${activeView === 'apps' ? ' shell__rail-action--active' : ''}`}
-            aria-label="Apps shortcut"
-            title="Apps"
-            aria-current={activeView === 'apps' ? 'page' : undefined}
-            onClick={() => navTo('apps')}
-          >
-            <AppsNavIcon aria-hidden="true" />
-          </button>
-          <button
-            type="button"
             className={`shell__rail-action${activeView === 'projects' || activeView === 'project' || activeProjectChatProjectId ? ' shell__rail-action--active' : ''}`}
             aria-label="Projects shortcut"
             title="Projects"
@@ -5068,6 +5065,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             onClick={() => navTo('projects')}
           >
             <ProjectsNavIcon aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={`shell__rail-action${activeView === 'apps' ? ' shell__rail-action--active' : ''}`}
+            aria-label="Apps shortcut"
+            title="Apps"
+            aria-current={activeView === 'apps' ? 'page' : undefined}
+            onClick={() => navTo('apps')}
+          >
+            <AppsNavIcon aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -5335,6 +5342,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 // Reaching for the drawer holds whatever a leave would hold, so a
                 // heavy game cannot starve the drawer and its sound stops first.
                 covered={modalDrawerOpen || drawerOpening}
+                edgeSwipeBack={hostEdgeSwipeBack()}
                 // An app's key request waits over the app while the owner looks at it.
                 keyRequests={!isSharedBrowserAccess}
                 version={versionForApp(id)}
