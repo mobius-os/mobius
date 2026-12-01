@@ -6,7 +6,8 @@ import {
   submit, text, tick,
 } from './ownerCardHarness.js'
 
-// The owner-requests panel: the chat's open requests as one standing panel.
+// The owner-requests block: the chat's open requests as one block in the
+// conversation, where they were asked.
 // The harness drives the real component's handlers (ownerCardHarness.js).
 
 const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal?', options: [] }
@@ -436,10 +437,10 @@ test('a tap on the paperclip opens the chooser for that entry, and the chosen fi
   }
 })
 
-// The panel is the transcript's last row, so new rows are inserted above it.
-// Keyed as a row of entries, the scroll controller holds the reader's place on
-// an entry (the one worked in first) rather than on a row above the panel,
-// which a reply streamed in pushed the entry being typed in off the screen.
+// New rows can be inserted above the block (a turn that ends moves it to the
+// new end). Keyed as a row of entries, the scroll controller holds the
+// reader's place on an entry (the one worked in first) rather than on a row
+// above the block, which pushed the entry being typed in off the screen.
 test('the panel is a keyed row of entries the scroll controller can hold by key', () => {
   const view = mount([tone, regions])
   try {

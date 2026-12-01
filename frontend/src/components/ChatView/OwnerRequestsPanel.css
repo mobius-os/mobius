@@ -1,8 +1,8 @@
-/* The owner-requests panel builds on the grouped question card
+/* The block of open owner requests builds on the grouped question card
    (QuestionCard.css), drawn as a list inside one thin rounded outline:
    each answer a numbered row between hairlines, the owner's own reply the
-   last row, a text-style Submit. Every rule here is scoped to the panel and
-   the record it leaves, so other cards keep their look. */
+   last row, a neutral Submit at the bottom right. Every rule here is scoped
+   to the block and what it leaves, so other cards keep their look. */
 
 .qcard.owner-requests {
   /* A quiet tone derived from the theme, for what is shown but not active. */

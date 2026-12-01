@@ -1,7 +1,7 @@
-/* The reader's place while the owner works in the owner-requests panel, the
-   transcript's last row. New rows (a reply streamed after the owner answers,
-   a helper result) are inserted ABOVE the panel, so a hold on the topmost row
-   pushed the entry being typed in down, off the screen. The panel is keyed as
+/* The reader's place while the owner works in the owner-requests block. New
+   rows (a reply streamed after the owner answers, a helper result) can be
+   inserted ABOVE the block, so a hold on the topmost row pushed the entry
+   being typed in down, off the screen. The panel is keyed as
    a row of entries (data-anchor-entries): the hold is on an entry by key, the
    one holding focus first, and an entry settled away hands the place on to
    its nearest neighbour. Laid out with a minimal fixture: elements carry
