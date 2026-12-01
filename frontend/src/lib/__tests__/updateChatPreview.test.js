@@ -108,6 +108,7 @@ const reply = (body, status = 200) => ({ ok: status < 400, status, json: async (
 const reviewedTarget = 'b'.repeat(40)
 function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, missingResolverReply = false } = {}) {
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
+  let rebuild = { state: 'idle' }
   let holdStatus
   let applySent = false
   const calls = []
@@ -156,7 +157,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     if (path === '/platform/update-progress') return reply(lostApply && applySent
       ? { plan_id: 'lost', phase: 'failed', active: false, error: 'Conflict found', updated_at: 2 }
       : { updated_at: 1 })
-    if (path === '/admin/rebuild') return reply({ state: 'idle' })
+    if (path === '/admin/rebuild') return reply(rebuild)
     if (path === '/version') return reply({})
     if (path === '/chats' && options?.method === 'POST') {
       const { recovery_request_id: id } = JSON.parse(options.body)
@@ -187,6 +188,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       h('div', { className: 'settings' }, h(Controller)))))
   return { view, client, update: () => update, calls, repairRequests, sentRepairs, missingChats,
     setPlatform: value => { platform = { checked_target_sha: reviewedTarget, ...value } },
+    setRebuild: value => { rebuild = value },
     holdStatus: () => {
       let release
       holdStatus = new Promise(resolve => { release = resolve })
@@ -413,6 +415,35 @@ test('a same-release restart to finish takes precedence over the earlier blocker
   assert.equal(button('Ask Möbius'), undefined)
 })
 
+test('an installed release can finish replacement after a failed Apply; a failed replacement still offers repair', async () => {
+  const { view, button, setPlatform, setRebuild } = controllerFixture({
+    state: 'available', available: true, installed_release_sha: 'a'.repeat(40),
+  })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Apply update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-1')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+
+  setPlatform({
+    state: 'activation_needed', installed_release_sha: reviewedTarget, contained_upstream_sha: reviewedTarget,
+    activation: { level: 'image_rebuild', required_actions: ['image_rebuild'] },
+    unfinished_update: { stage: 'finish', action: 'replace', target_sha: reviewedTarget },
+  })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.ok(button('Finish update'))
+  assert.equal(button('Ask Möbius'), undefined)
+  assert.doesNotMatch(view.container.textContent, /Example apply error/)
+
+  setRebuild({ state: 'failed', expected_sha: reviewedTarget })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.equal(button('Finish update'), undefined)
+  assert.ok(button('Ask Möbius'), 'the failure of the current replacement is still actionable')
+})
+
 test('a same-release rebuild remains the primary action and review replaces an open dock', async () => {
   const { view, button, setPlatform } = controllerFixture({
     state: 'available', available: true, contained_upstream_sha: 'a'.repeat(40),
@@ -425,7 +456,7 @@ test('a same-release rebuild remains the primary action and review replaces an o
   setPlatform({
     state: 'ready',
     activation: { level: 'image_rebuild', required_actions: ['image_rebuild'] },
-    unfinished_update: { stage: 'finish', action: 'rebuild', target_sha: reviewedTarget },
+    unfinished_update: { stage: 'finish', action: 'replace', target_sha: reviewedTarget },
   })
   await act(async () => { notifyChatRun('agent-1') })
   assert.ok(button('Finish update'))

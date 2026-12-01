@@ -459,7 +459,16 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     || (platform?.state === 'rolled_back' ? platform.rollback_target_sha : null)
     || (repairPreview?.operation === 'finish' ? platform?.installed_release_sha : platform?.checked_target_sha)
   const currentRepairPreview = repairPreview?.target_sha && currentTarget === repairPreview.target_sha ? repairPreview : null
-  const obsoleteReviewError = !!(failedUpdate && currentTarget && currentTarget !== failedUpdate.preview.target_sha)
+  const finish = platform?.unfinished_update
+  // Once this exact Apply target is installed and the server is offering
+  // replacement, the old Apply error no longer describes the next step.
+  // Leave replacement errors and the live rebuild status independent.
+  const appliedBeforeReplacement = failedUpdate?.kind === 'apply' && !platform?.status_unavailable
+    && finish?.stage === 'finish' && finish.action === 'replace'
+    && finish.target_sha === failedUpdate.preview.target_sha
+    && platform.installed_release_sha === finish.target_sha
+  const obsoleteReviewError = appliedBeforeReplacement
+    || !!(failedUpdate && currentTarget && currentTarget !== failedUpdate.preview.target_sha)
 
   return {
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
