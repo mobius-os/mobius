@@ -41,8 +41,9 @@
    ║        - Same hairline border-color.                       ║
    ║      Touching one without the other breaks the visual      ║
    ║      pairing — they read as one composer surface.          ║
-   ║      The material is the same for an empty field, a        ║
-   ║      draft and an expanded multi-line draft.               ║
+   ║      While the field is focused or holds a draft it is     ║
+   ║      solid page colour (no blur hides a solid shape        ║
+   ║      behind typed words); the + button stays frosted.      ║
    ║                                                            ║
    ║   5. Active `+` (popover open) is PURPLE FROSTED GLASS:    ║
    ║      `color-mix(srgb, --accent 75%, transparent)` — not    ║
@@ -2820,8 +2821,8 @@
 /* The pill: a frosted surface over the chat. ~48px tall to match a
    WhatsApp-style composer; send/mic buttons live INSIDE at 32×32. */
 /* One material for the field and Brain button: the page colour at 60% over a
-   16px blur, in both themes, the same when the field is empty and while typing.
-   The blur must be strong enough to dissolve the chat text behind into an even
+   16px blur, in both themes (the field turns solid while written in; see
+   below). The blur must be strong enough to dissolve the chat text behind into an even
    wash: a light blur leaves that text as a smeared ghost that makes the Brain
    glyph, the placeholder and typed words look blurred themselves. */
 .chat__input-row {
@@ -2877,8 +2878,8 @@
 }
 
 /* Multi-line: pill grows downward and the send/mic anchor to the
-   bottom-right so the action stays near the cursor. An expanded draft keeps
-   the shared material above; it does not switch to a solid surface. */
+   bottom-right so the action stays near the cursor. A draft of any length
+   is on the solid writing surface above. */
 [data-composer-tall] { align-items: flex-end; }
 [data-composer-tall] .chat__send,
 [data-composer-tall] .chat__stop,
