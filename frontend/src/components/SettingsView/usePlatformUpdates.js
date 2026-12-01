@@ -123,6 +123,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [repair, setRepair] = useState(readRepairLink)
   const [pendingRepairs, setPendingRepairs] = useState(() => new Set(pendingRepairAdmissions))
   const [unavailableChatId, setUnavailableChatId] = useState(null)
+  const [confirmedResolverId, setConfirmedResolverId] = useState(null)
   const pending = useRef(false)
   // Reads and confirmed action results share a sequence. A passive request
   // can be in flight when Check, Apply, or a replacement commits newer state.
@@ -141,6 +142,9 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       // Only the latest read may paint, but a recovery waiter still needs
       // the successful response it requested, rather than a false outage.
       if (read === platformRead.current) {
+        // A current server observation supersedes the admitted resolver
+        // reply; stale reads and outages do not.
+        setConfirmedResolverId(null)
         setPlatform(body)
         cachePlatform(body)
       }
@@ -229,7 +233,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   // reconnect or finishing run can be what restores authoritative status.
   const repairChatId = repair?.unavailable || (observedRepairTarget && !currentRepair) ? null : repair?.chatId
   const repairPreview = failedUpdate?.preview || repair?.preview
-  const boundResolverId = platform?.conflict_chat_id
+  const boundResolverId = confirmedResolverId || platform?.conflict_chat_id
   const resolverChatMissing = !!(boundResolverId && boundResolverId === unavailableChatId)
   const resolverChatId = resolverChatMissing ? null : boundResolverId
   useEffect(() => {
@@ -362,11 +366,14 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         await refreshRebuild()
         const body = await responseBody(await api.platform.check())
         ++platformRead.current
+        setConfirmedResolverId(null)
         setPlatform(body)
         cachePlatform(body)
         const finish = body?.unfinished_update
         if (!refusedRestartTarget || finish?.stage !== 'finish' || finish.action !== 'restart'
-          || finish.target_sha !== refusedRestartTarget) clearError()
+          || finish.target_sha !== refusedRestartTarget || body.restart_blocker === null) clearError()
+        // A clear package check restores the explicit retry, not proof the
+        // source startup preflight will pass; Restart still runs that check.
         return body
       })(),
       (async () => {
@@ -495,7 +502,13 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         const body = await responseBody(await api.platform.conflictResolverChat({
           ...(resume ? { resume: true } : {}), ...(agent ? { agent } : {}),
         }))
-        if (body?.chat_id) return body.chat_id
+        if (body?.chat_id) {
+          // The POST itself confirmed a binding. Reopen it without writing
+          // while waiting for the follow-up status, invalidating older GETs.
+          ++platformRead.current
+          setConfirmedResolverId(body.chat_id)
+          return body.chat_id
+        }
         setError('Möbius did not return a repair chat. Check the update status before trying again.')
       } finally {
         // Even a refused or incomplete reply may mean the server's state
@@ -577,6 +590,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    beginRepairAdmission, pendingRepairs, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, unavailableChatId, activationTarget,
+    beginRepairAdmission, pendingRepairs, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,
   }
 }

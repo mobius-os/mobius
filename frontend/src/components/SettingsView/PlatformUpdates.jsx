@@ -45,7 +45,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const level = platformActivationLevel(platform)
   const restartNeeded = level === 'server_restart'
   const imageNeeded = reviewedUpdateUsesContainerRebuild(platform)
-  const conflict = platform?.state === 'conflict'
+  const resolverId = update.boundResolverId || platform?.conflict_chat_id
+  const conflict = platform?.state === 'conflict' || !!resolverId
   const rolledBack = platform?.state === 'rolled_back'
   // A prepared or installed update must finish (restart, or container
   // replacement) before another is offered.
@@ -165,7 +166,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
 
   const primary = conflict
     ? { label: update.resolverChatMissing ? 'Start a new chat'
-      : platform?.conflict_chat_id ? 'Finish in chat' : 'Finish update', act: resolveInPreview }
+      : resolverId ? 'Finish in chat' : 'Finish update', act: resolveInPreview }
     : settling
       ? { label: phase === 'checking' ? 'Checking…' : 'Check again', act: check }
     : finishingWithRestart

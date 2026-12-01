@@ -247,6 +247,28 @@ test('a newly created repair stays followed after its preview closes', async () 
   assert.ok(button('Check for updates'), 'the completed repair replaces the conflict action')
 })
 
+test('a confirmed resolver reopens read-only before its binding appears in status', async () => {
+  const { view, button, calls, holdStatus, setPlatform } = controllerFixture({ state: 'conflict' })
+  await act(async () => {})
+  const firstStatus = holdStatus()
+  click(button('Finish update'))
+  await find(view, 'Update repair repair-1')
+
+  const afterClose = holdStatus()
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  await act(async () => {})
+  click(button('Finish in chat'))
+  await find(view, 'Update repair repair-1')
+  assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
+  assert.ok(calls.filter(path => path === '/platform/status').length >= 3)
+
+  setPlatform({ state: 'up_to_date' })
+  await act(async () => { notifyChatRun('repair-1') })
+  assert.ok(button('Check for updates'), 'the confirmed resolver was followed while status lagged')
+  await act(async () => { firstStatus({ state: 'conflict' }); afterClose({ state: 'conflict' }) })
+  assert.ok(button('Check for updates'), 'older snapshots cannot restore the binding')
+})
+
 test('Settings follows and releases the server-bound resolver without opening its preview', async () => {
   const { button, calls, setPlatform } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
   await act(async () => {})
@@ -806,7 +828,7 @@ test('a deleted chat remembered only by the retry ledger offers a deliberate rep
 })
 
 test('a pinned restart refusal offers scoped repair rather than hiding the new error', async () => {
-  const { view, settings, button, calls, sentRepairs } = controllerFixture({
+  const { view, settings, button, calls, sentRepairs, setPlatform } = controllerFixture({
     state: 'restart_needed', installed_release_sha: reviewedTarget,
     activation: { level: 'server_restart', required_actions: ['server_restart'] },
     unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget },
@@ -823,6 +845,17 @@ test('a pinned restart refusal offers scoped repair rather than hiding the new e
   await act(async () => {})
   click(button('Ask Möbius'))
   await find(view, 'Update repair agent-1')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  assert.ok(button('Open chat'))
+  setPlatform({
+    state: 'restart_needed', installed_release_sha: reviewedTarget, restart_blocker: null,
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget },
+  })
+  click(button('Check again'))
+  await act(async () => {})
+  assert.ok(button('Restart to finish'))
+  assert.doesNotMatch(view.container.textContent, /The prepared source cannot start/)
   view.rerender(settings(false))
   view.rerender(settings(true))
   await act(async () => {})
