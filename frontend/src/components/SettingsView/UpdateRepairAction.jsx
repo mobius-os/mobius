@@ -2,11 +2,11 @@
 import useAgentRepair from '../../hooks/useAgentRepair.js'
 import { errorRecoveryFingerprint } from '../../lib/errorRecovery.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
-import { replacementRepairIdentity } from './usePlatformUpdates.js'
+import { replacementRepairIdentity, updateRepairStage } from './usePlatformUpdates.js'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
-export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, restartTarget, activationTarget, replacementRecovery, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, observedPlatform = platform, rebuild, error, errorCode, restartTarget, activationTarget, replacementRecovery, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   // Recovery belongs to the blocked replacement, not to an unrelated Apply
   // review. Use the same evidence for the prompt, fingerprint and chat link.
@@ -32,6 +32,7 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
       installedBlocker, actions: [...platform.activation.required_actions].sort(),
     })) : legacyFingerprint
   const context = {
+    stage: updateRepairStage(observedPlatform),
     preview: review, replacementRecovery, replacement, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacement?.targetSha || restartTarget,
     operation: rollbackTarget ? 'rollback'
       : replacement ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation,
@@ -58,11 +59,15 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
     ? previousChatId : null
   const start = async () => {
     if (reopenChatId) return onRepairReady(reopenChatId)
-    const agent = attempt?.agent || await chooseAgent()
-    if (!agent) return
     const admission = beginRepairAdmission?.(fingerprint, context)
     if (beginRepairAdmission && !admission) return
-    await repair({ agent, archiveOnGoalComplete: true, onRepairReady, admission })
+    let agent
+    try {
+      agent = attempt?.agent || await chooseAgent()
+    } finally {
+      if (!agent) admission?.finish()
+    }
+    if (agent) await repair({ agent, archiveOnGoalComplete: true, onRepairReady, admission })
   }
   const opening = repairActive || admissionPending
   return <>

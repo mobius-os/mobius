@@ -120,6 +120,26 @@ function observedTarget(platform, rebuild, operation) {
   return currentReviewTarget(platform, operation)
 }
 
+// A release can keep the same SHA while advancing beyond the blocker the
+// owner chose. Compare the observed stage as well as the release.
+export function updateRepairStage(platform) {
+  if (!platform || platform.status_unavailable) return null
+  const unfinished = platform.unfinished_update
+  return JSON.stringify([platform.state, unfinished?.stage, unfinished?.action,
+    [...(platform.activation?.required_actions || [])].sort(), platform.restart_blocker ?? null])
+}
+
+function resolverTarget(platform) {
+  return platform?.unfinished_update?.target_sha || platform?.checked_target_sha
+}
+
+function resolverIsCurrent(selected, observed, chatId) {
+  if (observed === selected) return true
+  if (!observed || observed.status_unavailable || observed.state !== 'conflict') return false
+  if (resolverTarget(observed) !== resolverTarget(selected)) return false
+  return !observed.conflict_chat_id || observed.conflict_chat_id === chatId
+}
+
 // Asynchronous admissions read the controller's newest observation even if
 // React has not painted it yet.
 function useStatusObservation(setStatus) {
@@ -160,11 +180,12 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [pendingRepairs, setPendingRepairs] = useState(() => new Set(pendingRepairAdmissions))
   const [unavailableChatId, setUnavailableChatId] = useState(null)
   const [confirmedResolverId, setConfirmedResolverId] = useState(null)
-  const mounted = useRef(true)
+  // Each visible lifetime owns new repair writes, not already-sent replies.
+  const activeScope = useRef(null)
   useLayoutEffect(() => {
-    mounted.current = true
-    return () => { mounted.current = false }
-  }, [])
+    activeScope.current = active ? {} : null
+    return () => { activeScope.current = null }
+  }, [active])
   const pending = useRef(false)
   // Reads and confirmed action results share a sequence. A passive request
   // can be in flight when Check, Apply, or a replacement commits newer state.
@@ -226,6 +247,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   // The pane can unmount while an already requested repair is admitted.
   // Persist only the linkage and tell whichever Settings view is mounted now.
   const beginRepairAdmission = useCallback((fingerprint, context = null) => {
+    const scope = activeScope.current
     const operation = context?.operation
     const replacement = context?.replacement
     const currentTarget = () => observedTarget(latestPlatform.current, latestRebuild.current, operation)
@@ -234,8 +256,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       // Unmount only ends permission for future writes. A response to an
       // already-sent goal can still be recorded by accept().
       const recoveryRequired = !canContinueReview()
-      if (!mounted.current || recoveryRequired !== Boolean(context?.replacementRecovery)) return false
+      if (!scope || scope !== activeScope.current || recoveryRequired !== Boolean(context?.replacementRecovery)) return false
       if (operation === 'replacement') return sameReplacement(latestRebuild.current, replacement)
+      if (context?.stage !== undefined
+        && (!context.stage || context.stage !== updateRepairStage(latestPlatform.current))) return false
       return !targetAtStart || currentTarget() === targetAtStart
     }
     // The agent picker may have been open while status selected another
@@ -554,17 +578,21 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     if (pending.current || busy) return null
     const existing = !resolverChatMissing && boundResolverId
     if (existing && !resume) return existing
-    if (!canContinueReview()) return null
+    const scope = activeScope.current
+    if (!scope || !canContinueReview()) return null
+    const selected = latestPlatform.current
     pending.current = true
     try {
       const agent = existing ? null : selectedAgent?.model ? selectedAgent : await chooseAgent()
-      if ((!existing && !agent) || !canContinueReview()) return null
+      if ((!existing && !agent) || scope !== activeScope.current || !canContinueReview()
+        || !resolverIsCurrent(selected, latestPlatform.current, existing)) return null
       setPhase('resolving'); clearError()
       try {
         const body = await responseBody(await api.platform.conflictResolverChat({
           ...(resume ? { resume: true } : {}), ...(agent ? { agent } : {}),
         }))
         if (body?.chat_id) {
+          if (scope !== activeScope.current || !resolverIsCurrent(selected, latestPlatform.current, body.chat_id)) return null
           // The POST itself confirmed a binding. Reopen it without writing
           // while waiting for the follow-up status, invalidating older GETs.
           ++platformRead.current

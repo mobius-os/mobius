@@ -283,6 +283,22 @@ test('a confirmed resolver reopens read-only before its binding appears in statu
   assert.ok(button('Check for updates'), 'older snapshots cannot restore the binding')
 })
 
+test('a late resolver reply does not reopen a conflict already cleared by status', async () => {
+  const { view, update, button, holdResolver, holdStatus, setPlatform } = controllerFixture({ state: 'conflict' })
+  await act(async () => {})
+  const acceptResolver = holdResolver()
+  click(button('Finish update'))
+  await act(async () => {})
+  setPlatform({ state: 'up_to_date' })
+  await act(async () => { await update().refreshUpdateStatus() })
+  const followup = holdStatus()
+  await act(async () => { acceptResolver('repair-1') })
+  assert.equal(update().boundResolverId, undefined)
+  assert.equal(view.container.querySelector('[role=dialog]'), null)
+  assert.ok(button('Check for updates'))
+  await act(async () => { followup({ state: 'up_to_date' }) })
+})
+
 test('Settings follows and releases the server-bound resolver without opening its preview', async () => {
   const { button, calls, setPlatform } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
   await act(async () => {})
@@ -786,6 +802,42 @@ test('an unmounted controller cannot send a goal after its pending chat creation
   await act(async () => { acceptCreate('agent-1') })
   assert.equal(sentRepairs.size, 0)
   assert.ok(button('Ask Möbius'))
+})
+
+test('hiding the retained Settings pane revokes an unsent repair even after returning', async () => {
+  const { view, settings, button, repairRequests, sentRepairs, holdCreate } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  const acceptCreate = holdCreate()
+  click(button('Ask Möbius'))
+  await act(async () => {})
+  assert.equal(repairRequests.size, 1)
+  await act(async () => { view.rerender(settings(true, false)) })
+  await act(async () => { view.rerender(settings(true)) })
+  await act(async () => { acceptCreate('agent-1') })
+  assert.equal(sentRepairs.size, 0)
+})
+
+test('advancing the same release to restart revokes the previous blocker’s unsent repair', async () => {
+  const { update, button, setPlatform, repairRequests, sentRepairs, holdCreate } = controllerFixture({
+    state: 'available', available: true, contained_upstream_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const acceptCreate = holdCreate()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  assert.equal(repairRequests.size, 1)
+  setPlatform({
+    state: 'restart_needed', available: true,
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget },
+  })
+  await act(async () => { await update().refreshUpdateStatus() })
+  await act(async () => { acceptCreate('agent-1') })
+  assert.equal(sentRepairs.size, 0)
 })
 
 for (const outcome of ['succeeded', 'different-operation']) {
