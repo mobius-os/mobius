@@ -127,6 +127,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   let holdSend
   let holdCreate
   let holdResolver
+  let holdProgress
   let holdPark
   let applySent = false
   const calls = []
@@ -194,9 +195,12 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       }
       return reply({ detail: 'Example apply error' }, lostApply ? 503 : 409)
     }
-    if (path === '/platform/update-progress') return reply(lostApply && applySent
-      ? { plan_id: lostApplyPlan, phase: 'failed', active: false, error: 'Conflict found', updated_at: 2 }
-      : { updated_at: 1 })
+    if (path === '/platform/update-progress') {
+      if (holdProgress) { const held = holdProgress; holdProgress = null; return held }
+      return reply(lostApply && applySent
+        ? { plan_id: lostApplyPlan, phase: 'failed', active: false, error: 'Conflict found', updated_at: 2 }
+        : { updated_at: 1 })
+    }
     if (path === '/health') return reply({ boot_id: 'before-restart' })
     if (path === '/admin/restart') return reply({ detail: 'The prepared source cannot start.' }, 409)
     if (path === '/admin/rebuild') {
@@ -239,6 +243,11 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   return { view, settings, client, update: () => update, calls, opened, repairRequests, sentRepairs, prompts, missingChats,
     setPlatform: value => { platform = { checked_target_sha: reviewedTarget, ...value } },
     setRebuild: value => { rebuild = value },
+    holdProgress: () => {
+      let release
+      holdProgress = new Promise(resolve => { release = resolve })
+      return () => release(reply({ updated_at: 1 }))
+    },
     holdPark: () => {
       let release
       holdPark = new Promise(resolve => { release = resolve })
@@ -247,7 +256,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     holdResolver: () => {
       let release
       holdResolver = new Promise(resolve => { release = resolve })
-      return id => release(reply({ chat_id: id }))
+      return (id, status) => release(reply(id ? { chat_id: id } : { detail: 'Resolver temporarily unavailable.' }, status))
     },
     holdCreate: () => {
       let release
@@ -381,6 +390,42 @@ test('a resolver picker cannot dispatch after deployment status goes offline', a
   await act(async () => { choose({ model: 'example-model' }) })
   assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
   assert.ok(button('Recheck status'))
+})
+
+test('a successful Park with a refused resolver offers recheck and an exit, without repeating Park', async () => {
+  const { view, button, calls, holdResolver, setPlatform } = controllerFixture({ state: 'available', available: true }, { overlaps: true })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const refuse = holdResolver()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  await act(async () => { refuse(null, 409) })
+  setPlatform({ state: 'conflict', unfinished_update: { stage: 'resolve', action: 'restart', target_sha: reviewedTarget } })
+  assert.ok(button('Back to Updates'))
+  click(button('Recheck status'))
+  await act(async () => {})
+  click(button('Back to Updates'))
+  await act(async () => {})
+  assert.equal(view.container.querySelector('[aria-labelledby="urm-title"]'), null)
+  assert.ok(button('Finish update'))
+  assert.equal(calls.filter(path => path === '/platform/park-for-agent').length, 1)
+  assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
+})
+
+test('Apply cannot dispatch if replacement recovery starts during its progress read', async () => {
+  const { update, button, calls, setRebuild, holdProgress } = controllerFixture({ state: 'available', available: true })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const done = holdProgress()
+  click(button('Apply update'))
+  await act(async () => {})
+  setRebuild({ state: 'needs_recovery', expected_sha: reviewedTarget, operation_id: 'recovery-job' })
+  await act(async () => { await update().refreshUpdateStatus() })
+  await act(async () => { done() })
+  assert.ok(!calls.includes('/platform/apply'))
+  assert.ok(button('Back to Updates'))
 })
 
 test('a Park picker from a previous Settings visit cannot write after returning', async () => {

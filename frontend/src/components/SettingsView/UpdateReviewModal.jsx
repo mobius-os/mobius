@@ -263,10 +263,13 @@ export default function UpdateReviewModal({
           : <Alert color="danger" variant="soft" description={applyError} />}</div>}
         <div className="urm__foot">
           {blockedByRecovery ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={inFlight}>Back to Updates</button> : <>
-          {!nothingToApply && <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={requestClose} disabled={inFlight}>{observing ? 'Keep working' : 'Not now'}</button>}
+          {parkNeedsRecheck ? <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
+            onClick={recheckRepairStatus} disabled={inFlight}>Recheck status</button> : <>
+            {!nothingToApply && <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={requestClose} disabled={inFlight}>{observing ? 'Keep working' : 'Not now'}</button>}
+          </>}
           {nothingToApply ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={busy}>Done</button>
           : parkNeedsRecheck ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
-            onClick={recheckRepairStatus} disabled={busy}>Recheck status</button>
+            onClick={requestClose} disabled={busy}>Back to Updates</button>
           : needsAgent && hasPlan ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={handleFixWithAgent} disabled={busy || loading}>{parking ? 'Preparing…' : resolving ? 'Opening chat…' : 'Fix with an agent'}</button>
           : repairReason ? <>

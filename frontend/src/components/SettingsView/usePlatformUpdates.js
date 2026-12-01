@@ -540,7 +540,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   }
 
   async function execute({ preview, ...plan }, kind) {
-    if (pending.current || busy || !canContinueReview()) return { ok: false }
+    const scope = activeScope.current
+    if (!scope || pending.current || busy || !canContinueReview()) return { ok: false }
     pending.current = true
     setPhase(kind === 'rebuild' ? 'rebuilding' : 'applying')
     clearError()
@@ -554,6 +555,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     const before = kind === 'rebuild' ? await health() : null
     const progressBefore = kind === 'apply' ? await readUpdateProgress().catch(() => null) : null
     try {
+      if (scope !== activeScope.current || !canContinueReview() || rebuildIsActive(latestRebuild.current)) {
+        setError('The deployment changed before the update started. Return to Updates and check its current status.')
+        setErrorCode('activation_changed')
+        return { ok: false }
+      }
       const body = await responseBody(await (kind === 'rebuild'
         ? api.platform.rebuild(plan) : api.platform.apply(plan)))
       if (kind === 'rebuild' && body?.state !== 'conflict' && (body?.state !== 'rolled_back' || body?.supported !== undefined)) {
