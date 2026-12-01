@@ -962,6 +962,66 @@ def test_a_folder_the_copy_cannot_list_is_not_published_as_removed(client, auth,
   assert "sub" in report.note()
 
 
+def test_a_missing_copy_folder_is_not_published_as_every_file_removed(client, auth, db):
+  import shutil
+  project, _mo = _project(client, auth, files={f"f{i}.txt": f"file {i}\n" for i in range(3)})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-no-folder")
+  shutil.rmtree(ws.folder)
+  _step(ws, take_in=False)
+  assert all((root / f"f{i}.txt").exists() for i in range(3))
+
+
+def test_an_unreadable_gitignore_never_publishes_what_it_ignores(client, auth, db):
+  # No rules would make every ignored file a project file for that step,
+  # published and then kept once the rules read again.
+  project, _mo = _project(client, auth, files={"app.py": "x\n", ".gitignore": "*.log\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-ignore")
+  (ws.folder / "debug.log").write_text("noise\n")
+  (root / ".gitignore").chmod(0o200)
+  try:
+    with pytest.raises(OSError):
+      _step(ws)
+  finally:
+    (root / ".gitignore").chmod(0o644)
+  assert not (root / "debug.log").exists()
+  _step(ws)
+  assert not (root / "debug.log").exists()
+
+
+def test_keeping_held_removals_never_overwrites_a_file_the_agent_put_back(client, auth, db):
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(6)}
+  project, _mo = _project(client, auth, files=files)
+  ws = _ws(db, project, "agent-keep-new")
+  for i in range(5):
+    (ws.folder / f"f{i}.txt").unlink()
+  held = _step(ws).held_deletions
+  assert len(held) == 5
+  (ws.folder / "f0.txt").write_text("the agent's new f0\n")
+  restored = agent_workspaces.restore_held_deletions(ws, held)
+  assert "f0.txt" not in restored and (ws.folder / "f0.txt").read_text() == "the agent's new f0\n"
+  assert (ws.folder / "f1.txt").read_text() == "file 1\n"
+
+
+def test_moving_a_folder_that_cannot_be_opened_records_the_move(client, auth, db):
+  # file_revision of a folder is "no plain file here", even when the folder
+  # itself cannot be opened.
+  project, _mo = _project(client, auth, shared=False, files={"docs/a.txt": "a\n"})
+  root = _root(db, project)
+  (root / "docs").chmod(0o300)
+  try:
+    moved = client.post(f"/api/projects/{project}/move", headers=auth,
+                        json={"from_path": "docs", "to_path": "notes"})
+  finally:
+    for folder in (root / "docs", root / "notes"):
+      if folder.exists():
+        folder.chmod(0o755)
+  assert moved.status_code == 200, moved.text
+  assert (root / "notes/a.txt").exists()
+  assert any(row.kind == "path_moved" and row.path == "notes" for row in _rows(db, project))
+
+
 # -- a copy with only already-published removals can be reclaimed ---------------------
 
 def test_a_published_removal_does_not_keep_a_copy_from_being_reclaimed(client, auth, db):

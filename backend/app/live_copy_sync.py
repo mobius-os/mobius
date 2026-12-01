@@ -1367,8 +1367,9 @@ async def _sync(copy: _Copy, peer: Peer, runtime: _Runtime, sweep: bool) -> Outc
   manifest = await peer.manifest() if (sweep or needs_sweep) else None
   rules = await asyncio.to_thread(project_scan.IgnoreRules.for_root, copy.root)
   local = await asyncio.to_thread(project_scan.scan, copy.root, rules, runtime.cache)
-  if not copy.root.is_dir() or (bases and not local.files and local.complete):
-    detail = "This copy’s files are missing, so syncing is paused. Nothing was deleted from the shared project."
+  if "" in local.unread or (bases and not local.files and local.complete):
+    detail = ("This copy’s files are missing or can’t be read, so syncing is paused. "
+              "Nothing was deleted from the shared project.")
     await asyncio.to_thread(_set_state, project_id, "paused", detail)
     return Outcome("paused", detail=detail)
 

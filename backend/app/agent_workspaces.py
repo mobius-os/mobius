@@ -159,8 +159,9 @@ class StepReport:
         f"{_names(self.too_large)}. The project keeps its last published version."
       )
     if self.unread:
+      what = "your copy's folder" if "" in self.unread else _names(self.unread)
       parts.append(
-        f"Could not be read, so neither published nor removed: {_names(self.unread)}. "
+        f"Could not be read, so neither published nor removed: {what}. "
         "The project keeps its last published version; make them readable again to publish your changes."
       )
     if self.partial:
@@ -613,6 +614,12 @@ def _scan_published(folder: Path, rules: project_scan.IgnoreRules, cache) -> pro
   return dataclasses.replace(scan, files={path: rev for path, rev in scan.files.items() if _publishes(path, rules)})
 
 
+def _unread(seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> list[str]:
+  """What the scan could not read that would publish ("" for the whole
+  folder): never the server's own half-written files."""
+  return sorted(path for path in seen.unread if path == "" or _publishes(path, rules))
+
+
 async def publish(ws: Workspace) -> list:
   """Publish the workspace's changes since their bases as one changeset:
   edits, new files, removals and renames (a file gone from one path with
@@ -625,7 +632,7 @@ async def publish(ws: Workspace) -> list:
   seen = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
   local = seen.files
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
-  ws.unread = sorted(seen.unread)
+  ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
   # A base absent from the scan because a new ignore rule now excludes it
@@ -799,10 +806,14 @@ def confirm_deletions(ws: Workspace, paths: list[str]) -> None:
 def restore_held_deletions(ws: Workspace, paths: list[str]) -> list[str]:
   """The owner said keep them: put each back in the workspace as the version
   it was based on. Returns the paths restored. A path the agent has since
-  turned into a link (or put under one) is left alone."""
+  put a file or folder at again (readable or not) is left alone, so keeping a
+  removal never overwrites; a link left in its place is replaced, never
+  written through (``write_file``), and one on the way leaves it alone."""
   bases = _read_bases(ws)
   restored = []
   for path in paths:
+    if os.path.lexists(ws.folder / path) and not os.path.islink(ws.folder / path):
+      continue
     revision = bases.get(path)
     content = project_versions.read(ws.project_id, revision) if revision else None
     if content is None:
@@ -1024,7 +1035,7 @@ def _holds_unpublished(ws: Workspace) -> bool:
   and those are the large ones once the agent installs dependencies in them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   seen = _scan_published(ws.folder, rules, ws.workspace_cache)
-  if not seen.complete or seen.oversized or seen.unread or held_deletions(ws):
+  if not seen.complete or seen.oversized or _unread(seen, rules) or held_deletions(ws):
     return True
   bases = _read_bases(ws)
   return any(seen.files.get(path) != bases.get(path) for path in set(seen.files) | set(bases))

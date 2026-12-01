@@ -20,9 +20,11 @@ part. The rules:
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
+from stat import S_ISREG
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -116,13 +118,20 @@ class IgnoreRules:
 
   @classmethod
   def for_root(cls, root: Path) -> "IgnoreRules":
+    """The root's rules; none when it has no ``.gitignore`` (or one that is
+    a link or over 256 KB, which is never read). One that is there but cannot
+    be read raises: no rules would make every file it ignores a project file
+    for that scan, published and then kept."""
     target = root / ".gitignore"
     try:
-      if target.is_file() and not target.is_symlink() and target.stat().st_size <= 256 * 1024:
-        return cls(target.read_text("utf-8", errors="replace"))
-    except OSError:
-      pass
-    return cls()
+      info = target.lstat()
+    except OSError as error:
+      if error.errno in (errno.ENOENT, errno.ENOTDIR):
+        return cls()
+      raise
+    if not S_ISREG(info.st_mode) or info.st_size > 256 * 1024:
+      return cls()
+    return cls(target.read_text("utf-8", errors="replace"))
 
   def ignores(self, path: str) -> bool:
     """Whether ``path`` (a file) or any folder containing it is ignored."""
@@ -181,8 +190,14 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
   oversized: set[str] = set()
   unread: set[str] = set()
   complete = True
-  if not root.is_dir():
-    return Scan({}, frozenset(), True)
+  try:
+    is_folder = root.is_dir()
+  except OSError:
+    is_folder = False
+  if not is_folder:
+    # A missing (or unreachable) root is not an observation that every file
+    # is gone: nothing under it is known.
+    return Scan({}, frozenset(), True, frozenset({""}))
   stack = [root]
   while stack and complete:
     folder = stack.pop()

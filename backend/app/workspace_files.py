@@ -230,6 +230,17 @@ def read_file(target: Path, path: str) -> tuple[dict | None, str]:
 _NOT_A_FILE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO})
 
 
+def _plain_file_at(target: Path) -> bool:
+  """Whether a regular file stands at the name (never following a link);
+  raises when even that cannot be told."""
+  try:
+    return stat.S_ISREG(os.lstat(target).st_mode)
+  except OSError as error:
+    if error.errno in _NOT_A_FILE:
+      return False
+    raise
+
+
 def file_revision(target: Path) -> str | None:
   """Content identity for one regular file, or ``None`` when there is no
   plain file at the name. A file that is there but cannot be read raises
@@ -248,7 +259,8 @@ def file_revision(target: Path) -> str | None:
   try:
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
   except OSError as error:
-    if error.errno in _NOT_A_FILE:
+    # A folder or device it may not open is still "no plain file here".
+    if error.errno in _NOT_A_FILE or not _plain_file_at(target):
       return None
     raise
   # Confirm a plain file on the raw descriptor first: a link, FIFO, device or
