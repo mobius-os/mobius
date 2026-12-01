@@ -5,10 +5,14 @@ import {
   readCollapsedRecentsGroups,
   readGroupRecentsByDate,
   recentsDateGroup,
+  msUntilNextLocalDay,
   recentsDateGroupContaining,
   setRecentsGroupCollapsed,
+  startOfLocalDay,
+  useLocalDayStart,
   withRecentsDateHeadings,
 } from '../../components/Drawer/recentsByDate.js'
+import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
 
 function memoryStore(initial = {}) {
   const data = { ...initial }
@@ -87,4 +91,51 @@ test('the group holding a given chat is found so it can be opened for the active
   assert.equal(recentsDateGroupContaining(rows, e => e.item.stamp, e => e.item.id === 2, now), 'week')
   assert.equal(recentsDateGroupContaining(rows, e => e.item.stamp, e => e.item.id === 3, now), 'earlier')
   assert.equal(recentsDateGroupContaining(rows, e => e.item.stamp, e => e.item.id === 99, now), null)
+})
+
+test('the next local day starts at midnight, also across a daylight-saving change', () => {
+  const evening = new Date(2026, 10, 26, 23, 59, 30).getTime()
+  assert.equal(msUntilNextLocalDay(evening), 30 * 1000)
+  assert.equal(new Date(evening + msUntilNextLocalDay(evening)).getHours(), 0)
+  // The day the clocks go back is 25 hours long; the next start is still a midnight.
+  const autumn = new Date(2026, 9, 25, 1, 0).getTime()
+  const next = new Date(autumn + msUntilNextLocalDay(autumn))
+  assert.deepEqual([next.getDate(), next.getHours(), next.getMinutes()], [26, 0, 0])
+})
+
+test('the same chats move from Today to Yesterday when the local day rolls over', () => {
+  const rows = [{ kind: 'chat', item: { id: 1, stamp: at(26, 10) } }]
+  const today = startOfLocalDay(now)
+  const tomorrow = startOfLocalDay(today + msUntilNextLocalDay(today + 1) + 1)
+  assert.equal(withRecentsDateHeadings(rows, e => e.item.stamp, today)[0].item.label, 'Today')
+  assert.equal(withRecentsDateHeadings(rows, e => e.item.stamp, tomorrow)[0].item.label, 'Yesterday')
+})
+
+test('the local day value rolls over at midnight and when the page is shown again', t => {
+  const start = new Date(2026, 10, 26, 23, 59, 0).getTime()
+  let clock = start
+  t.mock.method(Date, 'now', () => clock)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const page = new EventTarget()
+  const previous = globalThis.document
+  globalThis.document = page
+  const view = renderHook(() => useLocalDayStart())
+  t.after(() => {
+    view.unmount()
+    globalThis.document = previous
+  })
+  assert.equal(view.result.current, startOfLocalDay(start))
+
+  // No chat changes: the midnight timer alone moves the day forward.
+  clock = start + 60 * 1000 + 50
+  t.mock.timers.tick(60 * 1000 + 50)
+  view.rerender()
+  const nextDay = new Date(2026, 10, 27).getTime()
+  assert.equal(view.result.current, nextDay)
+
+  // A timer held back while the device slept is caught up when the page shows.
+  clock = new Date(2026, 10, 28, 9, 0).getTime()
+  page.dispatchEvent(new Event('visibilitychange'))
+  view.rerender()
+  assert.equal(view.result.current, new Date(2026, 10, 28).getTime())
 })

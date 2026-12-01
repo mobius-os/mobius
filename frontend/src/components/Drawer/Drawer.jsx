@@ -60,6 +60,7 @@ import {
   setRecentsGroupCollapsed,
   useCollapsedRecentsGroups,
   useGroupRecentsByDate,
+  useLocalDayStart,
   withRecentsDateHeadings,
 } from './recentsByDate.js'
 import ShareAppSheet from './ShareAppSheet.jsx'
@@ -240,13 +241,16 @@ export default function Drawer({
   // Recents may be grouped by date (a Settings choice, on by default). The
   // headings are list entries of one row height, so windowing stays exact; a
   // collapsed group's rows are left out of the list, not hidden in place.
+  // The local day is an input too, so the groups roll over at midnight even
+  // when no chat changes and the list keeps the same array.
   const groupRecentsByDate = useGroupRecentsByDate()
   const collapsedRecentsGroups = useCollapsedRecentsGroups()
+  const localDay = useLocalDayStart()
   const groupedRecents = useMemo(() => (
     groupRecentsByDate
-      ? withRecentsDateHeadings(allRecents, recentAt, Date.now(), collapsedRecentsGroups)
+      ? withRecentsDateHeadings(allRecents, recentAt, localDay, collapsedRecentsGroups)
       : allRecents
-  ), [allRecents, collapsedRecentsGroups, groupRecentsByDate])
+  ), [allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
 
   // Arriving at a chat opens its date group if that group was collapsed, so the
   // active row is never hidden. It runs once per chat and group: collapsing the
@@ -257,13 +261,13 @@ export default function Drawer({
     const chatId = String(activeChatId)
     const group = recentsDateGroupContaining(allRecents, recentAt, ({ kind, item }) => (
       kind === 'chat' && String(item.id) === chatId
-    ))
+    ), localDay)
     if (!group) return
     const arrival = `${chatId}:${group}`
     if (openedActiveGroupRef.current === arrival) return
     openedActiveGroupRef.current = arrival
     if (collapsedRecentsGroups.has(group)) setRecentsGroupCollapsed(group, false)
-  }, [activeChatId, allRecents, collapsedRecentsGroups, groupRecentsByDate])
+  }, [activeChatId, allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
   const listItems = showingArchived ? archivedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (

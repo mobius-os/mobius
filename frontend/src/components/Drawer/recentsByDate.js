@@ -8,7 +8,7 @@
  * A heading is also a toggle: a collapsed group keeps its heading and leaves
  * its rows out of the list entirely, so no space is reserved for them. Which
  * groups are collapsed is remembered on this device. */
-import { useMemo, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { ownerStore } from '../../lib/workspaceStorage.js'
 
 export const GROUP_RECENTS_STORAGE_KEY = 'mobius:drawer:group-recents-by-date:v1'
@@ -92,10 +92,35 @@ function stampMillis(value) {
   return Date.parse(zoned)
 }
 
-function startOfLocalDay(millis) {
+export function startOfLocalDay(millis) {
   const day = new Date(millis)
   day.setHours(0, 0, 0, 0)
   return day.getTime()
+}
+
+/** Milliseconds from `now` to the next local midnight (DST-safe: the next
+ * calendar day's start, not now + 24 h). */
+export function msUntilNextLocalDay(now = Date.now()) {
+  const next = new Date(now)
+  next.setHours(24, 0, 0, 0)
+  return next.getTime() - now
+}
+
+/** The start of the viewer's local day, updated at local midnight and when the
+ * page becomes visible again (a timer can be held back while a laptop sleeps),
+ * so Today and Yesterday roll over without any chat changing. */
+export function useLocalDayStart() {
+  const [day, setDay] = useState(() => startOfLocalDay(Date.now()))
+  useEffect(() => {
+    const refresh = () => setDay(startOfLocalDay(Date.now()))
+    const timer = setTimeout(refresh, msUntilNextLocalDay() + 50)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [day])
+  return day
 }
 
 /** Which date group a timestamp falls in, by the viewer's local calendar day.
