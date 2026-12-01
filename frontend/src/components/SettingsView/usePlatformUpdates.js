@@ -76,33 +76,45 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [reconnect, setReconnect] = useState(null)
   const [slow, setSlow] = useState(false)
   const pending = useRef(false)
+  const platformRead = useRef(0)
+  const rebuildRead = useRef(0)
   const busy = phase !== 'idle' || rebuildIsActive(rebuild) || !!reconnect
 
   const refreshPlatform = useCallback(async ({ preserveCurrentOnFailure = false } = {}) => {
+    const read = ++platformRead.current
     try {
       const body = await responseBody(await api.platform.status())
       if (!body || typeof body.state !== 'string') throw new Error('Unreadable update status')
-      setPlatform(body)
-      cachePlatform(body)
+      if (read === platformRead.current) {
+        setPlatform(body)
+        cachePlatform(body)
+      }
       return body
     } catch {
+      if (read !== platformRead.current) return null
       if (!preserveCurrentOnFailure) setPlatform(current => platformStatusUnavailable(current))
       return null
     }
   }, [cachePlatform])
 
   const refreshRebuild = useCallback(async () => {
+    const read = ++rebuildRead.current
     try {
       const body = await responseBody(await api.admin.rebuildStatus())
       if (!body || typeof body.state !== 'string') throw new Error('Unreadable container status')
-      setRebuild(body)
+      if (read === rebuildRead.current) setRebuild(body)
       return body
     } catch {
       // Keep the durable job visible during the expected cutover disconnect.
-      setRebuild(current => ({ ...current, status_unavailable: true }))
+      if (read === rebuildRead.current) setRebuild(current => ({ ...current, status_unavailable: true }))
       return null
     }
   }, [])
+
+  const refreshUpdateStatus = useCallback(() => {
+    void refreshPlatform()
+    void refreshRebuild()
+  }, [refreshPlatform, refreshRebuild])
 
   useEffect(() => {
     if (!active) return
@@ -314,7 +326,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       if (!agent) return null
       setPhase('resolving'); setError('')
       const body = await responseBody(await api.platform.conflictResolverChat({ agent }))
-      void refreshPlatform({ preserveCurrentOnFailure: true })
       if (body?.chat_id) return body.chat_id
       setError('Möbius did not return a repair chat. Check the update status before trying again.')
     } catch (cause) { setError(cause.message || 'Could not open the repair chat.') }
@@ -332,7 +343,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       if (!platform?.conflict_chat_id && !agent) return null
       setPhase('resolving'); setError('')
       const body = await responseBody(await api.platform.conflictResolverChat({ resume: true, ...(agent ? { agent } : {}) }))
-      void refreshPlatform({ preserveCurrentOnFailure: true })
       if (body?.chat_id) return body.chat_id
       setError('Möbius did not return a repair chat. Check the update status before trying again.')
     } catch (cause) { setError(cause.message || 'Could not resume this update.') }
@@ -388,6 +398,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   return {
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
-    withdrawHostRequest, keepSettling, clearError, chooseAgent,
+    withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
   }
 }

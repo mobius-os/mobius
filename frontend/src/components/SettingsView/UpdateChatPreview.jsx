@@ -1,5 +1,6 @@
 /* Read an update's repair chat in its Settings pane without navigating away. */
 import { BASE } from '../../api/client.js'
+import { repairChatHref } from '../../lib/errorRecovery.js'
 import IntegratedChatPanel, { PreviewTranscript } from '../ChatView/IntegratedChatPanel.jsx'
 import { useChatPreview } from '../ChatView/useChatPreview.js'
 
@@ -7,10 +8,10 @@ export default function UpdateChatPreview({ chatId, hostRef, opener, onOpenChat,
   const conversation = useChatPreview(chatId)
   const data = conversation.data
   const detail = data?.detail
-  const awaitingOwner = detail?.pending_question_id || detail?.owner_requests?.length
+  const awaitingOwner = detail?.pending_question_id || detail?.handoff?.kind === 'owner_input'
   const status = awaitingOwner ? 'Waiting for your answer'
     : detail?.running ? 'Working' : null
-  const href = `${BASE}/shell?chat=${encodeURIComponent(chatId)}`
+  const href = repairChatHref(chatId, BASE)
 
   return <IntegratedChatPanel host={hostRef.current} hostRef={hostRef} opener={opener}
     title={detail?.title || 'Finishing the update'} status={status}

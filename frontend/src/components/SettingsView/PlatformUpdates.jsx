@@ -1,6 +1,9 @@
 /** One next action for updating Möbius, with visible versions and a direct restart control. */
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
+import { BASE } from '../../api/client.js'
+import { subscribeChatRun } from '../../lib/chatRunEvents.js'
+import { repairChatHref } from '../../lib/errorRecovery.js'
 import { platformUpdateStatusLabel, platformActivationLevel, platformPackageWarning, platformUpdateStall, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 import { rebuildIsActive, rebuildAwaitingHostHelper, rebuildStatusLine } from '../../lib/containerRebuild.js'
 import { containerVersionIdentity, platformVersionIdentity } from '../../lib/platformVersionIdentity.js'
@@ -9,6 +12,7 @@ import usePlatformUpdates from './usePlatformUpdates.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import UpdateReviewModal from './UpdateReviewModal.jsx'
 import UpdateRepairAction from './UpdateRepairAction.jsx'
+import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import './PlatformUpdates.css'
 
@@ -25,7 +29,7 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
 // Rendered with the real controller hook in Settings; an injected snapshot lets
 // isolated tests exercise recovery presentation without mutating owner state.
 export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef }) {
-  const { platform, cachedPlatform, rebuild, version, phase, busy } = update
+  const { platform, cachedPlatform, rebuild, version, phase, busy, refreshUpdateStatus } = update
   const [review, setReview] = useState(null)
   const [previewChatId, setPreviewChatId] = useState(null)
   const [confirmRestart, setConfirmRestart] = useState(null)
@@ -67,10 +71,21 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     return () => clearTimeout(timeout)
   }, [confirmRestart, busy])
 
-  const closePreview = useCallback(() => setPreviewChatId(null), [])
+  const closePreview = useCallback(() => {
+    setPreviewChatId(null)
+    refreshUpdateStatus?.()
+  }, [refreshUpdateStatus])
   useEffect(() => {
-    if (!active) closePreview()
-  }, [active, closePreview])
+    if (!active) setPreviewChatId(null)
+  }, [active])
+  useEffect(() => {
+    if (!active || !previewChatId || !refreshUpdateStatus) return undefined
+    // Settings stays mounted. Follow the repair's run events, including a
+    // reconnected system stream, instead of relying on navigating back.
+    const unsubscribe = subscribeChatRun(previewChatId, refreshUpdateStatus)
+    refreshUpdateStatus()
+    return unsubscribe
+  }, [active, previewChatId, refreshUpdateStatus])
 
   useEffect(() => {
     if (review || busy || !restoreFocus.current) return
@@ -95,6 +110,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       return
     }
     setReview(null)
+    update.clearError?.()
     setPreviewChatId(chatId)
   }
   async function resolveInPreview(agent) { showRepairChat(await update.resolve(agent)) }
@@ -260,10 +276,13 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
       </div>
-      {active && previewChatId && <Suspense fallback={null}>
-        <UpdateChatPreview key={previewChatId} chatId={previewChatId} hostRef={previewHostRef}
-          opener={actionRef} onOpenChat={onOpenChat} onClose={closePreview} />
-      </Suspense>}
+      {active && previewChatId && <div className="settings__update-chat-preview">
+        <LazySurface key={previewChatId} label="update-chat-preview" onDismiss={closePreview}>
+          <UpdateChatPreview chatId={previewChatId} hostRef={previewHostRef}
+            opener={actionRef} onOpenChat={onOpenChat} onClose={closePreview} />
+        </LazySurface>
+        <a className="settings__update-chat-fallback" href={repairChatHref(previewChatId, BASE)}>Open chat</a>
+      </div>}
     </section>
   )
 }
