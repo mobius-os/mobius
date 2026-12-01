@@ -465,12 +465,14 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 
 ### Desktop density and coordinate spaces
 
-Desktop web (the `min-width: 1024px` shell) intentionally uses document-level
-`zoom: 0.9`; narrower layouts stay at `1`. Scaling the whole interface is both
-more complete and easier to maintain than hundreds of component-specific font,
-spacing, hit-area, and pane overrides.
+The desktop shell renders at native scale. It once used a document-level
+`zoom: 0.9` for density, but every size then landed on fractional pixels and
+text read small and soft; the density that mattered is kept instead by the
+sidebar's default width (`useDesktopSidebar.js`): 320px, which leaves a
+common 1280px window the 960px of content the wide pane tier needs.
 
-Author zoom creates one boundary. Painted pointer/touch coordinates, DOMRects,
+Any CSS zoom (an embedding context or a future rule could still apply one)
+creates one boundary. Painted pointer/touch coordinates, DOMRects,
 and VisualViewport measurements are in **client space**; element client/offset/
 scroll dimensions and CSS lengths are in unscaled **layout space**. Custom JavaScript
 that crosses this boundary uses `frontend/src/lib/layoutSpace.js`: capture the
@@ -478,13 +480,11 @@ owning space once, convert layout geometry once, then keep models and writes in
 layout space. Gesture slop, swipe, and dismiss thresholds intentionally remain
 physical client pixels so density does not change how far a finger must travel.
 
-Do not replace the root zoom with `transform: scale(...)`: transforms do not
+For density, never use `transform: scale(...)` either: transforms do not
 relayout the viewport and reintroduce gutters, clipping, and hit-test problems.
-Do not pass shell density into mini-app frames; the browser maps a scaled host
-frame into each app's native document. WebKit is the exception: it paints that
-document at the host zoom without enlarging the frame's viewport, so an app
-covers only 90% of its pane. Pane-filling app and project-preview frames cancel
-the density under a WebKit-only `@supports` in `Shell.css`. `currentCSSZoom` is
+Do not reintroduce a root zoom: besides fractional pixels, WebKit paints a
+frame's document at the host zoom without enlarging the frame's viewport, so
+every pane-filling app would need a counter-zoom. `currentCSSZoom` is
 preferred, with the document root's computed zoom as the older-browser
 fallback. The document root uses offset geometry because its client dimensions
 can remain painted-size under author zoom. Layout-space unit tests and the
