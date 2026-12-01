@@ -295,7 +295,7 @@ export function anchorModeFromScroll(scrollEl) {
  * `data-scroll-anchor-key` element holding focus, addressed by that key. Text
  * streamed above the row, and entries added or settled around the focused one,
  * then never move it on screen: the anchor is the entry, not the topmost row
- * (which, above the panel, is where new rows are inserted). Null otherwise. */
+ * (above the block, where new rows can be inserted). Null otherwise. */
 export function focusAnchorModeFromScroll(
   scrollEl,
   active = globalThis.document?.activeElement,
@@ -310,13 +310,22 @@ export function focusAnchorModeFromScroll(
 }
 
 
+function _isTextField(target) {
+  const tag = typeof target?.tagName === 'string' ? target.tagName.toLowerCase() : ''
+  return tag === 'textarea' || tag === 'input' || target?.isContentEditable === true
+}
+
+
 /** The mode a press or focus on `target` leads to while the reader holds
  * `mode`: an ordinary hold is rebased onto the owner-requests entry worked
- * in; following, a send pin and a question submission keep theirs (following
- * goes on to follow the reply the answers start). Null when nothing
- * changes. */
+ * in. So is following once the owner works in an entry's text box: the block
+ * sits in the conversation, so a turn that writes below it while they type
+ * would otherwise scroll the box away. A press on a choice keeps following
+ * (it goes on to follow the reply the answers start), and a send pin and a
+ * question submission keep theirs. Null when nothing changes. */
 export function entryHoldOnWork(scrollEl, mode, target) {
-  if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
+  if (isQuestionSubmissionMode(mode)) return null
+  if (mode?.kind !== 'ANCHOR_AT' && !(mode?.kind === 'FOLLOW_BOTTOM' && _isTextField(target))) return null
   const hold = focusAnchorModeFromScroll(scrollEl, target)
   if (!hold || (hold.key === mode.key && hold.targetKey === mode.targetKey
       && Math.abs(hold.offset - mode.offset) <= 0.5)) return null
@@ -402,7 +411,7 @@ export function modeForInlineEditorReveal({
 
 /** The hold for a focused editor's view at `targetScrollTop`: on its entry
  * when it is in a row of entries (the owner-requests block), so a reply
- * streamed above the panel after the keyboard opened does not push it down;
+ * streamed above the block after the keyboard opened does not push it down;
  * otherwise on the topmost row in view. */
 function _editorHoldAt(scrollEl, editor, targetScrollTop) {
   const entry = editor?.closest?.('[data-anchor-entries] [data-scroll-anchor-key]')

@@ -216,8 +216,11 @@ test('the owner in the block, or answering on it, keeps it live in place', () =>
   // An answer on the block itself started the turn.
   assert.deepEqual(aside([owner('u1'), reply('a1'), record('ans'), reply('r2:assistant:1')], { rest: 'a1', runningRoot: 'r2' }),
     { stepped: false, place: { moves: false, after: 2 } })
-  // The owner wrote anyway: their message wins over being in the block.
-  assert.deepEqual(aside([owner('u1'), reply('a1'), owner('u2')], { rest: 'a1', engaged: true }), { stepped: true, place: { moves: false, after: 1 } })
+  // A message of the owner's (from another tab) while they are in the block
+  // here: it stays live under their finger until they leave it.
+  assert.equal(aside([owner('u1'), reply('a1'), owner('u2')], { rest: 'a1', engaged: true }).stepped, false)
+  assert.equal(aside([owner('u1'), reply('a1'), owner('u2')], { rest: 'a1', engaged: true, ownerQueued: true }).stepped, false)
+  assert.equal(aside([owner('u1'), reply('a1'), owner('u2')], { rest: 'a1', engaged: false }).stepped, true)
   // At rest nothing steps aside, even with the owner's messages below the
   // place an owner still in the block kept.
   assert.deepEqual(aside([owner('u1'), reply('a1'), owner('u2'), reply('a2')], { rest: 'a1', turnStarting: false, engaged: true }),
@@ -298,6 +301,7 @@ test('a reply’s footer apart follows everything placed after its row, the bloc
   assert.deepEqual(withOwnerBlock(rows, 1, 'B', footers), ['u', 'a1', 'B', 'rec', 'F', 'u2'])
   assert.deepEqual(withOwnerBlock(rows, null, 'B', footers), ['u', 'a1', 'rec', 'F', 'u2'], 'the caller adds it at the end')
   assert.deepEqual(withOwnerBlock(rows, 1, 'B', new Map()), ['u', 'a1', 'B', 'rec', 'u2'])
+  assert.deepEqual(withOwnerBlock(rows, -1, 'B', footers), ['B', 'u', 'a1', 'rec', 'F', 'u2'], 'before every row, footers or not')
 })
 
 test('an answer sent while a run wrote is placed before that run’s first row', () => {

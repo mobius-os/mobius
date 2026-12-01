@@ -451,14 +451,15 @@ export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged
  * scheduled run. A turn the owner's answer started keeps it live: this view
  * still shows answers it sent as sent (`answering`), or an answer's record is
  * the row the block follows. So does the owner being in it (`engaged`: focus
- * inside or a press held), so nothing vanishes under their finger. Display
- * only: no request is settled.
+ * inside or a press held), whatever started the turn, so nothing vanishes
+ * under their finger. Display only: no request is settled.
  */
 export function ownerBlockAside({ messages, after, turnStarting, ownerQueued = false, isOwnerMessage, answering = false, engaged = false }) {
+  if (engaged) return false
   if (ownerQueued) return true
   if (!turnStarting || after == null) return false
   for (let i = after + 1; i < messages.length; i += 1) if (isOwnerMessage(messages[i])) return true
-  if (answering || engaged) return false
+  if (answering) return false
   return !isAnswerRecord(messages[after])
 }
 
@@ -561,7 +562,8 @@ export function replyHostAt(messages, after, replyGroups) {
  * the end by the caller when `after` is null. */
 export function withOwnerBlock(rows, after, block, footers = null) {
   if (!footers?.size) return (after == null ? rows : [...rows.slice(0, after + 1), [block], ...rows.slice(after + 1)]).flat()
-  return rows.flatMap((row, i) => [...row, ...(i === after ? [block] : []), ...(footers.has(i) ? [footers.get(i)] : [])])
+  return [...(after != null && after < 0 ? [block] : []),
+    ...rows.flatMap((row, i) => [...row, ...(i === after ? [block] : []), ...(footers.has(i) ? [footers.get(i)] : [])])]
 }
 
 /** The `owner_requests` of a chat detail, runtime or cache value. */

@@ -29,6 +29,7 @@ class Box {
   remove(child) { this.childList.splice(this.childList.indexOf(child), 1); child.parentElement = null }
   insertFirst(child) { child.parentElement = this; this.childList.unshift(child) }
   get children() { return this.childList }
+  get tagName() { return this.attrs.textarea ? 'TEXTAREA' : 'DIV' }
   get dataset() {
     const out = {}
     for (const [name, value] of Object.entries(this.attrs)) {
@@ -227,7 +228,7 @@ test('the keyboard reveal of an entry\'s box holds that entry, so a reply stream
   assert.equal(clientTop(box), revealed, 'the box stays where the keyboard left it')
 })
 
-test('a press on an entry rebases an ordinary hold onto it, and leaves following and submissions alone', () => {
+test('a press on an entry rebases an ordinary hold onto it, following only from its text box, and leaves submissions alone', () => {
   const { scrollEl, entries } = transcript()
   scrollEl.scrollTop = 1200
   const box = entries.title.children[2]
@@ -235,10 +236,31 @@ test('a press on an entry rebases an ordinary hold onto it, and leaves following
   const hold = entryHoldOnWork(scrollEl, rowHold, box)
   assert.equal(hold.targetKey, 'request:title')
   assert.equal(entryHoldOnWork(scrollEl, hold, box), null, 'already held there')
-  // Following at the tail keeps the panel in place as text streams above it,
-  // and goes on to follow the reply the answers start.
-  assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, box), null)
+  // Working in a text box holds its entry even from following; a press on
+  // the rest of the entry (a choice) goes on following, so the reply the
+  // answers start is followed.
+  assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, box).targetKey, 'request:title')
+  assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, entries.title.children[0]), null)
   assert.equal(entryHoldOnWork(scrollEl, { ...rowHold, questionSubmitBaseMode: null }, box), null)
   assert.equal(entryHoldOnWork(scrollEl, rowHold, entries.title.parentElement.parentElement.parentElement.childList[0]), null,
     'a press outside the panel')
+})
+
+// The block sits in the conversation: a turn it stays live for (the owner is
+// in it) writes below it. Following that turn would scroll the box being
+// typed in away; the box's hold keeps it where it is.
+test('typing in an entry while following holds it, so a reply growing below the block does not move it', () => {
+  const { scrollEl, list, reply, panel, entries } = transcript()
+  list.remove(panel)
+  list.childList.splice(2, 0, panel)
+  panel.parentElement = list
+  scrollEl.scrollTop = scrollEl.scrollHeight - scrollEl.clientHeight
+  const box = entries.title.children[2]
+  const hold = entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, box)
+  assert.equal(hold.targetKey, 'request:title')
+  applyMode(scrollEl, hold)
+  const before = clientTop(box)
+  restreamed(reply, 900)
+  applyMode(scrollEl, hold)
+  assert.equal(clientTop(box), before, 'the box stays where it was while the reply grows below')
 })

@@ -369,11 +369,9 @@ one table, `owner_input_requests`; no existing column changes.
   chat, as legacy sealed cards did (so an agent can submit a value it holds).
   A restart press leaves no answered record:
   it starts no turn, and the activation continuation after the ready boot
-  reports it. The paperclip was reported not to work on one Android phone;
-  the cause has not been found (a desktop browser and an emulated touch
-  phone open the chooser and send the file). The file input lives inside the
-  block, so a file chosen while the block steps aside or is redrawn (the
-  chooser open across a turn's start or end) can be lost. Rolling back across this change while secret requests are
+  reports it. The file input lives inside the block, so a file chosen while
+  the block steps aside or is redrawn (the chooser open across a turn's start
+  or end) can be lost. Rolling back across this change while secret requests are
   open is unsupported.
 - **Covered.** Answers while a run is active; concurrent adds of one key; a
   lost `add` response retried; a turn end's commit failing (the next turn end

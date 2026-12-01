@@ -588,7 +588,7 @@ function UnansweredTrace({ asked, label, onInternalNav }) {
       <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={detailId} onClick={() => setOpen(value => !value)}>
         <span className="chat__tool-icon" data-tool-kind={iconKind} aria-hidden="true"><ActivityTypeIcon kind={iconKind} /></span>
         <span className="chat__tool-name">
-          {label || (asked.length === 1 ? 'Asked, not answered here' : `${asked.length} more asked, not answered here`)}
+          {label || `${asked.length} more asked, not answered here`}
         </span>
       </button>
       <div id={detailId} className="chat__tool-detail chat__asked-detail" role="region" hidden={!open}>

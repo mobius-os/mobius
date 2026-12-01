@@ -208,7 +208,7 @@ export function chatDetailCacheValue(data = {}) {
       ? data.pending_revision
       : 0,
     pending_question_id: data.pending_question_id || null,
-    // The chat's open owner requests, drawn as one panel at the transcript's tail.
+    // The chat's open owner requests, drawn as one block in the message that asked.
     owner_requests: Array.isArray(data.owner_requests) ? data.owner_requests : [],
     waits: Array.isArray(data.waits) ? data.waits : [],
     background_helpers: data.background_helpers
