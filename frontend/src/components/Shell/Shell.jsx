@@ -850,6 +850,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Settings; this token lets that live instance re-read authoritative status
   // even when a multi-pane workspace deliberately defers the full-page reload.
   const [settingsRefreshToken, setSettingsRefreshToken] = useState(0)
+  const settingsPaneRef = useRef(null)
   const notifyShell = useCallback((message, options) => {
     notificationCenterActionsRef.current?.addNotice(message, options)
   }, [])
@@ -5776,6 +5777,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           return (
           <div
             key="settings"
+            ref={settingsPaneRef}
             id={settingsTabPanel
               ? panePanelDomId(settingsPaned.paneId, SETTINGS_KEY)
               : undefined}
@@ -5800,6 +5802,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
                 focusTarget={settingsFocusTarget}
+                previewHostRef={settingsPaneRef}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}
                 onLeaveSharedAccess={sharedBrowserAccess?.onLeave || null}

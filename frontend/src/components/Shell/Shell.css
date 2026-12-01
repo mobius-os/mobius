@@ -735,6 +735,13 @@
   container: settings / inline-size;
 }
 
+.shell__settings-view:has(> .integrated-chat-layer--dock) {
+  --integrated-chat-dock-width: min(50%, 760px);
+}
+.shell__settings-view:has(> .integrated-chat-layer--dock) > .settings {
+  margin-right: var(--integrated-chat-dock-width);
+}
+
 .shell__apps-view {
   background: var(--bg);
   container: apps-directory / inline-size;
