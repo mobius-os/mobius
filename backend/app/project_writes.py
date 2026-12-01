@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, TypeVar
@@ -45,13 +45,6 @@ class ClashSpec:
   person gets the note (``edit_clashes``)."""
   older: tuple[str, str, datetime]
   base_revision: str | None
-  state: str = "replaced"
-  thing: str = ""
-  kept_choice: str = ""
-  replaced_choice: str = ""
-  # Why the two edits were not combined when their lines did not clash: the
-  # combination broke the file (``file_checks``).
-  problem: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,9 +60,6 @@ class Write:
   clash: ClashSpec | None = None
   # A replaced edit brought back: its note ends (``restored``).
   restores_clash_id: str | None = None
-  # Kept here only so the clash's base is held even when it was never a
-  # file version this server saw (a live copy reports it).
-  clash_base: bytes | None = field(default=None, repr=False)
   # Remove the file instead of writing ``content`` (which is then ignored).
   deletes: bool = False
   # Move the file from this path to ``path`` (and write ``content`` there),
@@ -136,8 +126,6 @@ def land_many(writes: list[Write], txn_id: str | None = None) -> list[Landed]:
       raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
     if not write.deletes:
       project_versions.keep(write.project_id, write.content)
-    if write.clash_base is not None:
-      project_versions.keep(write.project_id, write.clash_base)
   at = now_naive_utc()
   with _lock(project_id):
     written = 0
@@ -204,19 +192,13 @@ def _record(db, write: Write, before: str | None, txn_id: str, at: datetime) -> 
   if write.clash is not None:
     edits = _clash_edits(write, before, at)
     if edits is not None and edits[0].actor != edits[1].actor:
-      spec = write.clash
       row = edit_clashes.clash_row(
-        project_id=write.project_id, path=write.path,
-        base=project_versions.read(write.project_id, spec.base_revision),
-        older=edits[0], newer=edits[1], state=spec.state, thing=spec.thing,
-        kept_choice=spec.kept_choice, replaced_choice=spec.replaced_choice,
+        project_id=write.project_id, path=write.path, base_revision=write.clash.base_revision,
+        older=edits[0], newer=edits[1], txn_id=txn_id,
       )
       db.add(row)
       db.flush()
       clash_id = row.id
-      db.add(models.ProjectEditClashTxn(clash_id=row.id, txn_id=txn_id))
-      if spec.problem:
-        db.add(models.ProjectEditClashProblem(clash_id=row.id, problem=spec.problem[:1000]))
   if write.restores_clash_id:
     note = db.get(models.ProjectEditClash, write.restores_clash_id)
     if note is not None and note.state == edit_clashes.REPLACED:

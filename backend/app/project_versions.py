@@ -169,10 +169,6 @@ class SweepResult:
   removed_projects: int
 
 
-def _content_revision(content) -> str | None:
-  return revision_of(bytes(content)) if content is not None else None
-
-
 def referenced_revisions(db, project_id: str) -> set[str]:
   """Every revision a retained record of this project names: change rows
   (saved, replaced and typed-on revisions), clashes (all their versions,
@@ -184,12 +180,11 @@ def referenced_revisions(db, project_id: str) -> set[str]:
     models.ProjectChange.opened_revision,
   ).filter(models.ProjectChange.project_id == project_id):
     found.update(row)
-  for row in db.query(models.ProjectEditClash).filter(models.ProjectEditClash.project_id == project_id):
-    found.add(row.kept_revision)
-    found.update(
-      _content_revision(content)
-      for content in (row.base_content, row.kept_content, row.replaced_content)
-    )
+  clash = models.ProjectEditClash
+  for row in db.query(clash.base_revision, clash.kept_revision, clash.replaced_revision).filter(
+    clash.project_id == project_id,
+  ):
+    found.update(row)
   found.update(
     revision for (revision,) in db.query(models.ProjectLiveCopyFile.revision).filter(
       models.ProjectLiveCopyFile.project_id == project_id,

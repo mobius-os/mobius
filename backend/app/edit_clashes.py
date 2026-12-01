@@ -3,9 +3,9 @@
 Every change reaches a shared project at once and a clash never holds
 anyone up: the newer edit is already the project's file when its clash is
 recorded (``record_clash``, or ``project_writes`` for a write that lands as
-one). Both edits are kept in the file's versions (``project_versions``) and
-the clash row, so either can be brought back; nothing is committed for
-anyone.
+one). Every version a clash names is kept in the file's versions
+(``project_versions``), so either edit can be brought back; nothing is
+committed for anyone.
 
 A clash is ``replaced`` when it is recorded: the newer edit stands and one
 small note goes only to the person whose edit was replaced. "Bring mine
@@ -96,45 +96,42 @@ def last_edit(db: Session, project_id: str, path: str, target: Path | None) -> t
 
 def record_clash(
   *, project_id: str, root: Path, path: str, base: bytes | None, older: Edit, newer: Edit,
-  problem: str = "",
 ) -> str | None:
   """Record a same-lines clash whose newer edit is already the project's file.
 
-  The caller holds the project's source lock. Both edits are kept in
-  ``project_versions`` and the clash row, and the person whose edit was
+  The caller holds the project's source lock. Every version is kept in
+  ``project_versions``, and the person whose edit was
   replaced is told. Returns the clash id, or None when both edits are one
   person's (the newer simply stands). A write that has yet to land as
   such a newer edit records its clash through ``project_writes`` instead, so
   the write and the clash are recovered together."""
-  for edit in (older, newer):
+  for content in (older.content, newer.content, base):
     # Kept even when both are one person's (no clash then: the newer stands).
-    project_versions.keep(project_id, edit.content)
+    if content is not None:
+      project_versions.keep(project_id, content)
   if older.actor == newer.actor:
     return None
   with SessionLocal() as db:
-    row = clash_row(project_id=project_id, path=path, base=base, older=older, newer=newer)
+    row = clash_row(project_id=project_id, path=path, base_revision=_revision(base), older=older, newer=newer)
     db.add(row)
-    if problem:
-      db.add(models.ProjectEditClashProblem(clash_id=row.id, problem=problem[:1000]))
     db.commit()
     tell_replaced_person(db, row)
     return row.id
 
 
 def clash_row(
-  *, project_id: str, path: str, base: bytes | None, older: Edit, newer: Edit,
-  state: str = REPLACED, thing: str = "", kept_choice: str = "", replaced_choice: str = "",
+  *, project_id: str, path: str, base_revision: str | None, older: Edit, newer: Edit,
+  txn_id: str | None = None,
 ) -> models.ProjectEditClash:
-  """A clash record, not yet added to a session."""
+  """A clash record, not yet added to a session. The caller keeps every
+  version it names in ``project_versions``."""
   return models.ProjectEditClash(
-    id=str(uuid.uuid4()), project_id=project_id, path=path, state=state,
-    base_content=base, kept_content=newer.content,
-    kept_revision=hashlib.sha256(newer.content).hexdigest(),
-    replaced_content=older.content,
+    id=str(uuid.uuid4()), project_id=project_id, path=path, state=REPLACED,
+    base_revision=base_revision, kept_revision=_revision(newer.content),
+    replaced_revision=_revision(older.content),
     kept_actor=newer.actor, kept_by=newer.by[:256], kept_at=newer.at,
     replaced_actor=older.actor, replaced_by=older.by[:256], replaced_at=older.at,
-    thing=thing, kept_choice=kept_choice, replaced_choice=replaced_choice,
-    resolved_at=None,
+    txn_id=txn_id, resolved_at=None,
   )
 
 
@@ -155,7 +152,7 @@ def replaced_person(project_id: str, path: str, revision: str) -> tuple[str, str
 
 def clash_for(
   project_id: str, path: str, current: str, ours: bytes, landed: bytes, base: str | None,
-  actor_key: str, problem: str | None,
+  actor_key: str,
 ):
   """The clash a write that replaces someone's lines lands as, or None.
 
@@ -167,7 +164,7 @@ def clash_for(
   older = replaced_person(project_id, path, current)
   if not _is_person(older[0]) or older[0] == person_actor(actor_key):
     return None
-  return project_writes.ClashSpec(older=older, base_revision=base, problem=problem or "")
+  return project_writes.ClashSpec(older=older, base_revision=base)
 
 
 
@@ -192,22 +189,11 @@ def read_file(target: Path) -> bytes | None:
 # -- the replaced person's note -----------------------------------------------------
 
 def note_title(row: models.ProjectEditClash) -> str:
-  if row.kept_choice == "deleted":
-    return f"{row.path} was deleted after your edit"
-  if row.kept_choice == "unplaced":
-    return f"Your edit to {row.path} was kept aside"
-  return f"Your {row.thing or 'edit'} in {row.path} was replaced"
+  return f"Your edit in {row.path} was replaced"
 
 
 def note_line(row: models.ProjectEditClash) -> str:
-  if row.kept_choice == "deleted":
-    return f"{row.kept_by} deleted it after your edit. Your edit is kept; bring it back if you want it."
-  if row.kept_choice == "unplaced":
-    return ("It was made on a file that could not be told apart from another with the same name, "
-            "so it was not applied. Your edit is kept; bring it back to put it there.")
-  change = f" to {row.kept_choice}" if row.kept_choice else ""
-  yours = f"your {row.replaced_choice}" if row.replaced_choice else "your edit"
-  return f"{row.kept_by} changed it{change} after {yours}. Both are kept in the file’s versions."
+  return f"{row.kept_by} changed it after your edit. Both are kept in the file’s versions."
 
 
 def tell_replaced_person(db: Session, row: models.ProjectEditClash) -> None:
@@ -234,11 +220,11 @@ def tell_replaced_person(db: Session, row: models.ProjectEditClash) -> None:
 
 def _told_for_transaction(db: Session, row: models.ProjectEditClash) -> bool:
   """Whether the owner was already pushed a note from the same change."""
-  link = db.get(models.ProjectEditClashTxn, row.id)
-  if link is None:
+  if not row.txn_id:
     return False
-  siblings = [clash_id for (clash_id,) in db.query(models.ProjectEditClashTxn.clash_id).filter(
-    models.ProjectEditClashTxn.txn_id == link.txn_id, models.ProjectEditClashTxn.clash_id != row.id,
+  clash = models.ProjectEditClash
+  siblings = [clash_id for (clash_id,) in db.query(clash.id).filter(
+    clash.txn_id == row.txn_id, clash.id != row.id,
   )]
   return bool(siblings) and db.query(models.Notification.id).filter(
     models.Notification.source_id.in_(siblings),
@@ -265,10 +251,7 @@ def note_view(row: models.ProjectEditClash) -> dict[str, Any]:
   return {
     "id": row.id,
     "path": row.path,
-    "thing": row.thing,
     "kept_by": row.kept_by,
-    "kept_choice": row.kept_choice,
-    "replaced_choice": row.replaced_choice,
     "kept_at": _iso(row.kept_at),
     "replaced_at": _iso(row.replaced_at),
     "created_at": _iso(row.created_at),
@@ -304,12 +287,11 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
   again since, it lands as the newer edit of a clash of its own."""
   with SessionLocal() as db:
     row = _own_note(db, project_id, clash_id, actor)
-    path, mine = row.path, bytes(row.replaced_content)
-    kept = bytes(row.kept_content) if row.kept_content is not None else None
-    note = {
-      "base": bytes(row.base_content) if row.base_content is not None else None,
-      "thing": row.thing, "kept_choice": row.replaced_choice, "replaced_choice": row.kept_choice,
-    }
+    path, base_revision = row.path, row.base_revision
+    mine = project_versions.read(project_id, row.replaced_revision)
+    kept = project_versions.read(project_id, row.kept_revision)
+  if mine is None:
+    raise NoteGone("That edit is no longer kept.")
   target = project_file(root, path)
   if target is None:
     raise NoteGone("That file can no longer be changed here.")
@@ -320,7 +302,7 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
     elif current is None or current == kept:
       written, lands_as_clash = mine, False
     else:
-      merged = (await settled.run_settled(file_checks.combine, path, kept, current, mine, root=root)).content \
+      merged = await settled.run_settled(file_checks.combine, path, kept, current, mine) \
         if kept is not None else None
       written, lands_as_clash = (merged, False) if merged is not None else (mine, True)
     replaced_actor, replaced_by, replaced_at = await settled.run_settled(_last_edit, project_id, path, target)
@@ -333,19 +315,14 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
     older = (replaced_actor, replaced_by, replaced_at)
     if lands_as_clash:
       # A clash of its own: the version it replaces, then this one.
-      spec, spec_base = project_writes.ClashSpec(
-        older=older, base_revision=_revision(kept),
-      ), kept
+      spec = project_writes.ClashSpec(older=older, base_revision=_revision(kept))
     elif current is not None and _is_person(replaced_actor) and replaced_actor != actor:
-      spec, spec_base = project_writes.ClashSpec(
-        older=older, base_revision=_revision(note["base"]), state=REPLACED,
-        thing=note["thing"], kept_choice=note["kept_choice"], replaced_choice=note["replaced_choice"],
-      ), note["base"]
+      spec = project_writes.ClashSpec(older=older, base_revision=base_revision)
     else:
-      spec, spec_base = None, None
+      spec = None
     landed = await settled.run_settled(project_writes.land, project_writes.Write(
       project_id=project_id, root=root, path=path, content=written, actor_key=actor,
-      display_name=by, clash=spec, clash_base=spec_base, restores_clash_id=clash_id,
+      display_name=by, clash=spec, restores_clash_id=clash_id,
     ))
   return [change_id for change_id in (landed.move_change_id, landed.change_id) if change_id is not None]
 

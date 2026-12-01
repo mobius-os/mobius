@@ -11,7 +11,7 @@ only what that needs on top of the editor role:
   keeps working past the token's 30 days while the person is a member.
   Every request (renewal included) checks the membership, so removing the
   person still ends access at once;
-- ``clashes`` (feature ``live_copy_clashes``): the copy found that both sides
+- ``clashes``: the copy found that both sides
   changed the same lines of a file. The newer edit stays here at once and
   this Möbius records the clash (``edit_clashes``), telling the person whose
   edit was replaced; the copy reads its owner's notes through the ordinary
@@ -45,13 +45,10 @@ router = APIRouter(prefix="/api/projects", tags=["live-copy-source"])
 # Advertised in an invitation's /check answer: an invitee's Möbius that
 # understands it works in a live copy instead of the hosted workspace.
 FEATURE = "live_copy"
-# Also advertised (in /check and every manifest): a copy may report same-line
-# clashes here instead of keeping its own side.
-CLASH_FEATURE = "live_copy_clashes"
 SNAPSHOT_FORMAT = "mobius-live-copy-v1"
 SNAPSHOT_MAX_BYTES = 10 * 1024 * 1024
-# Each version a clash report carries is bounded: a clash keeps them in the
-# database.
+# Each version a clash report carries is bounded: every one is kept as a
+# file version.
 CLASH_MAX_BYTES = 256 * 1024
 
 # Owner-side revision caches, one per project root, so a manifest rereads
@@ -78,9 +75,6 @@ class ClashReport(StrictBody):
   # The shared file the copy read; a newer one means it must look again.
   theirs_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
   ours_changed_at: datetime
-  # Why the copy did not combine them although their lines did not clash
-  # (the combination broke the file).
-  problem: str | None = Field(default=None, max_length=1000)
 
 
 def _latest_change(db: Session, project_id: str) -> int:
@@ -114,7 +108,6 @@ def live_copy_manifest(
     "complete": result.complete,
     "files": result.files,
     "oversized": sorted(result.oversized),
-    "features": [CLASH_FEATURE],
   }
 
 
@@ -236,6 +229,10 @@ async def report_live_copy_clash(
     actor, by, at = edit_clashes.last_edit(db, project.id, path, target)
     theirs = edit_clashes.Edit(actor, by, at, current)
     newer, older = (mine, theirs) if mine.at >= theirs.at else (theirs, mine)
+    if base is not None:
+      # The base may be a version this server never saw: kept before any
+      # record names it.
+      await settled.run_settled(project_versions.keep, str(project.id), base)
     landed = None
     if newer is mine and ours is not None:
       # The copy's edit lands as the newer one: the write and its clash are
@@ -246,14 +243,12 @@ async def report_live_copy_clash(
         clash=project_writes.ClashSpec(
           older=(theirs.actor, theirs.by, theirs.at),
           base_revision=project_versions.revision_of(base) if base is not None else None,
-          problem=body.problem or "",
         ),
-        clash_base=base,
       ))
     else:
       await settled.run_settled(
         edit_clashes.record_clash, project_id=project.id, root=root, path=path,
-        base=base, older=older, newer=newer, problem=body.problem or "",
+        base=base, older=older, newer=newer,
       )
   if landed is not None:
     _publish_change_rows(db, project.id, [landed.change_id])

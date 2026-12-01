@@ -134,7 +134,7 @@ def test_the_token_never_appears_in_live_copy_views(client, auth, db, shared):
 
 
 def test_a_sender_without_live_copies_keeps_the_hosted_workspace(client, auth, db, peers, monkeypatch):
-  monkeypatch.setattr(invites, "LIVE_COPY", "something_newer")
+  monkeypatch.setattr(invites, "offered_features", lambda: [])
   project = client.post("/api/projects", headers=auth, json={"name": "Old", "template_id": "blank"}).json()
   client.post("/api/project-invites/send", headers=auth, json={"project_id": project["id"], "handle": "@bob"})
   invite = client.get("/api/project-invites", headers=auth).json()[0]
@@ -522,8 +522,8 @@ def test_a_same_line_clash_keeps_the_newer_edit_on_both_sides_and_tells_the_repl
     assert (_root(db, shared[side]) / "notes.txt").read_text() == "one\nmine\nthree\n"
   clash = db.query(models.ProjectEditClash).one()
   assert (clash.state, clash.replaced_actor, clash.kept_actor) == ("replaced", "owner", f"member:{shared['member']}")
-  assert bytes(clash.base_content) == b"one\ntwo\nthree\n"
-  assert bytes(clash.replaced_content) == b"one\nowner\nthree\n"
+  assert clash.base_revision == project_versions.revision_of(b"one\ntwo\nthree\n")
+  assert project_versions.read(shared["remote"], clash.replaced_revision) == b"one\nowner\nthree\n"
   # Only the replaced person (the shared project's owner) is told.
   [note] = client.get(f"/api/projects/{shared['remote']}/clashes", headers=auth).json()["notes"]
   assert note["path"] == "notes.txt"
@@ -564,34 +564,6 @@ def test_a_newer_shared_edit_wins_and_the_copys_owner_sees_the_note_in_their_own
   assert owners["path"] == "notes.txt"
 
 
-def test_a_shared_project_without_clash_settling_keeps_the_copys_side(
-  client, auth, db, shared, monkeypatch,
-):
-  """A shared project that offers no ``live_copy_clashes`` gets the copy's side,
-  as before. A shared project that checks saves against what they were made
-  from (this one) still records the owner's replaced line as a clash rather
-  than letting the combination drop it silently."""
-  from app.routes import live_copy_source
-  monkeypatch.setattr(live_copy_source, "CLASH_FEATURE", "something-else")
-  db.query(models.ReceivedProjectInviteFeature).filter_by(feature="live_copy_clashes").delete()
-  db.commit()
-  live_copy_sync._runtimes.clear()
-  local_file = _root(db, shared["local"]) / "notes.txt"
-  local_file.write_text("one\nmine\nthree\n")
-  _age(local_file, 3600)
-  _write(client, auth, shared["remote"], "notes.txt", "one\nowner\nthree\n", project_versions.revision_of(b"one\ntwo\nthree\n"))
-  sync(shared["local"])
-  for side in ("local", "remote"):
-    assert (_root(db, shared[side]) / "notes.txt").read_text() == "one\nmine\nthree\n"
-  [clash] = db.query(models.ProjectEditClash).all()
-  assert bytes(clash.replaced_content) == b"one\nowner\nthree\n" and clash.replaced_actor == "owner"
-
-
-def test_the_invitation_check_offers_clash_settling():
-  from app.routes import project_handle_invites as handle_invites
-  assert "live_copy_clashes" in handle_invites.KNOWN_FEATURES
-
-
 def test_a_copy_editor_merge_that_drops_a_synced_edit_is_a_clash_on_the_shared_project(
   client, auth, db, shared,
 ):
@@ -617,9 +589,10 @@ def test_a_copy_editor_merge_that_drops_a_synced_edit_is_a_clash_on_the_shared_p
   sync(shared["local"])
   assert (_root(db, shared["remote"]) / "notes.txt").read_text() == "one\ntwo by bob\nthree\n"
   [clash] = db.query(models.ProjectEditClash).filter_by(project_id=shared["remote"]).all()
-  assert bytes(clash.replaced_content) == b"one\ntwo by ana\nthree\n" and clash.replaced_actor == "owner"
+  assert project_versions.read(shared["remote"], clash.replaced_revision) == b"one\ntwo by ana\nthree\n"
+  assert clash.replaced_actor == "owner"
   assert clash.kept_actor == f"member:{shared['member']}"
-  assert bytes(clash.base_content) == b"one\ntwo\nthree\n"
+  assert clash.base_revision == project_versions.revision_of(b"one\ntwo\nthree\n")
   for side in ("local", "remote"):
     for text in (b"one\ntwo by ana\nthree\n", b"one\ntwo by bob\nthree\n"):
       assert project_versions.read(shared[side], project_versions.revision_of(text)) == text

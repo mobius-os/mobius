@@ -1,5 +1,6 @@
-"""Fast checks per file type, and blaming a combination only when both of
-its versions pass (6.1)."""
+"""A combination of two edits is kept only while it still reads where both
+edits alone did: parse checks per file type, and never blaming a combination
+for a side that was already broken."""
 
 from __future__ import annotations
 
@@ -16,51 +17,34 @@ from app import file_checks, line_merge
   ("a.toml", 'a = 1\n', True), ("a.toml", 'a = \n', False),
   ("a.yaml", "a: [1, 2]\n---\nb: 3\n", True), ("a.yml", "a: [1, 2\n", False),
   ("a.py", "def f():\n  return 1\n", True), ("a.py", "def f(:\n", False),
-  ("a.js", "export const a = 1\n", True), ("a.js", "export const = 1\n", False),
-  ("a.jsx", "export default () => <p>hi</p>\n", True), ("a.jsx", "export default () => <p>hi</div>\n", False),
-  ("a.ts", "const a: number = 1\n", True), ("a.ts", "const a: = 1\n", False),
-  ("a.tsx", "const a = (x: number) => <b>{x}</b>\n", True),
-  ("a.md", "# Intro\nsee [x](#intro)\n", True), ("a.md", "# Intro\nsee [x](#outro)\n", False),
-  ("a.md", "```\n[not a link](#nowhere)\n```\n", True),
-  ("a.md", "[web](https://example.com/x) [mail](mailto:a@b.c)\n", True),
   ("a.txt", "<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n", False),
   ("a.txt", "anything at all\n", True),
 ])
 def test_each_kind_is_checked(path, text, ok):
-  result = file_checks.check(path, text.encode())
-  assert result.ok is ok, result
-  if not ok:
-    assert result.error
+  assert file_checks.reads(path, text.encode()) is ok
 
 
-def test_links_to_project_files_are_checked_when_the_files_are_known():
-  files = {"README.md", "docs/guide.md", "img/logo.png"}
-  good = b"[up](../README.md) [logo](../img/logo.png) [here](guide.md#setup) [folder](../img)\n"
-  assert file_checks.check("docs/guide.md", good, project_files=files).ok
-  bad = file_checks.check("docs/guide.md", b"[gone](old.md)\n", project_files=files)
-  assert not bad.ok and "old.md" in bad.error
+def test_a_combination_that_breaks_the_file_is_no_combination():
+  base = b'{\n  "a": 1,\n  "b": 2\n}\n'
+  ours = b'{\n  "a": 1,\n  "b": 2,\n  "c": 3\n}\n'
+  theirs = b'{\n  "a": 1,\n  "b": 2\n  ,"d": 4\n}\n'
+  assert file_checks.combine("x.txt", base, b"one\n" + base, base + b"two\n") == b"one\n" + base + b"two\n"
+  merged = line_merge.merge_lines(base, ours, theirs)
+  if merged is not None and not file_checks.reads("x.json", merged):
+    assert file_checks.combine("x.json", base, ours, theirs) is None
 
 
-def test_a_combination_is_blamed_only_when_both_versions_pass():
-  heading_renamed = b"# Getting started\nText.\n\n# Other\n"
-  link_added = b"# Setup\nText.\n\n# Other\nSee [setup](#setup).\n"
-  combined = line_merge.merge_lines(b"# Setup\nText.\n\n# Other\n", heading_renamed, link_added)
-  assert combined == b"# Getting started\nText.\n\n# Other\nSee [setup](#setup).\n"  # the lines combine...
-  assert "#setup" in file_checks.breaks("README.md", heading_renamed, link_added, combined)  # ...the link breaks
-  # A side already broken: not the combination's doing.
-  assert file_checks.breaks("a.json", b'{"a": 1,}\n', b'{"a": 1}\n', b'{"a": 1,,}\n') is None
-  assert file_checks.breaks("a.json", b'{"a": 1}\n', b'{"a": 2}\n', b'{"a": 3}\n') is None  # it passes
+def test_a_side_already_broken_is_not_the_combinations_doing():
+  base = b'{"a": 1}\nx\n'
+  ours = b'{"a": 1,}\nx\n'  # already broken
+  theirs = b'{"a": 1}\ny\n'
+  assert file_checks.combine("a.json", base, ours, theirs) == b'{"a": 1,}\ny\n'
 
 
 def test_big_files_and_files_that_are_not_text_are_not_checked(monkeypatch):
   monkeypatch.setattr(file_checks, "MAX_CHECK_BYTES", 10)
-  assert file_checks.check("a.json", b'{"a": [1, 2, 3, 4, 5]') .ok
-  assert file_checks.check("a.json", b"\xff\xfe").ok
-
-
-def test_a_check_that_cannot_run_counts_as_passed(monkeypatch):
-  monkeypatch.setattr(file_checks, "_babel_parser", lambda: None)
-  assert file_checks.check("a.ts", b"const = \n").ok
+  assert file_checks.reads("a.json", b'{"a": [1, 2, 3, 4, 5]')
+  assert file_checks.reads("a.json", b"\xff\xfe")
 
 
 def _random_json(rng):
@@ -98,6 +82,9 @@ def test_random_combinations_are_blamed_exactly_when_they_break_what_both_passed
   combined = line_merge.merge_lines(base, ours, theirs)
   if combined is None:
     return  # a clash already
-  blamed = file_checks.breaks(path, ours, theirs, combined)
-  ours_ok, theirs_ok, combined_ok = (file_checks.check(path, c).ok for c in (ours, theirs, combined))
-  assert (blamed is not None) == (ours_ok and theirs_ok and not combined_ok)
+  kept = file_checks.combine(path, base, ours, theirs)
+  if combined in (ours, theirs):
+    assert kept == combined
+    return
+  ours_ok, theirs_ok, combined_ok = (file_checks.reads(path, c) for c in (ours, theirs, combined))
+  assert (kept is None) == (ours_ok and theirs_ok and not combined_ok)

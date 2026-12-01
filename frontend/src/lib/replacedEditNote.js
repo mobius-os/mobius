@@ -14,11 +14,9 @@ function gapBetween(earlier, later) {
 
 export function noteTitle(note) {
   const file = String(note.path || '').split('/').pop() || note.path
-  return `Your ${note.thing || 'edit'} in ${file} was replaced`
+  return `Your edit in ${file} was replaced`
 }
 
 export function noteLine(note) {
-  const change = note.kept_choice ? ` to ${note.kept_choice}` : ''
-  const yours = note.replaced_choice ? `your ${note.replaced_choice}` : 'your edit'
-  return `${note.kept_by || 'Someone'} changed it${change} ${gapBetween(note.replaced_at, note.kept_at)}after ${yours}.`
+  return `${note.kept_by || 'Someone'} changed it ${gapBetween(note.replaced_at, note.kept_at)}after your edit.`
 }

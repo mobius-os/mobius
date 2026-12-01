@@ -29,7 +29,7 @@ One sync pass (``sync_once``), for one copy:
    only local changed -> save it there with ``expected_revision`` = base;
    both changed -> combine line by line (``line_merge.merge_lines``) and save
    the result on both sides. Where both changed the same lines (or the file
-   is not text), the copy reports the clash (``live_copy_clashes``): the
+   is not text), the copy reports the clash (``live_copy_source``): the
    newer edit stays on both sides at once, and the shared project tells the
    person whose edit was replaced. A save that meets a newer revision is
    merged and retried; a deletion against an edit keeps the edit; a local rename
@@ -95,12 +95,8 @@ MAX_PATHS_PER_PASS = 200
 RENEW_WITHIN = timedelta(days=10)
 NOTES_S = 20.0
 MAX_NOTES = 20
-# Offered by the shared project (its /check answer, then every manifest):
-# it records same-line clashes this copy reports (routes/live_copy_source).
-CLASH_FEATURE = "live_copy_clashes"
-KNOWN_FEATURES = frozenset({CLASH_FEATURE})
 # Files larger than this are never reported as clashes (the shared project
-# keeps both versions in its database).
+# keeps every version of one).
 CLASH_MAX_BYTES = 256 * 1024
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -169,7 +165,6 @@ class Manifest:
   files: dict[str, str]
   oversized: frozenset[str]
   complete: bool
-  features: frozenset[str] = frozenset()
 
 
 OPENED_REVISION_HEADER = "X-Mobius-Opened-Revision"
@@ -329,11 +324,9 @@ class Peer:
       raise PeerUnavailable("The project’s file list was unreadable.")
     clean = {path: rev for path, rev in files.items() if project_scan.eligible(path) and _revision(rev)}
     oversized = payload.get("oversized") if isinstance(payload.get("oversized"), list) else []
-    features = payload.get("features") if isinstance(payload.get("features"), list) else []
     return Manifest(
       payload["cursor"], clean, frozenset(p for p in oversized if isinstance(p, str)),
       payload.get("complete") is True and len(clean) == len(files),
-      frozenset(item for item in features if item in KNOWN_FEATURES),
     )
 
   async def read(self, path: str) -> bytes | None:
@@ -460,21 +453,17 @@ class Peer:
 
   async def report_clash(
     self, path: str, base: bytes | None, ours: bytes, theirs_revision: str, ours_changed_at: datetime,
-    *, edited_by: str | None = None, problem: str | None = None,
-  ) -> str | None:
-    """Hand a same-lines clash (or a combination that broke the file:
-    ``problem``) to the shared project. Returns which side it kept ("ours"
-    or "theirs"), or None when it does not settle clashes."""
+    *, edited_by: str | None = None,
+  ) -> str:
+    """Hand a same-lines clash (or a combination that broke the file) to
+    the shared project. Returns which side it kept ("ours" or "theirs")."""
     response = await self._call("POST", "/live-copy/clashes", headers=_edited_by_header(edited_by), json={
-      **({"problem": problem[:1000]} if problem else {}),
       "path": path,
       "base": base64.b64encode(base).decode("ascii") if base is not None else None,
       "ours": base64.b64encode(ours).decode("ascii"),
       "theirs_revision": theirs_revision,
       "ours_changed_at": ours_changed_at.replace(tzinfo=UTC).isoformat(),
     })
-    if response.status_code in (404, 405):
-      return None
     if response.status_code == 409:
       raise WriteConflict(path)
     kept = response.json().get("kept") if response.status_code == 200 else None
@@ -511,8 +500,7 @@ def _clean_note(row: object) -> dict | None:
     return " ".join(value.split())[:limit] if isinstance(value, str) else ""
 
   return {
-    "id": row["id"], "path": path, "thing": text("thing", 200), "kept_by": text("kept_by", 256) or "Someone",
-    "kept_choice": text("kept_choice", 200), "replaced_choice": text("replaced_choice", 200),
+    "id": row["id"], "path": path, "kept_by": text("kept_by", 256) or "Someone",
     **{key: text(key, 64) or None for key in ("kept_at", "replaced_at", "created_at")},
   }
 
@@ -527,9 +515,6 @@ class _Runtime:
   wake: asyncio.Event = field(default_factory=asyncio.Event)
   swept_at: float = 0.0
   sweep_needed: bool = True
-  # What the shared project said it offers in its latest manifest; None
-  # until one arrives (the invitation's /check answer stands in).
-  features: frozenset[str] | None = None
   # The owner's notes about replaced edits, as last fetched.
   notes: list[dict] = field(default_factory=list)
   notes_at: float = 0.0
@@ -566,7 +551,6 @@ class _Copy:
   live: bool
   invite_id: str | None = None
   expires_at: datetime | None = None
-  features: frozenset[str] = frozenset()
 
 
 def _load_copy(project_id: str) -> _Copy | None:
@@ -581,15 +565,11 @@ def _load_copy(project_id: str) -> _Copy | None:
     token = _unseal(invite.access_token_sealed) if invite is not None and invite.status == "accepted" else None
     if invite is not None and invite.access_expires_at is not None and invite.access_expires_at <= now_naive_utc():
       token = None
-    features = frozenset(feature for (feature,) in db.query(models.ReceivedProjectInviteFeature.feature).filter(
-      models.ReceivedProjectInviteFeature.invite_id == link.invite_id,
-    ).all()) if link.invite_id else frozenset()
     return _Copy(
       project_id=project_id, root=_project_root(project), host=link.remote_host,
       remote_project_id=link.remote_project_id, from_handle=link.from_handle,
       cursor=link.cursor, token=token, live=project.deleted_at is None,
       invite_id=link.invite_id, expires_at=invite.access_expires_at if invite is not None else None,
-      features=features,
     )
 
 
@@ -651,22 +631,22 @@ def _bases(project_id: str) -> dict[str, str]:
 def _base_bytes(project_id: str, path: str) -> bytes | None:
   with SessionLocal() as db:
     row = db.get(models.ProjectLiveCopyFile, (project_id, path))
-    return bytes(row.content) if row is not None else None
+    revision = row.revision if row is not None else None
+  return project_versions.read(project_id, revision) if revision else None
 
 
 def _set_base(project_id: str, path: str, data: bytes | None) -> None:
+  # Kept before the record that names it (``project_versions``).
+  revision = project_versions.keep(project_id, data) if data is not None else None
   with SessionLocal() as db:
     row = db.get(models.ProjectLiveCopyFile, (project_id, path))
-    if data is None:
+    if revision is None:
       if row is not None:
         db.delete(row)
     elif row is None:
-      db.add(models.ProjectLiveCopyFile(
-        project_id=project_id, path=path, revision=project_versions.revision_of(data), content=data,
-      ))
+      db.add(models.ProjectLiveCopyFile(project_id=project_id, path=path, revision=revision))
     else:
-      row.revision = project_versions.revision_of(data)
-      row.content = data
+      row.revision = revision
     db.commit()
 
 
@@ -768,14 +748,11 @@ class _Pass:
 
   def __init__(
     self, copy: _Copy, peer: Peer, bases: dict[str, str], local: project_scan.Scan,
-    *, reports_clashes: bool = False,
   ):
     self.copy = copy
     self.peer = peer
     self.bases = bases
     self.local = local
-    # The shared project settles same-line clashes (CLASH_FEATURE).
-    self.reports_clashes = reports_clashes
     self.reported = False
     self.applied: list[tuple[str, bytes | None, str]] = []
     self.moved = 0
@@ -918,7 +895,7 @@ class _Pass:
         mine = await asyncio.to_thread(_read_local, self.copy.root, source)
         base_bytes = await asyncio.to_thread(_base_bytes, self.copy.project_id, source) if base else b""
         combined = (await asyncio.to_thread(
-          file_checks.combine, source, base_bytes or b"", mine, data, root=self.copy.root)).content if mine is not None else None
+          file_checks.combine, source, base_bytes or b"", mine, data)) if mine is not None else None
         if combined is None:
           if path in moves:
             return set(), False  # a rename and a clash together: the ordinary way
@@ -1031,10 +1008,9 @@ class _Pass:
     base_bytes = await asyncio.to_thread(_base_bytes, self.copy.project_id, path) if base is not None else None
     # Combined line by line and checked (``file_checks``): one that breaks
     # the file is settled by the shared project like a same-lines clash.
-    combination = await asyncio.to_thread(file_checks.combine, path, base_bytes or b"", local, remote, root=self.copy.root)
-    merged = combination.content
+    merged = await asyncio.to_thread(file_checks.combine, path, base_bytes or b"", local, remote)
     if merged is None and await self._settled_by_shared_project(
-        path, base_bytes, local, remote, remote_rev, who, problem=combination.problem):
+        path, base_bytes, local, remote, remote_rev, who):
       return
     if merged is None:
       merged = await asyncio.to_thread(line_merge.merge_text, base_bytes or b"", local, remote)
@@ -1053,11 +1029,11 @@ class _Pass:
       # with what the shared project now holds is the version read here.
       await self._base(path, local)
 
-  async def _settled_by_shared_project(self, path, base, local, remote, remote_rev, who, problem=None) -> bool:
+  async def _settled_by_shared_project(self, path, base, local, remote, remote_rev, who) -> bool:
     """Hand a same-lines clash to the shared project, which keeps the newer
     edit on its side; this copy then holds the same. False when the shared
     project does not settle clashes or the file is too large for it."""
-    if not self.reports_clashes or max(len(base or b""), len(local), len(remote)) > CLASH_MAX_BYTES:
+    if max(len(base or b""), len(local), len(remote)) > CLASH_MAX_BYTES:
       return False
     try:
       target = workspace_files.resolve_path(self.copy.root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
@@ -1065,10 +1041,7 @@ class _Pass:
     except (OSError, workspace_files.InvalidWorkspacePath, workspace_files.UnavailableWorkspacePath):
       changed_at = now_naive_utc()
     _opened, edited_by, _txn = await asyncio.to_thread(_local_edit_origin, self.copy.project_id, path, None)
-    kept = await self.peer.report_clash(path, base, local, remote_rev, changed_at, edited_by=edited_by, problem=problem)
-    if kept is None:
-      self.reports_clashes = False
-      return False
+    kept = await self.peer.report_clash(path, base, local, remote_rev, changed_at, edited_by=edited_by)
     self.reported = True
     self.moved += 1
     if kept == "ours":
@@ -1279,9 +1252,7 @@ async def _apply_remote_moves(copy: _Copy, feed, skip: set = frozenset()) -> int
           if row is not None:
             # Replaces any base still recorded for the new name (a file both
             # sides deleted before this rename took its name).
-            db.merge(models.ProjectLiveCopyFile(
-              project_id=copy.project_id, path=new, revision=row.revision, content=row.content,
-            ))
+            db.merge(models.ProjectLiveCopyFile(project_id=copy.project_id, path=new, revision=row.revision))
             db.delete(row)
         db.commit()
       for old, _new in pairs:
@@ -1321,8 +1292,7 @@ async def sync_once(project_id: str, *, sweep: bool = False) -> Outcome:
       runtime.sweep_needed = True
       await settled.run_settled(_set_state, project_id, "offline", str(exc))
       return Outcome("offline", detail=str(exc))
-    features = runtime.features if runtime.features is not None else copy.features
-    if CLASH_FEATURE in features and time.monotonic() - runtime.notes_at >= NOTES_S:
+    if time.monotonic() - runtime.notes_at >= NOTES_S:
       try:
         await _fetch_notes(project_id, peer, runtime)
       except (PeerUnavailable, PeerRefused) as exc:
@@ -1353,12 +1323,10 @@ def _push_new_notes(project_id: str, notes: list[dict]) -> None:
       source_id = f"clash:{note['id']}"
       if db.query(models.Notification.id).filter(models.Notification.source_id == source_id).first():
         continue
-      change = f" to {note['kept_choice']}" if note["kept_choice"] else ""
-      yours = f"your {note['replaced_choice']}" if note["replaced_choice"] else "your edit"
       try:
         notify_owner(
-          db, owner.id, title=f"Your {note['thing'] or 'edit'} in {note['path']} was replaced",
-          body=f"{note['kept_by']} changed it{change} after {yours}. Both are kept in the file’s versions.",
+          db, owner.id, title=f"Your edit in {note['path']} was replaced",
+          body=f"{note['kept_by']} changed it after your edit. Both are kept in the file’s versions.",
           source_type="system", source_id=source_id,
           target=f"/shell/?project={project_id}", tag=f"project-clash:{note['id']}",
         )
@@ -1398,8 +1366,6 @@ async def _sync(copy: _Copy, peer: Peer, runtime: _Runtime, sweep: bool) -> Outc
   bases = await asyncio.to_thread(_bases, project_id)
   hints, who, needs_sweep = _feed_paths(feed, bases)
   manifest = await peer.manifest() if (sweep or needs_sweep) else None
-  if manifest is not None:
-    runtime.features = manifest.features
   rules = await asyncio.to_thread(project_scan.IgnoreRules.for_root, copy.root)
   local = await asyncio.to_thread(project_scan.scan, copy.root, rules, runtime.cache)
   if not copy.root.is_dir() or (bases and not local.files and local.complete):
@@ -1429,8 +1395,7 @@ async def _sync(copy: _Copy, peer: Peer, runtime: _Runtime, sweep: bool) -> Outc
   local_deleted = {path for path in bases if path not in local.files} if local.complete else set()
   candidates = {path for path in (set(remote) | local_changed | local_deleted) if tracked(path)}
 
-  features = runtime.features if runtime.features is not None else copy.features
-  work = _Pass(copy, peer, bases, local, reports_clashes=CLASH_FEATURE in features)
+  work = _Pass(copy, peer, bases, local)
   # The shared project's transactions: every file staged (read and checked)
   # first, then all applied here in one local transaction, or none of it
   # this pass (read again from the first of them next pass).
@@ -1495,8 +1460,6 @@ async def _sync(copy: _Copy, peer: Peer, runtime: _Runtime, sweep: bool) -> Outc
   detail = None if local.complete else (
     f"Only the first {project_scan.MAX_TRACKED_FILES} files of this copy are synced."
   )
-  if not work.reports_clashes and features:
-    runtime.features = features - {CLASH_FEATURE}  # it answered as an older Möbius
   if work.reported:
     runtime.notes_at = 0.0  # look for a note soon
   cursor = feed.cursor if deferred_from is None else max(deferred_from, copy.cursor or 0)
@@ -1580,9 +1543,7 @@ def _create_copy(invite: _Invite, snapshot: dict, files: list[tuple[str, bytes]]
         cursor=snapshot["cursor"], state="syncing",
       ))
       for path, data in files:
-        db.add(models.ProjectLiveCopyFile(
-          project_id=project.id, path=path, revision=project_versions.revision_of(data), content=data,
-        ))
+        db.add(models.ProjectLiveCopyFile(project_id=project.id, path=path, revision=project_versions.revision_of(data)))
         # Each file's starting version, kept and in this copy's change log:
         # what its first edits are made on, and the first of its versions.
         project_versions.keep(project.id, data)

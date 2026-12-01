@@ -1682,19 +1682,9 @@ class ReceivedProjectInvite(Base):
   remote_project_id = Column(String(64), nullable=True)
   access_token_sealed = Column(Text, nullable=True)
   access_expires_at = Column(DateTime, nullable=True)
-
-
-class ReceivedProjectInviteFeature(Base):
-  """Something the inviting Möbius said it supports, read from its ``/check``
-  answer when the invitation arrived (for example ``live_copy``)."""
-
-  __tablename__ = "received_project_invite_features"
-
-  invite_id = Column(
-    String(64), ForeignKey("received_project_invites.id", ondelete="CASCADE"),
-    primary_key=True,
-  )
-  feature = Column(String(32), primary_key=True)
+  # The inviting Möbius said (in its ``/check`` answer) that accepting
+  # works in a live copy here.
+  live_copy = Column(Boolean, nullable=False, default=False, server_default=false())
 
 
 class ProjectInviteRedemption(Base):
@@ -2045,13 +2035,12 @@ class ProjectEditClash(Base):
   )
   path = Column(String(2048), nullable=False)
   state = Column(String(16), nullable=False, default="replaced", index=True)
-  # The version both edits started from; None when unknown.
-  base_content = Column(LargeBinary, nullable=True)
-  # The newer edit, which the project kept.
-  kept_content = Column(LargeBinary, nullable=True)
-  # sha256 of the project's file right after the newer edit landed.
+  # Every version is a revision held by ``project_versions``: the one both
+  # edits started from (None when unknown), the newer edit the project kept,
+  # and the edit it replaced.
+  base_revision = Column(String(64), nullable=True)
   kept_revision = Column(String(64), nullable=False)
-  replaced_content = Column(LargeBinary, nullable=False)
+  replaced_revision = Column(String(64), nullable=False)
   # Actor keys as in ProjectChange ("owner" for the owner and her agents,
   # "member:<id>") with display names and when each edit was made.
   kept_actor = Column(String(72), nullable=False)
@@ -2060,35 +2049,11 @@ class ProjectEditClash(Base):
   replaced_actor = Column(String(72), nullable=False, index=True)
   replaced_by = Column(String(256), nullable=False)
   replaced_at = Column(DateTime, nullable=False)
-  # Plain words for the note: what both decided and each side's choice.
-  # Empty when nobody could say.
-  thing = Column(String(200), nullable=False, default="")
-  kept_choice = Column(String(200), nullable=False, default="")
-  replaced_choice = Column(String(200), nullable=False, default="")
-  attempts = Column(Integer, nullable=False, default=0)
+  # The write-path transaction the clash came from: the person whose edits
+  # one multi-file change replaced is pushed once.
+  txn_id = Column(String(64), nullable=True, index=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   resolved_at = Column(DateTime, nullable=True, default=None)
-
-
-class ProjectEditClashProblem(Base):
-  """Why a clash's two edits were not combined although their lines did not
-  clash: the line-by-line combination broke the file where both edits alone
-  did not (``file_checks``)."""
-
-  __tablename__ = "project_edit_clash_problems"
-
-  clash_id = Column(String(64), ForeignKey("project_edit_clashes.id", ondelete="CASCADE"), primary_key=True)
-  problem = Column(Text, nullable=False)
-
-
-class ProjectEditClashTxn(Base):
-  """The transaction a clash came from: the person whose edits one
-  multi-file change replaced is told once."""
-
-  __tablename__ = "project_edit_clash_txns"
-
-  clash_id = Column(String(64), ForeignKey("project_edit_clashes.id", ondelete="CASCADE"), primary_key=True)
-  txn_id = Column(String(64), nullable=False, index=True)
 
 
 class ProjectLiveCopy(Base):
@@ -2125,8 +2090,9 @@ class ProjectLiveCopy(Base):
 class ProjectLiveCopyFile(Base):
   """One file as both sides of a live copy last agreed on it.
 
-  ``content`` is that common version: when both sides changed the file
-  since, it is the base of their three-way merge."""
+  ``revision`` (held by ``project_versions``) is that common version: when
+  both sides changed the file since, it is the base of their three-way
+  merge."""
 
   __tablename__ = "project_live_copy_files"
 
@@ -2136,7 +2102,6 @@ class ProjectLiveCopyFile(Base):
   )
   path = Column(String(2048), primary_key=True)
   revision = Column(String(64), nullable=False)
-  content = deferred(Column(LargeBinary, nullable=False))
 
 
 class AppActivityState(Base):

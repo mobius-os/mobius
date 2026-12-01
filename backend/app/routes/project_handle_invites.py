@@ -57,7 +57,6 @@ from app.deps import (
 )
 from app.federation_transport import FederationTransportError, federation_request
 from app.push import notify_owner_async
-from app.routes.live_copy_source import CLASH_FEATURE as LIVE_COPY_CLASHES
 from app.routes.live_copy_source import FEATURE as LIVE_COPY
 from app.routes.identity import _HANDLE_RE, owner_handle, resolve_handle_hosts
 from app.routes.projects import (
@@ -87,8 +86,6 @@ PEER_TIMEOUT_S = 12.0
 # federation_request refuses hosts that don't resolve or aren't public with an
 # HTTPException; to callers here that is one more unreachable peer.
 PEER_ERRORS = (FederationTransportError, ValueError, httpx.HTTPError, HTTPException)
-# Features a sender may offer that this Möbius understands (see /check).
-KNOWN_FEATURES = frozenset({LIVE_COPY, LIVE_COPY_CLASHES})
 
 log = logging.getLogger(__name__)
 # Failures that prove a request never reached the peer, so it changed nothing
@@ -388,10 +385,7 @@ def check_invite(
     "expires_at": _iso(invite.expires_at),
     # Whom the invitation was made for: "@handle" for one sent by handle.
     "invitee": invite.invitee_name,
-    # What this Möbius offers an invitee's own Möbius. ``live_copy``: the
-    # invitee may work in a live copy on their Möbius (live_copy_source);
-    # ``live_copy_clashes``: that copy reports same-line clashes here.
-    "features": [LIVE_COPY, LIVE_COPY_CLASHES],
+    "features": offered_features(),
   }
 
 
@@ -571,7 +565,7 @@ async def receive_handle_invite(
     _admit_sender(db, handle, now)
     db.add(row)
     db.flush()
-    _record_features(db, row, details)
+    _record_features(row, details)
     db.commit()
   except IntegrityError:
     db.rollback()
@@ -601,25 +595,21 @@ def list_received_invites(
   return [{**_view(row, now), **_live_copy_view(db, row)} for row in rows]
 
 
-def _record_features(db: Session, row: models.ReceivedProjectInvite, details: CheckedInvite) -> None:
-  """Make the stored features match what the sender offers in ``details``."""
-  offered = set(details.features) & KNOWN_FEATURES
-  for feature in KNOWN_FEATURES:
-    existing = db.get(models.ReceivedProjectInviteFeature, (row.id, feature))
-    if feature in offered and existing is None:
-      db.add(models.ReceivedProjectInviteFeature(invite_id=row.id, feature=feature))
-    elif feature not in offered and existing is not None:
-      db.delete(existing)
+def offered_features() -> list[str]:
+  """What this Möbius offers an invitee's own Möbius. ``live_copy``: the
+  invitee may work in a live copy on their Möbius (live_copy_source)."""
+  return [LIVE_COPY]
 
 
-def _has_feature(db: Session, row: models.ReceivedProjectInvite, feature: str) -> bool:
-  return db.get(models.ReceivedProjectInviteFeature, (row.id, feature)) is not None
+def _record_features(row: models.ReceivedProjectInvite, details: CheckedInvite) -> None:
+  """Keep what the sender offers in ``details``."""
+  row.live_copy = LIVE_COPY in details.features
 
 
 def _live_copy_view(db: Session, row: models.ReceivedProjectInvite) -> dict[str, Any]:
   """Whether accepting works in a live copy here, and that copy once made."""
   return {
-    "live_copy": _has_feature(db, row, LIVE_COPY),
+    "live_copy": bool(row.live_copy),
     "local_project_id": live_copy_sync.copy_for_invite(db, row) if row.status == "accepted" else None,
   }
 
@@ -636,7 +626,7 @@ async def _open_live_copy(db: Session, row: models.ReceivedProjectInvite) -> dic
   relink = link is not None and link.invite_id != row.id and (
     linked is None or (row.responded_at or row.received_at) > (linked.responded_at or linked.received_at)
   )
-  if (local is None or relink) and _has_feature(db, row, LIVE_COPY):
+  if (local is None or relink) and row.live_copy:
     try:
       local = await live_copy_sync.create_live_copy(row.id)
     except live_copy_sync.CopyUnavailable as exc:
@@ -688,7 +678,7 @@ async def accept_received_invite(
   # when the invitation arrived stands.
   details = await _check_details(row.from_host, secret)
   if details is not None:
-    _record_features(db, row, details)
+    _record_features(row, details)
     db.commit()
   try:
     response = await federation_request(

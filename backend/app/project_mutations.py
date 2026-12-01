@@ -182,8 +182,7 @@ def apply_changes(
           raise BaseMissing(change.path, base)
       # Combined line by line, and checked: a combination that breaks the
       # file where both edits alone did not is a clash too (``file_checks``).
-      combination = file_checks.combine(change.path, theirs_base, ours, change.content, root=root)
-      merged, problem = combination.content, combination.problem
+      merged = file_checks.combine(change.path, theirs_base, ours, change.content)
       if merged is not None:
         if merged == ours and not moving:
           plans.append((change, UNCHANGED, None))
@@ -193,7 +192,7 @@ def apply_changes(
         # The change lands as the newer edit. It is a clash when it replaces
         # someone else's edit (``edit_clashes.clash_for``): they get a note.
         clash = edit_clashes.clash_for(
-          project_id, moving or change.path, current, ours, change.content, base, actor_key, problem,
+          project_id, moving or change.path, current, ours, change.content, base, actor_key,
         )
         result = CLASH if clash is not None else APPLIED
     writes.append(project_writes.Write(
