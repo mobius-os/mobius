@@ -10,9 +10,12 @@ only the member's project-only token (sealed on the accepted
 ``ReceivedProjectInvite``) and uses only the member file API plus
 ``routes/live_copy_source``.
 
-When passes run: every ``FAST_S`` while things change, slowing to
-``IDLE_MAX_S`` when idle and backing off to ``OFFLINE_MAX_S`` while the
-shared project cannot be reached; ``nudge`` runs one at once.
+When passes run: at once when the shared project's change stream says it
+changed (``routes.project_change_stream``) or this copy's own change log
+moves (``project_feed``); otherwise every ``FAST_S`` while things change,
+slowing to ``IDLE_MAX_S`` when idle (``PUSH_IDLE_MAX_S`` while the stream is
+open) and backing off to ``OFFLINE_MAX_S`` while the shared project cannot
+be reached; ``nudge`` runs one at once.
 
 One sync pass (``sync_once``), for one copy:
 
@@ -77,13 +80,15 @@ from fastapi import HTTPException
 
 from app import file_checks, fs_locks, line_merge, models, project_scan, project_versions, settled, storage_io, workspace_files
 from app.database import SessionLocal
-from app.federation_transport import FederationTransportError, federation_request
+from app.federation_transport import FederationTransportError, federation_request, federation_websocket
 from app.timeutil import now_naive_utc
 
 log = logging.getLogger(__name__)
 
 FAST_S = 2.0
 IDLE_MAX_S = 10.0
+PUSH_IDLE_MAX_S = 30.0
+PUSH_RETRY_MAX_S = 60.0
 OFFLINE_MAX_S = 120.0
 SWEEP_S = 60.0
 SUPERVISE_S = 30.0
@@ -516,6 +521,8 @@ class _Runtime:
   # The owner's notes about replaced edits, as last fetched.
   notes: list[dict] = field(default_factory=list)
   notes_at: float = 0.0
+  # The shared project's change stream is open and has pushed its first page.
+  pushed: bool = False
 
 
 _runtimes: dict[str, _Runtime] = {}
@@ -1597,10 +1604,79 @@ def _active_copy_ids() -> set[str]:
     ).all()}
 
 
-async def _keep_in_step(project_id: str) -> None:
-  """Sync one copy until its access ends or it is deleted: quickly while
-  things change, slowing down when idle, backing off while offline."""
+async def _listen_for_pushes(project_id: str) -> None:
+  """Hold the shared project's change stream open and sync the moment it
+  says the project changed. Only a wake: each pass reads the shared change
+  log from this copy's own cursor, so a dropped or repeated push loses or
+  doubles nothing. Polling in ``_sync_until_done`` goes on underneath, more
+  slowly while pushes arrive. A shared project without the stream (an older
+  Möbius), an unreachable one, or one that ended the stream (a pass then
+  finds out why, renewing an expired pass if it can) is retried with
+  growing waits; a copy that is no longer live stops it."""
   runtime = _runtime(project_id)
+  delay = 1.0
+  while True:
+    copy = await asyncio.to_thread(_load_copy, project_id)
+    if copy is None or not copy.live or not copy.token:
+      return
+    url = f"https://{copy.host}/api/projects/{copy.remote_project_id}/changes/stream"
+    try:
+      async with federation_websocket(url) as stream:
+        await stream.send(json.dumps({"type": "hello", "token": copy.token, "after": None}))
+        async for raw in stream:
+          message = json.loads(raw) if isinstance(raw, str) else {}
+          if message.get("type") == "ended":
+            break
+          if message.get("type") != "changes":
+            continue
+          if not runtime.pushed:
+            runtime.pushed = True  # the first page only fixes the cursor
+            delay = 1.0
+            continue
+          runtime.wake.set()
+    except asyncio.CancelledError:
+      raise
+    except Exception as exc:  # unreachable, refused, closed or malformed
+      log.info("live copy %s change stream unavailable: %s", project_id, type(exc).__name__)
+    finally:
+      if runtime.pushed:
+        runtime.wake.set()  # pushes stopped: a pass looks now, polling resumes
+      runtime.pushed = False
+    await asyncio.sleep(delay)
+    delay = min(delay * 2, PUSH_RETRY_MAX_S)
+
+
+async def _follow_local_changes(project_id: str) -> None:
+  """Sync the moment this copy's own change log moves (an edit made here by
+  a person, an agent or a pull), so local edits reach the shared project at
+  once rather than at the next poll. A pass with nothing to move adds no
+  rows, so this never feeds itself."""
+  from app import project_feed
+  runtime = _runtime(project_id)
+  with project_feed.Follow(project_id) as follow:
+    while True:
+      if await follow.changed(PUSH_IDLE_MAX_S):
+        runtime.wake.set()
+
+
+async def _keep_in_step(project_id: str) -> None:
+  """Sync one copy until its access ends or it is deleted: at once when
+  either side's change log moves, quickly while things change, slowing down
+  when idle, backing off while offline."""
+  runtime = _runtime(project_id)
+  helpers = [
+    asyncio.create_task(_listen_for_pushes(project_id), name=f"live-copy-push-{project_id}"),
+    asyncio.create_task(_follow_local_changes(project_id), name=f"live-copy-local-{project_id}"),
+  ]
+  try:
+    await _sync_until_done(project_id, runtime)
+  finally:
+    for helper in helpers:
+      helper.cancel()
+    await asyncio.gather(*helpers, return_exceptions=True)
+
+
+async def _sync_until_done(project_id: str, runtime: _Runtime) -> None:
   delay = FAST_S
   first = True
   while True:
@@ -1618,7 +1694,8 @@ async def _keep_in_step(project_id: str) -> None:
     if outcome.state in ("ended", "stopped"):
       return
     if outcome.state == "connected":
-      delay = FAST_S if outcome.moved else min(delay * 1.5, IDLE_MAX_S)
+      idle_max = PUSH_IDLE_MAX_S if runtime.pushed else IDLE_MAX_S
+      delay = FAST_S if outcome.moved else min(delay * 1.5, idle_max)
     else:
       delay = min(max(delay * 2, 5.0), OFFLINE_MAX_S)
     runtime.wake.clear()

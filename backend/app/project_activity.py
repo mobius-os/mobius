@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, project_feed
 
 
 PROJECT_CHANGE_LIMIT = 1000
@@ -49,6 +49,9 @@ def append_project_change(
       models.ProjectChange.project_id == project_id,
       models.ProjectChange.id < cutoff,
     ).delete(synchronize_session=False)
+  # Every recorded change wakes the project's followers once this session
+  # commits.
+  project_feed.note_appended(db, project_id)
   return row
 
 
