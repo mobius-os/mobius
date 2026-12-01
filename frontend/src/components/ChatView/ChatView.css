@@ -31,8 +31,8 @@
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
    ║        - Same background: the page colour at 60%           ║
    ║          (--composer-backdrop-color).                      ║
-   ║        - Same backdrop-filter: blur(16px), 6px with a      ║
-   ║          desktop pointer (--composer-backdrop-blur).       ║
+   ║        - Same backdrop-filter: blur(16px), none from       ║
+   ║          1024px (the zoomed desktop layout; tint only).    ║
    ║          Write only the standard property: the build       ║
    ║          adds the -webkit- form, and a hand-written one    ║
    ║          after it would replace the standard one (Chrome   ║
@@ -2828,15 +2828,20 @@
   --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
   --composer-backdrop-blur: 16px;
 }
-/* A wide desktop pane has more open space around the field, where the strong
-   phone blur reads as an opaque slab; a pointer device gets a lighter frost. */
-@media (hover: hover) and (pointer: fine) {
-  .chat__input-row { --composer-backdrop-blur: 6px; }
-}
 .chat__pill,
 .chat__plus {
   background-color: var(--composer-backdrop-color);
   backdrop-filter: blur(var(--composer-backdrop-blur));
+}
+/* The zoomed desktop layout (the shell's 0.9 root zoom from 1024px): the
+   see-through tint only, no backdrop blur. Under that zoom Chrome painted
+   blurred ghost copies of the Brain and send/stop buttons over the field at
+   unzoomed page positions whenever these carried a backdrop filter; before the
+   blur reached production Chrome the field was this plain tint and showed
+   none. Declared after the shared rule above so it wins. */
+@media (min-width: 1024px) {
+  .chat__pill,
+  .chat__plus { backdrop-filter: none; }
 }
 
 .chat__pill {
