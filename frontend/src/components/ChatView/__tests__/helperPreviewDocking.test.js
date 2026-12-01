@@ -1,6 +1,6 @@
 /* A chat pane shows one helper preview at a time, docked beside a wide chat or
-   over a narrow one, and resizing across that width never redoes the dialog's
-   focus handling. Only the preview's HTTP boundary and the pane's measured
+   as a sheet over a narrow one, and resizing across that width never redoes
+   the dialog's focus handling. Only the preview's HTTP boundary and the pane's measured
    width are stubbed; no backend or browser layout is involved. */
 import { after, afterEach, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -13,16 +13,21 @@ import { TEST_MODEL_REGISTRY } from './modelRegistryRender.js'
 const API_STUB = '\0docking-http'
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'docking-http', enforce: 'pre',
-  resolveId: (source, importer) => importer?.endsWith('/HelperConversation.jsx') && source.endsWith('/api/client.js') ? API_STUB : null,
+  resolveId: (source, importer) => /\/(HelperPreview\.jsx|useChatPreview\.js)$/.test(importer || '')
+    && source.endsWith('/api/client.js') ? API_STUB : null,
+  // A helper's recorded conversation, or a helper chat's paged detail.
   load: id => id === API_STUB
-    ? 'export const apiFetch = async (...args) => globalThis.__dockingRead ? globalThis.__dockingRead(...args) : ({ ok: true, status: 200, json: async () => ({ status: "completed", provider: "codex", blocks: [] }) })'
+    ? `export const apiFetch = async (url, ...args) => globalThis.__dockingRead ? globalThis.__dockingRead(url, ...args)
+      : ({ ok: true, status: 200, json: async () => url.includes('/helpers/')
+        ? { status: 'completed', provider: 'codex', blocks: [] }
+        : { offset: 0, total: 0, running: false, helper_status: 'completed', messages: [] } })`
     : null,
 }] })
 after(() => vite.close())
-const { HelperRow } = await vite.ssrLoadModule('/src/components/ChatView/HelperResultCard.jsx')
+const { default: HelperResultCard } = await vite.ssrLoadModule('/src/components/ChatView/HelperResultCard.jsx')
 const { default: SubagentChips } = await vite.ssrLoadModule('/src/components/ChatView/SubagentChips.jsx')
 const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
-const { HelperPreviewProvider } = await vite.ssrLoadModule('/src/components/ChatView/helperPreviewSlot.jsx')
+const { default: HelperPanelHost } = await vite.ssrLoadModule('/src/components/ChatView/HelperPanelHost.jsx')
 const { default: useDialogFocus } = await vite.ssrLoadModule('/src/hooks/useDialogFocus.js')
 const client = new QueryClient()
 client.setQueryData(['models', 'registry'], TEST_MODEL_REGISTRY)
@@ -39,24 +44,38 @@ beforeEach(() => {
     disconnect() { observers = observers.filter(observer => observer !== this) }
   }
 })
-afterEach(() => { unmountAll(); globalThis.ResizeObserver = priorObserver; delete globalThis.__dockingRead })
+// Reduced motion closes a narrow sheet at once, without its exit slide.
+beforeEach(() => { window.matchMedia = query => ({ matches: query.includes('reduce') }) })
+afterEach(() => {
+  unmountAll()
+  globalThis.ResizeObserver = priorObserver
+  delete globalThis.__dockingRead
+  delete window.matchMedia
+})
 
 const helper = (id, name, status = 'completed') => ({ id, delegation_id: id, task_key: name, provider: 'codex', status })
+// The same helper as a Möbius helper with its own chat.
+const chatHelper = (id, name, status = 'completed') => ({ ...helper(id, name, status), child_chat_id: `chat-${id}` })
 const dialogs = () => document.body.querySelectorAll('[role="dialog"]')
 const rowNamed = (root, name) => root.querySelectorAll('button').find(node => node.getAttribute('aria-label')?.startsWith(`${name}:`))
-const closeButton = () => dialogs()[0].querySelectorAll('button').find(node => node.getAttribute('aria-label') === 'Close helper conversation')
+const closeButton = () => dialogs()[0].querySelectorAll('button').find(node => node.getAttribute('aria-label') === 'Close conversation preview')
 const flush = () => act(async () => {})
 
 function mountPane(width, { transcript = [], foot = [], subagent = null, panel = null } = {}) {
-  const view = mount(h(HelperPreviewProvider, null, h('div', { className: 'chat' },
+  const hostRef = { current: null }
+  const composerRef = { current: null }
+  const chat = ({ transcript, foot, subagent }) => h(HelperPanelHost, { chatId: 'parent', hostRef, composerRef },
+    h('div', { className: 'chat', ref: node => { hostRef.current = node } },
     panel,
     h('div', { className: 'chat__scroll' },
-      transcript.map(event => h(HelperRow, { key: event.id, event, chatId: 'parent' })),
+      transcript.map(event => h(HelperResultCard, { key: event.id, event, chatId: 'parent' })),
       subagent && h(SubagentChips, { subagent, chatId: 'parent' })),
     h('div', { className: 'chat__foot' },
       h(WaitingChip, { chatId: 'parent', helpers: foot }),
-      h('textarea', { 'aria-label': 'Message' })),
-  )), { wrap: node => h(QueryClientProvider, { client }, node) })
+      h('textarea', { 'aria-label': 'Message', ref: composerRef })),
+  ))
+  const view = mount(chat({ transcript, foot, subagent }), { wrap: node => h(QueryClientProvider, { client }, node) })
+  view.rerenderRows = rows => view.rerender(chat({ transcript, foot, subagent, ...rows }))
   const pane = view.container.querySelector('.chat')
   pane.clientWidth = width
   const resize = async next => {
@@ -66,16 +85,17 @@ function mountPane(width, { transcript = [], foot = [], subagent = null, panel =
   return { view, pane, resize, composer: pane.querySelector('textarea') }
 }
 
-test('opening another helper in the same pane replaces its preview, whichever row opens it', async () => {
+for (const [kind, row] of [['a recorded conversation', helper], ['its own chat', chatHelper]]) {
+test(`opening another helper in the same pane replaces its preview, whichever row opens it (${kind})`, async () => {
   const { pane } = mountPane(1200, {
-    transcript: [helper('one', 'Survey'), helper('two', 'Draft')],
-    foot: [helper('three', 'Check', 'running')],
+    transcript: [row('one', 'Survey'), row('two', 'Draft')],
+    foot: [row('three', 'Check', 'running')],
   })
   click(rowNamed(pane, 'Survey'))
   await flush()
   assert.equal(dialogs().length, 1)
   assert.match(dialogs()[0].textContent, /Survey/)
-  assert.ok(pane.querySelector('.helper-convo__overlay--docked'), 'a wide pane docks the preview, leaving its rows usable')
+  assert.ok(pane.querySelector('.integrated-chat-layer--dock'), 'a wide pane docks the preview, leaving its rows usable')
 
   click(rowNamed(pane, 'Draft'))
   await flush()
@@ -95,8 +115,8 @@ test('opening another helper in the same pane replaces its preview, whichever ro
   assert.equal(dialogs().length, 0, 'closing the preview reveals no older one underneath')
 })
 
-test('closing a preview that replaced another returns focus to the row that opened it', async () => {
-  const { pane } = mountPane(1200, { transcript: [helper('one', 'Survey'), helper('two', 'Draft')] })
+test(`closing a preview that replaced another returns focus to the row that opened it (${kind})`, async () => {
+  const { pane } = mountPane(1200, { transcript: [row('one', 'Survey'), row('two', 'Draft')] })
   const survey = rowNamed(pane, 'Survey')
   const draft = rowNamed(pane, 'Draft')
   survey.focus()
@@ -110,6 +130,21 @@ test('closing a preview that replaced another returns focus to the row that open
   click(closeButton())
   assert.ok(document.activeElement === draft, 'focus returns to Draft, not to the row of the preview it replaced')
 })
+
+test(`closing a preview whose row has left returns focus to the composer (${kind})`, async () => {
+  const { view, pane, composer } = mountPane(1200, { foot: [row('one', 'Check', 'running')] })
+  const check = rowNamed(pane, 'Check')
+  check.focus()
+  click(check)
+  await flush()
+  view.rerenderRows({ foot: [] })
+  assert.equal(check.isConnected, false, 'the opening row has left the tray')
+  assert.equal(dialogs().length, 1, 'the preview stays open')
+  click(closeButton())
+  assert.equal(dialogs().length, 0)
+  assert.ok(document.activeElement === composer, 'focus goes to the chat composer, not to the detached row')
+})
+}
 
 // Each helper's read: its own transcript, or a failure for the one named.
 function readsByHelper(failing) {
@@ -146,7 +181,7 @@ for (const [caller, options, rowFor] of [
     assert.equal(dialogs().length, 1)
     assert.match(dialogs()[0].textContent, /Draft/)
     assert.doesNotMatch(dialogs()[0].textContent, /notes-of-one/, 'a failed read never leaves the previous helper\'s transcript under the new title')
-    assert.ok(dialogs()[0].querySelector('.helper-convo__state--error'), 'the failed read shows as an error')
+    assert.ok(dialogs()[0].querySelector('.integrated-chat__notice--error'), 'the failed read shows as an error')
     click(closeButton())
     assert.ok(document.activeElement === draft, 'closing returns focus to the row that opened this helper')
   })
@@ -177,7 +212,7 @@ test('narrowing the pane never blocks a chat panel opened over the docked previe
   const summary = pane.querySelector('.chat-summary__overlay')
   const summaryClose = summary.querySelector('button')
   assert.ok(document.activeElement === summaryClose, 'the summary takes focus over the docked preview')
-  assert.equal(pane.querySelector('.helper-convo__overlay').inert, true, 'the summary blocks the preview')
+  assert.equal(pane.querySelector('.integrated-chat-layer').inert, true, 'the summary blocks the preview')
   await resize(900)
   assert.notEqual(summary.inert, true, 'the narrowed preview leaves the newer summary usable')
   assert.equal(pane.querySelector('.chat__scroll').inert, true, 'while still covering the rest of its chat')
@@ -208,7 +243,7 @@ for (const width of [1200, 900]) {
     const { pane } = mountPane(width, { transcript: [helper('one', 'Survey')] })
     click(rowNamed(pane, 'Survey'))
     await flush()
-    const body = dialogs()[0].querySelector('.helper-convo__body')
+    const body = dialogs()[0].querySelector('.integrated-chat__scroll')
     // Text inside the scroller focuses the scroller, so the browser scrolls it.
     assert.equal(body.getAttribute('tabindex'), '0', 'the scrolling transcript takes focus from a click')
     body.focus()
@@ -247,7 +282,7 @@ test('an open docked preview leaves a dialog in another pane its own Escape', as
   press(inside)
   assert.equal(otherClosed, 1, 'Escape inside the other pane\'s dialog closes it although the preview is newer')
   assert.equal(pane.querySelectorAll('[role="dialog"]').length, 1, 'and leaves the preview open')
-  press(pane.querySelector('.helper-convo__close'))
+  press(pane.querySelector('.integrated-chat__close'))
   assert.equal(pane.querySelectorAll('[role="dialog"]').length, 0, 'Escape inside the preview still closes the preview')
   assert.equal(otherClosed, 1)
 })
@@ -272,7 +307,7 @@ test('a focused composer keeps its focus while a docked pane resizes, and crossi
 
   await resize(900)
   assert.ok(dialogs()[0] === dialog, 'narrowing keeps the same dialog open')
-  assert.ok(!pane.querySelector('.helper-convo__overlay--docked'), 'a narrow pane covers its chat')
+  assert.ok(!pane.querySelector('.integrated-chat-layer--dock'), 'a narrow pane covers its chat')
   assert.equal(composer.closest('.chat__foot').inert, true, 'the covered chat is blocked')
   assert.ok(document.activeElement === closeButton(), 'focus the cover would strand moves into the preview')
 

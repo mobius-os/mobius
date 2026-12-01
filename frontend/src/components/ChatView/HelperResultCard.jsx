@@ -9,9 +9,8 @@ import { useDisclosureState } from './disclosureState.js'
 import { helperPresentation, isWorkingHelper } from './workingHelper.js'
 import { elapsedLabel } from './toolTasks.js'
 import { toolCallLabel } from './toolActivityLabel.js'
-import HelperConversation from './HelperConversation.jsx'
-import { useHelperPreview } from './helperPreviewSlot.jsx'
 import { helperTitle } from './helperTitle.js'
+import { helperPreviewTarget, useHelperPanel } from './helperPanelContext.js'
 import { modelDisplayName } from './chatUsageFormat.js'
 import { modelQueries } from '../../hooks/queries.js'
 import { catalogProviders } from '../../lib/modelCatalog.js'
@@ -52,27 +51,13 @@ function useElapsed(startedAt, running) {
 }
 
 
-/* A helper's conversation (task, steps and result) over this chat, read-only
-   and updating live while it works. Its owner decides how long it stays open:
-   a row that can remount (the foot's regrouping list) must not own it. */
-export function HelperEventConversation({ event, chatId, host, opener, onClose, onInternalNav }) {
-  return <HelperConversation
-    chatId={chatId}
-    taskId={event.delegation_id}
-    name={helperTitle(event)}
-    status={event.status}
-    host={host}
-    opener={opener}
-    onClose={onClose}
-    onInternalNav={onInternalNav}
-  />
-}
-
 /* A helper's one row, from launch to result: its name, provider and model,
    then what it is doing now with a running clock, or how it ended and how long
-   it took. A tap asks `onOpen` to show its conversation; `children` (the
-   transcript row's own dialog) render inside the row. */
-export function HelperRowLine({ event, chatId, onOpen, ref, children }) {
+   it took. A tap previews its conversation in the chat's one preview panel
+   (HelperPanelHost). */
+export function HelperRowLine({ event, chatId }) {
+  const panel = useHelperPanel()
+  const target = chatId && event.delegation_id ? helperPreviewTarget(event, chatId) : null
   const name = helperTitle(event)
   const working = isWorkingHelper({ ...event, type: 'helper_result' })
   const paused = event.status === 'paused'
@@ -84,7 +69,7 @@ export function HelperRowLine({ event, chatId, onOpen, ref, children }) {
     : Number.isFinite(event.duration_ms) ? elapsedLabel(event.duration_ms) : null
   const registry = catalogProviders(modelQueries.registry.useQuery().data)
   const sub = [helperEngine(event, registry), outcome].filter(Boolean).join(' · ')
-  const canOpen = !!(chatId && event.delegation_id)
+  const canOpen = !!(panel && target)
   const running = working && !paused
   const body = <>
     <span className={`chat__subagent-dot chat__subagent-dot--${dot}`} aria-hidden="true" />
@@ -99,42 +84,24 @@ export function HelperRowLine({ event, chatId, onOpen, ref, children }) {
     {canOpen && <ChevronRight className="chat__subagent-open" width={14} height={14} aria-hidden="true" />}
   </>
   const rowClass = `chat__subagent${running ? ' chat__subagent--running' : ''}`
-  return <div ref={ref} className={`chat__subagents-list chat__helper-row${working ? ' chat__helper-working' : ''}`}>
+  return <div className={`chat__subagents-list chat__helper-row${working ? ' chat__helper-working' : ''}`}>
     {canOpen
       ? <button
           type="button"
           className={`${rowClass} chat__subagent--openable`}
           aria-label={`${name}: ${sub}. Open its conversation`}
           aria-haspopup="dialog"
-          onClick={onOpen}
+          onClick={click => panel.open(target, click.currentTarget)}
         >{body}</button>
       : <div className={rowClass}>{body}</div>}
-    {children}
   </div>
 }
 
-// A transcript row stays where it was launched, so it renders its dialog; the
-// pane decides which one row's preview is open.
-export function HelperRow({ event, chatId, onInternalNav }) {
-  const [open, setOpen] = useHelperPreview()
-  const rowRef = useRef(null)
-  return <HelperRowLine ref={rowRef} event={event} chatId={chatId} onOpen={click => setOpen({ opener: click.currentTarget })}>
-    {open && <HelperEventConversation
-      event={event}
-      chatId={chatId}
-      host={rowRef.current?.closest('.chat')}
-      opener={open.opener}
-      onClose={() => setOpen(null)}
-      onInternalNav={onInternalNav}
-    />}
-  </HelperRowLine>
+export default function HelperResultCard({ event, chatId }) {
+  return <HelperRowLine event={event} chatId={chatId} />
 }
 
-export default function HelperResultCard({ event, chatId, onInternalNav }) {
-  return <HelperRow event={event} chatId={chatId} onInternalNav={onInternalNav} />
-}
-
-export function HelperResultGroupCard({ events, chatId, onInternalNav }) {
+export function HelperResultGroupCard({ events, chatId }) {
   const [open, setOpen] = useDisclosureState(
     chatId,
     `helper-results:${events.map(event => event.activityId || event.id).join(',')}`,
@@ -168,7 +135,7 @@ export function HelperResultGroupCard({ events, chatId, onInternalNav }) {
     </button>
     <div ref={detailRef} id={detailId} className="chat__tool-detail chat__peer-detail chat__helper-result-group-detail" role="region"
       aria-labelledby={headerId} tabIndex={open ? 0 : undefined} hidden={!open}>
-      {open && events.map(event => <HelperResultCard key={event.activityId || event.id} event={event} chatId={chatId} onInternalNav={onInternalNav} />)}
+      {open && events.map(event => <HelperResultCard key={event.activityId || event.id} event={event} chatId={chatId} />)}
     </div>
   </div>
 }

@@ -231,7 +231,7 @@ test('ChatView retains settled goals independently of transport liveness', () =>
   )
   assert.match(
     chatCss,
-    /\.chat__foot \.chat__progress-step--toggle,[\s\S]*?\.chat__foot \.chat__progress-action,[\s\S]*?\.chat__foot \.chat__progress-clear,[\s\S]*?\{ pointer-events: auto; \}/,
+    /\.chat__foot \.chat__progress-step--toggle,[\s\S]*?\.chat__foot \.chat__progress-action,[\s\S]*?\.chat__foot \.chat__row-dismiss,[\s\S]*?\{ pointer-events: auto; \}/,
     'the Goal action siblings must opt back into pointer input with the expandable step',
   )
   assert.doesNotMatch(progressRail, /goal|build/i,
@@ -295,12 +295,12 @@ test('the goal rail confirms and clears directly, sourced domain-neutrally', () 
   assert.match(chatView, /onClearItem=\{handleClearGoal\}/,
     'ChatView must wire the clear handler into the rail')
   // The rail itself stays domain-neutral: the label text comes from item data.
-  assert.match(progressRail, /className=\{`chat__progress-clear\$\{clearConfirmed/,
-    'the rail must render the clear button')
-  assert.match(progressRail, /if \(clearConfirmed\) onClear\(item\)[\s\S]*?else setClearConfirmed\(true\)/,
-    'the first click must arm confirmation and only the second may clear')
-  assert.match(progressRail, /clearConfirmed[\s\S]*?<Check width=\{14\} height=\{14\}/,
-    'the armed clear control must turn into a confirm check')
+  // Clearing uses the shared two-tap × (RowDismissButton, useTwoTapConfirm):
+  // the first tap arms it, only a second tap within its window clears.
+  assert.match(progressRail, /<RowDismissButton[\s\S]*?resetKey=\{item\.clearConfirmationKey\}[\s\S]*?onConfirm=\{\(\) => onClear\(item\)\}/,
+    'the rail must render the clear × through the shared two-tap control')
+  assert.doesNotMatch(progressRail, /setClearConfirmed|chat__progress-clear/,
+    'the rail keeps no second two-tap of its own')
   assert.match(progressRail, /item\.clearConfirmLabel \|\| 'Confirm clear'/,
     'the confirmation label must be item-supplied with a neutral fallback')
   assert.match(
@@ -347,7 +347,7 @@ test('a /goal draft renders the composer goal chip', () => {
     'the draft chip must render only for an actual /goal draft')
   assert.match(chatCss, /\.chat__goal-draft\s*\{/,
     'the draft chip needs its frosted-card styling')
-  assert.match(chatCss, /\.chat__progress-clear\s*\{/,
+  assert.match(chatCss, /\.chat__row-dismiss\s*\{/,
     'the clear X needs its button styling')
 })
 

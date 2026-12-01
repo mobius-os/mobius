@@ -7417,6 +7417,48 @@ def _add_channel_feeds(eng) -> None:
       ))
 
 
+def _add_project_trust_and_repository(eng) -> None:
+  """Keep a project that has been shared confined until the owner trusts it
+  again, and pin the GitHub repository its owner chose.
+
+  ``trusted_at`` starts empty: every project with a member, current or past,
+  stays confined until its owner trusts it again. A repository imported from
+  GitHub already recorded its owner/name when it was imported, so that becomes
+  its pinned repository; a repository connected later is pinned when the owner
+  next connects it."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  # GitHub's owner/name form, as imports validated it.
+  slug_form = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?/"
+    r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?$"
+  )
+  inspector = sa_inspect(eng)
+  if "projects" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("projects")}
+  with eng.begin() as conn:
+    if "trusted_at" not in columns:
+      conn.execute(text("ALTER TABLE projects ADD COLUMN trusted_at TIMESTAMP"))
+    if "github_repository" not in columns:
+      conn.execute(text("ALTER TABLE projects ADD COLUMN github_repository VARCHAR(256)"))
+    rows = conn.execute(text(
+      "SELECT id, template_snapshot_json FROM projects "
+      "WHERE project_type = 'github:repository' AND github_repository IS NULL"
+    )).all()
+    for project_id, raw in rows:
+      try:
+        template = json.loads(raw) if isinstance(raw, str) else raw
+      except (TypeError, ValueError):
+        continue
+      repository = template.get("repository") if isinstance(template, dict) else None
+      slug = repository.get("slug") if isinstance(repository, dict) else None
+      if isinstance(slug, str) and slug_form.fullmatch(slug):
+        conn.execute(text(
+          "UPDATE projects SET github_repository = :slug WHERE id = :id"
+        ), {"id": project_id, "slug": slug})
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7549,6 +7591,7 @@ _SCHEMA_MIGRATIONS = (
   ("0108_chat_pending_revision", _add_chat_pending_revision),
   ("0109_channel_feeds", _add_channel_feeds),
   ("0110_schedule_state_out_of_app_data", _move_schedule_state_out_of_app_data),
+  ("0111_project_trust_and_repository", _add_project_trust_and_repository),
 )
 
 

@@ -369,7 +369,12 @@ manifest, layered by how always-on they are:
   `pip-compile --generate-hashes` lock (list it in `source_files`) and declare
   `"python": {"lock": "requirements.lock"}`. Apply or install then builds the
   app's own environment on `/data` from wheels only. It checks the environment
-  by running the service's setup code, which is your code, unsandboxed. The
+  by running the service's setup code, which is your code; a Store install
+  runs it before the owner approves the app. On a host that can build agent
+  rooms the check has no network, the source and environment are read-only,
+  and only `APP_STORAGE_DIR` is writable, so module-level setup must not
+  connect anywhere or write next to its source; a `PermissionError` on Apply
+  means it tried. The
   service and every job then run with the environment first on `PATH`, and a
   `#!/usr/bin/env python3` job uses its interpreter. If a package fails to
   build, the Apply fails and names it. After a platform update that changes
@@ -1955,6 +1960,15 @@ target**:
 Unknown future statuses should be treated like failure. `handle.ready` remains
 as a compatibility promise (`true` only for `owned`), but its historical
 `false` folded all other outcomes together. New code should use `outcome`.
+
+The runtime can also give every owned `nav.open` level an edge swipe, but
+Möbius turns it on for no device yet, so keep a visible Back for nested views.
+Where a host turns it on, a swipe right from the app's left edge does exactly
+what system Back does for the newest level, so it runs that level's `onBack`.
+It stays off while a modal dialog is open (`<dialog open>`, or `role="dialog"`
+with `aria-modal="true"`) and beside a pane divider, and a nested iframe inside
+the app never receives it. Do not build your own edge-swipe Back: where the
+system already has one, one swipe would go back twice.
 
 ### Android back-preview — host-mediated back protocol
 
