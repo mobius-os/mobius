@@ -782,7 +782,7 @@ def test_seeding_takes_each_base_from_the_copied_bytes(client, auth, db):
   # the project. The base must follow the copied bytes — otherwise the first
   # step reads the copy as an edit and republishes it over the member's version.
   (root / "README.md").write_text("v2 by member\n")
-  bases = agent_workspaces._agree_bases(ws)
+  bases, _executable = agent_workspaces._agree_bases(ws)
   assert bases["README.md"] == _rev("v1\n")
 
 
@@ -794,7 +794,7 @@ def test_a_file_only_in_the_project_after_the_copy_gets_no_base(client, auth, db
   # copied, so it must not acquire a base (which would read as a deletion on
   # the first step); it is taken in later instead.
   (root / "late.txt").write_text("added during seeding\n")
-  bases = agent_workspaces._agree_bases(ws)
+  bases, _executable = agent_workspaces._agree_bases(ws)
   assert "late.txt" not in bases
 
 
@@ -1081,3 +1081,61 @@ def test_a_published_removal_does_not_keep_a_copy_from_being_reclaimed(client, a
   assert "f0.txt" in agent_workspaces._removed_before(ws)
   # It is already in the project, so it leaves nothing unpublished: the copy is reclaimable.
   assert not agent_workspaces._holds_unpublished(ws)
+
+
+# -- a file's mode is part of what the copy and the project agree on ---------------
+
+def _mode(path: Path) -> bool:
+  return bool(path.stat().st_mode & 0o111)
+
+
+def test_a_chmod_alone_in_the_copy_is_published(client, auth, db):
+  project, _mo = _project(client, auth, files={"run.sh": "echo hi\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-chmod-out")
+  assert not _mode(root / "run.sh")
+  (ws.folder / "run.sh").chmod(0o755)
+  # Unpublished, the mode change keeps the copy from being reclaimed.
+  assert agent_workspaces._holds_unpublished(ws)
+  report = _step(ws)
+  assert [(o.path, o.result) for o in report.published] == [("run.sh", pm.APPLIED)]
+  assert _mode(root / "run.sh") and (root / "run.sh").read_text() == "echo hi\n"
+  assert not agent_workspaces._holds_unpublished(ws)
+  # And back: removing the bit publishes too.
+  (ws.folder / "run.sh").chmod(0o644)
+  _step(ws)
+  assert not _mode(root / "run.sh")
+
+
+def test_a_chmod_alone_in_the_project_is_taken_in(client, auth, db):
+  project, _mo = _project(client, auth, files={"run.sh": "echo hi\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-chmod-in")
+  (root / "run.sh").chmod(0o755)
+  report = _step(ws)
+  assert "run.sh" in report.incoming and _mode(ws.folder / "run.sh")
+  assert not agent_workspaces._holds_unpublished(ws)
+  _step(ws)
+  assert _mode(root / "run.sh")  # nothing published back
+
+
+def test_the_gateway_honors_a_requested_mode_on_identical_content(client, auth, db):
+  project, _mo = _project(client, auth, files={"run.sh": "echo hi\n"})
+  root = _root(db, project)
+  _txn, outcomes = pm.apply_changes(
+    project_id=project, root=root, actor_key="owner", display_name="test",
+    changes=[pm.Change("run.sh", b"echo hi\n", _rev("echo hi\n"), executable=True)],
+  )
+  assert outcomes[0].result == pm.APPLIED and _mode(root / "run.sh")
+  # A change that names no mode keeps the file's own, even with new content.
+  _txn, outcomes = pm.apply_changes(
+    project_id=project, root=root, actor_key="owner", display_name="test",
+    changes=[pm.Change("run.sh", b"echo bye\n", _rev("echo hi\n"))],
+  )
+  assert outcomes[0].result == pm.APPLIED and _mode(root / "run.sh")
+  # And the same content with no mode named is still unchanged.
+  _txn, outcomes = pm.apply_changes(
+    project_id=project, root=root, actor_key="owner", display_name="test",
+    changes=[pm.Change("run.sh", b"echo bye\n", _rev("echo bye\n"))],
+  )
+  assert outcomes[0].result == pm.UNCHANGED and _mode(root / "run.sh")

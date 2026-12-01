@@ -48,7 +48,8 @@ class Scan:
   could not read: a file it could not stat or hash, or a folder it could not
   list ("" for the root), which leaves every path under it unknown too.
   ``unread_folders`` are the unread paths that are (or, when not even their
-  kind could be told, may be) folders, as the walk saw them.
+  kind could be told, may be) folders, as the walk saw them. ``executable``
+  holds the included files with an execute bit set.
 
   Only a successful observation of absence makes a file gone (``gone``):
   a file the scan could not look at is unknown, never deleted."""
@@ -57,6 +58,7 @@ class Scan:
   complete: bool
   unread: frozenset[str] = frozenset()
   unread_folders: frozenset[str] = frozenset()
+  executable: frozenset[str] = frozenset()
 
   def unknown(self, path: str) -> bool:
     """Whether the scan could not look at ``path``: over the size limit,
@@ -193,6 +195,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
   oversized: set[str] = set()
   unread: set[str] = set()
   unread_folders: set[str] = set()
+  executable: set[str] = set()
   complete = True
   try:
     is_folder = root.is_dir()
@@ -253,6 +256,9 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         unread.add(path)
       else:
         files[path] = revision
+        if stat.st_mode & 0o111:
+          executable.add(path)
   if cache is not None and complete:
     cache.retain(files)
-  return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders))
+  return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders),
+              frozenset(executable))
