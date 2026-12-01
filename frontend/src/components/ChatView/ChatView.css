@@ -31,8 +31,9 @@
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
    ║        - Same background: the page colour at 60%           ║
    ║          (--composer-backdrop-color).                      ║
-   ║        - Same backdrop-filter: blur(16px)                  ║
-   ║          (--composer-backdrop-blur). Write only the        ║
+   ║        - Same backdrop-filter: blur(16px), 6px with a      ║
+   ║          desktop pointer (--composer-backdrop-blur).       ║
+   ║          Write only the                                    ║
    ║          standard property: the build adds the -webkit-    ║
    ║          form, and a hand-written one after it would       ║
    ║          replace the standard one (Chrome ignores it).     ║

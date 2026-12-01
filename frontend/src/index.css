@@ -318,11 +318,6 @@ body {
      flash to the default color before the theme CSS loads. */
   color: var(--text);
   font-family: var(--font);
-  /* Scale whichever UI font renders to Inter's x-height (0.546), the face the
-     shell's sizes were tuned for: San Francisco, Segoe UI and Roboto draw
-     smaller at the same px. Emoji keep their size; a theme can opt out with
-     --font-size-adjust: none. */
-  font-size-adjust: var(--font-size-adjust, 0.546);
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
