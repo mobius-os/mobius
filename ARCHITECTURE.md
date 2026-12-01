@@ -468,9 +468,11 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 The desktop shell renders at native scale. It once used a document-level
 `zoom: 0.9` for density, but every size then landed on fractional pixels and
 text read small and soft; the density that mattered is kept instead by the
-sidebar's default width (`useDesktopSidebar.js`).
+sidebar's default width (`useDesktopSidebar.js`) and the wide pane tier's
+threshold (`paneModel.js`), both set to their former on-screen sizes.
 
-Any author zoom (a browser or embedding context can still apply one) creates one boundary. Painted pointer/touch coordinates, DOMRects,
+Any CSS zoom (an embedding context or a future rule could still apply one)
+creates one boundary. Painted pointer/touch coordinates, DOMRects,
 and VisualViewport measurements are in **client space**; element client/offset/
 scroll dimensions and CSS lengths are in unscaled **layout space**. Custom JavaScript
 that crosses this boundary uses `frontend/src/lib/layoutSpace.js`: capture the

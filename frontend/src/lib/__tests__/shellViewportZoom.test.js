@@ -33,8 +33,9 @@ function viewportContent(html) {
 test('the desktop shell renders at native scale so text and edges land on whole pixels', () => {
   // A root zoom (formerly 0.9) put every size on fractional pixels, so the
   // shell read smaller and softer than other desktop apps.
-  assert.doesNotMatch(shellCss, /:root\s*\{[^}]*zoom:/)
-  assert.doesNotMatch(indexCss, /:root\s*\{[^}]*zoom:/)
+  for (const css of [shellCss, indexCss]) {
+    assert.doesNotMatch(css, /(?:^|[}\s,])(?::root|html|body|\.shell)\s*\{[^}]*(?:^|[;\s])zoom:/m)
+  }
   assert.doesNotMatch(shellCss, /zoom:\s*calc\(1 \/ 0\.9\)/, 'no frame counter-zoom is left behind')
 })
 

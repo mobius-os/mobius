@@ -34,8 +34,10 @@ export const MAX_DEPTH = 2
 // the user agent (design §4). A mode needs BOTH dimensions to qualify; the
 // otherwise-clause is the phone stack. modeForRect is the single authority the
 // renderer, canSplit, and the (later) resolver all read.
-export const WIDE_MIN_W = 960
-export const WIDE_MIN_H = 600
+// Wide is the desktop tier. 864x540 is the on-screen size the former 960x600
+// had under the desktop shell's 0.9 zoom, kept when the shell went native.
+export const WIDE_MIN_W = 864
+export const WIDE_MIN_H = 540
 export const COMPACT_MIN_W = 700
 export const COMPACT_MIN_H = 520
 
