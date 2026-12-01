@@ -2,12 +2,15 @@
 // reply asks the owner three things (the block of open requests, with that
 // reply's footer below it). Submitting the block starts a turn whose stream
 // stays open and quiet, so the turn shows its Thinking row. `?delay=<ms>`
-// is how long the answers request takes. All content is invented.
+// is how long the answers request takes, `?start=<ms>` how long the started
+// turn's own reads (its stream, the chat's runtime) take to answer: a slow
+// start. All content is invented.
 const json = (value, status = 200) => new Response(JSON.stringify(value), {
   status, headers: { 'Content-Type': 'application/json' },
 })
 const params = new URLSearchParams(location.search)
 const answerDelay = Number(params.get('delay') || 150)
+const startDelay = Number(params.get('start') || 0)
 const CHAT = 'asks'
 const now = Date.now()
 const iso = offset => new Date(now - offset).toISOString()
@@ -91,6 +94,7 @@ window.fetch = async (input, options = {}) => {
   }
   // Every other response takes a little time, as it does over a real network.
   await new Promise(resolve => setTimeout(resolve, 20))
+  if (running && path.startsWith(`/api/chats/${CHAT}`)) await new Promise(resolve => setTimeout(resolve, startDelay))
   if (path === '/api/events/system') {
     return new Response(new ReadableStream({ start(controller) {
       controller.enqueue(encode({ type: 'system_stream_open', subscriptionId: 'sub-1' }))
@@ -99,7 +103,9 @@ window.fetch = async (input, options = {}) => {
   if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, running })))
   if (path === `/api/chats/${CHAT}`) return json(detail())
   if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
-  if (path === `/api/chats/${CHAT}/stream`) return running ? quietStream() : new Response(null, { status: 204 })
+  if (path === `/api/chats/${CHAT}/stream`) {
+    return running ? quietStream() : new Response(null, { status: 204 })
+  }
   if (/\/activity$/.test(path)) return json({ events: [], next_before: null })
   if (/\/compact-progress$/.test(path)) return json({ progress: null })
   if (path.startsWith('/api/apps/chat-artifacts/')) return json([])

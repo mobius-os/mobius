@@ -3,7 +3,9 @@
 // chat sits at its bottom with the block just above the asking reply's footer,
 // and the block's top is read every frame from the press until the turn's
 // Thinking row has been on screen for a while, at phone and desktop sizes,
-// with every entry answered and with only one.
+// with every entry answered and with only one. The started turn's own reads
+// answer 300ms late, so the time between the answer's response and the
+// Thinking row spans many frames.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
@@ -69,7 +71,7 @@ for (const [device, viewport, mobile] of SIZES) {
       try {
         const page = await context.newPage()
         page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-        await page.goto(`${origin}/shell/?chat=asks&delay=150`)
+        await page.goto(`${origin}/shell/?chat=asks&delay=150&start=300`)
         await page.waitForSelector('.owner-requests-row .qcard__submit', { timeout: 60000 })
         // The open settles (scroll restoration, the stream-open reconcile).
         await page.waitForFunction(() => {
