@@ -26,10 +26,11 @@ export default function useAgentRepair({
   fingerprint = errorRecoveryFingerprint(surfaceKey, surfaceKey, ''),
   prompt,
   repairTransport,
+  admissionPending = false,
 }) {
   const stored = useMemo(
     () => (fingerprint ? readErrorRecoveryAttempt({ surfaceKey, fingerprint }) : null),
-    [fingerprint, surfaceKey],
+    [fingerprint, surfaceKey, admissionPending],
   )
   // What the ledger holds for this failure since that read: the attempt a
   // running repair persisted, or the re-read after a bfcache restore.
@@ -72,7 +73,10 @@ export default function useAgentRepair({
   }, [cancel, fingerprint, surfaceKey])
 
   const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, admission, onRepairReady } = {}) => {
-    if (!mountedRef.current || !fingerprint || activeRunRef.current) return
+    if (!mountedRef.current || !fingerprint || activeRunRef.current) {
+      admission?.finish()
+      return
+    }
     const controller = new AbortController()
     const run = { controller, detachedAdmission: !!admission }
     activeRunRef.current = run
@@ -93,7 +97,8 @@ export default function useAgentRepair({
         base,
         surfaceKey,
         fingerprint,
-        previousAttempt: attempt,
+        previousAttempt: admission
+          ? readErrorRecoveryAttempt({ surfaceKey, fingerprint }) || attempt : attempt,
         storage: admission?.retryStorage,
         signal: controller.signal,
         onAttempt: next => {
@@ -115,6 +120,7 @@ export default function useAgentRepair({
         setStartupError({ fingerprint, message: 'Couldn’t open the chat. Try again.' })
       }
     } finally {
+      admission?.finish()
       if (activeRunRef.current === run) {
         activeRunRef.current = null
         setRepairActive(false)

@@ -57,6 +57,12 @@ async function reloadShell() {
 
 const REPAIR_LINK_KEY = 'mobius:platform-update-repair-link'
 const repairAdmissions = new Set()
+const pendingRepairAdmissions = new Set()
+
+function publishRepairAdmissions(accepted) {
+  const pending = new Set(pendingRepairAdmissions)
+  for (const receive of repairAdmissions) receive(pending, accepted)
+}
 let issuedAdmission = 0
 let latestConfirmation = 0
 
@@ -110,6 +116,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [failedUpdate, setFailedUpdate] = useState(null)
   const [refusedRestartTarget, setRefusedRestartTarget] = useState(null)
   const [repair, setRepair] = useState(readRepairLink)
+  const [pendingRepairs, setPendingRepairs] = useState(() => new Set(pendingRepairAdmissions))
   const [unavailableChatId, setUnavailableChatId] = useState(null)
   const pending = useRef(false)
   // Reads and confirmed action results share a sequence. A passive request
@@ -164,9 +171,17 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
 
   // The pane can unmount while an already requested repair is admitted.
   // Persist only the linkage and tell whichever Settings view is mounted now.
-  const beginRepairAdmission = useCallback((context = null) => {
+  const beginRepairAdmission = useCallback((fingerprint, context = null) => {
+    // The modal and card can coexist or replace each other. Only one
+    // request for this blocker may hold its retry identity at a time.
+    if (!fingerprint || pendingRepairAdmissions.has(fingerprint)) return null
+    pendingRepairAdmissions.add(fingerprint)
     const sequence = ++issuedAdmission
+    publishRepairAdmissions()
     return {
+      finish() {
+        if (pendingRepairAdmissions.delete(fingerprint)) publishRepairAdmissions()
+      },
       retryStorage: {
         setItem(key, value) {
           // A newer attempt owns the retry slot even if it has not succeeded.
@@ -181,13 +196,15 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         const { preview, targetSha, operation, kind } = context || {}
         const accepted = { chatId, fingerprint, preview, targetSha, operation, kind }
         if (targetSha) saveRepairLink(accepted)
-        for (const receive of repairAdmissions) receive(accepted)
+        publishRepairAdmissions(accepted)
         return true
       },
     }
   }, [])
   useEffect(() => {
-    const receive = accepted => {
+    const receive = (pending, accepted) => {
+      setPendingRepairs(pending)
+      if (!accepted) return
       setRepair(accepted)
       // The run can start before this view subscribes to it.
       void refreshUpdateStatus()
@@ -559,6 +576,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    beginRepairAdmission, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, unavailableChatId,
+    beginRepairAdmission, pendingRepairs, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, unavailableChatId,
   }
 }

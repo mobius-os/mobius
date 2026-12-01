@@ -263,7 +263,11 @@ test('Settings follows and releases the server-bound resolver without opening it
 
 test('an older repair-event status read cannot overwrite Check or its cached result', async () => {
   const { update, holdStatus, client } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
-  await act(async () => { update().beginRepairAdmission().accept('repair-1') })
+  await act(async () => {
+    const admission = update().beginRepairAdmission('resolver-fixture')
+    admission.accept('repair-1')
+    admission.finish()
+  })
   const release = holdStatus()
   await act(async () => { notifyChatRun('repair-1') })
   await act(async () => { await update().check() })
@@ -369,6 +373,31 @@ test('a failed Apply and Settings share the reviewed repair until its target is 
   await act(async () => { notifyChatRun('agent-1') })
   assert.equal(update().error, '')
   assert.ok(button('Check for updates'), 'the reviewed target no longer offers the previous repair')
+})
+
+test('closing a review while repair is pending leaves one shared retry on the card', async () => {
+  const { view, button, holdSend, repairRequests, sentRepairs } = controllerFixture({
+    state: 'available', available: true, contained_upstream_sha: 'a'.repeat(40),
+  })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Apply update'))
+  await act(async () => {})
+  const refuseSend = holdSend()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  assert.equal(sentRepairs.size, 1)
+  click(view.container.querySelector('.urm__close'))
+  assert.ok(button('Opening chat…').hasAttribute('disabled'))
+  assert.equal(button('Ask Möbius'), undefined)
+  assert.equal(repairRequests.size, 1)
+
+  await act(async () => { refuseSend(503) })
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(repairRequests.size, 1, 'card retries the modal’s request')
+  assert.equal(sentRepairs.size, 1, 'card uses the same message identity')
 })
 
 test('a pending restart does not hide a repair for a newer Apply failure', async () => {
@@ -524,9 +553,11 @@ test('a saved replacement repair still requires matching rebuild completion afte
   })
   await act(async () => {})
   await act(async () => {
-    update().beginRepairAdmission({
+    const admission = update().beginRepairAdmission('replacement-fixture', {
       targetSha: reviewedTarget, operation: 'finish', kind: 'rebuild',
-    }).accept('agent-1', 'confirmed-replacement')
+    })
+    admission.accept('agent-1', 'confirmed-replacement')
+    admission.finish()
   })
   view.rerender(settings(false))
   setPlatform({ state: 'up_to_date', installed_release_sha: reviewedTarget, contained_upstream_sha: reviewedTarget })
