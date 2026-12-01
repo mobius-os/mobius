@@ -111,7 +111,7 @@ test('hiding Settings closes the preview and does not revive it when returning',
 const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
 const reviewedTarget = 'b'.repeat(40)
 function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false } = {}) {
-  let platform = initialPlatform
+  let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let holdStatus
   let applySent = false
   const calls = []
@@ -142,7 +142,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       platform = { ...platform, conflict_chat_id: 'repair-1' }
       return reply({ chat_id: 'repair-1' })
     }
-    if (path === '/platform/check') return reply({ state: 'up_to_date' })
+    if (path === '/platform/check') return reply(platform.available ? platform : { state: 'up_to_date' })
     if (path.startsWith('/platform/update-preview?')) return reply({
       actionable: true, plan_id: 'reviewed-plan', target_sha: reviewedTarget,
       current_sha: 'a'.repeat(40), activation,
@@ -185,7 +185,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     h('div', { ref: node => { if (node) node.clientWidth = 1400; hostRef.current = node } },
       h('div', { className: 'settings' }, h(Controller)))))
   return { view, client, update: () => update, calls, repairRequests, sentRepairs, missingChats,
-    setPlatform: value => { platform = value },
+    setPlatform: value => { platform = { checked_target_sha: reviewedTarget, ...value } },
     holdStatus: () => {
       let release
       holdStatus = new Promise(resolve => { release = resolve })
@@ -329,6 +329,30 @@ test('lost Apply recovery can use a successful status read superseded for displa
   await act(async () => { release({ state: 'conflict' }); result = await action })
   assert.deepEqual(result, { ok: false, state: 'conflict' })
   assert.equal(update().platform.state, 'ready', 'only the newer status paints')
+})
+
+test('a parked repair stays primary, but a newly selected release supersedes it once unparked', async () => {
+  const parked = { stage: 'resolve', target_sha: reviewedTarget }
+  const { view, update, button, setPlatform } = controllerFixture({
+    state: 'available', available: true, contained_upstream_sha: 'a'.repeat(40), unfinished_update: parked,
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-1')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  const incoming = { state: 'available', available: true, checked_target_sha: 'c'.repeat(40), contained_upstream_sha: 'a'.repeat(40) }
+  setPlatform({ ...incoming, unfinished_update: parked })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.ok(button('Open chat'), 'the parked release still owns its repair')
+  setPlatform(incoming)
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.equal(button('Open chat'), undefined)
+  assert.ok(button('Review update'), 'the selected release now owns the primary action')
+  await act(async () => { await update().check() })
+  assert.ok(button('Review update'))
+  assert.equal(button('Open chat'), undefined)
 })
 
 test('an unrenderable preview leaves Settings available with a direct repair link', async () => {

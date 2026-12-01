@@ -60,9 +60,11 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const mobiusVersion = platformVersionIdentity(versionPlatform, version)
   const containerVersion = containerVersionIdentity(version)
   const missingVersionLabel = versionPlatform ? 'Unavailable' : 'Checking…'
+  const cardError = update.obsoleteReviewError ? '' : update.error
+  const cardErrorCode = update.obsoleteReviewError ? '' : update.errorCode
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
-    : !conflict && platformUpdateRepairReason({ preview: update.repairPreview, platform, rebuild, error: update.error, errorCode: update.errorCode })
+    : !conflict && platformUpdateRepairReason({ preview: update.repairPreview, platform, rebuild, error: cardError, errorCode: cardErrorCode })
 
   useEffect(() => {
     if (!confirmRestart || busy) return
@@ -162,7 +164,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       </div>
       <div className="platform-updates__actions">
         {repairReason ? (
-          <UpdateRepairAction preview={update.repairPreview} platform={platform} rebuild={rebuild} error={update.error} errorCode={update.errorCode}
+          <UpdateRepairAction preview={update.repairPreview} platform={platform} rebuild={rebuild} error={cardError} errorCode={cardErrorCode}
             confirmedRepair={update.repair}
             onRepairReady={onOpenChat ? showRepairChat : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
@@ -177,7 +179,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
             {phase === 'checking' ? 'Checking recovery status…' : 'Check recovery status'}
           </button>
         )}
-        {!recoveryRequired && repairReason && (update.error || update.errorCode) && (
+        {!recoveryRequired && repairReason && (cardError || cardErrorCode) && (
           <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
             disabled={busy} onClick={update.check}>
             {phase === 'checking' ? 'Checking…' : 'Check again'}
@@ -263,7 +265,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           : 'The page will refresh when Möbius is ready.'}</p>
       )}
       {update.checkResult && <p className="platform-updates__description" role="status">{update.checkResult}</p>}
-      {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
+      {!review && !repairReason && !update.obsoleteReviewError && update.error && <Alert color="danger" variant="soft" description={update.error} />}
       {review && (
         <UpdateReviewModal intent={review} platform={platform} rebuild={rebuild} onClose={closeReview}
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}

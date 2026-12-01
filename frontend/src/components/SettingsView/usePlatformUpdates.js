@@ -453,14 +453,18 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     finally { pending.current = false; setPhase('idle') }
   }
 
+  // A parked update takes priority over a release waiting behind it. Without
+  // one, match an incoming review to the selected release, or a finish
+  // review to the installed release it was completing.
   const currentTarget = platform?.unfinished_update?.target_sha
-  const currentRepairPreview = repairPreview && (!currentTarget || currentTarget === repairPreview.target_sha)
-    ? repairPreview : null
+    || (repairPreview?.operation === 'finish' ? platform?.installed_release_sha : platform?.checked_target_sha)
+  const currentRepairPreview = repairPreview?.target_sha && currentTarget === repairPreview.target_sha ? repairPreview : null
+  const obsoleteReviewError = !!(failedUpdate && currentTarget && currentTarget !== failedUpdate.preview.target_sha)
 
   return {
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair,
+    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair, obsoleteReviewError,
   }
 }
