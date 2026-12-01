@@ -977,6 +977,36 @@ def test_an_unlistable_folder_named_like_a_credential_file_still_holds_the_copy(
     (ws.folder / "secrets").chmod(0o755)
 
 
+def test_a_nested_folder_under_one_that_cannot_be_entered_still_holds_the_copy(client, auth, db):
+  # a/ is listable but not enterable: the walk sees a/secrets as a folder and
+  # cannot list it; that is what counts, not a later look at the folder.
+  root, ws = _six_files(client, auth, db, "agent-nested-secrets")
+  (ws.folder / "a/secrets").mkdir(parents=True)
+  (ws.folder / "a/secrets/notes.txt").write_text("the agent's new work\n")
+  (ws.folder / "a").chmod(0o400)
+  try:
+    report = _step(ws)
+    assert "a/secrets" in report.note()
+    assert agent_workspaces._holds_unpublished(ws)
+  finally:
+    (ws.folder / "a").chmod(0o755)
+
+
+def test_moving_an_unreadable_file_records_the_move(client, auth, db):
+  project, _mo = _project(client, auth, shared=False, files={"a.txt": "a\n"})
+  root = _root(db, project)
+  (root / "a.txt").chmod(0o200)
+  try:
+    moved = client.post(f"/api/projects/{project}/move", headers=auth,
+                        json={"from_path": "a.txt", "to_path": "b.txt"})
+  finally:
+    for name in ("a.txt", "b.txt"):
+      if (root / name).exists():
+        (root / name).chmod(0o644)
+  assert moved.status_code == 200, moved.text
+  assert any(row.kind == "path_moved" and row.path == "b.txt" for row in _rows(db, project))
+
+
 def test_a_missing_copy_folder_is_not_published_as_every_file_removed(client, auth, db):
   import shutil
   project, _mo = _project(client, auth, files={f"f{i}.txt": f"file {i}\n" for i in range(3)})

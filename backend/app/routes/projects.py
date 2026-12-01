@@ -3005,7 +3005,10 @@ async def move_project_path(
       os.replace(source, dest)
     except OSError as exc:
       raise HTTPException(409, "Could not move the path.") from exc
-    revision = workspace_files.file_revision(dest)
+    try:
+      revision = workspace_files.file_revision(dest)
+    except OSError:
+      revision = None  # moved, but unreadable: recorded with no known revision
   project.updated_at = now_naive_utc()
   change = _record_project_change(
     db, project, principal, kind="path_moved",
