@@ -13,10 +13,13 @@ import {
  * A plain render function rather than a component, so the card's own tree
  * holds the control. `selectionRef` is the card's ref for the text selection
  * a pointer began with: a tap that ends a text selection never picks.
+ * `number`, when given, replaces the radio or checkbox glyph with a numbered
+ * mark (the owner-requests list), and `tag` is a quiet note after the label.
  */
 export function optionRow({
   rowKey, label, description, descriptionId, role = 'radio', active = false,
   dimmed = false, inactive = false, selectionRef, onPick, onInternalNav,
+  number, tag,
 }) {
   const pick = (event) => {
     const selectionBeforePointer = selectionRef.current
@@ -61,11 +64,18 @@ export function optionRow({
           onPick()
         }}
       >
-        <span
-          className={`qcard__mark qcard__mark--${role === 'checkbox' ? 'box' : 'radio'}`}
-          aria-hidden="true"
-        />
-        <span className="qcard__opt-label"><InlineMarkdown text={label} /></span>
+        {number == null
+          ? (
+            <span
+              className={`qcard__mark qcard__mark--${role === 'checkbox' ? 'box' : 'radio'}`}
+              aria-hidden="true"
+            />
+          )
+          : <span className="qcard__mark qcard__mark--num" aria-hidden="true">{number}</span>}
+        <span className="qcard__opt-label">
+          <InlineMarkdown text={label} />
+          {tag && <span className="qcard__opt-tag">{tag}</span>}
+        </span>
       </div>
       {description && (
         <div className="qcard__opt-desc" id={descriptionId}>

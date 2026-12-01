@@ -34,6 +34,19 @@ export const isRestartPress = entry => entry.request.kind === 'restart' && (entr
 
 // Files go with a question's or an approval's answer, never a restart's.
 export const takesFiles = request => request.kind === 'question' || request.kind === 'approval'
+
+/**
+ * An option's label as the block shows it: an agent's trailing
+ * "(Recommended)" becomes a tag beside the label rather than part of its
+ * wording. Display only: the stored label, the answer sent and the matching
+ * of answers to options keep the label as written.
+ */
+export function shownOptionLabel(label) {
+  const text = typeof label === 'string' ? label : ''
+  const bare = text.replace(/\s*\(\s*recommended\s*\)\s*$/i, '')
+  return bare && bare !== text ? { label: bare, recommended: true } : { label: text, recommended: false }
+}
+
 const ownFiles = (local, request) => (takesFiles(request) ? local.files.filter(file => file.group === request.id) : [])
 
 function filled(request, draft) {

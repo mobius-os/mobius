@@ -17,7 +17,7 @@ import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENT,
   UPDATED, answerAttachments, answerItems, answeredBlockView, heldAnswerCids, initialOwnerRequestsLocal, isEditable,
-  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, takesFiles, withLingering,
+  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, shownOptionLabel, takesFiles, withLingering,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -311,9 +311,12 @@ export default function OwnerRequestsPanel({
       )}
       {submit.visible && (
         <>
-          <button type="button" className="qcard__submit" disabled={!submit.ready} onClick={submitAnswers}>
-            {submit.label}
-          </button>
+          <div className="owner-requests__foot">
+            <button type="button" className="qcard__submit" disabled={!submit.ready} onClick={submitAnswers}>
+              {submit.label}
+            </button>
+            {submit.total > 0 && <span className="owner-requests__count">{submit.count} of {submit.total} answered</span>}
+          </div>
           {local.error && <div className="qcard__submit-error owner-requests__error" role="status">{SUBMIT_ERRORS[local.error]}</div>}
         </>
       )}
@@ -336,9 +339,10 @@ function entryHead(entry) {
 }
 
 /**
- * A question, approval or restart: its options (a restart's is Restart now),
- * and one reply box, which stays, read-only, once sent. A plain render
- * function, so the panel's own tree holds the controls.
+ * A question, approval or restart: its options (a restart's is Restart now)
+ * as numbered rows, and the owner's own reply as the last row, which stays,
+ * read-only, once sent. A plain render function, so the panel's own tree
+ * holds the controls.
  */
 function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav,
@@ -363,33 +367,31 @@ function answerEntry({
       {request.context && <div className="owner-requests__context">{request.context}</div>}
       {options.length > 0 && (
         <div className="qcard__opts" role={role === 'checkbox' ? 'group' : 'radiogroup'} aria-labelledby={textId}>
-          {options.map(option => optionRow({
-            rowKey: option.id,
-            label: option.label,
-            description: option.description,
-            descriptionId: `${textId}-opt${option.id}`,
-            role,
-            active: picked.includes(option.id),
-            dimmed: !editable && !picked.includes(option.id),
-            inactive: !editable,
-            selectionRef,
-            onPick: () => dispatch({ type: 'pick', request, optionId: option.id }),
-            onInternalNav,
-          }))}
+          {options.map((option, index) => {
+            const shown = shownOptionLabel(option.label)
+            return optionRow({
+              rowKey: option.id,
+              label: shown.label,
+              tag: shown.recommended ? 'Recommended' : '',
+              number: index + 1,
+              description: option.description,
+              descriptionId: `${textId}-opt${option.id}`,
+              role,
+              active: picked.includes(option.id),
+              dimmed: !editable && !picked.includes(option.id),
+              inactive: !editable,
+              selectionRef,
+              onPick: () => dispatch({ type: 'pick', request, optionId: option.id }),
+              onInternalNav,
+            })
+          })}
         </div>
       )}
       {request.kind === 'restart' && entry.note && (
         <div className="qcard__action-status" role="status">{PRESS_NOTES[entry.note]}</div>
       )}
-      <div className="qcard__answer-row">
-        {/* The paperclip stays once sent, inert, so the box never moves. */}
-        {withFiles && (
-          <button type="button" className="qcard__attach" aria-label="Attach a photo or file to your answer to:"
-            aria-labelledby={`${textId}-attach ${textId}`} id={`${textId}-attach`}
-            title="Attach a photo or file" disabled={!editable || locked} onClick={onAttach}>
-            <Paperclip width={18} height={18} aria-hidden="true" />
-          </button>
-        )}
+      <div className={`qcard__answer-row owner-requests__own${answer?.text ? ' owner-requests__own--on' : ''}`}>
+        {options.length > 0 && <span className="qcard__mark qcard__mark--num" aria-hidden="true">{options.length + 1}</span>}
         <div className={`qcard__composer${answer?.text ? ' qcard__composer--active' : ''}`}>
           {withFiles && (
             <div className="qcard__answer-files" role="group" aria-label="Files for this answer">
@@ -403,7 +405,7 @@ function answerEntry({
             canSubmit={canSubmit}
             placeholder={request.kind === 'restart' ? 'Or tell me what you’d like to do instead…'
               : request.kind === 'approval' ? 'Or reply without deciding…'
-                : options.length ? undefined : 'Type your answer…'}
+                : options.length ? 'Something else…' : 'Type your answer…'}
             onChange={text => dispatch({ type: 'type', request, text })}
             onPasteFiles={withFiles && editable && !locked ? onPasteFiles : undefined}
             onSubmitShortcut={onSubmitShortcut}
@@ -411,6 +413,14 @@ function answerEntry({
             value={answer?.text || ''}
           />
         </div>
+        {/* The paperclip stays once sent, inert, so the row never moves. */}
+        {withFiles && (
+          <button type="button" className="qcard__attach" aria-label="Attach a photo or file to your answer to:"
+            aria-labelledby={`${textId}-attach ${textId}`} id={`${textId}-attach`}
+            title="Attach a photo or file" disabled={!editable || locked} onClick={onAttach}>
+            <Paperclip width={18} height={18} aria-hidden="true" />
+          </button>
+        )}
       </div>
     </>
   )
@@ -545,7 +555,10 @@ function UnansweredTrace({ asked, onInternalNav }) {
             {item.context && <div className="chat__asked-context">{item.context}</div>}
             {item.options.length > 0 && (
               <ul className="chat__asked-options">
-                {item.options.map(option => <li key={option.id}>{option.label}</li>)}
+                {item.options.map(option => {
+                  const shown = shownOptionLabel(option.label)
+                  return <li key={option.id}>{shown.label}{shown.recommended && <span className="chat__asked-tag"> · Recommended</span>}</li>
+                })}
               </ul>
             )}
           </div>
