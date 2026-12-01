@@ -7,6 +7,7 @@ import { click, mount, unmountAll } from '../../components/ChatView/__tests__/mo
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 Object.assign(window, { setTimeout, clearTimeout })
+Object.assign(globalThis, { requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout })
 
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'update-preview-transcript-fixture',
@@ -324,6 +325,54 @@ test('a failed Apply and Settings share the reviewed repair until its target is 
   await act(async () => { notifyChatRun('agent-1') })
   assert.equal(update().error, '')
   assert.ok(button('Check for updates'), 'the reviewed target no longer offers the previous repair')
+})
+
+test('a pending restart does not hide a repair for a newer Apply failure', async () => {
+  const { view, button, sentRepairs } = controllerFixture({
+    state: 'restart_needed', available: true, installed_release_sha: 'a'.repeat(40),
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+  })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Apply update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-1')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  assert.ok(button('Restart'))
+  assert.ok(button('Check again'))
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(sentRepairs.size, 1)
+})
+
+test('the preview restores focus to its secondary opener, falling back only when it disappears', async () => {
+  const { view, button, setPlatform } = controllerFixture({
+    state: 'available', available: true, installed_release_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await find(view, 'Update repair agent-1')
+  const closePreview = () => click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  closePreview()
+
+  const opener = button('Open chat')
+  click(opener)
+  await find(view, 'Update repair agent-1')
+  closePreview()
+  assert.equal(document.activeElement, opener)
+
+  click(opener)
+  await find(view, 'Update repair agent-1')
+  setPlatform({ state: 'available', available: true, checked_target_sha: 'c'.repeat(40) })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.equal(button('Open chat'), undefined)
+  closePreview()
+  await act(() => new Promise(resolve => setTimeout(resolve, 30)))
+  assert.equal(document.activeElement, button('Review update'))
 })
 
 test('a repair started before Apply remains the one read-only chat Settings can open', async () => {

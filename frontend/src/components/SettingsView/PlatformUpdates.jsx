@@ -30,7 +30,7 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
 export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef }) {
   const { platform, cachedPlatform, rebuild, version, phase, busy, refreshUpdateStatus } = update
   const [review, setReview] = useState(null)
-  const [previewChatId, setPreviewChatId] = useState(null)
+  const [chatPreview, setChatPreview] = useState(null)
   const [confirmRestart, setConfirmRestart] = useState(null)
   const actionRef = useRef(null)
   const activeRef = useRef(active)
@@ -51,7 +51,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const stall = platformUpdateStall(platform, rebuild)
   const packageWarning = platformPackageWarning(platform, rebuild)
   const available = platform?.available
-  const finishingWithRestart = unfinished?.action === 'restart' || (!unfinished && !available && !imageNeeded && restartNeeded)
+  const pinnedRestart = unfinished?.action === 'restart'
+  const finishingWithRestart = pinnedRestart || (!unfinished && !available && !imageNeeded && restartNeeded)
   // A newer release waits behind the update in flight. Only a suggestion:
   // finishing this update stays the primary action.
   const newerBehind = platform?.newer_updates_available ? platform.unfinished_update : null
@@ -66,13 +67,13 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const cardErrorCode = update.obsoleteReviewError ? '' : update.errorCode
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
-    // A restart can be pending for the previously installed release while a
-    // newer release is rolled back. Only a pinned finish takes priority.
-    : !conflict && !settling && !finishingWithRestart && (!restartNeeded || rolledBack)
+    // A routine restart can belong to the previous release. Only an
+    // unfinished update explicitly waiting for restart takes priority.
+    : !conflict && !settling && !pinnedRestart
       && platformUpdateRepairReason({ platform, rebuild, error: cardError, errorCode: cardErrorCode })
   // A review is useful for identifying its chat, not for deciding what the
   // release needs now. With no current blocker, keep that chat secondary.
-  const previousRepair = !repairReason && !conflict && !settling && !restartNeeded && onOpenChat
+  const previousRepair = !repairReason && !conflict && !settling && !finishingWithRestart && onOpenChat
     && update.repairPreview && update.repair?.preview === update.repairPreview
     && !update.repair.unavailable ? update.repair : null
 
@@ -83,31 +84,36 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }, [confirmRestart, busy])
 
   const closePreview = useCallback(() => {
-    setPreviewChatId(null)
+    const opener = chatPreview?.opener.current
+    if (!opener?.isConnected || opener.disabled) restoreFocus.current = true
+    setChatPreview(null)
     refreshUpdateStatus?.()
-  }, [refreshUpdateStatus])
+  }, [chatPreview, refreshUpdateStatus])
   useEffect(() => {
-    if (!active) setPreviewChatId(null)
+    if (!active) {
+      restoreFocus.current = false
+      setChatPreview(null)
+    }
   }, [active])
 
   useEffect(() => {
-    if (review || busy || !restoreFocus.current) return
+    if (!active || review || chatPreview || busy || !restoreFocus.current) return
     const frame = requestAnimationFrame(() => {
       if (!actionRef.current || actionRef.current.disabled) return
       restoreFocus.current = false
       actionRef.current.focus({ preventScroll: true })
     })
     return () => cancelAnimationFrame(frame)
-  }, [review, busy, platform, confirmRestart])
+  }, [active, review, chatPreview, busy, platform, confirmRestart])
 
   function openReview(intent = 'update') {
-    if (previewChatId) closePreview()
+    if (chatPreview) closePreview()
     update.clearError()
     setConfirmRestart(null)
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
-  function showRepairChat(chatId, fingerprint, preview) {
+  function showRepairChat(chatId, fingerprint, preview, opener = actionRef.current) {
     if (!chatId || !activeRef.current) return
     setReview(null)
     if (!previewHostRef?.current) {
@@ -115,10 +121,17 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       return
     }
     update.followRepairChat?.(chatId, fingerprint, preview)
-    setPreviewChatId(chatId)
+    setChatPreview({ id: chatId, opener: { current: opener } })
   }
   async function resolveInPreview(agent) { showRepairChat(await update.resolve(agent)) }
-  async function resumeInPreview() { showRepairChat(await update.resume()) }
+  async function resumeInPreview(event) {
+    const opener = event.currentTarget
+    showRepairChat(await update.resume(), null, null, opener)
+  }
+  function openFullChat(chatId) {
+    restoreFocus.current = false
+    onOpenChat(chatId)
+  }
   // Drops the in-flight update, then reviews the latest release from scratch.
   async function retry() {
     if (await update.cancel()) openReview()
@@ -185,7 +198,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         )}
         {previousRepair && (
           <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
-            disabled={busy} onClick={() => showRepairChat(previousRepair.chatId, previousRepair.fingerprint, previousRepair.preview)}>
+            disabled={busy} onClick={event => showRepairChat(previousRepair.chatId, previousRepair.fingerprint, previousRepair.preview, event.currentTarget)}>
             Open chat
           </button>
         )}
@@ -293,13 +306,13 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
       </div>
-      {active && previewChatId && <div className="settings__update-chat-preview">
-        <LazySurface key={previewChatId} label="update-chat-preview" onDismiss={closePreview}>
-          <UpdateChatPreview chatId={previewChatId} hostRef={previewHostRef}
-            opener={actionRef} onOpenChat={onOpenChat} onClose={closePreview}
+      {active && chatPreview && <div className="settings__update-chat-preview">
+        <LazySurface key={chatPreview.id} label="update-chat-preview" onDismiss={closePreview}>
+          <UpdateChatPreview chatId={chatPreview.id} hostRef={previewHostRef}
+            opener={chatPreview.opener} onOpenChat={openFullChat} onClose={closePreview}
             onUnavailable={update.forgetRepairChat} />
         </LazySurface>
-        <a className="settings__update-chat-fallback" href={repairChatHref(previewChatId, BASE)}>Open chat</a>
+        <a className="settings__update-chat-fallback" href={repairChatHref(chatPreview.id, BASE)}>Open chat</a>
       </div>}
     </section>
   )
