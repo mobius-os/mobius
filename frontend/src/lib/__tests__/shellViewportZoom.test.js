@@ -1,4 +1,4 @@
-/* Browser pinch stays locked; intentional desktop author zoom owns shell density. */
+/* Browser pinch stays locked, and the desktop shell renders at native scale. */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'

@@ -1039,7 +1039,7 @@ test.describe('Workspace drag (PR3)', () => {
   }
 
   test('desktop drag follows the fresh Builder strip and commits its caret landing', async ({ page }) => {
-    const { b, c } = await bootSingleModeDrawerDrag(page, 'singleFlipZoom', WIDE)
+    const { b, c } = await bootSingleModeDrawerDrag(page, 'singleFlipWide', WIDE)
 
     const source = page.locator(`.drawer__item[data-drag-key="chat:${b.id}"]`)
     const content = await page.locator('.shell__content').boundingBox()
