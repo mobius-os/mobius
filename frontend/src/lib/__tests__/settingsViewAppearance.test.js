@@ -28,6 +28,10 @@ const updates = readFileSync(
 const updateCss = readFileSync(
   new URL('../../components/SettingsView/PlatformUpdates.css', import.meta.url), 'utf8',
 )
+const walletCss = readFileSync(
+  new URL('../../components/SettingsView/WalletSection.css', import.meta.url),
+  'utf8',
+)
 const requests = readFileSync(
   new URL('../../components/SettingsView/usePlatformUpdates.js', import.meta.url), 'utf8',
 )
@@ -193,6 +197,9 @@ test('provider rows keep six-dot background priority without reorder chrome', ()
   assert.match(css, /\.settings-bg-row\s*\{[^}]*background:\s*var\(--settings-list-fill, var\(--surface\)\);/s)
   assert.match(pageCss, /\.settings-list\s*\{[^}]*--settings-list-fill:\s*var\(--surface\);[^}]*background:\s*var\(--settings-list-fill\);/s)
   assert.match(pageCss, /\[data-theme="dark"\] \.settings-list \{ --settings-list-fill: var\(--bg\); \}/)
+  // Fills painted inside a list use the same one fill, so dark shows no grey band.
+  assert.match(css, /\.settings-bg-row__effort-dot\s*\{[^}]*background:\s*var\(--settings-list-fill, var\(--surface\)\);/s)
+  assert.match(walletCss, /\.wallet-day__title\s*\{[^}]*background:\s*var\(--settings-list-fill, var\(--surface\)\);/s)
   assert.match(css, /\.settings-bg-row__effort-visual\s*\{[^}]*min-width:\s*68px;/s)
   assert.doesNotMatch(view, /dropPosition|settings-bg-row--drop-before|settings-bg-row--drop-after/)
   assert.doesNotMatch(css, /settings-bg-row--drop-before|settings-bg-row--drop-after/)

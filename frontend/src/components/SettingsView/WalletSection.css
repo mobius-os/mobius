@@ -76,7 +76,9 @@
   margin: 0;
   padding: 8px 16px 6px;
   border-bottom: 1px solid var(--border);
-  background: var(--surface);
+  /* The sticky day title paints the list's own fill, so it never shows as a
+     second surface across the list. */
+  background: var(--settings-list-fill, var(--surface));
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;

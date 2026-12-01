@@ -305,7 +305,7 @@
   height: 6px;
   border-radius: 50%;
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--settings-list-fill, var(--surface));
 }
 
 .settings-bg-row__effort-dot--filled {
