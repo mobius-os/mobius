@@ -770,3 +770,48 @@ def test_a_temp_file_left_by_the_server_is_never_published(client, auth, db):
   (ws.folder / ".0123456789abcdef.mobius-tmp").write_text("half written\n")
   _step(ws)
   assert not (root / ".0123456789abcdef.mobius-tmp").exists()
+
+
+# -- seeding records each base from the copied bytes, not a later project scan --------
+
+def test_seeding_takes_each_base_from_the_copied_bytes(client, auth, db):
+  project, _mo = _project(client, auth, files={"README.md": "v1\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-seed-base")
+  # The copy holds the bytes it copied; a member's newer version is already in
+  # the project. The base must follow the copied bytes — otherwise the first
+  # step reads the copy as an edit and republishes it over the member's version.
+  (root / "README.md").write_text("v2 by member\n")
+  bases = agent_workspaces._agree_bases(ws)
+  assert bases["README.md"] == _rev("v1\n")
+
+
+def test_a_file_only_in_the_project_after_the_copy_gets_no_base(client, auth, db):
+  project, _mo = _project(client, auth, files={"app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-seed-add")
+  # A file that appears in the project after the copy's enumeration was never
+  # copied, so it must not acquire a base (which would read as a deletion on
+  # the first step); it is taken in later instead.
+  (root / "late.txt").write_text("added during seeding\n")
+  bases = agent_workspaces._agree_bases(ws)
+  assert "late.txt" not in bases
+
+
+# -- a file that becomes ignored is retired, never published as a deletion ------------
+
+def test_a_member_newly_ignoring_a_file_retires_it_without_deleting(client, auth, db):
+  project, mo = _project(client, auth, files={"README.md": "# Team\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-ignore")
+  # The agent has an unpublished edit to README in its copy.
+  (ws.folder / "README.md").write_text("# Team\nedited by the agent\n")
+  # A member adds a .gitignore that excludes README.md.
+  assert client.put(f"/api/projects/{project}/file?path=.gitignore", headers=mo,
+                    json={"content": "README.md\n", "expected_revision": None}).status_code == 200
+  _step(ws)
+  # README became ignored, not deleted: it stays in the project, its base is
+  # retired, and the agent's copy is left untouched (project_scan's contract).
+  assert (root / "README.md").read_text() == "# Team\n"
+  assert "README.md" not in agent_workspaces._read_bases(ws)
+  assert (ws.folder / "README.md").read_text() == "# Team\nedited by the agent\n"

@@ -446,12 +446,18 @@ def _seed(ws: Workspace) -> None:
 
 
 def _agree_bases(ws: Workspace) -> dict[str, str]:
-  """Bases for a freshly copied workspace: every published file as it is."""
+  """Bases for a freshly seeded workspace, taken from the bytes actually
+  copied (``ws.folder``) rather than a second scan of the shared project.
+  A member's edit between the copy and here is then taken in on the first
+  step instead of being published back as the agent's own change, and a file
+  added to the project after the copy is taken in rather than read as a
+  deletion. Oversized and excluded files are out of the scan, so they get no
+  base, exactly as a later publish treats them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
-  files = project_scan.scan(ws.root, rules, ws.project_cache).files
+  seen = _scan_published(ws.folder, rules, ws.workspace_cache)
   bases = {}
-  for path, revision in files.items():
-    if _publishes(path, rules) and project_versions.keep_file(ws.project_id, ws.root / path) == revision:
+  for path, revision in seen.files.items():
+    if project_versions.keep_file(ws.project_id, ws.folder / path) == revision:
       bases[path] = revision
   return bases
 
@@ -622,6 +628,14 @@ async def publish(ws: Workspace) -> list:
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
+  # A base absent from the scan because a new ignore rule now excludes it
+  # became ignored, not deleted (project_scan never deletes on exclusion):
+  # stop tracking it, but publish no removal and leave the file in place.
+  excluded = [path for path in bases if path not in local and not _publishes(path, rules)]
+  if excluded:
+    for path in excluded:
+      bases.pop(path, None)
+    await asyncio.to_thread(_write_bases, ws, bases)
   gone = {path: base for path, base in bases.items() if seen.gone(path)}
   new = {path: revision for path, revision in local.items() if path not in bases}
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
