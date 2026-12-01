@@ -1,0 +1,290 @@
+"""The project write path: one gate every file write goes through.
+
+What these hold the gate to: no version Möbius has acknowledged becomes
+unrecoverable because of a later write, a failed write, a folder delete or
+the store's own cleanup; and a browser save stays the strict compare-and-set
+it always was.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+from app import models, project_mutations as pm, project_versions, project_writes
+
+
+def _rev(text: str) -> str:
+  return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _project(client, auth, name="Shared"):
+  response = client.post("/api/projects", headers=auth, json={"name": name, "template_id": "blank"})
+  assert response.status_code == 200, response.text
+  return response.json()["id"]
+
+
+def _member(client, auth, project_id, name="Mo"):
+  invite = client.post(
+    f"/api/projects/{project_id}/invites", headers=auth,
+    json={"invitee_name": name, "role": "editor"},
+  )
+  assert invite.status_code == 200, invite.text
+  secret = urlsplit(invite.json()["join_url"]).fragment
+  redeemed = client.post("/api/projects/invites/redeem", json={"invite": secret, "display_name": name})
+  assert redeemed.status_code == 200, redeemed.text
+  return {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
+
+
+def _root(db, project_id) -> Path:
+  from app.routes.projects import _project_root
+  return _project_root(db.get(models.Project, project_id))
+
+
+def _save(client, headers, project_id, path, content, expected):
+  response = client.put(
+    f"/api/projects/{project_id}/file?path={path}", headers=headers,
+    json={"content": content, "expected_revision": expected},
+  )
+  assert response.status_code == 200, response.text
+  return response.json()["revision"]
+
+
+def _rows(db, project_id):
+  rows = db.query(models.ProjectChange).filter_by(project_id=project_id).order_by(models.ProjectChange.id).all()
+  db.rollback()
+  return rows
+
+
+def _shared_file(client, auth, db, text="line 1\nline 2\nline 3\n"):
+  project_id = _project(client, auth)
+  mo = _member(client, auth, project_id)
+  _save(client, auth, project_id, "notes.txt", text, None)
+  return project_id, mo, _root(db, project_id)
+
+
+def _apply(db, project_id, *changes, actor="owner", name="Owner"):
+  return pm.apply_changes(
+    project_id=project_id, root=_root(db, project_id), changes=list(changes),
+    actor_key=actor, display_name=name,
+  )
+
+
+# -- browser saves stay a strict compare-and-set -------------------------------------
+
+def test_a_save_and_the_version_it_replaced_are_kept_before_it_is_acknowledged(client, auth, db):
+  project_id, mo, root = _shared_file(client, auth, db, "first\n")
+  # Written directly (no route recorded it), then replaced by a collaborator.
+  (root / "notes.txt").write_text("written directly\n")
+  revision = _save(client, mo, project_id, "notes.txt", "mo's version\n", _rev("written directly\n"))
+  assert project_versions.read(project_id, revision) == b"mo's version\n"
+  assert project_versions.read(project_id, _rev("written directly\n")) == b"written directly\n"
+  [*_, last] = _rows(db, project_id)
+  assert (last.revision, last.base_revision) == (revision, _rev("written directly\n"))
+
+
+def test_a_stale_save_is_refused_and_changes_nothing(client, auth, db):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _save(client, auth, project_id, "notes.txt", "two\n", _rev("one\n"))
+  stale = client.put(
+    f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+    json={"content": "mine\n", "expected_revision": _rev("one\n")},
+  )
+  assert stale.status_code == 409
+  assert stale.json()["detail"] == {
+    "code": "file_revision_conflict",
+    "message": "This file changed elsewhere. Your draft was not overwritten.",
+    "path": "notes.txt", "expected_revision": _rev("one\n"), "current_revision": _rev("two\n"),
+  }
+  assert (root / "notes.txt").read_text() == "two\n"
+
+
+def test_a_save_after_a_rename_is_refused_and_says_where_the_file_went(client, auth, db):
+  project_id, mo, root = _shared_file(client, auth, db, "opened\n")
+  moved = client.post(
+    f"/api/projects/{project_id}/move", headers=auth, json={"from_path": "notes.txt", "to_path": "docs/notes.txt"},
+  )
+  assert moved.status_code == 200, moved.text
+  stale = client.put(
+    f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+    json={"content": "draft\n", "expected_revision": _rev("opened\n")},
+  )
+  assert stale.status_code == 409
+  assert stale.json()["detail"]["current_path"] == "docs/notes.txt"
+  assert not (root / "notes.txt").exists()
+  assert (root / "docs" / "notes.txt").read_text() == "opened\n"
+
+
+def test_saving_the_same_content_again_records_nothing(client, auth, db):
+  project_id, _mo, _root_dir = _shared_file(client, auth, db, "same\n")
+  before = len(_rows(db, project_id))
+  assert _save(client, auth, project_id, "notes.txt", "same\n", _rev("same\n")) == _rev("same\n")
+  assert len(_rows(db, project_id)) == before
+
+
+def test_an_owner_force_save_keeps_the_version_it_discards(client, auth, db):
+  project_id, _mo, root = _shared_file(client, auth, db, "theirs\n")
+  response = client.put(
+    f"/api/projects/{project_id}/file?path=notes.txt&force=true", headers=auth,
+    json={"content": "forced\n"},
+  )
+  assert response.status_code == 200, response.text
+  assert (root / "notes.txt").read_text() == "forced\n"
+  assert project_versions.read(project_id, _rev("theirs\n")) == b"theirs\n"
+
+
+def test_a_save_fails_before_changing_anything_when_the_store_cannot_keep(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "kept\n")
+
+  def unavailable(*_args, **_kwargs):
+    raise OSError("store unavailable")
+
+  monkeypatch.setattr(project_versions, "keep", unavailable)
+  with pytest.raises(OSError):
+    client.put(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo, json={
+      "content": "lost?\n", "expected_revision": _rev("kept\n"),
+    })
+  assert (root / "notes.txt").read_text() == "kept\n"
+
+
+# -- deletes -------------------------------------------------------------------------
+
+def test_deleting_a_file_keeps_it_and_records_what_it_replaced(client, auth, db):
+  project_id, mo, root = _shared_file(client, auth, db, "doomed\n")
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / "notes.txt").exists()
+  [*_, last] = _rows(db, project_id)
+  assert (last.kind, last.path, last.base_revision) == ("path_deleted", "notes.txt", _rev("doomed\n"))
+  assert project_versions.read(project_id, _rev("doomed\n")) == b"doomed\n"
+
+
+def test_deleting_a_folder_removes_it_at_once_and_records_one_change(client, auth, db):
+  """A folder delete keeps nothing: kept versions serve rollback and
+  recovery of files that still exist, and copying a dependency tree would hold
+  the project's lock and spend disk on a delete."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / "web").exists()
+  [*_, last] = _rows(db, project_id)
+  assert (last.kind, last.path) == ("path_deleted", "web")
+  assert project_versions.read(project_id, _rev("module.exports = 1\n")) is None
+
+
+# -- a changeset lands whole or not at all -------------------------------------------
+
+def test_a_repeated_change_is_harmless(client, auth, db):
+  project_id, _mo, _root_dir = _shared_file(client, auth, db, "v1\n")
+  change = pm.Change(path="notes.txt", content=b"v2\n", base_revision=_rev("v1\n"))
+  _apply(db, project_id, change)
+  before = len(_rows(db, project_id))
+  [outcome] = _apply(db, project_id, change)
+  assert outcome.result == pm.UNCHANGED
+  assert len(_rows(db, project_id)) == before
+
+
+def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  _apply(db, project_id, pm.Change(path="a.txt", content=b"a1\n", base_revision=None))
+  root = _root(db, project_id)
+  real = project_writes._record
+  calls = {"n": 0}
+
+  def fail_second(*args, **kwargs):
+    calls["n"] += 1
+    if calls["n"] == 2:
+      raise RuntimeError("database unavailable")
+    return real(*args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "_record", fail_second)
+  with pytest.raises(RuntimeError):
+    _apply(
+      db, project_id,
+      pm.Change(path="a.txt", content=b"a2\n", base_revision=_rev("a1\n")),
+      pm.Change(path="b.txt", content=b"b\n", base_revision=None),
+    )
+  assert (root / "a.txt").read_text() == "a1\n"
+  assert not (root / "b.txt").exists()
+
+
+# -- the version store ---------------------------------------------------------------
+
+def test_kept_versions_survive_losing_the_repository(client, auth, db):
+  project_id, mo, root = _shared_file(client, auth, db, "v1\n")
+  _save(client, mo, project_id, "notes.txt", "v2\n", _rev("v1\n"))
+  _save(client, auth, project_id, "notes.txt", "v3\n", _rev("v2\n"))
+  for path in root.rglob("*"):
+    if path.is_file():
+      path.unlink()
+  for text in ("v1\n", "v2\n", "v3\n"):
+    assert project_versions.read(project_id, _rev(text)) == text.encode()
+
+
+def test_a_damaged_kept_version_is_never_served_as_the_version_it_names(client, auth):
+  project_id = _project(client, auth)
+  revision = project_versions.keep(project_id, b"original\n")
+  import zlib
+  project_versions._blob_path(project_id, revision).write_bytes(zlib.compress(b"tampered\n"))
+  assert project_versions.read(project_id, revision) is None
+
+
+def test_sweep_keeps_named_and_recent_versions_and_removes_old_orphans(client, auth, db):
+  project_id, _mo, _root_dir = _shared_file(client, auth, db, "named\n")
+  orphan_old = project_versions.keep(project_id, b"orphan old\n")
+  orphan_new = project_versions.keep(project_id, b"orphan new\n")
+  named = _rev("named\n")
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  for revision in (orphan_old, named):
+    os.utime(project_versions._blob_path(project_id, revision), (long_ago, long_ago))
+  # An interrupted keep leaves a temp file behind; it names nothing.
+  temp = project_versions._blob_path(project_id, orphan_old).parent / ".x.abcd1234.tmp"
+  temp.write_bytes(b"partial")
+  os.utime(temp, (long_ago, long_ago))
+  result = project_versions.sweep()
+  assert result.removed == 2
+  assert project_versions.read(project_id, orphan_old) is None
+  assert not temp.exists()
+  assert project_versions.read(project_id, orphan_new) == b"orphan new\n"
+  assert project_versions.read(project_id, named) == b"named\n"
+
+
+def test_a_version_named_only_as_a_replaced_base_outlives_the_grace(client, auth, db):
+  project_id, _mo, _root_dir = _shared_file(client, auth, db, "base\n")
+  _save(client, auth, project_id, "notes.txt", "next\n", _rev("base\n"))
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  os.utime(project_versions._blob_path(project_id, _rev("base\n")), (long_ago, long_ago))
+  project_versions.sweep()
+  assert project_versions.read(project_id, _rev("base\n")) == b"base\n"
+
+
+def test_keeping_a_version_again_restarts_its_grace(client, auth):
+  project_id = _project(client, auth)
+  revision = project_versions.keep(project_id, b"reused\n")
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  os.utime(project_versions._blob_path(project_id, revision), (long_ago, long_ago))
+  project_versions.keep(project_id, b"reused\n")
+  project_versions.sweep()
+  assert project_versions.read(project_id, revision) == b"reused\n"
+
+
+def test_versions_of_a_project_deleted_past_recovery_are_removed_after_the_grace(client, auth, db):
+  project_id = _project(client, auth)
+  revision = project_versions.keep(project_id, b"gone\n")
+  folder = project_versions._project_dir(project_id)
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  db.query(models.ProjectChange).filter_by(project_id=project_id).delete()
+  db.query(models.Project).filter_by(id=project_id).delete()
+  db.commit()
+  assert project_versions.sweep().removed_projects == 0  # still within the grace
+  os.utime(project_versions._blob_path(project_id, revision), (long_ago, long_ago))
+  assert project_versions.sweep().removed_projects == 1
+  assert not folder.exists()

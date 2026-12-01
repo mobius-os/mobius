@@ -1997,6 +1997,9 @@ class ProjectChange(Base):
   path = Column(String(2048), nullable=True)
   prior_path = Column(String(2048), nullable=True)
   revision = Column(String(64), nullable=True)
+  # The revision a write replaced, when the writer knew it. Both are readable
+  # from ``project_versions``; NULL for older rows and new files.
+  base_revision = Column(String(64), nullable=True)
   actor_key = Column(String(72), nullable=False)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)

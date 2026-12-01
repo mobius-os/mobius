@@ -717,6 +717,10 @@ class RuntimeSupervisors:
     self._spawn("capacity-monitor", capacity_monitor_loop())
     from app.storage_guard import start_guard
     self._spawn("storage-guard", start_guard(self.settings.data_dir).run())
+    # Kept project file versions outlive their last reference by a grace
+    # period.
+    from app.project_versions import supervise as supervise_project_versions
+    self._spawn("project-versions", supervise_project_versions())
     self._spawn("repair-checkout-gc", self._repair_checkout_gc_loop())
     self._spawn("platform-update-watch", platform_update_watch_loop())
 
