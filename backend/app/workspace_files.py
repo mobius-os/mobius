@@ -223,13 +223,18 @@ def read_file(target: Path, path: str) -> tuple[dict | None, str]:
 
 
 def file_revision(target: Path) -> str | None:
-  """Content identity for one regular file, or ``None`` when it is absent, is
-  not a plain file, or is larger than a workspace file may be.
+  """Content identity for one regular file, or ``None`` when it is absent or
+  is not a plain file.
 
-  The final name is opened without following a link and without blocking, so
-  a link, FIFO or device swapped in at the path (an agent can do this in its
-  own copy between a scan's lstat and here) yields ``None`` rather than being
-  hashed through or waited on, and a file that vanishes reads as absent."""
+  The final name is opened without following a link and without blocking, so a
+  link, FIFO or device swapped in at the path (an agent can do this in its own
+  copy between a scan's lstat and here) yields ``None`` rather than being hashed
+  through or waited on, and a file that vanishes reads as absent. Size is not
+  judged here: the identity of a large regular file is still real, and this
+  helper serves every caller (the project write path, the delete route and live
+  copies, not only the copy's scan), so the scan applies its own size limit
+  rather than this returning ``None`` for a large file. Only a plain file is
+  read, in bounded chunks, so nothing unbounded is held."""
   try:
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
   except OSError:
@@ -246,11 +251,7 @@ def file_revision(target: Path) -> str | None:
     return None
   with os.fdopen(fd, "rb") as handle:  # fdopen now owns the fd and closes it
     digest = hashlib.sha256()
-    read = 0
     for chunk in iter(lambda: handle.read(128 * 1024), b""):
-      read += len(chunk)
-      if read > WRITE_MAX:
-        return None  # grew past the limit since it was sized; treated as oversized elsewhere
       digest.update(chunk)
   return digest.hexdigest()
 

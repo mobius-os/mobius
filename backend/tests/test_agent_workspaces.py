@@ -846,13 +846,45 @@ def test_file_revision_never_blocks_or_follows_a_pipe_or_link(tmp_path):
   assert result["dir"] is None and result["gone"] is None
 
 
-def test_file_revision_refuses_a_file_over_the_limit(tmp_path, monkeypatch):
+def test_file_revision_hashes_a_large_regular_file(tmp_path, monkeypatch):
+  # The size limit belongs to the copy's scan, not file_revision: a large
+  # regular file still has a real identity that the delete route and live
+  # copies depend on, so file_revision does not return None for one over the
+  # cap (that would make a delete silently do nothing and a scan read it gone).
   from app import workspace_files
   monkeypatch.setattr(workspace_files, "WRITE_MAX", 8)
-  (tmp_path / "big.bin").write_bytes(b"x" * 9)
-  (tmp_path / "ok.bin").write_bytes(b"x" * 8)
-  assert workspace_files.file_revision(tmp_path / "big.bin") is None
-  assert workspace_files.file_revision(tmp_path / "ok.bin") == hashlib.sha256(b"x" * 8).hexdigest()
+  big = b"x" * 9
+  (tmp_path / "big.bin").write_bytes(big)
+  assert workspace_files.file_revision(tmp_path / "big.bin") == hashlib.sha256(big).hexdigest()
+
+
+def test_deleting_a_project_file_over_the_hash_cap_still_removes_it(client, auth, db, monkeypatch):
+  # The delete route uses file_revision(target) as the base when no revision is
+  # given; a None base once made the gateway read a large file as already gone.
+  from app import workspace_files
+  project, _mo = _project(client, auth, files={"app.py": "x\n"})
+  root = _root(db, project)
+  (root / "big.bin").write_bytes(b"x" * 50)
+  monkeypatch.setattr(workspace_files, "WRITE_MAX", 8)
+  assert client.delete(f"/api/projects/{project}/file?path=big.bin", headers=auth).status_code == 200
+  assert not (root / "big.bin").exists()
+
+
+def test_a_copy_edit_over_the_hash_cap_is_not_published_as_a_removal(client, auth, db, monkeypatch):
+  # A file under the scan's size check but over file_revision's old cap used to
+  # hash as None, so the scan dropped it and published it as a removal. The
+  # project's own (small) copy hashes fine, so the removal would land; the file
+  # must instead stay in the project as an edit. WRITE_MAX sits between the
+  # project's "file 0\n" (7 bytes) and the larger copy edit.
+  from app import workspace_files
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(4)}
+  project, _mo = _project(client, auth, files=files)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-grow")
+  (ws.folder / "f0.txt").write_text("f0 is a good deal wider now\n")  # over 10 bytes
+  monkeypatch.setattr(workspace_files, "WRITE_MAX", 10)
+  _step(ws)
+  assert (root / "f0.txt").exists()
 
 
 # -- a copy with only already-published removals can be reclaimed ---------------------
