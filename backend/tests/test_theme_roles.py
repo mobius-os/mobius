@@ -431,9 +431,9 @@ def _composed_states():
     # A resting unselected tab: muted text on the page.
     ("resting tab", _prop(_rule("components/Shell/Shell.css", ".shell__tab-open"), "color"),
      "transparent", "var(--bg)"),
-    # The selected row is a bold title with no wash: its text sits on the page.
-    ("active drawer row", _prop(_rule("components/Drawer/Drawer.css", ".drawer__item--active"), "color"),
-     "transparent", "var(--bg)"),
+    # The selected row is a bold title on the selected-tab fill.
+    ("active drawer row", _prop(_rule("components/Drawer/Drawer.css", ".drawer__item.drawer__item--active"), "color"),
+     _prop(_rule("components/Drawer/Drawer.css", ".drawer__item.drawer__item--active"), "background"), "var(--bg)"),
     ("question nudge at rest", _prop(nudge, "color"), _prop(nudge, "background"), "var(--bg)"),
     ("secure receipt (green)",
      _prop(_rule("components/ChatView/SecureInputCard.css", ".secure-card__receipt strong"), "color"),

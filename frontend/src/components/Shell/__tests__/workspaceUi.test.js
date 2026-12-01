@@ -1091,7 +1091,7 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   assert.match(drawer, /projectChip \? ' drawer__row--project-owned'/)
   assert.match(
     drawerCss,
-    /\.drawer__row--project-owned\.drawer__row--active\s*\{[\s\S]*?background:\s*transparent/,
+    /\.drawer__row--project-owned\.drawer__row--active\s*\{[\s\S]*?background:\s*var\(--surface-2\)/,
   )
   assert.match(
     drawerCss,
@@ -1099,11 +1099,14 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   )
 })
 
-test('a selected Recent is its bold title, with no wash and no accent text', () => {
-  const active = drawerCss.match(/\n\.drawer__item--active \{[\s\S]*?\n\}/)?.[0] || ''
+test('a selected Recent is a bold title on the selected-tab fill, with no accent', () => {
+  const active = drawerCss.match(/\n\.drawer__item\.drawer__item--active \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(active, /color: var\(--text\);/)
   assert.match(active, /font-weight: 600;/)
-  assert.doesNotMatch(active, /background/)
+  assert.match(active, /background: var\(--surface-2\);/, 'the selected row is visible at a glance')
+  // It is declared after the pointer hover rule with the same specificity, so
+  // hovering the selected row never swaps its fill for the lighter hover.
+  assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active {') > drawerCss.indexOf('.drawer__item:hover {'))
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
 })
 
