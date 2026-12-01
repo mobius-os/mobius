@@ -235,7 +235,10 @@ open.
   so it never raises a phone keyboard the owner had put away.
 - **Scroll.** While the owner works in an entry (a press or focus on it) the
   chat holds their place on that entry, so a reply streamed nearby, a helper
-  result, or an entry added or settled around it never moves it on screen; a
+  result, or an entry added or settled around it never moves it on screen.
+  Typing in an entry's box holds it even when the view was following; an
+  answer sent from there hands the reply it starts back to following unless
+  the owner scrolled since, as a picked answer keeps following. A
   return to the chat restores a hold on a block sitting mid-conversation
   rather than jumping to the newest text.
 

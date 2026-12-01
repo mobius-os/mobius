@@ -91,6 +91,7 @@ import {
   contentHoldModeFromScroll,
   entryHoldAfterRemoval,
   entryHoldOnWork,
+  followAfterEntryAnswer,
   isQuestionSubmissionMode,
   modeForInlineEditorGrowth,
   modeForInlineEditorReveal,
@@ -327,6 +328,9 @@ export default function useScrollMode({
   // once a newer gesture lands, older work can never regain ownership merely
   // because the gesture timing window later closes.
   const readerIntentVersionRef = useRef(0)
+  // The reader generation at which an owner-requests entry hold replaced
+  // following (holdWorkedEntry), for resumeFollowAfterEntryAnswer.
+  const entryFollowedAtRef = useRef(null)
   // Every mode identity records the reader generation at which it took
   // authority. This orders semantic actions against later physical movement:
   // mode identity alone can say that Jump happened, but not that the reader
@@ -1722,10 +1726,13 @@ export default function useScrollMode({
     // keeps following, so the reply the answers start is followed. A send pin
     // and a question submission keep theirs.
     const holdWorkedEntry = (event) => {
+      const following = modeRef.current?.kind === 'FOLLOW_BOTTOM'
       const hold = entryHoldOnWork(scrollEl, modeRef.current, event.target)
       if (!hold) return
       transitionMode(hold, 'reader:hold-worked-entry')
       rememberAppliedMode(scrollEl)
+      // The hold replaced following: an answer sent from here follows again.
+      if (following) entryFollowedAtRef.current = readerIntentVersionRef.current
     }
     const onInlineEditorFocus = (event) => {
       observeQuestionEditor(event.target)
@@ -2598,6 +2605,19 @@ export default function useScrollMode({
     if (run) run()
   }, [])
 
+  // An answer from the owner-requests block started its turn: the reply is
+  // followed again if the entry hold only replaced following
+  // (followAfterEntryAnswer). Mode only: following moves with the reply.
+  const resumeFollowAfterEntryAnswer = useCallback(() => {
+    const next = followAfterEntryAnswer({
+      mode: modeRef.current,
+      followedAt: entryFollowedAtRef.current,
+      intentVersion: readerIntentVersionRef.current,
+    })
+    entryFollowedAtRef.current = null
+    if (next) transitionMode(next, 'reader:answer-follows-reply')
+  }, [transitionMode])
+
   const composerEdited = useCallback((event) => {
     composerEditRunRef.current?.(event)
   }, [])
@@ -2619,6 +2639,7 @@ export default function useScrollMode({
     freezeQuestionSubmission,
     freezeQueuedSubmission,
     resumeQuestionSubmissionOnResponse,
+    resumeFollowAfterEntryAnswer,
     revealConversationTail,
     revealPendingQuestion,
     revealAnchor,

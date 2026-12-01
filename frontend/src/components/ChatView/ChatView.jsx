@@ -1278,6 +1278,7 @@ export default function ChatView({
     pinning,
     following,
     followLatest,
+    resumeFollowAfterEntryAnswer,
   } = useScrollMode({
     chatId,
     scrollRef,
@@ -4275,10 +4276,11 @@ export default function ChatView({
       setSending(true)
       setServerRunningState(true)
       attachStartedTurn()
+      resumeFollowAfterEntryAnswer()
     }
     onOwnerActivityRef.current?.()
     return data
-  }, [chatId, commitMessages, readOwnerRequests, attachStartedTurn, bridgeHook, setServerRunningState])
+  }, [chatId, commitMessages, readOwnerRequests, attachStartedTurn, bridgeHook, setServerRunningState, resumeFollowAfterEntryAnswer])
 
   // A request with the owner's typed text left the list: read the list once
   // to confirm before that text moves (a late snapshot can lack it).

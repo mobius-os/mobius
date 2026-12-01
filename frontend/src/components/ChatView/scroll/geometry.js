@@ -310,9 +310,12 @@ export function focusAnchorModeFromScroll(
 }
 
 
+const NOT_TEXT_INPUTS = new Set(['button', 'checkbox', 'color', 'file', 'hidden', 'radio', 'range', 'reset', 'submit'])
+
 function _isTextField(target) {
   const tag = typeof target?.tagName === 'string' ? target.tagName.toLowerCase() : ''
-  return tag === 'textarea' || tag === 'input' || target?.isContentEditable === true
+  if (tag === 'input') return !NOT_TEXT_INPUTS.has(String(target.type || 'text').toLowerCase())
+  return tag === 'textarea' || target?.isContentEditable === true
 }
 
 
@@ -330,6 +333,18 @@ export function entryHoldOnWork(scrollEl, mode, target) {
   if (!hold || (hold.key === mode.key && hold.targetKey === mode.targetKey
       && Math.abs(hold.offset - mode.offset) <= 0.5)) return null
   return hold
+}
+
+
+/** After an answer typed in the block starts its turn: following again when
+ * the entry hold replaced following (`followedAt`, the reader generation it
+ * did so at) and the reader has not moved since (`intentVersion`), so the
+ * reply the answer starts is followed as a picked answer's is. Null
+ * otherwise: a reader who scrolled, or held a place before, keeps it. */
+export function followAfterEntryAnswer({ mode, followedAt, intentVersion }) {
+  if (followedAt == null || followedAt !== intentVersion || mode?.kind !== 'ANCHOR_AT') return null
+  if (isQuestionSubmissionMode(mode)) return null
+  return { kind: 'FOLLOW_BOTTOM' }
 }
 
 

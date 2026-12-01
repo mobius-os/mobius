@@ -13,6 +13,7 @@ import {
   applyMode,
   entryHoldAfterRemoval,
   entryHoldOnWork,
+  followAfterEntryAnswer,
   focusAnchorModeFromScroll,
   modeForInlineEditorReveal,
 } from '../scroll/geometry.js'
@@ -241,6 +242,8 @@ test('a press on an entry rebases an ordinary hold onto it, following only from 
   // answers start is followed.
   assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, box).targetKey, 'request:title')
   assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, entries.title.children[0]), null)
+  assert.equal(entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' },
+    Object.create(entries.title.children[2], { tagName: { value: 'INPUT' }, type: { value: 'file' } })), null, 'not a text box')
   assert.equal(entryHoldOnWork(scrollEl, { ...rowHold, questionSubmitBaseMode: null }, box), null)
   assert.equal(entryHoldOnWork(scrollEl, rowHold, entries.title.parentElement.parentElement.parentElement.childList[0]), null,
     'a press outside the panel')
@@ -263,4 +266,20 @@ test('typing in an entry while following holds it, so a reply growing below the 
   restreamed(reply, 900)
   applyMode(scrollEl, hold)
   assert.equal(clientTop(box), before, 'the box stays where it was while the reply grows below')
+})
+
+// Typing in an entry while following holds it (above); the answer sent from
+// there starts a reply below the block, which is followed again, as a picked
+// answer's is, unless the reader moved since.
+test('an answer typed after following hands the reply back to following, unless the reader moved', async () => {
+  const { modeForScrollTransition } = await import('../scroll/policy.js')
+  const { scrollEl, entries } = transcript()
+  scrollEl.scrollTop = 1200
+  const hold = entryHoldOnWork(scrollEl, { kind: 'FOLLOW_BOTTOM' }, entries.title.children[2])
+  const next = followAfterEntryAnswer({ mode: hold, followedAt: 4, intentVersion: 4 })
+  assert.deepEqual(next, { kind: 'FOLLOW_BOTTOM' })
+  assert.equal(modeForScrollTransition(hold, next, 'reader:answer-follows-reply'), next, 'the controller lets it follow')
+  assert.equal(followAfterEntryAnswer({ mode: hold, followedAt: 4, intentVersion: 5 }), null, 'the reader scrolled since')
+  assert.equal(followAfterEntryAnswer({ mode: hold, followedAt: null, intentVersion: 4 }), null, 'the hold did not replace following')
+  assert.equal(followAfterEntryAnswer({ mode: { kind: 'PIN_USER_MSG', cid: 'c' }, followedAt: 4, intentVersion: 4 }), null)
 })
