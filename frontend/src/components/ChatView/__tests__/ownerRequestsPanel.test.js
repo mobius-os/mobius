@@ -521,3 +521,67 @@ test('an answer whose response was lost is not moved to the message box when its
     assert.equal(view.confirms.count, 0)
   } finally { view.panel.unmount() }
 })
+
+test('an agent’s "(Recommended)" shows as a tag beside the label; the answer sent keeps the option as asked', async () => {
+  const pick = {
+    id: 'r-pick', key: 'pick', kind: 'question', revision: 1, prompt: 'Which path?',
+    options: [{ id: '0', label: 'Copy first (Recommended)' }, { id: '1', label: 'Rewrite lazily ( recommended ) ' }, { id: '2', label: 'Recommended reading' }],
+  }
+  const view = mount([pick])
+  try {
+    const first = option(view.tree(), 'Copy first')
+    assert.ok(first, 'the label is shown without the suffix')
+    assert.equal(byClass(first, 'qcard__opt-tag')[0]?.props.children, 'Recommended')
+    assert.ok(option(view.tree(), 'Rewrite lazily'), 'any case, inner and trailing spaces')
+    const plain = option(view.tree(), 'Recommended reading')
+    assert.equal(byClass(plain, 'qcard__opt-tag').length, 0, 'only a trailing "(Recommended)" is a tag')
+    assert.doesNotMatch(text(view.tree()), /\(Recommended\)/i)
+    click(first)
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-pick', revision: 1, selected: ['0'] }])
+    // The record matches the stored label to the option and shows it the same way.
+    const record = renderHook(AnsweredBlock, {
+      chatId: 'panel-chat',
+      answers: [{ key: 'pick', kind: 'question', prompt: 'Which path?', selected: ['Copy first (Recommended)'], asked: { id: 'r-pick', kind: 'question', prompt: 'Which path?', options: pick.options } }],
+    })
+    try {
+      const chosen = option(record.result.current, 'Copy first')
+      assert.equal(chosen.props['aria-checked'], true)
+      assert.equal(byClass(chosen, 'qcard__opt-tag')[0]?.props.children, 'Recommended')
+    } finally { record.unmount() }
+  } finally { view.panel.unmount() }
+})
+
+test('the owner’s own reply is the last row of an entry, numbered after the options', () => {
+  const view = mount([regions, publish, tone])
+  try {
+    for (const id of ['r-regions', 'r-publish']) {
+      const node = entryNode(view, id)
+      const children = elements(node.props.children).filter(child => child.props?.className && /qcard__(opts|answer-row)/.test(child.props.className))
+      assert.deepEqual(children.map(child => child.props.className.split(' ')[0]), ['qcard__opts', 'qcard__answer-row'], `${id}: options, then the reply row`)
+      const options = byClass(children[0], 'qcard__opt').length
+      const marks = byClass(node, 'qcard__mark--num').map(mark => mark.props.children)
+      assert.deepEqual(marks, [...Array.from({ length: options }, (_, i) => i + 1), options + 1], `${id}: the reply row takes the next number`)
+    }
+    assert.equal(editor(view.tree(), 'Which regions?').props.placeholder, 'Something else…')
+    // A free-text question's reply row stands alone, unnumbered.
+    assert.equal(byClass(entryNode(view, 'r-tone'), 'qcard__mark--num').length, 0)
+    assert.equal(editor(view.tree(), 'How formal?').props.placeholder, 'Type your answer…')
+    // The paperclip sits at the end of the reply row.
+    const row = byClass(entryNode(view, 'r-regions'), 'qcard__answer-row')[0]
+    const parts = elements(row.props.children).filter(child => child !== row && /qcard__(composer|attach)/.test(child.props?.className || ''))
+    assert.deepEqual(parts.map(child => child.props.className.split(' ')[0]), ['qcard__composer', 'qcard__attach'])
+  } finally { view.panel.unmount() }
+})
+
+test('Submit is followed by a count of what is answered', () => {
+  const view = mount([tone, regions])
+  try {
+    const count = () => text(byClass(view.tree(), 'owner-requests__count')[0]?.props.children)
+    assert.equal(count(), JSON.stringify([0, ' of ', 2, ' answered']))
+    type(view, 'How formal?', 'Casual')
+    assert.equal(count(), JSON.stringify([1, ' of ', 2, ' answered']))
+    assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers', 'the label keeps its wording')
+  } finally { view.panel.unmount() }
+})
