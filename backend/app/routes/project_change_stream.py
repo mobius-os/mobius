@@ -11,7 +11,8 @@ Protocol (JSON text frames):
 - client, first frame within ``HELLO_TIMEOUT_S``:
   ``{"type": "hello", "token": "...", "after": <cursor or null>}``. The
   token travels in the frame, not the URL, so it never lands in access logs;
-  it is the same owner or project-scoped bearer the HTTP routes accept.
+  it is the same owner or project-scoped bearer the HTTP routes accept, but
+  never an agent key, which no WebSocket accepts.
 - server: ``{"type": "changes", "cursor", "changes", "truncated"}`` at once
   (a ``null`` ``after`` only establishes the cursor, as with polling), then
   whenever the log moves past the cursor. Clients keep the highest cursor
@@ -42,7 +43,8 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, WebSocket
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from app import project_feed
+from app import auth, project_feed
+from app.agent_roles import AgentKey
 from app.config import get_settings
 from app.database import SessionLocal
 from app.deps import resolve_project_principal
@@ -77,6 +79,12 @@ def _page(token: str, project_id: str, after: int | None) -> tuple[str, dict]:
   """(person key, page) for a token still allowed on the project; raises
   ``HTTPException`` when it is not."""
   from app.routes.projects import _presence_actor, _project_for, change_page
+  # Agent keys never open a WebSocket (``AgentKeyScope``), but that
+  # middleware reads only the header and ``?token=``, never this hello. A
+  # project room key is the owner's bearer narrowed only by that allow-list,
+  # so without this it would read every project's change log.
+  if AgentKey.from_claims(auth.decode_access_token(token)) is not None:
+    raise HTTPException(403, "An agent key cannot open a change stream.")
   with SessionLocal() as db:
     principal = resolve_project_principal(token, db)
     project = _project_for(db, project_id, principal, "viewer")

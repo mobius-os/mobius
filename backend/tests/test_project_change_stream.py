@@ -89,6 +89,28 @@ def test_a_page_from_another_site_cannot_open_a_stream(client, auth):
   assert closed.value.code == 4401
 
 
+def test_an_agent_room_key_cannot_open_a_stream(client, auth, db):
+  # The hello is invisible to AgentKeyScope, so the stream itself refuses
+  # agent keys: a shared project's room key would otherwise act as the owner
+  # on every project, including private ones its HTTP routes refuse.
+  from tests.test_project_agent_access import _room_key
+  shared, _member, _mo = _shared(client, auth)
+  private = client.post("/api/projects", headers=auth, json={"name": "Private", "template_id": "blank"}).json()["id"]
+  room_key, _chat, _run = _room_key(db, shared, "edit", "ask", "web")
+  assert client.get(f"/api/projects/{private}/changes",
+                    headers={"Authorization": f"Bearer {room_key}"}).status_code == 403
+  for project, token, opens in ((private, room_key, False), (shared, room_key, False),
+                                (private, _token(auth), True)):
+    with client.websocket_connect(f"/api/projects/{project}/changes/stream") as ws:
+      ws.send_text(json.dumps({"type": "hello", "token": token, "after": None}))
+      if opens:
+        assert json.loads(ws.receive_text())["type"] == "changes"
+        continue
+      with pytest.raises(WebSocketDisconnect) as closed:
+        ws.receive_text()
+    assert closed.value.code == 4401
+
+
 def test_removing_a_collaborator_ends_their_open_stream(client, auth, db):
   project, member_id, mo_token = _shared(client, auth)
   with client.websocket_connect(f"/api/projects/{project}/changes/stream") as ws:
