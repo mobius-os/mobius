@@ -99,6 +99,8 @@ async def project_change_stream(websocket: WebSocket, project_id: str) -> None:
     return
   try:
     hello = json.loads(await asyncio.wait_for(websocket.receive_text(), HELLO_TIMEOUT_S))
+    if not isinstance(hello, dict):  # valid JSON but not an object: refuse, don't crash
+      raise ValueError("bad hello")
     token = hello["token"] if hello.get("type") == "hello" else ""
     after = hello.get("after")
     if not isinstance(token, str) or not token or (after is not None and (type(after) is not int or after < 0)):

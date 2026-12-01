@@ -13,9 +13,10 @@ only the member's project-only token (sealed on the accepted
 When passes run: at once when the shared project's change stream says it
 changed (``routes.project_change_stream``) or this copy's own change log
 moves (``project_feed``); otherwise every ``FAST_S`` while things change,
-slowing to ``IDLE_MAX_S`` when idle (``PUSH_IDLE_MAX_S`` while the stream is
-open) and backing off to ``OFFLINE_MAX_S`` while the shared project cannot
-be reached; ``nudge`` runs one at once.
+slowing to ``IDLE_MAX_S`` when idle and backing off to ``OFFLINE_MAX_S``
+while the shared project cannot be reached; ``nudge`` runs one at once. The
+idle cap stays ``IDLE_MAX_S`` even with the stream open, since the idle pass
+is also the only local-file scan.
 
 One sync pass (``sync_once``), for one copy:
 
@@ -1699,8 +1700,13 @@ async def _sync_until_done(project_id: str, runtime: _Runtime) -> None:
     if outcome.state in ("ended", "stopped"):
       return
     if outcome.state == "connected":
-      idle_max = PUSH_IDLE_MAX_S if runtime.pushed else IDLE_MAX_S
-      delay = FAST_S if outcome.moved else min(delay * 1.5, idle_max)
+      # The idle cap stays at IDLE_MAX_S even while the stream is open: a push
+      # only reports the *remote* side, but this pass is also the only thing
+      # that scans local files, and a project agent's direct edits write no
+      # change-log row (so _follow_local_changes never wakes) until its turn
+      # ends. Slowing the pass would delay those edits reaching the shared
+      # project, against this module's promise that either side syncs at once.
+      delay = FAST_S if outcome.moved else min(delay * 1.5, IDLE_MAX_S)
     else:
       delay = min(max(delay * 2, 5.0), OFFLINE_MAX_S)
     try:

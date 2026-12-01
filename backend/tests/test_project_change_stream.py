@@ -72,7 +72,8 @@ def test_a_stream_without_a_valid_hello_is_closed(client, auth):
   project, _member, _mo = _shared(client, auth)
   for hello in ({"type": "hello", "token": "not-a-token", "after": None},
                 {"type": "hello", "token": _token(auth), "after": -1},
-                {"type": "other"}):
+                {"type": "other"},
+                []):  # valid JSON but not an object: refused, not an unhandled crash
     with client.websocket_connect(f"/api/projects/{project}/changes/stream") as ws:
       ws.send_text(json.dumps(hello))
       with pytest.raises(WebSocketDisconnect) as closed:
@@ -263,3 +264,37 @@ def test_an_edit_arriving_during_a_pass_drives_an_immediate_next_pass(monkeypatc
   asyncio.run(asyncio.wait_for(
     live_copy_sync._sync_until_done("copy-1", runtime), timeout=0.5))
   assert len(sweeps) == 2
+
+
+def test_an_open_stream_keeps_the_idle_pass_at_the_normal_cap(monkeypatch):
+  """The idle pass is the only local-file scan, so even while the shared
+  project's stream is open (``pushed``), its cadence must stay at
+  ``IDLE_MAX_S``. A longer push-fallback cap would delay a project agent's
+  direct edits reaching the shared project, since those write no change-log
+  row to wake ``_follow_local_changes`` until the agent's turn ends."""
+  import asyncio
+
+  from app import live_copy_sync
+
+  runtime = live_copy_sync._Runtime()
+  runtime.pushed = True
+  delays: list[float] = []
+
+  async def fake_sync_once(project_id, *, sweep):
+    return live_copy_sync.Outcome("connected", moved=0)  # idle: nothing moved
+
+  async def fake_wait_for(awaitable, timeout):
+    if asyncio.iscoroutine(awaitable):
+      awaitable.close()  # we never actually wait on the wake here
+    delays.append(timeout)
+    if len(delays) >= 12:  # enough iterations to reach and hold the cap
+      raise asyncio.CancelledError
+    return None
+
+  monkeypatch.setattr(live_copy_sync, "sync_once", fake_sync_once)
+  monkeypatch.setattr(live_copy_sync.asyncio, "wait_for", fake_wait_for)
+  with pytest.raises(asyncio.CancelledError):
+    asyncio.run(live_copy_sync._sync_until_done("copy-1", runtime))
+  assert delays
+  assert max(delays) <= live_copy_sync.IDLE_MAX_S
+  assert delays[-1] == live_copy_sync.IDLE_MAX_S  # it does reach the cap
