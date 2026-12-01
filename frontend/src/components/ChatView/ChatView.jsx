@@ -105,6 +105,7 @@ import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.j
 import SideQuestionCard from './SideQuestionCard.jsx'
 import SharedFolderUploadPrompt from './SharedFolderUploadPrompt.jsx'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
+import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
 import useSideQuestion from './hooks/useSideQuestion.js'
 import ComposerPopover from './ComposerPopover.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
@@ -756,6 +757,10 @@ export default function ChatView({
   const uploadGate = useSharedFolderUploadGate({
     chatId, addFiles: handleComposerAddFiles, appendToComposer,
   })
+  // The question block's file chooser lives with the chat, not the block: a
+  // file chosen while the block moved or was drawn again still lands, on its
+  // entry or, when that entry can no longer take it, in the message box.
+  const ownerAnswerFiles = useOwnerAnswerFiles({ onUnplaced: files => { void uploadGate.addFiles(files) } })
   const composerDraftAside = useMemo(
     () => ({ set: setDraftAside, take: takeDraftBack }),
     [setDraftAside, takeDraftBack],
@@ -6143,7 +6148,8 @@ export default function ChatView({
     matches: (msg, i, key) => messageMatchesKey(msg, offset + i, key),
     rest: ownerBlockRestRef.current?.chatId === chatId ? ownerBlockRestRef.current.key : undefined,
     turnStarting,
-    engaged: ownerBlockEngaged,
+    // A chooser opened from the block keeps the owner in it while it is open.
+    engaged: ownerBlockEngaged || ownerAnswerFiles.picking,
     isTurnStart: msg => isOwnerUserMessage(msg) || isContinuationMessage(msg),
     runningRoot,
     rootOf: assistantReplyRoot,
@@ -6163,7 +6169,7 @@ export default function ChatView({
     ownerQueued: !queueHeld && pendingQueue.pendingMessages.some(isOwnerPendingMessage),
     isOwnerMessage: isOwnerUserMessage,
     answering: ownerBlockHeldCids.length > 0,
-    engaged: ownerBlockEngaged,
+    engaged: ownerBlockEngaged || ownerAnswerFiles.picking,
   })
   const { moves: ownerBlockMoves, after: ownerBlockAfter } = ownerAside
     ? ownerBlockPlace({ ...ownerBlockPlacing, aside: true }) : ownerBlockNatural
@@ -6355,6 +6361,8 @@ export default function ChatView({
       onHeldAnswers={setOwnerBlockHeldCids}
       onRescue={rescueOwnerDraft}
       onConfirmClosed={confirmOwnerRequestsClosed}
+      onPickFiles={ownerAnswerFiles.pick}
+      attachRef={ownerAnswerFiles.attachRef}
       collapsed={ownerAside}
     />
   )
@@ -6414,6 +6422,7 @@ export default function ChatView({
       onDragLeave={fileDragHandlers.onDragLeave}
       onDrop={fileDragHandlers.onDrop}
     >
+      {ownerAnswerFiles.input}
       {fileDropActive && (
         <div className="chat__file-drop-target" aria-hidden="true">
           <div className="chat__file-drop-card">Drop files into the message composer</div>

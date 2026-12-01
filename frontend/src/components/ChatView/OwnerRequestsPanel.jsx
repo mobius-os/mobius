@@ -38,7 +38,8 @@ const PRESS_NOTES = {
   forbidden: 'You can’t restart Möbius from here.',
 }
 // The server's bound on one submission's files, checked as they are attached.
-const MAX_ANSWER_FILES = 20
+export const MAX_ANSWER_FILES = 20
+const fileLimitNote = left => `Answers take at most ${MAX_ANSWER_FILES} files at once; ${left === 1 ? '1 file wasn’t' : `${left} files weren’t`} attached.`
 const SECRET_STATUS = {
   cancelled: 'You cancelled this.',
   consuming: 'Your values went straight to the local process. Waiting for it to finish.',
@@ -86,6 +87,12 @@ function newCid() {
  * `onConfirmClosed()` asks the chat to read its open requests once, when an
  * entry with such text left the list, before that text is moved.
  *
+ * `onPickFiles({ requestId, revision })` opens the chat's file chooser for an
+ * entry (ownerAnswerFiles.jsx: the input lives with the chat, not here, so a
+ * file chosen while the block moved, stepped aside or was drawn again still
+ * arrives); the panel installs on `attachRef` the attach a chosen file is
+ * delivered through, which says whether that entry took it.
+ *
  * `collapsed`: the block has stepped aside because the owner wrote a chat
  * message instead (ownerBlockAside); the chat draws the line that stands for
  * its open entries, and the panel shows only what this tab already sent or
@@ -93,7 +100,7 @@ function newCid() {
  */
 export default function OwnerRequestsPanel({
   chatId, requests, hidden = false, turnActive, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
-  onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed,
+  onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed, onPickFiles, attachRef,
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
@@ -107,8 +114,8 @@ export default function OwnerRequestsPanel({
     initialFiles: saved.files,
     onFilesChange: files => { filesRef.current = files; dispatch({ type: 'files', files }) },
   })
-  const fileInputRef = useRef(null)
-  const attachTargetRef = useRef(null)
+  // Why files offered to an answer were not all attached, shown until the next attach.
+  const [fileNote, setFileNote] = useState('')
   const selectionRef = useRef(null)
   const panelId = useId()
   // Before paint, so a turn's end never shows sent entries both here and in
@@ -225,21 +232,45 @@ export default function OwnerRequestsPanel({
   })
   const view = ownerRequestsView(withLingering(requests, lingering), local)
   const { submit } = view
-  // Stepped aside, only what this tab sent or pressed stays drawn, read-only.
-  const entries = collapsed ? view.entries.filter(entry => !foldsAside(entry)) : view.entries
-  if (!entries.length) return null
 
   function attach(list, request) {
     // The server bounds one submission's files: count those of open entries,
     // not of a request no longer shown (closed elsewhere, or hidden while a
     // barring card is pending, when they must survive its return).
-    const open = new Set(entries.filter(entry => isEditable(entry.state)).map(entry => entry.id))
-    const room = MAX_ANSWER_FILES - filesRef.current.filter(file => open.has(file.group)).length
-    if (room <= 0) return
+    const open = new Set(view.entries.filter(entry => isEditable(entry.state)).map(entry => entry.id))
+    const room = Math.max(0, MAX_ANSWER_FILES - filesRef.current.filter(file => open.has(file.group)).length)
+    const left = list.length - room
+    setFileNote(left > 0 ? fileLimitNote(left) : '')
+    if (!room) return
     // Files belong to the wording they were attached to, like typed text.
     dispatch({ type: 'attach', request })
     void addFiles(list.slice(0, room), request.id)
   }
+  // A chosen file reaches its entry wherever the block now is, stepped aside
+  // included; one the entry can no longer take (closed, sent, in a
+  // submission) is refused, and the chat moves it to the message box.
+  useLayoutEffect(() => {
+    if (!attachRef) return undefined
+    const deliver = ({ requestId }, list) => {
+      const entry = view.entries.find(item => item.id === requestId)
+      if (!entry || !isEditable(entry.state) || !takesFiles(entry.request) || local.submitting) return false
+      attach(list, entry.request)
+      // Focus the chooser took comes back to the paperclip that opened it, so
+      // the owner is still in the block and it does not fold away under them.
+      const active = document.activeElement
+      if (!active || active === document.body) {
+        const clip = [...(rowRef.current?.querySelectorAll?.('[data-request-id]') || [])]
+          .find(node => node.dataset.requestId === requestId)?.querySelector('.qcard__attach')
+        clip?.focus?.({ preventScroll: true })
+      }
+      return true
+    }
+    attachRef.current = deliver
+    return () => { if (attachRef.current === deliver) attachRef.current = null }
+  })
+  // Stepped aside, only what this tab sent or pressed stays drawn, read-only.
+  const entries = collapsed ? view.entries.filter(entry => !foldsAside(entry)) : view.entries
+  if (!entries.length) return null
 
   async function submitAnswers() {
     if (!submit.ready) return
@@ -303,7 +334,7 @@ export default function OwnerRequestsPanel({
                   onInternalNav,
                   chatId,
                   locked: local.submitting,
-                  onAttach: () => { attachTargetRef.current = entry.id; fileInputRef.current?.click() },
+                  onAttach: () => onPickFiles?.({ requestId: entry.id, revision: entry.request.revision }),
                   onPasteFiles: list => attach(list, entry.request),
                   onRemoveFile: removeFile,
                   withFiles: takesFiles(entry.request),
@@ -311,15 +342,7 @@ export default function OwnerRequestsPanel({
           </div>
         ))}
       </div>
-      {!collapsed && entries.some(entry => takesFiles(entry.request)) && (
-        <input ref={fileInputRef} type="file" multiple className="qcard__file-input" aria-label="Attach files to your answer"
-          onChange={event => {
-            const list = Array.from(event.target.files || [])
-            event.target.value = ''
-            const target = entries.find(entry => entry.id === attachTargetRef.current)
-            if (target) attach(list, target.request)
-          }} />
-      )}
+      {fileNote && !collapsed && <div className="qcard__submit-error owner-requests__error" role="status">{fileNote}</div>}
       {submit.visible && !collapsed && (
         <>
           <div className="owner-requests__foot">
