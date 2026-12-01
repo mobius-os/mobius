@@ -115,6 +115,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   const calls = []
   const repairRequests = new Map()
   const sentRepairs = new Set()
+  const prompts = []
   const missingChats = new Set()
   const sessionValues = new Map()
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
@@ -168,7 +169,9 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       return reply({ id: repairRequests.get(id) })
     }
     if (/^\/chats\/agent-\d+\/messages$/.test(path)) {
-      sentRepairs.add(`${path}:${JSON.parse(options.body).cid}`)
+      const { cid, content } = JSON.parse(options.body)
+      sentRepairs.add(`${path}:${cid}`)
+      prompts.push(content)
       return reply({})
     }
     const preview = path.match(/^\/chats\/(repair-[12]|agent-\d+)\?/)
@@ -188,7 +191,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     h('div', { ref: node => { if (node) node.clientWidth = 1400; hostRef.current = node } },
       h('div', { className: 'settings' }, shown && h(Controller))))
   const view = mount(settings(true))
-  return { view, settings, client, update: () => update, calls, repairRequests, sentRepairs, missingChats,
+  return { view, settings, client, update: () => update, calls, repairRequests, sentRepairs, prompts, missingChats,
     setPlatform: value => { platform = { checked_target_sha: reviewedTarget, ...value } },
     setRebuild: value => { rebuild = value },
     holdStatus: () => {
@@ -216,6 +219,20 @@ test('a newly created repair stays followed after its preview closes', async () 
   assert.equal(calls.filter(path => path === '/platform/status').length, count + 2)
   assert.equal(view.container.querySelector('[role="dialog"]'), null)
   assert.ok(button('Check for updates'), 'the completed repair replaces the conflict action')
+})
+
+test('Settings follows and releases the server-bound resolver without opening its preview', async () => {
+  const { button, calls, setPlatform } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
+  await act(async () => {})
+  assert.ok(button('Finish in chat'))
+  const statusReads = () => calls.filter(path => path === '/platform/status').length
+  const before = statusReads()
+  setPlatform({ state: 'up_to_date' })
+  await act(async () => { notifyChatRun('repair-1') })
+  assert.equal(statusReads(), before + 1)
+  assert.ok(button('Check for updates'))
+  await act(async () => { notifyChatRun('repair-1') })
+  assert.equal(statusReads(), before + 1, 'a resolver no longer bound is not followed')
 })
 
 test('an older repair-event status read cannot overwrite Check or its cached result', async () => {
@@ -493,6 +510,37 @@ test('a saved replacement repair still requires matching rebuild completion afte
   setRebuild({ state: 'succeeded', expected_sha: reviewedTarget })
   await act(async () => { notifyChatRun('agent-1') })
   assert.equal(update().repair, null)
+})
+
+test('a blocked replacement uses its own release, not a different release’s failed Apply', async () => {
+  const replacementTarget = 'a'.repeat(40)
+  const { view, settings, update, button, setRebuild, sentRepairs, prompts } = controllerFixture({
+    state: 'available', available: true, installed_release_sha: replacementTarget,
+  })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Apply update'))
+  await act(async () => {})
+  click(view.container.querySelector('.urm__close'))
+  assert.match(update().error, /Example apply error/)
+
+  setRebuild({ state: 'needs_recovery', expected_sha: replacementTarget, operation_id: 'recovery-a' })
+  await act(async () => { update().refreshUpdateStatus() })
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(update().repair?.targetSha, replacementTarget)
+  assert.equal(update().repair?.operation, 'replacement')
+  assert.ok(prompts[0].includes(replacementTarget))
+  assert.ok(!prompts[0].includes(reviewedTarget))
+  assert.ok(!prompts[0].includes('Example apply error'))
+
+  view.rerender(settings(false))
+  view.rerender(settings(true))
+  await act(async () => {})
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(sentRepairs.size, 1)
 })
 
 test('lost Apply recovery can use a successful status read superseded for display', async () => {

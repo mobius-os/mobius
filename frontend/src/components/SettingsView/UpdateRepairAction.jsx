@@ -7,12 +7,17 @@ import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateStat
 
 export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, disabled, buttonRef, confirmedRepair, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
-  const evidence = platformUpdateRepairEvidence({ preview, platform, rebuild, error, errorCode })
+  // Recovery belongs to the blocked replacement, not to an unrelated Apply
+  // review. Use the same evidence for the prompt, fingerprint and chat link.
+  const recovery = rebuild?.state === 'needs_recovery'
+  const review = recovery ? null : preview
+  const evidence = platformUpdateRepairEvidence(recovery
+    ? { rebuild } : { preview: review, platform, rebuild, error, errorCode })
   // The server identifies a source rollback by the failed release. Local
   // request errors, the selected release and restart readiness can all change
   // while that same rollback still needs attention.
-  const rollbackTarget = platform?.state === 'rolled_back' && rebuild?.state !== 'needs_recovery'
-    && (!preview?.target_sha || preview.target_sha === platform.rollback_target_sha)
+  const rollbackTarget = platform?.state === 'rolled_back' && !recovery
+    && (!review?.target_sha || review.target_sha === platform.rollback_target_sha)
     ? platform.rollback_target_sha : null
   const fingerprint = rollbackTarget
     ? errorRecoveryFingerprint('platform-update', JSON.stringify({ rollbackTarget }))
@@ -25,11 +30,11 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
     : attempt?.phase === 'agent-directed' ? attempt.chatId : null
   const reopenChatId = onRepairReady && !(confirmedRepair?.unavailable && confirmedRepair.chatId === previousChatId)
     ? previousChatId : null
-  const replacementTarget = !rollbackTarget && !preview ? evidence.replacement?.expected_sha : null
+  const replacementTarget = !rollbackTarget && !review ? evidence.replacement?.expected_sha : null
   const openConfirmedChat = onRepairReady ? chatId => onRepairReady(chatId, fingerprint, {
-    preview, targetSha: rollbackTarget || preview?.target_sha || replacementTarget,
-    operation: replacementTarget ? 'replacement' : preview?.operation,
-    kind: !rollbackTarget && (reviewedUpdateUsesContainerRebuild(preview) || evidence.replacement) ? 'rebuild' : 'apply',
+    preview: review, targetSha: rollbackTarget || review?.target_sha || replacementTarget,
+    operation: replacementTarget ? 'replacement' : review?.operation,
+    kind: !rollbackTarget && (reviewedUpdateUsesContainerRebuild(review) || evidence.replacement) ? 'rebuild' : 'apply',
   }) : undefined
   const start = async () => {
     if (reopenChatId) return openConfirmedChat(reopenChatId)

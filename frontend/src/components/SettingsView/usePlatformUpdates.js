@@ -106,6 +106,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [slow, setSlow] = useState(false)
   const [failedUpdate, setFailedUpdate] = useState(null)
   const [repair, setRepair] = useState(readRepairLink)
+  const [unavailableChatId, setUnavailableChatId] = useState(null)
   const pending = useRef(false)
   // Reads and confirmed action results share a sequence. A passive request
   // can be in flight when Check, Apply, or a replacement commits newer state.
@@ -165,6 +166,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     refreshUpdateStatus()
   }, [refreshUpdateStatus])
   const forgetRepairChat = useCallback(chatId => {
+    setUnavailableChatId(chatId)
     setRepair(previous => previous?.chatId === chatId && !previous.unavailable
       ? { ...previous, unavailable: true } : previous)
   }, [])
@@ -178,26 +180,31 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   // reconnect or finishing run can be what restores authoritative status.
   const repairChatId = repair?.unavailable || (observedRepairTarget && !currentRepair) ? null : repair?.chatId
   const repairPreview = failedUpdate?.preview || repair?.preview
-  const reviewedRepairKind = failedUpdate?.kind || repair?.kind || 'apply'
+  const boundResolverId = platform?.conflict_chat_id
+  const resolverChatMissing = !!(boundResolverId && boundResolverId === unavailableChatId)
+  const resolverChatId = resolverChatMissing ? null : boundResolverId
   useEffect(() => {
-    if (!active || !repairChatId) return undefined
-    // The repair outlives its preview. Reopening the system stream also
-    // refreshes status if a repair finished during a disconnect.
-    return subscribeChatRun(repairChatId, refreshUpdateStatus)
-  }, [active, repairChatId, refreshUpdateStatus])
+    if (!active) return undefined
+    // Follow the server-bound resolver even if its preview was never opened.
+    // Generic repairs have their own confirmed chat and can overlap it.
+    const chatIds = new Set([resolverChatId, repairChatId].filter(Boolean))
+    const unsubscribe = [...chatIds].map(id => subscribeChatRun(id, refreshUpdateStatus))
+    return () => unsubscribe.forEach(stop => stop())
+  }, [active, resolverChatId, repairChatId, refreshUpdateStatus])
 
   useEffect(() => {
-    // A chat event is a reason to read status, not proof the repair worked.
-    // Retire this error only after the actual reviewed target is current.
-    const target = repairPreview?.target_sha || repair?.targetSha
-    if (!target || busy || platform?.status_unavailable || platform?.state !== 'up_to_date'
+    // A chat event only prompts a read. Settle each operation against its
+    // own completion evidence, even if an Apply failed beside a replacement.
+    if (busy || platform?.status_unavailable || platform?.state !== 'up_to_date'
       || platform.unfinished_update || platform.activation?.required_actions?.length
-      || platform.contained_upstream_sha !== target) return
-    if (rebuild?.state === 'needs_recovery' || (reviewedRepairKind === 'rebuild'
-      && (rebuild?.status_unavailable || rebuild?.state !== 'succeeded' || rebuild.expected_sha !== target))) return
-    if (failedUpdate) clearError()
-    setRepair(previous => previous?.targetSha === target ? null : previous)
-  }, [busy, clearError, failedUpdate, platform, rebuild, repair, repairPreview, reviewedRepairKind])
+      || rebuild?.state === 'needs_recovery') return
+    const completed = (target, kind) => target && platform.contained_upstream_sha === target
+      && (kind !== 'rebuild' || (!rebuild?.status_unavailable && rebuild?.state === 'succeeded' && rebuild.expected_sha === target))
+    if (completed(failedUpdate?.preview.target_sha, failedUpdate?.kind)) clearError()
+    if (completed(repair?.targetSha, repair?.kind)) {
+      setRepair(previous => previous === repair ? null : previous)
+    }
+  }, [busy, clearError, failedUpdate, platform, rebuild, repair])
 
   useEffect(() => {
     if (!active) return
@@ -409,9 +416,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       else setPhase('idle')
     } finally { pending.current = false }
   }
-
-  const boundResolverId = platform?.conflict_chat_id
-  const resolverChatMissing = !!(boundResolverId && repair?.unavailable && repair.chatId === boundResolverId)
 
   // Open a known resolver without a write. Starting or resuming is a separate
   // explicit click, including when a preview proved the bound chat was deleted.

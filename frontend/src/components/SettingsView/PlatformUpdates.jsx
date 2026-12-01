@@ -127,10 +127,10 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     update.followRepairChat?.(chatId, fingerprint, context)
     openRepairPreview(chatId, opener)
   }
-  async function resolveInPreview(agent) { showRepairChat(await update.resolve(agent)) }
+  async function resolveInPreview(agent) { openRepairPreview(await update.resolve(agent)) }
   async function resumeInPreview(event) {
     const opener = event.currentTarget
-    showRepairChat(await update.resume(), null, null, opener)
+    openRepairPreview(await update.resume(), opener)
   }
   function openFullChat(chatId) {
     restoreFocus.current = false
