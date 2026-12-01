@@ -183,6 +183,23 @@ test('the panel is never the tail fallback nor a stored reading position', async
   assert.equal(_validateSavedMode(hold, [], scrollEl).key, 'a-live', 'an entry hold is stored as the tail')
 })
 
+// The block stays where it was asked while the agent writes below it after an
+// answer: returning to the chat comes back to the entry, not the newest text.
+test('a hold on the block with the conversation going on below it is restored there', async () => {
+  const { _validateSavedMode } = await import('../scroll/restore.js')
+  const { scrollEl, list, panel, entries } = transcript()
+  list.remove(panel)
+  list.childList.splice(2, 0, panel)
+  panel.parentElement = list
+  scrollEl.scrollTop = 1300
+  const hold = focusAnchorModeFromScroll(scrollEl, entries.tone)
+  assert.equal(hold.key, 'owner-requests')
+  const restored = _validateSavedMode(hold, [], scrollEl)
+  assert.equal(restored.key, 'owner-requests', 'the place in the conversation, not the tail')
+  assert.equal(restored.targetKey, 'request:tone')
+})
+
+
 test('the entry holding focus is the place even when another entry is first in view', () => {
   const { scrollEl, entries } = transcript()
   scrollEl.scrollTop = 1400

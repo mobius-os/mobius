@@ -18,6 +18,13 @@ export function readingLayoutPending(scrollEl) {
   return !!scrollEl?.querySelector?.('[data-reading-layout-pending="true"]')
 }
 
+/** Whether a conversation row follows `row` in the transcript. */
+function _rowFollowedByConversation(scrollEl, row) {
+  const rows = [...(scrollEl?.querySelectorAll?.('.chat__msg[data-key]') || [])]
+  const at = rows.indexOf(row)
+  return at >= 0 && rows.slice(at + 1).some(next => !row.contains?.(next) && !next.hasAttribute?.('data-anchor-entries'))
+}
+
 /** Validates a saved ScrollMode against current state. A valid reader anchor
  * is exact. With no resolvable location, show the latest real content once as
  * a settled ANCHOR_AT — never FOLLOW_BOTTOM. */
@@ -46,9 +53,13 @@ export function _validateSavedMode(saved, messages, scrollEl) {
     // Enforce the same content-intersection invariant used by spacer sizing,
     // self-healing every off-content restore to the real tail.
     const durable = _durableSubmissionMode(saved)
-    // A hold on the owner-requests panel's entries is live, like following:
-    // the panel is not a transcript message, so it is stored as the tail.
-    if (_anchorRow(scrollEl, durable.key)?.hasAttribute?.('data-anchor-entries')) return holdBottom()
+    // A hold on the owner-requests block's entries at the end of the
+    // conversation is live, like following: the block is not a transcript
+    // message, so it is stored as the tail. One with the conversation going
+    // on below it (the agent writing after an answer) is a place in the
+    // conversation like any other, and is restored there.
+    const row = _anchorRow(scrollEl, durable.key)
+    if (row?.hasAttribute?.('data-anchor-entries') && !_rowFollowedByConversation(scrollEl, row)) return holdBottom()
     const target = _anchorEl(scrollEl, durable)
     return _anchorModeIntersectsContent(target, durable, scrollEl?.clientHeight)
       ? durable
