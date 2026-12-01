@@ -220,3 +220,10 @@ def test_frontend_evidence_missing_does_not_hide_backend_evidence():
   report = lt.compare(["backend/tests/test_a.py", "frontend/src/a.test.js"], before, after)
   assert report["regressions"] == ["tests.test_a::test_a"]
   assert report["status"] == "regression"
+
+
+def test_a_run_deferred_by_test_admission_is_reported_as_deferred_for_ram(tmp_path):
+  (tmp_path / "scripts").mkdir()
+  (tmp_path / "scripts/wt-pytest.sh").write_text("exit 75\n")
+  run = lt._run_backend(tmp_path, ["tests/test_a.py"], lt.time.monotonic() + 60)
+  assert run.unavailable == "local tests deferred for RAM (exit 75)"

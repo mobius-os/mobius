@@ -2,9 +2,20 @@
 """Size local test runs to the memory actually free, one heavy run at a time.
 
 ``scripts/wt-pytest.sh`` and ``scripts/wt-npm.sh`` call this before starting a
-suite. A focused run (backend: explicit test files and no ``-n``; frontend: a
-script that does not fan out over ``MOBIUS_TEST_CONCURRENCY``) passes straight
-through: it is cheap and never waits. Every other run is heavy and must
+suite. Every test run starts only below the background memory line, the line
+at which helper and scheduled agent turns stop starting.
+
+A focused run (backend: explicit test files and no ``-n``; frontend: a test
+script that does not fan out over ``MOBIUS_TEST_CONCURRENCY``, or ``exec``/``x``
+running ``node --test``) takes no lock, so several run side by side. It
+measures once and starts when one worker's estimate fits under the line;
+otherwise it waits like a heavy run and is refused with exit 75. When memory
+cannot be measured it starts at once. A new run takes seconds to grow to its
+estimate, and runs that measure within that window cannot see one another:
+N focused runs starting together can overshoot the line by up to N-1 worker
+estimates. That is the price of not serialising them.
+
+Every other run is heavy and must
 
 1. hold the container-wide heavy-run lock, so only one full or multi-worker
    suite runs at a time across all chats and worktrees; and
@@ -20,7 +31,8 @@ worker fits, or another heavy run holds the lock, the run waits up to
 ``MOBIUS_HEAVY_TEST_WAIT`` seconds and is then refused with exit 75.
 
 ``MOBIUS_TEST_WORKERS=<n>`` is the explicit override for a human on a
-dedicated machine: it skips the memory measurement but still takes the lock.
+dedicated machine: it skips the memory measurement (focused runs then start at
+once) but a heavy run still takes the lock.
 """
 
 from __future__ import annotations
@@ -319,16 +331,25 @@ def admit_workers(
       raise Refused(f"{WORKERS_OVERRIDE_ENV} must be a whole number, not {override!r}") from None
     return WorkerPlan(workers, f"{WORKERS_OVERRIDE_ENV}={workers} (memory not measured)")
   deadline = clock() + wait_seconds
+  announced = False
   while True:
     plan = plan_workers(requested, measure(), per_worker_bytes)
     if plan.workers >= 1:
       return plan
     if clock() >= deadline:
       raise Refused(
-        f"not enough free memory for even one test worker ({plan.reason}).\n"
-        "  Run focused test files, wait for other work to finish, or use the"
-        " hosted pull-request checks."
+        "free RAM below the background line is under one test worker"
+        f" ({per_worker_bytes // MIB} MiB).\n"
+        f"  {plan.reason}.\n"
+        "  Retry after other work finishes, or use the hosted pull-request checks."
       )
+    if not announced:
+      print(
+        f"test-admission: waiting up to {int(wait_seconds)}s for RAM to fall"
+        " below the background line",
+        file=sys.stderr,
+      )
+      announced = True
     sleep(min(POLL_SECONDS, max(0.0, deadline - clock())))
 
 
@@ -348,7 +369,24 @@ def _admit_heavy(lock_fd: int) -> float:
   return max(0.0, wait - (time.monotonic() - started))
 
 
-def main(argv: list[str]) -> int:
+def admit_focused(per_worker_bytes: int, *, measure) -> None:
+  """Start a focused run once one worker fits; it never takes the heavy lock."""
+  admit_workers(1, per_worker_bytes, measure=measure, wait_seconds=_wait_seconds())
+
+
+def npm_runs_tests(args: list[str]) -> bool:
+  """A test script, or ``exec``/``x`` running ``node --test`` directly (the
+  platform update's local change tests run that way)."""
+  name = npm_script_name(args)
+  if name is not None:
+    return name == "test" or name.startswith("test:")
+  if not args or args[0] not in ("exec", "x"):
+    return False
+  command = args[args.index("--") + 1:] if "--" in args else args[1:]
+  return bool(command) and command[0] == "node" and "--test" in command
+
+
+def main(argv: list[str], *, measure=measure_capacity) -> int:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("runner", choices=("pytest", "npm"))
   parser.add_argument("--lock-fd", type=int, required=True)
@@ -371,13 +409,15 @@ def main(argv: list[str]) -> int:
         remaining = _admit_heavy(options.lock_fd)
         plan = admit_workers(
           run.requested if run.requested != 0 else 1,
-          BACKEND_XDIST_WORKER_BYTES, measure=measure_capacity, wait_seconds=remaining,
+          BACKEND_XDIST_WORKER_BYTES, measure=measure, wait_seconds=remaining,
         )
         if run.requested == 0:
           print(f"{label}: heavy run, in-process ({plan.reason})", file=sys.stderr)
         else:
           out = [*run.args, "-n", str(plan.workers)]
           print(f"{label}: running {plan.workers} xdist workers ({plan.reason})", file=sys.stderr)
+      else:
+        admit_focused(BACKEND_XDIST_WORKER_BYTES, measure=measure)
       sys.stdout.write("".join(f"{arg}\0" for arg in out))
       return 0
 
@@ -387,9 +427,11 @@ def main(argv: list[str]) -> int:
       scripts = {}
     if npm_script_is_concurrent(npm_script_name(args), scripts):
       remaining = _admit_heavy(options.lock_fd)
-      plan = admit_workers(None, FRONTEND_TEST_WORKER_BYTES, measure=measure_capacity, wait_seconds=remaining)
+      plan = admit_workers(None, FRONTEND_TEST_WORKER_BYTES, measure=measure, wait_seconds=remaining)
       print(f"{label}: test concurrency {plan.workers} ({plan.reason})", file=sys.stderr)
       sys.stdout.write(str(plan.workers))
+    elif npm_runs_tests(args):
+      admit_focused(FRONTEND_TEST_WORKER_BYTES, measure=measure)
     return 0
   except Refused as refusal:
     print(f"{label}: refusing to start: {refusal}", file=sys.stderr)

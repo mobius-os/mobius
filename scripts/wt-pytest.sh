@@ -225,12 +225,14 @@ else
   exit 78
 fi
 
-# Heavy-run admission, always on. A focused run (named test files, no -n) passes
-# through untouched. A full or multi-worker run takes the container-wide
-# heavy-run lock and gets its xdist worker count from the memory actually free
-# minus the owner's reserve: `-n auto` and `-n N` are translated into that cap,
-# never passed through. The admission tool belongs to this runner's checkout,
-# like the runner itself; it reads the tested checkout only to classify args.
+# Test-run admission, always on. A focused run (named test files, no -n) keeps
+# its arguments and takes no lock, but starts only when one worker fits under
+# the background memory line (else it waits, then exits 75). A full or
+# multi-worker run takes the container-wide heavy-run lock and gets its xdist
+# worker count from the memory actually free minus the owner's reserve: `-n
+# auto` and `-n N` are translated into that cap, never passed through. The
+# admission tool belongs to this runner's checkout, like the runner itself; it
+# reads the tested checkout only to classify args.
 # Descriptor 8 holds the lock until this wrapper and pytest exit (xdist
 # workers do not inherit it). Exit 75 means "not now": retry, run focused
 # files, or use hosted CI. See backend/scripts/heavy_test_admission.py.

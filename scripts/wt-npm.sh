@@ -24,9 +24,10 @@ fi
 # container-wide heavy-run lock shared with wt-pytest.sh and gets its
 # concurrency from the memory actually free minus the owner's reserve; an
 # inherited MOBIUS_TEST_CONCURRENCY is replaced when admitted, and
-# MOBIUS_TEST_WORKERS is the explicit override. Other commands, including the
-# :file scripts, pass through without the lock. Exit 75 means "not now". See
-# backend/scripts/heavy_test_admission.py.
+# MOBIUS_TEST_WORKERS is the explicit override. Other test scripts, including
+# the :file scripts, and `exec -- node --test` take no lock but start only when
+# one worker fits under the background memory line; non-test commands pass
+# through. Exit 75 means "not now". See backend/scripts/heavy_test_admission.py.
 # The tool is found in a checkout, not beside this script: pre-push runs a copy
 # of this file from the Git hooks directory. The checkout under test comes
 # first, then the main checkout (for an older branch that predates the tool).

@@ -46,6 +46,9 @@ FRONTEND_RUNNER = "scripts/wt-npm.sh"
 # which module loader. Reading them keeps package.json the one definition.
 FRONTEND_SUITES = ("test:lib", "test:hooks")
 TIMEOUT_SECONDS = 600
+# Both runners exit 75 when test admission defers the run because free RAM is
+# below the background line (backend/scripts/heavy_test_admission.py).
+DEFERRED_FOR_RAM_EXIT = 75
 _SCRUBBED_ENV = (
   "PYTHONPATH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
   "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE",
@@ -246,6 +249,8 @@ def _run_process(repo: Path, argv: list[str], runtime: Path, deadline: float) ->
     except ProcessLookupError:
       pass
     proc.wait()
+  if proc.returncode == DEFERRED_FOR_RAM_EXIT:
+    return f"local tests deferred for RAM (exit {DEFERRED_FOR_RAM_EXIT})"
   return proc.returncode
 
 

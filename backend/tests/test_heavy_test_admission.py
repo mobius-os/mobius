@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -130,7 +131,7 @@ def test_admission_waits_a_bounded_time_then_refuses_when_no_worker_fits(monkeyp
   )
   assert plan.workers == 2
 
-  with pytest.raises(admission.Refused, match="not enough free memory"):
+  with pytest.raises(admission.Refused, match="under one test worker"):
     admission.admit_workers(
       None, PER_WORKER, measure=lambda: _capacity(4, 3.5), wait_seconds=30,
       clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s),
@@ -153,6 +154,166 @@ def test_a_second_heavy_run_is_refused_while_the_first_holds_the_lock(tmp_path):
       admission.acquire_heavy_lock(second.fileno(), wait_seconds=0)
     fcntl.flock(first.fileno(), fcntl.LOCK_UN)
     admission.acquire_heavy_lock(second.fileno(), wait_seconds=0)
+
+
+# --- focused runs: sized to free RAM, never locked -------------------------
+
+
+@pytest.fixture
+def held_heavy_lock(tmp_path):
+  """A heavy run holds the container-wide lock; yields a second descriptor on
+  the same lock file, as the wrapper passes to a focused run."""
+  lock = tmp_path / "heavy.lock"
+  with open(lock, "a") as heavy, open(lock, "a") as focused:
+    admission.acquire_heavy_lock(heavy.fileno(), wait_seconds=0)
+    yield focused.fileno()
+
+
+@pytest.fixture
+def frontend(tmp_path):
+  scripts = json.loads((REPO / "frontend" / "package.json").read_text())["scripts"]
+  (tmp_path / "frontend").mkdir()
+  (tmp_path / "frontend" / "package.json").write_text(json.dumps({"scripts": scripts}))
+  return tmp_path / "frontend"
+
+
+@pytest.fixture
+def no_override(monkeypatch):
+  """No override, a short real wait, and a fixed background line at 70% of the
+  limit, so these figures do not move with the owner's reserve policy."""
+  monkeypatch.delenv(admission.WORKERS_OVERRIDE_ENV, raising=False)
+  monkeypatch.setenv(admission.WAIT_ENV, "0.05")
+  monkeypatch.setattr(admission, "background_memory_line_bytes", lambda limit: int(limit * 0.7))
+
+
+def _focused_pytest(lock_fd, backend, measure):
+  return admission.main(
+    ["pytest", "--lock-fd", str(lock_fd), "--backend-dir", str(backend),
+     "--", "tests/test_one.py", "-q"],
+    measure=measure,
+  )
+
+
+def _focused_npm(lock_fd, frontend, measure):
+  return admission.main(
+    ["npm", "--lock-fd", str(lock_fd), "--frontend-dir", str(frontend),
+     "--", "run", "-s", "test:lib:file", "--", "src/lib/x.test.js"],
+    measure=measure,
+  )
+
+
+def _npm_exec_node_test(lock_fd, frontend, measure):
+  """How the platform update's local change tests run frontend files."""
+  return admission.main(
+    ["npm", "--lock-fd", str(lock_fd), "--frontend-dir", str(frontend),
+     "--", "exec", "--no", "--", "node", "--loader=./x.mjs", "--test",
+     "--test-concurrency=1", "src/lib/x.test.js"],
+    measure=measure,
+  )
+
+
+def test_a_focused_run_with_room_starts_at_once_while_a_heavy_run_holds_the_lock(
+  no_override, held_heavy_lock, backend, frontend, capsys,
+):
+  readings = []
+  measure = lambda: readings.append(1) or _capacity(10, 2)  # noqa: E731
+  assert _focused_pytest(held_heavy_lock, backend, measure) == 0
+  assert capsys.readouterr().out == "tests/test_one.py\0-q\0"
+  assert _focused_npm(held_heavy_lock, frontend, measure) == 0
+  assert capsys.readouterr().out == ""  # no concurrency, so no lock kept by wt-npm
+  assert len(readings) == 2  # one measurement each, no polling
+
+
+def test_a_focused_run_without_room_waits_then_is_refused_with_exit_75(
+  no_override, held_heavy_lock, backend, frontend, capsys,
+):
+  # 4 GiB: background line 2.8 GiB, 2.6 GiB in use leaves less than one worker.
+  for run, tree, worker_mib in (
+    (_focused_pytest, backend, 650), (_focused_npm, frontend, 900),
+    (_npm_exec_node_test, frontend, 900),
+  ):
+    readings = []
+    full = lambda: readings.append(1) or _capacity(4, 2.6)  # noqa: E731
+    assert run(held_heavy_lock, tree, full) == admission.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert (
+      f"free RAM below the background line is under one test worker ({worker_mib} MiB)"
+    ) in err
+    assert "2.6 GiB" in err  # the measured figures are kept
+    assert "Retry after other work finishes, or use the hosted pull-request checks" in err
+    assert "focused" not in err
+    assert "waiting up to" in err
+    assert len(readings) >= 2  # it re-measured before giving up
+
+
+def test_a_focused_run_starts_when_room_returns_within_the_wait(no_override):
+  now = [0.0]
+  readings = iter([_capacity(4, 2.6), _capacity(4, 2.6), _capacity(4, 1.5)])
+  admission.admit_workers(
+    1, PER_WORKER, measure=lambda: next(readings), wait_seconds=30,
+    clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s),
+  )
+  assert 0 < now[0] < 30
+
+
+def test_focused_runs_proceed_side_by_side_while_ram_has_room_for_each(
+  no_override, held_heavy_lock, backend,
+):
+  """No focused run waits on another: each is admitted on the RAM left after
+  those already running, and only the one that does not fit is refused."""
+  running = []
+
+  def measure():  # each admitted run is using one worker's estimate
+    return admission.Capacity(
+      cpu_workers=8, limit_bytes=4 * GIB,
+      working_set_bytes=int(1.2 * GIB) + len(running) * PER_WORKER,
+    )
+
+  # 4 GiB: background line 2.8 GiB, 1.2 GiB idle leaves room for two runs.
+  for _ in range(2):
+    assert _focused_pytest(held_heavy_lock, backend, measure) == 0
+    running.append("run")
+  assert _focused_pytest(held_heavy_lock, backend, measure) == admission.EXIT_REFUSED
+
+
+def test_a_focused_run_starts_at_once_when_memory_cannot_be_measured(
+  no_override, monkeypatch, held_heavy_lock, backend, frontend,
+):
+  monkeypatch.setenv(admission.WAIT_ENV, "30")
+  readings = []
+  unknown = lambda: readings.append(1) or admission.Capacity(cpu_workers=8)  # noqa: E731
+  started = time.monotonic()
+  assert _focused_pytest(held_heavy_lock, backend, unknown) == 0
+  assert _npm_exec_node_test(held_heavy_lock, frontend, unknown) == 0
+  assert len(readings) == 2  # one reading each: neither polled for room
+  assert time.monotonic() - started < 5  # well inside one poll interval
+
+
+def test_npm_exec_of_node_test_is_a_focused_test_run(no_override, held_heavy_lock, frontend):
+  readings = []
+  measure = lambda: readings.append(1) or _capacity(10, 2)  # noqa: E731
+  assert _npm_exec_node_test(held_heavy_lock, frontend, measure) == 0
+  assert len(readings) == 1
+  assert admission.npm_runs_tests(["x", "node", "--test", "a.test.js"])
+  assert not admission.npm_runs_tests(["exec", "--", "node", "scripts/build.mjs"])
+  assert not admission.npm_runs_tests(["exec", "--", "eslint", "--test"])
+
+
+def test_explicit_worker_override_starts_a_focused_run_without_measuring(
+  monkeypatch, held_heavy_lock, backend,
+):
+  monkeypatch.setenv(admission.WORKERS_OVERRIDE_ENV, "1")
+  assert _focused_pytest(
+    held_heavy_lock, backend, lambda: pytest.fail("measured"),
+  ) == 0
+
+
+def test_non_test_npm_commands_are_not_admitted(no_override, held_heavy_lock, frontend):
+  for args in (["run", "build"], ["ci"], ["run", "lint"]):
+    assert admission.main(
+      ["npm", "--lock-fd", str(held_heavy_lock), "--frontend-dir", str(frontend), "--", *args],
+      measure=lambda: pytest.fail("measured"),
+    ) == 0
 
 
 _CONCURRENCY_PROBE = (
