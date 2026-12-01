@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, editor, elements, fakeForm, option, renderHook,
-  submit, text, tick,
+  AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
+  option, renderHook, submit, text, tick, useOwnerAnswerFiles,
 } from './ownerCardHarness.js'
 
 // The owner-requests block: the chat's open requests as one block in the
@@ -26,8 +26,11 @@ const secret = {
 
 // A panel whose server is a recorder: `sent` lists every answers body and
 // `presses` every Restart now; `answer` decides each submission's outcome.
-function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }) } = {}) {
+// `picks` lists every chooser the block opened; `attachRef` is the chat's,
+// kept across mounts as the chat view keeps it.
+function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }), attachRef = { current: null } } = {}) {
   const sent = []
+  const picks = []
   const presses = []
   const rescued = []
   const held = []
@@ -39,10 +42,12 @@ function mount(requests, { answer = () => ({ status: 'started' }), press = () =>
     onRescue: rescue => rescued.push({ ...rescue, files: rescue.files.map(file => file.name) }),
     onHeldAnswers: cids => held.push(cids),
     onConfirmClosed: () => { confirms.count += 1 },
+    onPickFiles: target => picks.push(target),
+    attachRef,
   }
   const panel = renderHook(OwnerRequestsPanel, props)
   return {
-    panel, sent, presses, rescued, held, confirms,
+    panel, sent, presses, rescued, held, confirms, picks, attachRef,
     tree: () => panel.result.current,
     show: next => { Object.assign(props, next); panel.rerender(props) },
   }
@@ -415,15 +420,11 @@ test('a tap on the paperclip opens the chooser for that entry, and the chosen fi
   const view = mount([tone, publish])
   try {
     const clip = () => byClass(entryNode(view, 'r-publish'), 'qcard__attach')[0]
-    // The tap opens the one file input, for this entry; the chosen file is
+    // The tap opens the chat's chooser for this entry; the chosen file is
     // attached to it and sent with its answer.
-    const input = byClass(view.tree(), 'qcard__file-input')[0]
-    const ref = input.ref || input.props.ref
-    let opened = 0
-    ref.current = { click: () => { opened += 1 } }
     click(clip())
-    assert.equal(opened, 1, 'the chooser opens')
-    byClass(view.tree(), 'qcard__file-input')[0].props.onChange({ target: { files: [new File(['png'], 'shot.png', { type: 'image/png' })], value: 'x' } })
+    assert.deepEqual(view.picks, [{ requestId: 'r-publish', revision: 1 }], 'the chooser opens for this entry')
+    assert.equal(view.attachRef.current(view.picks[0], [new File(['png'], 'shot.png', { type: 'image/png' })]), true)
     await tick(); await tick()
     assert.deepEqual(filesOf(view, 'r-publish').props.files.map(file => file.name), ['shot.png'])
     assert.deepEqual(filesOf(view, 'r-tone').props.files, [])
@@ -725,4 +726,109 @@ test('the folded line names what was asked and opens to it, read-only', () => {
     } finally { inner.unmount() }
   } finally { line.unmount() }
   assert.equal(renderHook(AsideTrace, { rowKey: 'k', asked: [] }).result.current, null)
+})
+
+// On a phone the chooser sends the page to the background; meanwhile the
+// list is read again, the block steps aside or moves, or is drawn again from
+// scratch. The chooser belongs to the chat (ownerAnswerFiles.jsx), so the
+// file still lands: on its entry wherever the block now is, or in the message
+// box when that entry can no longer take it. Never lost.
+const pdf = name => new File(['pdf'], name, { type: 'application/pdf' })
+
+test('chooser opened, page hidden and shown, list refreshed, block stepped aside and drawn again: the file lands on its entry', async () => {
+  const server = uploadServer()
+  server.release()
+  const attachRef = { current: null }
+  let view = mount([tone, publish], { attachRef })
+  const unplaced = []
+  try {
+    click(byClass(entryNode(view, 'r-tone'), 'qcard__attach')[0])
+    const target = view.picks[0]
+    assert.deepEqual(target, { requestId: 'r-tone', revision: 1 })
+    // The list read again on return, the block stepped aside, then drawn anew.
+    view.show({ requests: [{ ...tone }, { ...publish }], collapsed: true })
+    view.panel.unmount()
+    view = mount([{ ...tone }, { ...publish }], { attachRef })
+    assert.equal(deliverAnswerFiles(target, [pdf('scan.pdf')], attachRef.current, files => unplaced.push(...files)), 'entry')
+    await tick(); await tick()
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['scan.pdf'])
+    assert.deepEqual(unplaced, [])
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('a file chosen for a block stepped aside is kept on its entry for when the block is offered again', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone, publish])
+  try {
+    view.show({ collapsed: true })
+    assert.equal(view.attachRef.current({ requestId: 'r-tone', revision: 1 }, [pdf('aside.pdf')]), true)
+    await tick(); await tick()
+    view.show({ collapsed: false })
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['aside.pdf'])
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('a file for an entry closed, sent or gone while the chooser was open moves to the message box', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone, publish])
+  const unplaced = []
+  const toBox = files => unplaced.push(...files.map(file => file.name))
+  try {
+    // Closed elsewhere: two lists in a row lack it.
+    view.show({ requests: [publish] })
+    view.show({ requests: [{ ...publish }] })
+    assert.equal(deliverAnswerFiles({ requestId: 'r-tone', revision: 1 }, [pdf('late.pdf')], view.attachRef.current, toBox), 'composer')
+    // Sent from this tab: read-only now.
+    click(option(view.tree(), 'Publish'))
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.equal(deliverAnswerFiles({ requestId: 'r-publish', revision: 1 }, [pdf('after.pdf')], view.attachRef.current, toBox), 'composer')
+    // No block at all (the transcript is being drawn again).
+    view.panel.unmount()
+    assert.equal(view.attachRef.current, null, 'an unmounted block takes nothing')
+    assert.equal(deliverAnswerFiles({ requestId: 'r-publish', revision: 1 }, [pdf('none.pdf')], view.attachRef.current, toBox), 'composer')
+    assert.deepEqual(unplaced, ['late.pdf', 'after.pdf', 'none.pdf'])
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('files beyond what one submission takes are not dropped silently', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone])
+  try {
+    view.attachRef.current({ requestId: 'r-tone', revision: 1 }, Array.from({ length: 22 }, (_, i) => pdf(`f${i}.pdf`)))
+    await tick(); await tick()
+    assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
+    assert.match(byClass(view.tree(), 'owner-requests__error')[0].props.children, /2 files weren’t attached/)
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('the chat owns the chooser: it opens inside the tap, holds the block while open, and never drops a file', () => {
+  const unplaced = []
+  const hook = renderHook(useOwnerAnswerFiles, { onUnplaced: files => unplaced.push(...files.map(file => file.name)) })
+  try {
+    const { input } = hook.result.current
+    let clicks = 0
+    input.ref.current = { click: () => { clicks += 1 } }
+    hook.result.current.pick({ requestId: 'r-tone', revision: 1 })
+    assert.equal(clicks, 1, 'opened synchronously, within the tap')
+    assert.equal(hook.result.current.picking, true, 'the owner is still in the block while the chooser is open')
+    const delivered = []
+    hook.result.current.attachRef.current = (target, files) => { delivered.push([target.requestId, files.map(file => file.name)]); return true }
+    const event = { target: { files: [pdf('a.pdf')], value: 'C:\\fakepath\\a.pdf' } }
+    hook.result.current.input.props.onChange(event)
+    assert.deepEqual(delivered, [['r-tone', ['a.pdf']]])
+    assert.equal(event.target.value, '', 'the same file can be chosen again')
+    assert.equal(hook.result.current.picking, false)
+    // The block refuses (entry gone) or is not there at all: the message box.
+    hook.result.current.pick({ requestId: 'r-gone', revision: 2 })
+    hook.result.current.attachRef.current = () => false
+    hook.result.current.input.props.onChange({ target: { files: [pdf('b.pdf')], value: 'x' } })
+    hook.result.current.pick({ requestId: 'r-tone', revision: 1 })
+    hook.result.current.attachRef.current = null
+    hook.result.current.input.props.onChange({ target: { files: [pdf('c.pdf')], value: 'x' } })
+    assert.deepEqual(unplaced, ['b.pdf', 'c.pdf'])
+  } finally { hook.unmount() }
 })

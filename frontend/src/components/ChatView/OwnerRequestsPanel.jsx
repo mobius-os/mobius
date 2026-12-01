@@ -257,8 +257,7 @@ export default function OwnerRequestsPanel({
       attach(list, entry.request)
       // Focus the chooser took comes back to the paperclip that opened it, so
       // the owner is still in the block and it does not fold away under them.
-      const active = document.activeElement
-      if (!active || active === document.body) {
+      if (typeof document !== 'undefined' && (!document.activeElement || document.activeElement === document.body)) {
         const clip = [...(rowRef.current?.querySelectorAll?.('[data-request-id]') || [])]
           .find(node => node.dataset.requestId === requestId)?.querySelector('.qcard__attach')
         clip?.focus?.({ preventScroll: true })

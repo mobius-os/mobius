@@ -56,7 +56,7 @@ export default function useOwnerAnswerFiles({ onUnplaced }) {
   // neither) stops holding the block shortly after the page is back. The
   // target stays, so a late file still finds its entry.
   useEffect(() => {
-    if (!picking) return undefined
+    if (!picking || typeof window === 'undefined') return undefined
     let timer = null
     const settle = () => {
       if (document.visibilityState === 'hidden') return
