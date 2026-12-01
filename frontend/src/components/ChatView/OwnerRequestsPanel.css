@@ -258,8 +258,8 @@
   font-weight: 400;
 }
 
-/* Submit: the card's primary button (QuestionCard.css .qcard__submit: the
-   accent fill, its hover and its disabled dimming), at the bottom right
+/* Submit: the card's button shape (QuestionCard.css .qcard__submit) in a
+   neutral fill instead of the accent, at the bottom right
    where a thumb reaches it, a full touch target tall. */
 .owner-requests__foot {
   display: flex;
@@ -274,6 +274,18 @@
   padding: 0 18px;
   border-radius: 10px;
   font-size: 15px;
+  /* Neutral, like a chosen row: the accent is kept for small details. */
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+}
+.qcard.owner-requests .qcard__submit:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 12%, var(--surface-2));
+}
+.qcard.owner-requests .qcard__submit:disabled {
+  background: var(--surface-2);
+  color: var(--muted);
+  opacity: .6;
 }
 
 /* A refusal follows the shared Submit, so the button just pressed stays put. */

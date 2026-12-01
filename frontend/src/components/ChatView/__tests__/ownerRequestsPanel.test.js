@@ -634,8 +634,9 @@ test('the owner’s own reply is the last row of an entry, numbered after the op
 })
 
 // "submit to be a button like other buttons, and to be at the bottom right":
-// the card's primary button alone at the end of the block's foot.
-test('Submit is a primary button alone at the bottom right of the block', () => {
+// the card's button shape alone at the end of the block's foot, in a neutral
+// fill rather than the accent.
+test('Submit is a neutral button alone at the bottom right of the block', () => {
   const view = mount([tone, regions])
   try {
     const foot = byClass(view.tree(), 'owner-requests__foot')[0]
@@ -651,12 +652,11 @@ test('Submit is a primary button alone at the bottom right of the block', () => 
     assert.match(rule('.owner-requests__foot'), /justify-content: flex-end;/, 'at the right')
     const button = rule('.qcard.owner-requests .qcard__submit')
     assert.match(button, /min-height: 44px;/)
-    // The shared primary look (QuestionCard.css): no text-button override.
-    assert.doesNotMatch(button, /background|text-decoration|color:/)
-    assert.doesNotMatch(css, /\.qcard\.owner-requests \.qcard__submit:(disabled|hover)/)
-    const shared = readFileSync(new URL('../QuestionCard.css', import.meta.url), 'utf8')
-    assert.match(shared, /\.qcard__submit \{[^}]*background: var\(--accent-fill, var\(--accent\)\);/)
-    assert.match(shared, /\.qcard__submit:disabled \{[^}]*opacity: \.4;/)
+    // A button, not a text link, in neutral theme tokens: no accent.
+    assert.doesNotMatch(button, /text-decoration|var\(--accent/)
+    assert.match(button, /background: var\(--surface-2\);/)
+    assert.match(button, /color: var\(--text\);/)
+    assert.match(rule('.qcard.owner-requests .qcard__submit:disabled'), /color: var\(--muted\);/, 'clearly disabled')
   } finally { view.panel.unmount() }
 })
 
