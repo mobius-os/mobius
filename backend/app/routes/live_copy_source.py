@@ -229,12 +229,12 @@ async def report_live_copy_clash(
     actor, by, at = edit_clashes.last_edit(db, project.id, path, target)
     theirs = edit_clashes.Edit(actor, by, at, current)
     newer, older = (mine, theirs) if mine.at >= theirs.at else (theirs, mine)
-    if base is not None:
-      # The base may be a version this server never saw: kept before any
-      # record names it.
-      await settled.run_settled(project_versions.keep, str(project.id), base)
     landed = None
     if newer is mine and ours is not None:
+      if base is not None:
+        # The base may be a version this server never saw: kept before the
+        # clash names it (``record_clash`` keeps it on the other path).
+        await settled.run_settled(project_versions.keep, str(project.id), base)
       # The copy's edit lands as the newer one: the write and its clash are
       # one recoverable operation (see project_writes).
       landed = await settled.run_settled(project_writes.land, project_writes.Write(

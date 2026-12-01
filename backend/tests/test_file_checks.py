@@ -25,13 +25,15 @@ def test_each_kind_is_checked(path, text, ok):
 
 
 def test_a_combination_that_breaks_the_file_is_no_combination():
-  base = b'{\n  "a": 1,\n  "b": 2\n}\n'
-  ours = b'{\n  "a": 1,\n  "b": 2,\n  "c": 3\n}\n'
-  theirs = b'{\n  "a": 1,\n  "b": 2\n  ,"d": 4\n}\n'
-  assert file_checks.combine("x.txt", base, b"one\n" + base, base + b"two\n") == b"one\n" + base + b"two\n"
-  merged = line_merge.merge_lines(base, ours, theirs)
-  if merged is not None and not file_checks.reads("x.json", merged):
-    assert file_checks.combine("x.json", base, ours, theirs) is None
+  # Different lines, so they combine; each side compiles, the combination
+  # leaves an indented line with no block above it.
+  base = b"def f():\n    a = 1\n\n\nb = 2\n"
+  ours = b"\n\nb = 2\n"
+  theirs = b"def f():\n    a = 1\n\n    c = 3\n\nb = 2\n"
+  assert line_merge.merge_lines(base, ours, theirs) == b"\n    c = 3\n\nb = 2\n"
+  assert file_checks.combine("mod.py", base, ours, theirs) is None
+  # The same lines in a file no check reads combine as they are.
+  assert file_checks.combine("notes.txt", base, ours, theirs) == b"\n    c = 3\n\nb = 2\n"
 
 
 def test_a_side_already_broken_is_not_the_combinations_doing():

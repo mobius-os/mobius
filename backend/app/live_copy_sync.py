@@ -213,15 +213,9 @@ def _local_edit_origin(project_id: str, path: str, base: str | None) -> tuple[st
 
 
 def _kept_or_base(project_id: str, path: str, revision: str | None) -> bytes | None:
-  """The version ``revision`` of a file, from this copy's kept versions or
-  its agreed base."""
-  if revision is None:
-    return None
-  content = project_versions.read(project_id, revision)
-  if content is None:
-    base = _base_bytes(project_id, path)
-    content = base if base is not None and project_versions.revision_of(base) == revision else None
-  return content
+  """The version ``revision`` of a file, from this copy's kept versions
+  (its agreed bases are kept there too)."""
+  return project_versions.read(project_id, revision) if revision is not None else None
 
 
 def _detail(response: httpx.Response) -> str:
@@ -337,6 +331,10 @@ class Peer:
       return None
     if response.status_code != 200:
       raise PeerRefused(_detail(response) or f"{path} couldn’t be read.")
+    if len(response.content) > project_scan.MAX_FILE_BYTES:
+      # It grew past what a copy keeps since the manifest listed it; the
+      # next manifest names it oversized.
+      raise PeerRefused(f"{path} is too large to sync.")
     return response.content
 
   async def write(
@@ -1032,7 +1030,7 @@ class _Pass:
   async def _settled_by_shared_project(self, path, base, local, remote, remote_rev, who) -> bool:
     """Hand a same-lines clash to the shared project, which keeps the newer
     edit on its side; this copy then holds the same. False when the shared
-    project does not settle clashes or the file is too large for it."""
+    project does not take the clash: the file is too large for it."""
     if max(len(base or b""), len(local), len(remote)) > CLASH_MAX_BYTES:
       return False
     try:
