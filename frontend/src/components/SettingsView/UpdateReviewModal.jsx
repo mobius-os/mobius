@@ -97,6 +97,7 @@ export default function UpdateReviewModal({
   // Blockers and overlaps are resolved on a frozen copy of the merged update,
   // never on the live checkout: park the update, then open its resolver chat.
   const [fixError, setFixError] = useState('')
+  const [parkNeedsRecheck, setParkNeedsRecheck] = useState(false)
   async function handleFixWithAgent() {
     // A ref closes the same-tick double-click gap before React paints disabled.
     if (parkingRef.current || busy || blockedByRecovery || !preview?.plan_id) return
@@ -121,10 +122,10 @@ export default function UpdateReviewModal({
         throw new Error('Möbius didn’t confirm the reviewed update. Recheck before starting a resolver.')
       }
       if (mountedRef.current) {
-        const resolution = onResolve({ selectedAgent: agent, parked, parkRequest })
-        setParking(false)
-        if (!await resolution && mountedRef.current) {
-          setFixError('Möbius didn’t open a resolver for this update. Recheck before trying again.')
+        const chatId = await onResolve({ selectedAgent: agent, parked, parkRequest })
+        if (!chatId && mountedRef.current) {
+          setParkNeedsRecheck(true)
+          setFixError('Möbius didn’t open a resolver for this update. Recheck status or return to Updates for the current action.')
         }
       }
     } catch (error) {
@@ -273,6 +274,8 @@ export default function UpdateReviewModal({
           {blockedByRecovery ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={inFlight}>Back to Updates</button> : <>
           {!nothingToApply && <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={requestClose} disabled={inFlight}>{observing ? 'Keep working' : 'Not now'}</button>}
           {nothingToApply ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={busy}>Done</button>
+          : parkNeedsRecheck ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
+            onClick={recheckRepairStatus} disabled={busy}>Recheck status</button>
           : needsAgent && hasPlan ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={handleFixWithAgent} disabled={busy || loading}>{parking ? 'Preparing…' : resolving ? 'Opening chat…' : 'Fix with an agent'}</button>
           : repairReason ? <>

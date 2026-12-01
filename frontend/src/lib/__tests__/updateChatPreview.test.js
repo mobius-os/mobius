@@ -343,6 +343,30 @@ test('a legacy conflict offers explicit marker recovery rather than starting an 
   assert.ok(button('Check for updates'))
 })
 
+test('a stale available read during Park triggers one exact reconciliation before resolver start', async () => {
+  const { view, update, button, calls, holdPark, setPlatform } = controllerFixture({
+    state: 'available', available: true,
+  }, { overlaps: true })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const acceptPark = holdPark()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  setPlatform({ state: 'available', available: true })
+  await act(async () => { await update().refreshUpdateStatus() })
+  const parked = { stage: 'resolve', action: 'restart', target_sha: reviewedTarget }
+  setPlatform({ state: 'conflict', unfinished_update: parked })
+  const start = calls.length
+  await act(async () => { acceptPark(parked) })
+  await find(view, 'Update repair repair-1')
+  const after = calls.slice(start)
+  const resolverAt = after.indexOf('/platform/conflict-resolver-chat')
+  assert.ok(resolverAt >= 0)
+  assert.deepEqual(after.slice(0, resolverAt), ['/platform/status'])
+  assert.equal(calls.filter(path => path === '/platform/park-for-agent').length, 1)
+})
+
 test('a late Park reply cannot replace a newer parked release or start its resolver', async () => {
   const { update, button, calls, holdPark, setPlatform } = controllerFixture({
     state: 'available', available: true,
@@ -554,6 +578,23 @@ test('a review for a different release offers reconciliation, not a dead repair 
   assert.equal(repairRequests.size, 0)
   assert.equal(sentRepairs.size, 0)
   assert.ok(button('Fix with an agent'))
+})
+
+test('verified source status cannot authorize a repair while deployment status is unavailable', async () => {
+  const { update, button, setRebuild, holdRebuild, repairRequests, sentRepairs } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  assert.ok(button('Ask Möbius'))
+  const failRead = holdRebuild()
+  setRebuild({ state: 'needs_recovery', expected_sha: reviewedTarget, operation_id: 'recovery-job' })
+  await act(async () => { await update().refreshUpdateStatus(); failRead({}, 503) })
+  assert.equal(button('Ask Möbius'), undefined)
+  click(button('Recheck status'))
+  await act(async () => {})
+  assert.equal(update().rebuild.state, 'needs_recovery')
+  assert.equal(repairRequests.size, 0)
+  assert.equal(sentRepairs.size, 0)
 })
 
 test('cached replacement recovery cannot become a generic repair during a status outage', async () => {

@@ -285,8 +285,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const repairAdmissionBlock = useCallback(context => {
     const source = latestPlatform.current
     const replacement = latestRebuild.current
-    if (!sourceVerified() || (context?.operation === 'replacement'
-      && (verifiedRebuildScope.current !== activeScope.current || replacement?.status_unavailable))) return 'unverified'
+    // Source and deployment reads stay independent, but a deployment
+    // outage cannot prove that source repair is safe to start.
+    if (!sourceVerified() || verifiedRebuildScope.current !== activeScope.current
+      || replacement?.status_unavailable) return 'unverified'
     if ((!canContinueReview()) !== Boolean(context?.replacementRecovery)) return 'changed'
     if (context?.operation === 'replacement') return sameReplacement(replacement, context.replacement) ? null : 'changed'
     if (context?.failure && context.failure !== latestFailure.current) return 'changed'
@@ -634,19 +636,24 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   async function openResolver({ resume = false, selectedAgent, parked, parkRequest, expectedResolver } = {}) {
     if (pending.current || busy) return null
     const scope = activeScope.current
-    if (!scope || !canContinueReview()) return null
+    if (!scope || (!parked && !canContinueReview())) return null
     let parkedResolverId
     if (parked) {
       if (parkRequest?.scope !== scope) return null
       if (observedPlatformRead.current > parkRequest.read) {
-        const observed = latestPlatform.current
-        // Newer verified evidence wins. Never replace its binding just
-        // because the earlier Park request finally returned.
-        if (observed?.status_unavailable || observed?.state !== 'conflict'
-          || observed.unfinished_update?.stage !== 'resolve'
-          || observed.unfinished_update.target_sha !== parked.target_sha
-          || observed.unfinished_update.resolver_episode !== parked.resolver_episode) return null
-        parkedResolverId = observed.conflict_chat_id
+        const matchesPark = () => {
+          const observed = latestPlatform.current
+          return sourceVerified() && observed?.state === 'conflict'
+            && observed.unfinished_update?.target_sha === parked.target_sha
+            && sameResolverEpisode(resolverEpisode(observed), {
+              target_sha: parked.resolver_target_sha, resolver_episode: parked.resolver_episode,
+            })
+        }
+        // A GET may have started after Park was sent but read before it
+        // committed. Resolve the disagreement with a read after its reply.
+        if (!matchesPark()) await refreshPlatform({ preserveCurrentOnFailure: true })
+        if (scope !== activeScope.current || pending.current || !matchesPark()) return null
+        parkedResolverId = latestPlatform.current.conflict_chat_id
       } else {
         // Reads already in flight when Park began cannot describe the
         // accepted transition; invalidate them before continuing.
@@ -658,6 +665,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
           conflict_chat_id: null, status_unavailable: false, unfinished_update: parked }))
       }
     }
+    if (!canContinueReview()) return null
     const selected = latestPlatform.current
     const expected = resolverEpisode(selected)
     const pinned = expectedResolver !== undefined
