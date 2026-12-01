@@ -202,9 +202,21 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     return refreshPlatform(options)
   }, [refreshPlatform, refreshRebuild])
 
+  const canContinueReview = useCallback(() => latestRebuild.current?.state !== 'needs_recovery', [latestRebuild])
   // The pane can unmount while an already requested repair is admitted.
   // Persist only the linkage and tell whichever Settings view is mounted now.
   const beginRepairAdmission = useCallback((fingerprint, context = null) => {
+    const recovery = context?.replacementRecovery
+    function matchesRecoveryScope() {
+      if (canContinueReview()) return !recovery
+      const latest = latestRebuild.current
+      // Only the separately selected control owns this recovery. A host
+      // nonce stays stable when the helper subsequently assigns an ID.
+      return recovery && latest.expected_sha === recovery.expected_sha
+        && (recovery.request_nonce ? latest.request_nonce === recovery.request_nonce
+          : latest.operation_id === recovery.operation_id)
+    }
+    if (!matchesRecoveryScope()) return null
     // The modal and card can coexist or replace each other. Only one
     // request for this blocker may hold its retry identity at a time.
     if (!fingerprint || pendingRepairAdmissions.has(fingerprint)) return null
@@ -228,10 +240,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         publishRepairAdmissions(accepted)
         // Admission remains recorded even when the owner moved to another
         // blocker. Only its automatic preview requires the current match.
-        return !targetAtStart || observedTarget(latestPlatform.current, latestRebuild.current, operation) === targetAtStart
+        return !!matchesRecoveryScope() && (!targetAtStart
+          || observedTarget(latestPlatform.current, latestRebuild.current, operation) === targetAtStart)
       },
     }
-  }, [latestPlatform, latestRebuild])
+  }, [canContinueReview, latestPlatform, latestRebuild])
   useEffect(() => {
     const receive = (pending, accepted) => {
       setPendingRepairs(pending)
@@ -420,7 +433,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   }
 
   async function execute({ preview, ...plan }, kind) {
-    if (pending.current || busy) return { ok: false }
+    if (pending.current || busy || !canContinueReview()) return { ok: false }
     pending.current = true
     setPhase(kind === 'rebuild' ? 'rebuilding' : 'applying')
     clearError()
@@ -518,10 +531,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     if (pending.current || busy) return null
     const existing = !resolverChatMissing && boundResolverId
     if (existing && !resume) return existing
+    if (!canContinueReview()) return null
     pending.current = true
     try {
       const agent = existing ? null : selectedAgent?.model ? selectedAgent : await chooseAgent()
-      if (!existing && !agent) return null
+      if ((!existing && !agent) || !canContinueReview()) return null
       setPhase('resolving'); clearError()
       try {
         const body = await responseBody(await api.platform.conflictResolverChat({
@@ -615,6 +629,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    beginRepairAdmission, pendingRepairs, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,
+    beginRepairAdmission, pendingRepairs, canContinueReview, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,
   }
 }

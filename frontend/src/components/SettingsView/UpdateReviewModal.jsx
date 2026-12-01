@@ -47,6 +47,7 @@ export function RetiredLocalCopies({ copies }) {
 
 export default function UpdateReviewModal({
   intent = 'update', platform, rebuild, onClose, onApply, onRebuild, onResolve, onChooseAgent,
+  blockedByRecovery = false, canContinueReview,
   applying, rebuilding, resolving, observing, applyError, applyErrorCode, onRefreshReview, applyProgress,
   restoreFocusRef, inertBoundaryRef, activationTarget, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady,
 }) {
@@ -97,12 +98,12 @@ export default function UpdateReviewModal({
   const [fixError, setFixError] = useState('')
   async function handleFixWithAgent() {
     // A ref closes the same-tick double-click gap before React paints disabled.
-    if (parkingRef.current || busy || !preview?.plan_id) return
+    if (parkingRef.current || busy || blockedByRecovery || !preview?.plan_id) return
     parkingRef.current = true
     setFixError('')
     try {
       const agent = await onChooseAgent()
-      if (!agent || !mountedRef.current) return
+      if (!agent || !mountedRef.current || canContinueReview?.() === false) return
       setParking(true)
       const response = await api.platform.parkForAgent({ plan_id: preview.plan_id,
         current_sha: preview.current_sha, target_sha: preview.target_sha, image_digest: preview.image_digest })
@@ -128,6 +129,7 @@ export default function UpdateReviewModal({
   }
 
   async function handleApply() {
+    if (blockedByRecovery || canContinueReview?.() === false) return
     applyAttemptedRef.current = true
     const plan = { plan_id: preview.plan_id, current_sha: preview.current_sha,
       target_sha: preview.target_sha, image_digest: preview.image_digest, preview }
@@ -187,7 +189,9 @@ export default function UpdateReviewModal({
           </button>
         </div>
         <div className="urm__body">
-          {hasResult ? (
+          {blockedByRecovery ? (
+            <p className="urm__notice" role="status">A previous container replacement needs recovery. Return to Updates and choose Ask Möbius there before continuing with this review.</p>
+          ) : hasResult ? (
             <div className="urm__notice" role="status">
               <strong>{resultState === 'conflict' ? 'Your current version is still running.' : 'Your earlier source was restored.'}</strong>
               <p>{resultState === 'conflict'
@@ -250,8 +254,9 @@ export default function UpdateReviewModal({
           ? <details><summary>Failure details</summary><p>{applyError}</p></details>
           : <Alert color="danger" variant="soft" description={applyError} />}</div>}
         <div className="urm__foot">
-          {!nothingToApply && <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={requestClose} disabled={inFlight}>{observing ? 'Keep working' : 'Not now'}</button>}
-          {nothingToApply ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={busy}>Done</button>
+          {!blockedByRecovery && !nothingToApply && <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={requestClose} disabled={inFlight}>{observing ? 'Keep working' : 'Not now'}</button>}
+          {blockedByRecovery ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={inFlight}>Back to Updates</button>
+          : nothingToApply ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={busy}>Done</button>
           : needsAgent && hasPlan ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={handleFixWithAgent} disabled={busy || loading}>{parking ? 'Preparing…' : resolving ? 'Opening chat…' : 'Fix with an agent'}</button>
           : repairReason ? <>

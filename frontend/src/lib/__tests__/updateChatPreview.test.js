@@ -607,6 +607,30 @@ test('a saved replacement repair still requires matching rebuild completion afte
   assert.equal(update().repair, null)
 })
 
+test('a blocked replacement cannot retarget the repair from a different open review', async () => {
+  const replacementTarget = 'a'.repeat(40)
+  const { view, update, button, setRebuild, prompts, calls } = controllerFixture({
+    state: 'available', available: true, installed_release_sha: replacementTarget,
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  assert.ok(button('Fix with an agent'))
+  setRebuild({ state: 'needs_recovery', expected_sha: replacementTarget, operation_id: 'recovery-a' })
+  await act(async () => { await update().refreshUpdateStatus() })
+  const modal = view.container.querySelector('.urm')
+  assert.match(modal.textContent, /previous container replacement needs recovery/)
+  assert.equal(button('Fix with an agent'), undefined)
+  assert.equal(update().beginRepairAdmission('stale-review', { targetSha: reviewedTarget }), null)
+  assert.equal(calls.filter(path => path === '/chats').length, 0)
+  click(button('Back to Updates'))
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(prompts.length, 1)
+  assert.ok(prompts[0].includes(replacementTarget))
+  assert.ok(!prompts[0].includes(reviewedTarget))
+})
+
 test('a blocked replacement uses its own release, not a different release’s failed Apply', async () => {
   const replacementTarget = 'a'.repeat(40)
   const { view, settings, update, button, setRebuild, sentRepairs, prompts } = controllerFixture({

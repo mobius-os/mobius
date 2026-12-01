@@ -5,14 +5,14 @@ import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
-export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, restartTarget, activationTarget, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, restartTarget, activationTarget, replacementRecovery, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   // Recovery belongs to the blocked replacement, not to an unrelated Apply
   // review. Use the same evidence for the prompt, fingerprint and chat link.
-  const recovery = rebuild?.state === 'needs_recovery'
+  const recovery = !!replacementRecovery
   const review = recovery ? null : preview
   const evidence = platformUpdateRepairEvidence(recovery
-    ? { rebuild } : { preview: review, platform, rebuild, error, errorCode })
+    ? { rebuild: replacementRecovery } : { preview: review, platform, rebuild, error, errorCode })
   // The server identifies a source rollback by the failed release. Local
   // request errors, the selected release and restart readiness can all change
   // while that same rollback still needs attention.
@@ -31,7 +31,7 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
       installedBlocker, actions: [...platform.activation.required_actions].sort(),
     })) : platformUpdateRepairFingerprint(evidence)
   const context = {
-    preview: review, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacementTarget || restartTarget,
+    preview: review, replacementRecovery, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacementTarget || restartTarget,
     operation: rollbackTarget ? 'rollback'
       : replacementTarget ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation,
     kind: restartTarget ? 'restart'
