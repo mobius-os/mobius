@@ -32,7 +32,8 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
     })) : platformUpdateRepairFingerprint(evidence)
   const context = {
     preview: review, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacementTarget || restartTarget,
-    operation: replacementTarget ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation,
+    operation: rollbackTarget ? 'rollback'
+      : replacementTarget ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation,
     kind: restartTarget ? 'restart'
       : !rollbackTarget && !installedBlocker && (reviewedUpdateUsesContainerRebuild(review) || replacementTarget) ? 'rebuild' : 'apply',
   }

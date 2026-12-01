@@ -283,6 +283,22 @@ test('Settings follows and releases the server-bound resolver without opening it
   assert.equal(statusReads(), before + 1, 'a resolver no longer bound is not followed')
 })
 
+test('a stalled rebuild read does not block resolver status or Check', async () => {
+  const { button, calls, holdRebuild, setPlatform } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
+  await act(async () => {})
+  const eventRebuild = holdRebuild()
+  setPlatform({ state: 'up_to_date' })
+  await act(async () => { notifyChatRun('repair-1') })
+  assert.ok(button('Check for updates'), 'the independent source status already advanced')
+
+  const manualRebuild = holdRebuild()
+  click(button('Check for updates'))
+  await act(async () => {})
+  assert.equal(calls.filter(path => path === '/platform/check').length, 1)
+  assert.ok(button('Check for updates'), 'Check finished without the rebuild reply')
+  await act(async () => { eventRebuild({ state: 'idle' }); manualRebuild({ state: 'idle' }) })
+})
+
 test('an older repair-event status read cannot overwrite Check or its cached result', async () => {
   const { update, holdStatus, client } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
   await act(async () => {
@@ -681,6 +697,28 @@ test('a resolver response cannot navigate after its Settings pane unmounts', asy
   await act(async () => {})
   assert.ok(button('Finish in chat'))
   assert.equal(view.container.querySelector('[role=dialog]'), null)
+})
+
+test('a late repair confirmation is retained but does not open over another rollback', async () => {
+  const { view, update, button, holdSend, sentRepairs, setPlatform } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  const acceptSend = holdSend()
+  click(button('Ask Möbius'))
+  await act(async () => {})
+  assert.equal(sentRepairs.size, 1)
+  setPlatform({ state: 'rolled_back', available: true, rollback_target_sha: 'c'.repeat(40) })
+  await act(async () => { await update().check() })
+  await act(async () => { acceptSend() })
+  assert.equal(view.container.querySelector('[role=dialog]'), null)
+  assert.ok(button('Ask Möbius'), 'the current release still owns its action')
+
+  setPlatform({ state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget })
+  await act(async () => { await update().check() })
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(sentRepairs.size, 1)
 })
 
 test('an older delayed admission cannot overwrite or reopen a newer confirmed repair', async () => {

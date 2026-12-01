@@ -97,6 +97,25 @@ function currentReviewTarget(platform, operation) {
     || (operation === 'finish' ? platform?.installed_release_sha : platform?.checked_target_sha)
 }
 
+function observedTarget(platform, rebuild, operation) {
+  if (operation === 'replacement') return rebuild?.status_unavailable ? null : rebuild?.expected_sha
+  if (platform?.status_unavailable) return null
+  if (operation === 'activation') return installedActivationTarget(platform)
+  if (operation === 'rollback') return platform?.state === 'rolled_back' ? platform.rollback_target_sha : null
+  return currentReviewTarget(platform, operation)
+}
+
+// Asynchronous admissions read the controller's newest observation even if
+// React has not painted it yet.
+function useStatusObservation(setStatus) {
+  const observation = useRef(null)
+  const publish = useCallback(next => {
+    observation.current = typeof next === 'function' ? next(observation.current) : next
+    setStatus(observation.current)
+  }, [setStatus])
+  return [publish, observation]
+}
+
 export default function usePlatformUpdates({ active, refreshToken, chooseAgent }) {
   const queryClient = useQueryClient()
   const versionQuery = versionQueries.current.useQuery()
@@ -111,6 +130,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   )
   const [platform, setPlatform] = useState(null)
   const [rebuild, setRebuild] = useState(null)
+  const [publishPlatform, latestPlatform] = useStatusObservation(setPlatform)
+  const [publishRebuild, latestRebuild] = useStatusObservation(setRebuild)
   const [phase, setPhase] = useState('idle')
   const [error, setError] = useState('')
   const [errorCode, setErrorCode] = useState('')
@@ -145,16 +166,19 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         // A current server observation supersedes the admitted resolver
         // reply; stale reads and outages do not.
         setConfirmedResolverId(null)
-        setPlatform(body)
+        publishPlatform(body)
         cachePlatform(body)
       }
       return body
     } catch {
       if (read !== platformRead.current) return null
+      // An unavailable read is not evidence to auto-open a new preview,
+      // even if recovery keeps an admitted result visible on the card.
+      latestPlatform.current = platformStatusUnavailable(latestPlatform.current)
       if (!preserveCurrentOnFailure) setPlatform(current => platformStatusUnavailable(current))
       return null
     }
-  }, [cachePlatform])
+  }, [cachePlatform, latestPlatform, publishPlatform])
 
   const refreshRebuild = useCallback(async () => {
     const read = ++rebuildRead.current
@@ -162,19 +186,19 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       const body = await responseBody(await api.admin.rebuildStatus())
       if (!body || typeof body.state !== 'string') throw new Error('Unreadable container status')
       if (read !== rebuildRead.current) return null
-      setRebuild(body)
+      publishRebuild(body)
       return body
     } catch {
       // Keep the durable job visible during the expected cutover disconnect.
-      if (read === rebuildRead.current) setRebuild(current => ({ ...current, status_unavailable: true }))
+      if (read === rebuildRead.current) publishRebuild(current => ({ ...current, status_unavailable: true }))
       return null
     }
-  }, [])
+  }, [publishRebuild])
 
-  const refreshUpdateStatus = useCallback(async (options) => {
-    // The rebuild read can retire the finished replacement on the server.
-    // Read the dependent platform status after that reconciliation.
-    await refreshRebuild()
+  const refreshUpdateStatus = useCallback(options => {
+    // A slow deployment status request must not block source recovery.
+    // The settling effect reconciles specifically matching completion.
+    void refreshRebuild()
     return refreshPlatform(options)
   }, [refreshPlatform, refreshRebuild])
 
@@ -186,6 +210,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     if (!fingerprint || pendingRepairAdmissions.has(fingerprint)) return null
     pendingRepairAdmissions.add(fingerprint)
     const sequence = ++issuedAdmission
+    const targetAtStart = context?.targetSha
+      || observedTarget(latestPlatform.current, latestRebuild.current, context?.operation)
     publishRepairAdmissions()
     return {
       finish() {
@@ -200,10 +226,12 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         const accepted = { chatId, fingerprint, preview, targetSha, operation, kind }
         if (targetSha) saveRepairLink(accepted)
         publishRepairAdmissions(accepted)
-        return true
+        // Admission remains recorded even when the owner moved to another
+        // blocker. Only its automatic preview requires the current match.
+        return !targetAtStart || observedTarget(latestPlatform.current, latestRebuild.current, operation) === targetAtStart
       },
     }
-  }, [])
+  }, [latestPlatform, latestRebuild])
   useEffect(() => {
     const receive = (pending, accepted) => {
       setPendingRepairs(pending)
@@ -224,10 +252,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   }, [])
   // A saved link is not evidence that the same release is still current.
   const activationTarget = installedActivationTarget(platform)
-  const observedRepairTarget = repair?.operation === 'replacement'
-    ? (rebuild?.status_unavailable ? null : rebuild?.expected_sha)
-    : repair?.operation === 'activation' ? activationTarget
-      : (platform?.status_unavailable ? null : currentReviewTarget(platform, repair?.operation))
+  const observedRepairTarget = observedTarget(platform, rebuild, repair?.operation)
   const currentRepair = !repair?.targetSha || observedRepairTarget === repair.targetSha ? repair : null
   // Hide the link while status is unknown, but keep listening: the stream
   // reconnect or finishing run can be what restores authoritative status.
@@ -361,13 +386,13 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     if (pending.current || busy) return
     pending.current = true
     setPhase('checking'); setCheckResult('')
+    void refreshRebuild()
     const results = await Promise.allSettled([
       (async () => {
-        await refreshRebuild()
         const body = await responseBody(await api.platform.check())
         ++platformRead.current
         setConfirmedResolverId(null)
-        setPlatform(body)
+        publishPlatform(body)
         cachePlatform(body)
         const finish = body?.unfinished_update
         if (!refusedRestartTarget || finish?.stage !== 'finish' || finish.action !== 'restart'
@@ -385,7 +410,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     ])
     if (results[0].status === 'rejected') {
       ++platformRead.current
-      setPlatform(current => platformStatusUnavailable(current))
+      publishPlatform(current => platformStatusUnavailable(current))
     }
     const failure = results.find(result => result.status === 'rejected')
     setCheckResult(failure ? 'Couldn’t finish checking. Try again.' : 'Checked just now')
@@ -413,7 +438,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         ? api.platform.rebuild(plan) : api.platform.apply(plan)))
       if (kind === 'rebuild' && body?.state !== 'conflict' && (body?.state !== 'rolled_back' || body?.supported !== undefined)) {
         ++rebuildRead.current
-        setRebuild(body)
+        publishRebuild(body)
         const outcome = rebuildRequestOutcome(body, { reviewedUpdate: true })
         if (outcome.cutoverAccepted) setReconnect({ kind: 'rebuild', bootId: before.bootId, plan, requestedAt, previousOperationId })
         if (outcome.alreadyCurrent) await refreshPlatform()
@@ -423,7 +448,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       const state = body?.state
       if (['restart_needed', 'activation_needed', 'up_to_date', 'conflict', 'rolled_back'].includes(state)) {
         ++platformRead.current
-        setPlatform(current => platformStatusFromApply(current, body))
+        publishPlatform(current => platformStatusFromApply(current, body))
         await refreshPlatform({ preserveCurrentOnFailure: true })
         if (state === 'conflict' || state === 'rolled_back') {
           if (body?.error) setError(body.error)
@@ -562,7 +587,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       const body = await responseBody(await api.admin.withdrawRebuildRequest())
       if (body && typeof body.state === 'string') {
         ++rebuildRead.current
-        setRebuild(body)
+        publishRebuild(body)
       }
       await refreshPlatform()
     } catch (cause) { setError(cause.message || 'Could not withdraw this request.') }
