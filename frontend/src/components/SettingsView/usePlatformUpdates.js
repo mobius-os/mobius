@@ -168,8 +168,12 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [publishPlatform, latestPlatform] = useStatusObservation(setPlatform)
   const [publishRebuild, latestRebuild] = useStatusObservation(setRebuild)
   const [phase, setPhase] = useState('idle')
-  const [error, setError] = useState('')
-  const [errorCode, setErrorCode] = useState('')
+  const [failure, setFailure] = useState(null)
+  const [publishFailure, latestFailure] = useStatusObservation(setFailure)
+  const error = failure?.error || ''
+  const errorCode = failure?.errorCode || ''
+  const setError = useCallback(error => publishFailure(current => ({ ...current, error })), [publishFailure])
+  const setErrorCode = useCallback(errorCode => publishFailure(current => ({ ...current, errorCode })), [publishFailure])
   const [checkResult, setCheckResult] = useState('')
   const [progress, setProgress] = useState(null)
   const [reconnect, setReconnect] = useState(null)
@@ -193,8 +197,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const rebuildRead = useRef(0)
   const busy = phase !== 'idle' || rebuildIsActive(rebuild) || !!reconnect
   const clearError = useCallback(() => {
-    setError(''); setErrorCode(''); setFailedUpdate(null); setRefusedRestartTarget(null)
-  }, [])
+    publishFailure(null); setFailedUpdate(null); setRefusedRestartTarget(null)
+  }, [publishFailure])
 
   const refreshPlatform = useCallback(async ({ preserveCurrentOnFailure = false } = {}) => {
     const read = ++platformRead.current
@@ -258,6 +262,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       const recoveryRequired = !canContinueReview()
       if (!scope || scope !== activeScope.current || recoveryRequired !== Boolean(context?.replacementRecovery)) return false
       if (operation === 'replacement') return sameReplacement(latestRebuild.current, replacement)
+      if (context?.failure && context.failure !== latestFailure.current) return false
       if (context?.stage !== undefined
         && (!context.stage || context.stage !== updateRepairStage(latestPlatform.current))) return false
       return !targetAtStart || currentTarget() === targetAtStart
@@ -287,7 +292,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         return isCurrent()
       },
     }
-  }, [canContinueReview, latestPlatform, latestRebuild])
+  }, [canContinueReview, latestFailure, latestPlatform, latestRebuild])
   useEffect(() => {
     const receive = (pending, accepted) => {
       setPendingRepairs(pending)
@@ -677,7 +682,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     || !!(failedUpdate && currentTarget && currentTarget !== failedUpdate.preview.target_sha)
 
   return {
-    platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
+    platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, failure, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
     beginRepairAdmission, pendingRepairs, canContinueReview, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,

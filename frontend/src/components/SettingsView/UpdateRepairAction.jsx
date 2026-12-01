@@ -6,7 +6,7 @@ import { replacementRepairIdentity, updateRepairStage } from './usePlatformUpdat
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
-export default function UpdateRepairAction({ preview, platform, observedPlatform = platform, rebuild, error, errorCode, restartTarget, activationTarget, replacementRecovery, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, observedPlatform = platform, rebuild, error, errorCode, failure, restartTarget, activationTarget, replacementRecovery, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   // Recovery belongs to the blocked replacement, not to an unrelated Apply
   // review. Use the same evidence for the prompt, fingerprint and chat link.
@@ -23,7 +23,7 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
   const installedBlocker = !recovery && !rollbackTarget && !restartTarget
     && (!review || (review.operation === 'finish' && review.target_sha === activationTarget))
     ? activationTarget : null
-  const replacement = !rollbackTarget && !installedBlocker && !restartTarget && !review
+  const replacement = !rollbackTarget && !installedBlocker && !restartTarget
     ? replacementRepairIdentity(evidence.replacement) : null
   const legacyFingerprint = platformUpdateRepairFingerprint(evidence)
   const fingerprint = rollbackTarget
@@ -33,6 +33,9 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
     })) : legacyFingerprint
   const context = {
     stage: updateRepairStage(observedPlatform),
+    // A transient error is only the blocker when there is no independently
+    // actionable rollback, activation requirement, or replacement failure.
+    failure: !rollbackTarget && !installedBlocker && !replacement && (error || errorCode) ? failure : null,
     preview: review, replacementRecovery, replacement, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacement?.targetSha || restartTarget,
     operation: rollbackTarget ? 'rollback'
       : replacement ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation,

@@ -195,7 +195,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       </div>
       <div className="platform-updates__actions">
         {repairReason ? (
-          <UpdateRepairAction preview={update.repairPreview} platform={platform} rebuild={rebuild} error={cardError} errorCode={cardErrorCode}
+          <UpdateRepairAction preview={update.repairPreview} platform={platform} rebuild={rebuild} error={cardError} errorCode={cardErrorCode} failure={update.failure}
             replacementRecovery={recoveryRequired ? rebuild : null}
             activationTarget={update.activationTarget}
             restartTarget={update.restartRefused && !recoveryRequired ? unfinished.target_sha : null}
@@ -317,7 +317,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs}
           onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
-          resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
+          resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} repairFailure={update.failure} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
       </div>
       {active && chatPreview && <div className="settings__update-chat-preview">

@@ -363,6 +363,23 @@ test('the same error-only blocker reopens its chat and offers a visible recheck'
   assert.ok(button('Check for updates'), 'a fresh successful check retires the error-only affordance')
 })
 
+test('clearing an Apply error with Check revokes its repair without a release change', async () => {
+  const { update, button, repairRequests, sentRepairs, holdCreate } = controllerFixture({
+    state: 'available', available: true, checked_target_sha: reviewedTarget,
+  })
+  await act(async () => { await update().execute({ plan_id: 'example' }, 'apply') })
+  const acceptCreate = holdCreate()
+  click(button('Ask Möbius'))
+  await act(async () => {})
+  assert.equal(repairRequests.size, 1)
+  click(button('Check again'))
+  await act(async () => {})
+  assert.equal(update().platform.checked_target_sha, reviewedTarget)
+  assert.ok(button('Review update'))
+  await act(async () => { acceptCreate('agent-1') })
+  assert.equal(sentRepairs.size, 0)
+})
+
 test('checking the same rollback keeps its chat, even with an older release awaiting restart', async () => {
   const rollback = {
     state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
@@ -865,6 +882,31 @@ for (const outcome of ['succeeded', 'different-operation']) {
     assert.equal(sentRepairs.size, 0)
   })
 }
+
+test('a repair chosen from the review cannot outlive its replacement operation', async () => {
+  const { update, button, setRebuild, repairRequests, sentRepairs, holdCreate } = controllerFixture({
+    state: 'available', available: true, checked_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Apply update'))
+  await act(async () => {})
+  setRebuild({ state: 'failed', expected_sha: reviewedTarget, operation_id: 'replacement-a' })
+  await act(async () => { await update().refreshUpdateStatus() })
+  const acceptCreate = holdCreate()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  assert.equal(repairRequests.size, 1)
+  setRebuild({ state: 'failed', expected_sha: reviewedTarget, operation_id: 'replacement-b' })
+  await act(async () => { await update().refreshUpdateStatus() })
+  await act(async () => { acceptCreate('agent-1') })
+  assert.equal(sentRepairs.size, 0)
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  assert.equal(repairRequests.size, 2)
+  assert.equal(sentRepairs.size, 1)
+})
 
 test('the same rollback can reopen a legacy retry without creating another chat', async () => {
   const platform = { state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
