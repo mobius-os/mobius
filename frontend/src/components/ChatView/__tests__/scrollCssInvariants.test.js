@@ -157,7 +157,15 @@ test('the field and Brain share one backdrop while idle and typing', () => {
   const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
   assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
   assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
-  assert.match(css, /--composer-backdrop-blur: 0\.8px;/)
+  // Strong enough to dissolve chat text behind into a wash; a light blur leaves
+  // a smeared ghost that makes the glyph and typed words look blurred.
+  const blur = Number(css.match(/--composer-backdrop-blur: (\d+(?:\.\d+)?)px;/)?.[1])
+  assert.ok(blur >= 12, `composer blur ${blur}px is too light`)
+  // A wide desktop pane takes a lighter frost (the strong one reads as an
+  // opaque slab there), still well above the near-zero blur that ghosted text.
+  const desktop = Number(css.match(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__input-row \{ --composer-backdrop-blur: (\d+(?:\.\d+)?)px; \}/)?.[1])
+  assert.ok(desktop >= 4 && desktop < blur, `desktop composer blur ${desktop}px`)
+  assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
   assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
   assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
     'both themes take the tint from the page colour, with no separate dark value')
@@ -211,6 +219,11 @@ test('the embedded chat zeroes its bottom gap at the one source the foot, fade a
   // No embedded rule pins a geometry piece by hand: each follows the shared gap,
   // so the fade cannot start inside the field when the device has a bottom inset.
   assert.doesNotMatch(css, /\.chat-embed \.chat__foot(::before|::after)?[^{]*\{[^}]*bottom: 0;/)
+  // Its fade starts at its own flat gutter, not the desktop composer's.
+  const embedFoot = ruleBody('.chat-embed .chat__foot')
+  const gutter = embedFoot.match(/padding-bottom:\s*(\d+px);/)?.[1]
+  assert.ok(gutter, 'the embedded foot sets its gutter')
+  assert.match(embedFoot, new RegExp(`--chat-foot-fade-room:\\s*${gutter};`))
 })
 
 // The composer's blur (and every other frosted surface) must survive the

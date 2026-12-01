@@ -152,3 +152,11 @@ test('a near-limit usage bar is the same orange in dark and light', async () => 
   const css = readFileSync(new URL('../../SettingsView/SettingsPage.css', import.meta.url), 'utf8')
   assert.match(css, /\.settings-meter--warning \.settings-meter__fill \{ background: var\(--warning-fill\); \}/)
 })
+
+test('the Möbius mark is its colour logo wherever provider marks appear', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync(new URL('../ChatSettingsPanel.css', import.meta.url), 'utf8')
+  const mark = css.match(/\n\.csp__mobius-logo \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(mark, /background: url\('\/moebius\.png'\)/)
+  assert.doesNotMatch(mark, /mask|currentColor/, 'not the one-colour silhouette')
+})

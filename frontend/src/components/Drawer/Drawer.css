@@ -509,17 +509,20 @@
   }
 }
 
-/* The selected row is the open chat's title in bold: no wash, no accent text.
-   Hover keeps its light surface, so a pointer still sees the row. */
-.drawer__item--active {
+/* The selected row is the open chat's bold title on the same --surface-2 fill
+   as a selected tab: no accent wash or accent text, but visible at a glance.
+   It stays the same under the pointer, so hover (the lighter --surface) never
+   competes with it. */
+.drawer__item.drawer__item--active {
   color: var(--text);
   font-weight: 600;
+  background: var(--surface-2);
 }
 
 /* Press feedback stays on the row surface rather than scaling the button.
    Scaling a drawer row rasterizes its text at a transient smaller size, which
    makes chat names visibly shrink and grow during otherwise unrelated chat
-   handoffs. The selected row is marked by its bold title instead. */
+   handoffs. The selected row keeps its own steady fill. */
 .drawer__item:not(.drawer__item--active):active {
   background-color: var(--surface);
 }
@@ -614,7 +617,7 @@
 
 .drawer__row--project-owned.drawer__row--active {
   color: var(--text);
-  background: transparent;
+  background: var(--surface-2);
 }
 
 .drawer__row--project-owned.drawer__row--active .drawer__item {
@@ -633,7 +636,7 @@
   }
 
   .drawer__row--project-owned.drawer__row--active:hover {
-    background: var(--surface);
+    background: var(--surface-2);
   }
 }
 
