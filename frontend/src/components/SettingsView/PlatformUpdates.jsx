@@ -114,8 +114,9 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
   function openRepairPreview(chatId, opener = actionRef.current) {
-    if (!chatId || !activeRef.current) return
+    if (!chatId) return
     setReview(null)
+    if (!activeRef.current) return
     if (!previewHostRef?.current) {
       onOpenChat?.(chatId)
       return
@@ -123,7 +124,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     setChatPreview({ id: chatId, opener: { current: opener } })
   }
   function showRepairChat(chatId, fingerprint, context, opener) {
-    if (!chatId || !activeRef.current) return
+    if (!chatId) return
     update.followRepairChat?.(chatId, fingerprint, context)
     openRepairPreview(chatId, opener)
   }

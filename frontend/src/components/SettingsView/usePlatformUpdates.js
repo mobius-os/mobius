@@ -151,9 +151,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     }
   }, [])
 
-  const refreshUpdateStatus = useCallback(() => {
-    void refreshPlatform()
-    void refreshRebuild()
+  const refreshUpdateStatus = useCallback(async (options) => {
+    // The rebuild read can retire the finished replacement on the server.
+    // Read the dependent platform status after that reconciliation.
+    await refreshRebuild()
+    return refreshPlatform(options)
   }, [refreshPlatform, refreshRebuild])
 
   const followRepairChat = useCallback((chatId, fingerprint = null, context = null) => {
@@ -163,7 +165,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       ? previous : { chatId, fingerprint, preview, targetSha, operation, kind })
     // Admission may already have started work. Read once now rather than
     // waiting for an event that could precede subscription.
-    refreshUpdateStatus()
+    void refreshUpdateStatus()
   }, [refreshUpdateStatus])
   const forgetRepairChat = useCallback(chatId => {
     setUnavailableChatId(chatId)
@@ -211,6 +213,16 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     refreshPlatform()
     refreshRebuild()
   }, [active, refreshToken, refreshPlatform, refreshRebuild])
+
+  // First paint reads both controllers independently. If the rebuild read
+  // completed reconciliation after the platform snapshot was taken, the
+  // matching settling state needs one authoritative read, not a poll.
+  const settlingTarget = !platform?.status_unavailable && platform?.unfinished_update?.stage === 'settling'
+    ? platform.unfinished_update.target_sha : null
+  const completedRebuild = !rebuild?.status_unavailable && rebuild?.state === 'succeeded' && rebuild.expected_sha
+  useEffect(() => {
+    if (active && settlingTarget && completedRebuild === settlingTarget) void refreshPlatform()
+  }, [active, settlingTarget, completedRebuild, refreshPlatform])
 
   useEffect(() => {
     if (!active || !rebuildIsActive({ state: rebuild?.state }) || reconnect) return
@@ -299,6 +311,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     setPhase('checking'); setCheckResult('')
     const results = await Promise.allSettled([
       (async () => {
+        await refreshRebuild()
         const body = await responseBody(await api.platform.check())
         ++platformRead.current
         setPlatform(body)
@@ -319,7 +332,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     }
     const failure = results.find(result => result.status === 'rejected')
     setCheckResult(failure ? 'Couldn’t finish checking. Try again.' : 'Checked just now')
-    await refreshRebuild()
     pending.current = false
     setPhase('idle')
     return results[0].status === 'fulfilled' ? results[0].value : null
@@ -373,10 +385,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       if (!cause.definitive) {
         setReconnect({ kind, plan, bootId: before?.bootId || '', requestedAt, previousOperationId })
         setError('The connection was interrupted. Checking whether your update started; no second request will be sent.')
-      } else await Promise.all([
-        refreshPlatform({ preserveCurrentOnFailure: true }),
-        refreshRebuild(),
-      ])
+      } else await refreshUpdateStatus({ preserveCurrentOnFailure: true })
       return { ok: false }
     } finally {
       pending.current = false
@@ -494,7 +503,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   }
 
   const currentTarget = currentReviewTarget(platform, repairPreview?.operation)
-  const currentRepairPreview = repairPreview?.target_sha && currentTarget === repairPreview.target_sha ? repairPreview : null
   const finish = platform?.unfinished_update
   // Once this exact Apply target is installed and the server is offering
   // replacement, the old Apply error no longer describes the next step.
@@ -503,6 +511,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     && finish?.stage === 'finish' && finish.action === 'replace'
     && finish.target_sha === failedUpdate.preview.target_sha
     && platform.installed_release_sha === finish.target_sha
+  const currentRepairPreview = !appliedBeforeReplacement && repairPreview?.target_sha
+    && currentTarget === repairPreview.target_sha ? repairPreview : null
   const obsoleteReviewError = appliedBeforeReplacement
     || !!(failedUpdate && currentTarget && currentTarget !== failedUpdate.preview.target_sha)
 
