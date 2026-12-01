@@ -1657,6 +1657,8 @@ async def test_second_conflict_parks_again_and_abandon_serves_old(clone_env):
     SimpleNamespace(), **_apply_plan(pre, target, platform),
   )
   assert applied["state"] == pu.PlatformUpdateState.CONFLICT.value
+  assert applied["resolver_target_sha"] == target
+  assert applied["resolver_episode"] == flag["resolver_episode"]
   assert pu._read_conflict_flag() == flag
   assert _served_sha(platform) == pre
 

@@ -440,6 +440,8 @@ class PlatformApplyResult(TypedDict):
   phase: str
   reconciliation: dict[str, list]
   error: str | None
+  resolver_target_sha: NotRequired[str]
+  resolver_episode: NotRequired[str]
 
 
 class PlatformReviewedRebuild(TypedDict):
@@ -571,6 +573,7 @@ class ReconcileResult:
   # worktree and its unresolved paths.
   overlay: dict | None = None
   local_tests: dict | None = None
+  resolver_episode: str | None = None
 
   @classmethod
   def unchanged(
@@ -3834,7 +3837,9 @@ def prepare_reviewed_update(
       flag = _read_conflict_flag() or {}
       overlay = {**(flag.get("overlay") or {}), "image_digest": image_digest}
       _write_conflict_flag(target_sha, list(flag.get("paths") or []), overlay=overlay)
-      return outcome
+      flag = _read_conflict_flag() or {}
+      return replace(outcome, resolver_episode=flag.get("resolver_episode")
+                     if flag.get("upstream") == target_sha else None)
     record = _prepare_committed(
       repo, snapshot=current_sha, prepared=outcome.tip, target=target_sha,
       image_digest=image_digest,
@@ -3861,7 +3866,7 @@ async def prepare_platform_update(
   )
   if not isinstance(outcome, ReconcileResult):
     return outcome
-  return PlatformApplyResult(
+  conflict = PlatformApplyResult(
     state=PlatformUpdateState.CONFLICT.value, needs_restart=False,
     activation=platform_activation.classify_activation([]),
     upstream_commit=target_sha, merge_commit=None,
@@ -3869,6 +3874,10 @@ async def prepare_platform_update(
     phase=PlatformUpdatePhase.BLOCKED.value,
     reconciliation=outcome.reconciliation.as_dict(), error=None,
   )
+  if outcome.resolver_episode:
+    conflict["resolver_episode"] = outcome.resolver_episode
+    conflict["resolver_target_sha"] = target_sha
+  return conflict
 
 
 class BootTransactionError(PlatformUpdateError):
@@ -6701,7 +6710,7 @@ def _apply_platform_update_sync(
         active=False,
         error=res.error if state is PlatformUpdateState.ROLLED_BACK else None,
       )
-      return PlatformApplyResult(
+      result = PlatformApplyResult(
         state=state.value,
         needs_restart=(
           _state_for_activation(activation) is PlatformUpdateState.RESTART_NEEDED
@@ -6715,6 +6724,12 @@ def _apply_platform_update_sync(
         reconciliation=res.reconciliation.as_dict(),
         error=res.error if state is PlatformUpdateState.ROLLED_BACK else None,
       )
+      if state is PlatformUpdateState.CONFLICT:
+        flag = _read_conflict_flag()
+        if flag and flag.get("upstream") == target_sha:
+          result["resolver_target_sha"] = target_sha
+          result["resolver_episode"] = flag["resolver_episode"]
+      return result
     except Exception as exc:
       phase = PlatformUpdatePhase.FAILED
       _set_update_progress(

@@ -139,6 +139,10 @@ function resolverEpisode(platform) {
     ? { target_sha: update.resolver_target_sha, resolver_episode: update.resolver_episode } : null
 }
 
+function sameResolverEpisode(left, right) {
+  return !!left && !!right && left.target_sha === right.target_sha && left.resolver_episode === right.resolver_episode
+}
+
 function resolverIsCurrent(selected, observed, chatId, previousId) {
   if (!observed || observed.status_unavailable) return false
   if (observed === selected) return true
@@ -357,6 +361,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const resolverChatMissing = !!(boundResolverId && boundResolverId === unavailableChatId)
   const resolverChatId = resolverChatMissing ? null : boundResolverId
   const resolverStatusUnverified = repairStatusUnverified || !sourceVerified()
+  function appliedResolverBlock(expected) {
+    if (resolverStatusUnverified) return 'unverified'
+    if (!expected || !sameResolverEpisode(expected, resolverEpisode(platform))) return 'changed'
+    return null
+  }
   const resolverWriteNeedsRecheck = resolverStatusUnverified || !resolverEpisode(platform)
   const resolverNeedsRecheck = resolverWriteNeedsRecheck && !resolverChatId
   useEffect(() => {
@@ -554,7 +563,9 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         await refreshPlatform({ preserveCurrentOnFailure: true })
         if (state === 'conflict' || state === 'rolled_back') {
           if (body?.error) setError(body.error)
-          return { ok: false, state }
+          const resolver = state === 'conflict' && body.resolver_target_sha === plan.target_sha && body.resolver_episode
+            ? { target_sha: body.resolver_target_sha, resolver_episode: body.resolver_episode } : null
+          return { ok: false, state, resolver }
         }
         return { ok: true, state }
       }
@@ -620,7 +631,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     return { scope: activeScope.current, read: platformRead.current }
   }
 
-  async function openResolver({ resume = false, selectedAgent, parked, parkRequest } = {}) {
+  async function openResolver({ resume = false, selectedAgent, parked, parkRequest, expectedResolver } = {}) {
     if (pending.current || busy) return null
     const scope = activeScope.current
     if (!scope || !canContinueReview()) return null
@@ -647,13 +658,17 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
           conflict_chat_id: null, status_unavailable: false, unfinished_update: parked }))
       }
     }
-    const existing = parked ? parkedResolverId : !resolverChatMissing && boundResolverId
-    if (existing && !resume) return existing
-    if (!sourceVerified()) return null
     const selected = latestPlatform.current
     const expected = resolverEpisode(selected)
-    if (!expected) return null
-    const previousId = !parked && resolverChatMissing ? boundResolverId : null
+    const pinned = expectedResolver !== undefined
+    if (pinned && (!sourceVerified() || !sameResolverEpisode(expectedResolver, expected))) return null
+    // A pinned dialog must read its chat from the same observation as the
+    // episode check, not from a possibly older render's card binding.
+    const chatId = parked ? parkedResolverId : pinned ? selected.conflict_chat_id : boundResolverId
+    const previousId = chatId === unavailableChatId ? chatId : null
+    const existing = !previousId && chatId
+    if (existing && !resume) return existing
+    if (!sourceVerified() || !expected) return null
     pending.current = true
     try {
       const agent = existing ? null : selectedAgent?.model ? selectedAgent : await chooseAgent()
@@ -685,7 +700,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     } finally { pending.current = false; setPhase('idle') }
     return null
   }
-  const resolve = (selectedAgent, parked, parkRequest) => openResolver({ selectedAgent, parked, parkRequest })
+  const resolve = options => openResolver(options)
   const resume = () => openResolver({ resume: true })
 
   async function clearLegacyConflict(episode) {
@@ -770,7 +785,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, failure, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck, resolverWriteNeedsRecheck, resolverStatusUnverified, captureParkRequest, clearLegacyConflict,
+    recheckRepairStatus, repairAdmissionBlock, appliedResolverBlock, resolverNeedsRecheck, resolverWriteNeedsRecheck, resolverStatusUnverified, captureParkRequest, clearLegacyConflict,
     beginRepairAdmission, pendingRepairs, canContinueReview, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,
   }
 }

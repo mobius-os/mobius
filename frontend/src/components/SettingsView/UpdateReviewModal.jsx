@@ -49,12 +49,13 @@ export default function UpdateReviewModal({
   intent = 'update', platform, rebuild, onClose, onApply, onRebuild, onResolve, onChooseAgent,
   blockedByRecovery = false, canContinueReview,
   applying, rebuilding, resolving, observing, applyError, applyErrorCode, repairFailure, onRefreshReview, applyProgress,
-  restoreFocusRef, inertBoundaryRef, activationTarget, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck, captureParkRequest, onRepairReady,
+  restoreFocusRef, inertBoundaryRef, activationTarget, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, repairAdmissionBlock, appliedResolverBlock, captureParkRequest, onRepairReady,
 }) {
   const [preview, setPreview] = useState(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [resultState, setResultState] = useState('')
+  const [appliedResolver, setAppliedResolver] = useState(null)
   const [parking, setParking] = useState(false)
   const parkingRef = useRef(false)
   const mountedRef = useRef(true)
@@ -120,7 +121,7 @@ export default function UpdateReviewModal({
         throw new Error('Möbius didn’t confirm the reviewed update. Recheck before starting a resolver.')
       }
       if (mountedRef.current) {
-        const resolution = onResolve(agent, parked, parkRequest)
+        const resolution = onResolve({ selectedAgent: agent, parked, parkRequest })
         setParking(false)
         if (!await resolution && mountedRef.current) {
           setFixError('Möbius didn’t open a resolver for this update. Recheck before trying again.')
@@ -142,7 +143,10 @@ export default function UpdateReviewModal({
     const plan = { plan_id: preview.plan_id, current_sha: preview.current_sha,
       target_sha: preview.target_sha, image_digest: preview.image_digest, preview }
     const result = await (reviewedUpdateUsesContainerRebuild(preview) ? onRebuild(plan) : onApply(plan))
-    if (result?.state === 'conflict' || result?.state === 'rolled_back') setResultState(result.state)
+    if (result?.state === 'conflict' || result?.state === 'rolled_back') {
+      setAppliedResolver(result.resolver || null)
+      setResultState(result.state)
+    }
     // The request owner returns ok only for an explicit accepted domain outcome.
     // HTTP success alone never closes this review.
     else if (result?.ok) onClose()
@@ -155,6 +159,7 @@ export default function UpdateReviewModal({
   const rebuildUpdate = reviewedUpdateUsesContainerRebuild(preview)
   const finish = preview?.operation === 'finish' || intent === 'finish'
   const hasResult = ['conflict', 'rolled_back'].includes(resultState)
+  const resolverBlock = resultState === 'conflict' && appliedResolverBlock?.(appliedResolver)
   const hasPlan = !!(preview?.plan_id && preview?.current_sha && preview?.target_sha)
   const actionable = preview?.actionable
   const localImagePaths = preview?.local_image_paths || []
@@ -257,6 +262,9 @@ export default function UpdateReviewModal({
                 </>}
           {busy && <p className="urm__notice" role="status">{parking ? 'Preparing the reviewed update for an agent…' : progressLabel}</p>}
         </div>
+        {resolverBlock === 'changed' && <p role="status" className="urm__notice">
+          This review can’t verify its original conflict. Recheck status or close the review to see the current update in Settings.
+        </p>}
         {fixError && <div className="urm__error"><Alert color="danger" variant="soft" description={fixError} /></div>}
         {applyError && <div className="urm__error">{repairReason
           ? <details><summary>Failure details</summary><p>{applyError}</p></details>
@@ -270,10 +278,10 @@ export default function UpdateReviewModal({
           : repairReason ? <>
             <UpdateRepairAction preview={preview} observedPlatform={platform} platform={{ ...platform, state: resultState || platform?.state }} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} failure={repairFailure} disabled={busy || loading} buttonRef={resultActionRef} activationTarget={activationTarget} confirmedRepair={confirmedRepair} unavailableChatId={unavailableChatId} beginRepairAdmission={beginRepairAdmission} pendingRepairs={pendingRepairs} recheckRepairStatus={recheckRepairStatus} repairAdmissionBlock={repairAdmissionBlock} onRefreshPlan={loadPreview} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
           </>
-          : resultState === 'conflict' && resolverNeedsRecheck ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
+          : resolverBlock ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={recheckRepairStatus} disabled={busy}>Recheck status</button>
           : hasResult ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
-            onClick={resultState === 'conflict' ? onResolve : requestClose} disabled={busy}>
+            onClick={resultState === 'conflict' ? () => onResolve({ expectedResolver: appliedResolver }) : requestClose} disabled={busy}>
             {resultState === 'conflict' ? (resolving ? 'Opening…' : 'Resolve in chat') : 'Done'}
           </button> : (loadError || ['update_plan_stale', 'update_plan_invalid', 'activation_changed'].includes(applyErrorCode)) ? <button type="button" className="settings__btn settings__btn--sm" onClick={loadPreview} disabled={busy}>{loadError ? 'Try again' : 'Refresh review'}</button>
             : <button type="button" className="settings__btn settings__btn--sm" onClick={handleApply} disabled={busy || loading || !actionable || !hasPlan}>

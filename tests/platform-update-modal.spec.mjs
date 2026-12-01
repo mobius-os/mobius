@@ -395,6 +395,8 @@ test('a blocked apply stays open, focuses its result, and shows resolver failure
       contentType: 'application/json',
       body: JSON.stringify({
         state: 'conflict',
+        resolver_target_sha: preview.target_sha,
+        resolver_episode: parkedResolver().resolver_episode,
         needs_restart: false,
         upstream_commit: preview.target_sha,
         merge_commit: null,
@@ -722,6 +724,8 @@ test('a conflict result closes to truthful repair state when status reads fail',
       contentType: 'application/json',
       body: JSON.stringify({
         state: 'conflict',
+        resolver_target_sha: preview.target_sha,
+        resolver_episode: parkedResolver().resolver_episode,
         needs_restart: false,
         upstream_commit: preview.target_sha,
         merge_commit: null,

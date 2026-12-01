@@ -187,7 +187,11 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     if (path === '/platform/apply') {
       assert.equal('preview' in JSON.parse(options.body), false, 'repair evidence never changes the Apply request')
       applySent = true
-      if (conflictApply) return reply({ state: 'conflict', upstream_commit: reviewedTarget, conflict_paths: ['overlap.js'] })
+      if (conflictApply) {
+        platform = { ...platform, state: 'conflict' }
+        return reply({ state: 'conflict', upstream_commit: reviewedTarget, conflict_paths: ['overlap.js'],
+          resolver_target_sha: reviewedTarget, resolver_episode: 'd'.repeat(64) })
+      }
       return reply({ detail: 'Example apply error' }, lostApply ? 503 : 409)
     }
     if (path === '/platform/update-progress') return reply(lostApply && applySent
@@ -379,6 +383,31 @@ test('a known resolver stays openable but Resume rechecks after a status outage'
   assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
   assert.equal(view.container.querySelector('[role=dialog]'), null)
 })
+
+for (const differentRelease of [true, false]) {
+  test(`an Apply dialog cannot open a newer ${differentRelease ? 'release' : 'same-release episode'}`, async () => {
+    const { view, update, button, calls, setPlatform } = controllerFixture({
+      state: 'available', available: true,
+    }, { conflictApply: true })
+    await act(async () => {})
+    click(button('Review update'))
+    await act(async () => {})
+    click(button('Apply update'))
+    await act(async () => {})
+    assert.ok(button('Resolve in chat'))
+    const target = differentRelease ? 'c'.repeat(40) : reviewedTarget
+    setPlatform({ state: 'conflict', conflict_chat_id: differentRelease ? 'repair-2' : null,
+      unfinished_update: { stage: 'resolve', target_sha: target, resolver_target_sha: target, resolver_episode: 'e'.repeat(64) } })
+    await act(async () => { await update().refreshUpdateStatus() })
+    const dialog = view.container.querySelector('[aria-labelledby="urm-title"]')
+    const recheck = dialog.querySelectorAll('button').find(node => node.textContent === 'Recheck status')
+    assert.ok(recheck)
+    click(recheck)
+    await act(async () => {})
+    assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+    assert.ok(!calls.some(path => path.startsWith('/chats/repair-2')))
+  })
+}
 
 test('the conflict result dialog rechecks when it cannot verify a new resolver', async () => {
   const { view, button, calls, setPlatform, holdStatus } = controllerFixture({
