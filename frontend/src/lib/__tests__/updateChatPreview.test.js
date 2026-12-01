@@ -148,7 +148,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       platform = { ...platform, conflict_chat_id: id }
       return reply({ chat_id: id })
     }
-    if (path === '/platform/check') return reply(platform.available ? platform : { state: 'up_to_date' })
+    if (path === '/platform/check') return reply(platform.available || platform.unfinished_update ? platform : { state: 'up_to_date' })
     if (path.startsWith('/platform/update-preview?')) return reply({
       actionable: true, plan_id: 'reviewed-plan', target_sha: reviewedTarget,
       current_sha: 'a'.repeat(40), activation,
@@ -161,6 +161,8 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     if (path === '/platform/update-progress') return reply(lostApply && applySent
       ? { plan_id: 'lost', phase: 'failed', active: false, error: 'Conflict found', updated_at: 2 }
       : { updated_at: 1 })
+    if (path === '/health') return reply({ boot_id: 'before-restart' })
+    if (path === '/admin/restart') return reply({ detail: 'The prepared source cannot start.' }, 409)
     if (path === '/admin/rebuild') {
       if (holdRebuild) { const held = holdRebuild; holdRebuild = null; return held }
       return reply(rebuild)
@@ -577,6 +579,55 @@ test('a repair confirmed while another pane is active is recorded without openin
   view.rerender(settings(true))
   await act(async () => {})
   assert.equal(view.container.querySelector('[role=dialog]'), null)
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(sentRepairs.size, 1)
+})
+
+test('repair admission can finish after Settings unmounts without opening a preview', async () => {
+  const { view, settings, button, holdSend, sentRepairs } = controllerFixture({
+    state: 'available', available: true, installed_release_sha: 'a'.repeat(40),
+  }, { activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const acceptSend = holdSend()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  assert.equal(sentRepairs.size, 1)
+  view.rerender(settings(false))
+  view.rerender(settings(true))
+  await act(async () => {})
+  assert.equal(view.container.querySelector('[role=dialog]'), null)
+  await act(async () => { acceptSend() })
+  assert.equal(view.container.querySelector('[role=dialog]'), null)
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(sentRepairs.size, 1)
+})
+
+test('a pinned restart refusal offers scoped repair rather than hiding the new error', async () => {
+  const { view, settings, button, calls, sentRepairs } = controllerFixture({
+    state: 'restart_needed', installed_release_sha: reviewedTarget,
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget },
+  })
+  await act(async () => {})
+  click(button('Restart to finish'))
+  await act(() => new Promise(resolve => setTimeout(resolve, 530)))
+  click(button('Confirm restart'))
+  await act(async () => {})
+  assert.ok(calls.includes('/admin/restart'))
+  assert.match(view.container.textContent, /The prepared source cannot start/)
+  assert.ok(button('Restart'))
+  click(button('Check again'))
+  await act(async () => {})
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  view.rerender(settings(false))
+  view.rerender(settings(true))
+  await act(async () => {})
+  assert.ok(button('Restart to finish'))
   click(button('Open chat'))
   await find(view, 'Update repair agent-1')
   assert.equal(sentRepairs.size, 1)

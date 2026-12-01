@@ -56,6 +56,7 @@ async function reloadShell() {
 }
 
 const REPAIR_LINK_KEY = 'mobius:platform-update-repair-link'
+const repairAdmissions = new Set()
 
 function readRepairLink() {
   try {
@@ -105,6 +106,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [reconnect, setReconnect] = useState(null)
   const [slow, setSlow] = useState(false)
   const [failedUpdate, setFailedUpdate] = useState(null)
+  const [refusedRestartTarget, setRefusedRestartTarget] = useState(null)
   const [repair, setRepair] = useState(readRepairLink)
   const [unavailableChatId, setUnavailableChatId] = useState(null)
   const pending = useRef(false)
@@ -114,7 +116,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const rebuildRead = useRef(0)
   const busy = phase !== 'idle' || rebuildIsActive(rebuild) || !!reconnect
   const clearError = useCallback(() => {
-    setError(''); setErrorCode(''); setFailedUpdate(null)
+    setError(''); setErrorCode(''); setFailedUpdate(null); setRefusedRestartTarget(null)
   }, [])
 
   const refreshPlatform = useCallback(async ({ preserveCurrentOnFailure = false } = {}) => {
@@ -158,21 +160,30 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     return refreshPlatform(options)
   }, [refreshPlatform, refreshRebuild])
 
+  // The pane can unmount while an already requested repair is admitted.
+  // Persist only the linkage and tell whichever Settings view is mounted now.
   const followRepairChat = useCallback((chatId, fingerprint = null, context = null) => {
     const { preview, targetSha, operation, kind } = context || {}
-    setRepair(previous => previous?.chatId === chatId && previous.fingerprint === fingerprint
-      && (!preview || previous.preview === preview) && !previous.unavailable
-      ? previous : { chatId, fingerprint, preview, targetSha, operation, kind })
-    // Admission may already have started work. Read once now rather than
-    // waiting for an event that could precede subscription.
-    void refreshUpdateStatus()
+    const accepted = { chatId, fingerprint, preview, targetSha, operation, kind }
+    if (targetSha) saveRepairLink(accepted)
+    for (const receive of repairAdmissions) receive(accepted)
+  }, [])
+  useEffect(() => {
+    const receive = accepted => {
+      setRepair(accepted)
+      // The run can start before this view subscribes to it.
+      void refreshUpdateStatus()
+    }
+    repairAdmissions.add(receive)
+    return () => { repairAdmissions.delete(receive) }
   }, [refreshUpdateStatus])
   const forgetRepairChat = useCallback(chatId => {
     setUnavailableChatId(chatId)
+    const saved = readRepairLink()
+    if (saved?.chatId === chatId) saveRepairLink({ ...saved, unavailable: true })
     setRepair(previous => previous?.chatId === chatId && !previous.unavailable
       ? { ...previous, unavailable: true } : previous)
   }, [])
-  useEffect(() => { saveRepairLink(repair) }, [repair])
   // A saved link is not evidence that the same release is still current.
   const observedRepairTarget = repair?.operation === 'replacement'
     ? (rebuild?.status_unavailable ? null : rebuild?.expected_sha)
@@ -204,6 +215,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       && (kind !== 'rebuild' || (!rebuild?.status_unavailable && rebuild?.state === 'succeeded' && rebuild.expected_sha === target))
     if (completed(failedUpdate?.preview.target_sha, failedUpdate?.kind)) clearError()
     if (completed(repair?.targetSha, repair?.kind)) {
+      if (readRepairLink()?.chatId === repair.chatId) saveRepairLink(null)
       setRepair(previous => previous === repair ? null : previous)
     }
   }, [busy, clearError, failedUpdate, platform, rebuild, repair])
@@ -316,7 +328,9 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         ++platformRead.current
         setPlatform(body)
         cachePlatform(body)
-        clearError()
+        const finish = body?.unfinished_update
+        if (!refusedRestartTarget || finish?.stage !== 'finish' || finish.action !== 'restart'
+          || finish.target_sha !== refusedRestartTarget) clearError()
         return body
       })(),
       (async () => {
@@ -422,7 +436,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     } catch (cause) {
       setError(cause.message || 'The restart could not be confirmed. Check its status before trying again.')
       if (!cause.definitive) setReconnect({ kind: 'restart', bootId: before.bootId })
-      else setPhase('idle')
+      else {
+        const finish = platform?.unfinished_update
+        if (finish?.stage === 'finish' && finish.action === 'restart') setRefusedRestartTarget(finish.target_sha)
+        setPhase('idle')
+      }
     } finally { pending.current = false }
   }
 
@@ -513,13 +531,16 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     && platform.installed_release_sha === finish.target_sha
   const currentRepairPreview = !appliedBeforeReplacement && repairPreview?.target_sha
     && currentTarget === repairPreview.target_sha ? repairPreview : null
+  const restartRefused = !!(refusedRestartTarget && finish?.stage === 'finish'
+    && finish.action === 'restart' && finish.target_sha === refusedRestartTarget)
   const obsoleteReviewError = appliedBeforeReplacement
+    || !!(refusedRestartTarget && !restartRefused)
     || !!(failedUpdate && currentTarget && currentTarget !== failedUpdate.preview.target_sha)
 
   return {
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, resolverChatMissing,
+    followRepairChat, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing,
   }
 }

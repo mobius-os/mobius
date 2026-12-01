@@ -26,6 +26,7 @@ export default function useAgentRepair({
   fingerprint = errorRecoveryFingerprint(surfaceKey, surfaceKey, ''),
   prompt,
   repairTransport,
+  onRepairAccepted,
 }) {
   const stored = useMemo(
     () => (fingerprint ? readErrorRecoveryAttempt({ surfaceKey, fingerprint }) : null),
@@ -45,7 +46,14 @@ export default function useAgentRepair({
     controller?.abort()
   }, [])
 
-  useEffect(() => cancel, [cancel])
+  // In-place update repair admission belongs to the confirmed action, not
+  // to the pane that offered it. Detach UI updates on unmount, but let that
+  // expressly opted-in request finish and report its accepted result.
+  const detachedAdmission = !!onRepairAccepted
+  useEffect(() => () => {
+    if (detachedAdmission) controllerRef.current = null
+    else cancel()
+  }, [cancel, detachedAdmission])
 
   useEffect(() => {
     if (!fingerprint) return undefined
@@ -91,6 +99,7 @@ export default function useAgentRepair({
         agent,
         archiveOnGoalComplete,
       })
+      if (!controller.signal.aborted) onRepairAccepted?.(result.chatId, fingerprint)
       if (controllerRef.current === controller && !controller.signal.aborted) {
         if (onRepairReady) onRepairReady(result.chatId, fingerprint)
         else window.location.assign(result.href)
@@ -106,7 +115,7 @@ export default function useAgentRepair({
         setRepairActive(false)
       }
     }
-  }, [attempt, fingerprint, prompt, repairTransport, surfaceKey])
+  }, [attempt, fingerprint, onRepairAccepted, prompt, repairTransport, surfaceKey])
 
   const markRefreshed = useCallback(() => {
     if (fingerprint) writeRefreshedRecoveryAttempt({ surfaceKey, fingerprint })

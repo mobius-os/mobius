@@ -69,11 +69,12 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
     // A routine restart can belong to the previous release. Only an
     // unfinished update explicitly waiting for restart takes priority.
-    : !conflict && !settling && !pinnedRestart
+    : !conflict && !settling && (!pinnedRestart || update.restartRefused)
       && platformUpdateRepairReason({ platform, rebuild, error: cardError, errorCode: cardErrorCode })
   // A review is useful for identifying its chat, not for deciding what the
   // release needs now. With no current blocker, keep that chat secondary.
-  const previousRepair = !repairReason && !conflict && !settling && !finishingWithRestart && onOpenChat
+  const previousRepair = !repairReason && !conflict && !settling && onOpenChat
+    && (!finishingWithRestart || update.repair?.kind === 'restart')
     && update.repair?.targetSha
     && !update.repair.unavailable ? update.repair : null
 
@@ -123,11 +124,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     }
     setChatPreview({ id: chatId, opener: { current: opener } })
   }
-  function showRepairChat(chatId, fingerprint, context, opener) {
-    if (!chatId) return
-    update.followRepairChat?.(chatId, fingerprint, context)
-    openRepairPreview(chatId, opener)
-  }
+  function openPreviewFromRepair(chatId) { openRepairPreview(chatId) }
   async function resolveInPreview(agent) { openRepairPreview(await update.resolve(agent)) }
   async function resumeInPreview(event) {
     const opener = event.currentTarget
@@ -193,8 +190,10 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       <div className="platform-updates__actions">
         {repairReason ? (
           <UpdateRepairAction preview={update.repairPreview} platform={platform} rebuild={rebuild} error={cardError} errorCode={cardErrorCode}
+            restartTarget={update.restartRefused && !recoveryRequired ? unfinished.target_sha : null}
             confirmedRepair={update.repair}
-            onRepairReady={onOpenChat ? showRepairChat : undefined}
+            onRepairAccepted={update.followRepairChat}
+            onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
         ) : (
           <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} onClick={primary.act}>
@@ -249,7 +248,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       )}
       {repairReason && !review && !update.reconnecting && (
         <div className="platform-updates__description">
-          <p>{repairReason}</p>
+          <p>{update.restartRefused && cardError && !recoveryRequired ? cardError : repairReason}</p>
           {(platform?.activation?.guidance || []).map(line => <p key={line}>{line}</p>)}
         </div>
       )}
@@ -306,7 +305,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
           onResolve={resolveInPreview} confirmedRepair={update.repair}
-          onRepairReady={onOpenChat ? showRepairChat : undefined}
+          onRepairAccepted={update.followRepairChat}
+          onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
