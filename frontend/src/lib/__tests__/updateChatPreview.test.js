@@ -114,6 +114,11 @@ test('hiding Settings closes the preview and does not revive it when returning',
 
 const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
 const reviewedTarget = 'b'.repeat(40)
+function resolverFixtureStatus(status) {
+  if (status.state !== 'conflict') return status
+  const unfinished = status.unfinished_update || { stage: 'resolve', action: 'restart', target_sha: status.checked_target_sha || reviewedTarget }
+  return { ...status, unfinished_update: { resolver_episode: 'd'.repeat(64), resolver_target_sha: unfinished.target_sha, ...unfinished } }
+}
 function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false } = {}) {
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let rebuild = { state: 'idle' }
@@ -146,11 +151,13 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
         holdStatus = null
         return held
       }
-      return reply(platform)
+      return reply(resolverFixtureStatus(platform))
     }
     if (path === '/platform/conflict-resolver-chat') {
       const request = JSON.parse(options.body)
       assert.equal(request.agent?.model, 'example-model')
+      assert.equal(request.resolver_episode, 'd'.repeat(64))
+      assert.equal(request.target_sha, platform.unfinished_update?.target_sha || platform.checked_target_sha)
       if (missingResolverReply) {
         platform = { state: 'available', available: true, checked_target_sha: reviewedTarget }
         return reply({})
@@ -169,7 +176,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       platform = { ...platform, state: 'conflict', available: false,
         unfinished_update: { stage: 'resolve', action: 'restart', target_sha: reviewedTarget } }
       if (holdPark) { const held = holdPark; holdPark = null; return held }
-      return reply(platform.unfinished_update)
+      return reply(resolverFixtureStatus(platform).unfinished_update)
     }
     if (path === '/platform/apply') {
       assert.equal('preview' in JSON.parse(options.body), false, 'repair evidence never changes the Apply request')
@@ -225,7 +232,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     holdPark: () => {
       let release
       holdPark = new Promise(resolve => { release = resolve })
-      return pending => release(reply(pending))
+      return pending => release(reply(resolverFixtureStatus({ state: 'conflict', unfinished_update: pending }).unfinished_update))
     },
     holdResolver: () => {
       let release
@@ -250,7 +257,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     holdStatus: () => {
       let release
       holdStatus = new Promise(resolve => { release = resolve })
-      return (body, status) => release(reply(body, status))
+      return (body, status) => release(reply(resolverFixtureStatus(body), status))
     },
     button: label => view.container.querySelectorAll('button').find(node => node.textContent === label) }
 }

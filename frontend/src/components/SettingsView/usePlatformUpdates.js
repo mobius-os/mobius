@@ -133,16 +133,25 @@ function resolverTarget(platform) {
   return platform?.unfinished_update?.target_sha || platform?.checked_target_sha
 }
 
+function resolverEpisode(platform) {
+  const update = platform?.unfinished_update
+  return update?.stage === 'resolve' && update.resolver_episode && update.resolver_target_sha
+    ? { target_sha: update.resolver_target_sha, resolver_episode: update.resolver_episode } : null
+}
+
 function resolverIsCurrent(selected, observed, chatId, previousId) {
   if (!observed || observed.status_unavailable) return false
   if (observed === selected) return true
   if (observed.state !== 'conflict' || resolverTarget(observed) !== resolverTarget(selected)) return false
-  return !observed.conflict_chat_id || observed.conflict_chat_id === chatId || observed.conflict_chat_id === previousId
+  if (chatId && observed.conflict_chat_id === chatId) return true
+  if (resolverEpisode(observed)?.resolver_episode !== resolverEpisode(selected)?.resolver_episode) return false
+  return !observed.conflict_chat_id || observed.conflict_chat_id === previousId
 }
 
 function keepProvisionalResolver(confirmed, status) {
   return confirmed?.previousId && status.state === 'conflict'
     && resolverTarget(status) === confirmed.target && status.conflict_chat_id === confirmed.previousId
+    && resolverEpisode(status)?.resolver_episode === confirmed.episode
     ? confirmed : null
 }
 
@@ -347,7 +356,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const boundResolverId = confirmedResolver?.id || platform?.conflict_chat_id
   const resolverChatMissing = !!(boundResolverId && boundResolverId === unavailableChatId)
   const resolverChatId = resolverChatMissing ? null : boundResolverId
-  const resolverWriteNeedsRecheck = repairStatusUnverified || !sourceVerified()
+  const resolverWriteNeedsRecheck = repairStatusUnverified || !sourceVerified() || !resolverEpisode(platform)
   const resolverNeedsRecheck = resolverWriteNeedsRecheck && !resolverChatId
   useEffect(() => {
     if (!active) return undefined
@@ -623,7 +632,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         // because the earlier Park request finally returned.
         if (observed?.status_unavailable || observed?.state !== 'conflict'
           || observed.unfinished_update?.stage !== 'resolve'
-          || observed.unfinished_update.target_sha !== parked.target_sha) return null
+          || observed.unfinished_update.target_sha !== parked.target_sha
+          || observed.unfinished_update.resolver_episode !== parked.resolver_episode) return null
         parkedResolverId = observed.conflict_chat_id
       } else {
         // Reads already in flight when Park began cannot describe the
@@ -640,15 +650,19 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     if (existing && !resume) return existing
     if (!sourceVerified()) return null
     const selected = latestPlatform.current
+    const expected = resolverEpisode(selected)
+    if (!expected) return null
     const previousId = !parked && resolverChatMissing ? boundResolverId : null
     pending.current = true
     try {
       const agent = existing ? null : selectedAgent?.model ? selectedAgent : await chooseAgent()
       if ((!existing && !agent) || scope !== activeScope.current || !canContinueReview() || !sourceVerified()
+        || resolverEpisode(latestPlatform.current)?.resolver_episode !== expected.resolver_episode
         || !resolverIsCurrent(selected, latestPlatform.current, existing, previousId)) return null
       setPhase('resolving'); clearError()
       try {
         const body = await responseBody(await api.platform.conflictResolverChat({
+          ...expected,
           ...(resume ? { resume: true } : {}), ...(agent ? { agent } : {}),
         }))
         if (body?.chat_id) {
@@ -656,7 +670,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
           // The POST itself confirmed a binding. Reopen it without writing
           // while waiting for the follow-up status, invalidating older GETs.
           ++platformRead.current
-          setConfirmedResolver({ id: body.chat_id, previousId, target: resolverTarget(selected) })
+          setConfirmedResolver({ id: body.chat_id, previousId, target: resolverTarget(selected), episode: expected.resolver_episode })
           return body.chat_id
         }
         setError('Möbius did not return a repair chat. Check the update status before trying again.')

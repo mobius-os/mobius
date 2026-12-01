@@ -451,30 +451,23 @@ async def finish_platform_overlay_update(
 
 
 class ConflictResolverChatIn(BaseModel):
-  # Resume a stalled resolver: start its bound chat again, or open a new one.
+  target_sha: str = Field(pattern=r"^[0-9a-f]{40,64}$")
+  resolver_episode: str = Field(pattern=r"^[0-9a-f]{64}$")
   resume: bool = False
   agent: UpdateAgentChoice | None = None
 
 
 @router.post("/conflict-resolver-chat", dependencies=[Depends(reject_cross_site)])
 async def create_platform_conflict_resolver_chat(
-  request: ConflictResolverChatIn | None = None,
+  request: ConflictResolverChatIn,
   db: Session = Depends(get_db),
   _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
 ) -> PlatformConflictResolverChatOut:
-  """Create or return the resolver chat for a recorded platform update conflict."""
+  """Create or resume a chat only for the exact conflict observed by Settings."""
   try:
-    if request is not None and request.resume:
-      if request.agent is not None:
-        return await platform_update.resume_platform_conflict_resolver(
-          db, agent=request.agent,
-        )
-      return await platform_update.resume_platform_conflict_resolver(db)
-    if request is not None and request.agent is not None:
-      return await platform_update.create_platform_conflict_resolver_chat(
-        db, agent=request.agent,
-      )
-    return await platform_update.create_platform_conflict_resolver_chat(db)
+    operation = (platform_update.resume_platform_conflict_resolver if request.resume
+                 else platform_update.create_platform_conflict_resolver_chat)
+    return await operation(db, agent=request.agent, expected=(request.target_sha, request.resolver_episode))
   except PlatformUpdateError as exc:
     raise HTTPException(status_code=409, detail=str(exc)) from exc
 

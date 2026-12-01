@@ -31,6 +31,14 @@ async function seedTwoPaneWorkspace(page, leftChatId, rightChatId) {
   }, [paneModel.STORAGE_KEY, paneModel.serializeWorkspace(workspace)])
 }
 
+function parkedResolver() {
+  return { target_sha: preview.target_sha, stage: 'resolve', action: 'restart', cancellable: true,
+    resolver_target_sha: preview.target_sha, resolver_episode: 'd'.repeat(64) }
+}
+function resolverRequest() {
+  return { agent: UPDATE_AGENT, target_sha: preview.target_sha, resolver_episode: 'd'.repeat(64) }
+}
+
 function platformStatus(state = 'available', overrides = {}) {
   return {
     state,
@@ -42,6 +50,7 @@ function platformStatus(state = 'available', overrides = {}) {
     seed_required: false,
     conflict_paths: state === 'conflict' ? ['frontend/src/example.js'] : [],
     conflict_chat_id: null,
+    unfinished_update: state === 'conflict' ? parkedResolver() : null,
     checked_target_sha: state === 'available' || state === 'conflict' ? preview.target_sha : null,
     rollback_target_sha: state === 'rolled_back' ? preview.target_sha : null,
     ...overrides,
@@ -397,7 +406,7 @@ test('a blocked apply stays open, focuses its result, and shows resolver failure
 
   const resolver = deferred()
   await page.route('**/api/platform/conflict-resolver-chat', async route => {
-    expect(route.request().postDataJSON()).toEqual({ agent: UPDATE_AGENT })
+    expect(route.request().postDataJSON()).toEqual(resolverRequest())
     await resolver.promise
     return route.fulfill({
       status: 409,
@@ -443,7 +452,7 @@ test('a blocked apply stays open, focuses its result, and shows resolver failure
     'The recorded conflict is no longer resolvable.',
   )
   await expect(blocked.getByRole('alert')).toHaveCount(1)
-  expect(state.agentRequests).toEqual([{ path: '/api/platform/conflict-resolver-chat', body: { agent: UPDATE_AGENT } }])
+  expect(state.agentRequests).toEqual([{ path: '/api/platform/conflict-resolver-chat', body: resolverRequest() }])
   await expect(blocked.getByRole('button', { name: 'Resolve in chat' })).toBeEnabled()
 
   await page.locator('.urm__overlay').click({ position: { x: 2, y: 2 } })
@@ -460,13 +469,11 @@ test('a predicted overlap goes straight to an agent without applying', async ({ 
   await page.route('**/api/platform/park-for-agent', route => {
     parked = route.request().postDataJSON()
     state.current = 'conflict'
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
-      target_sha: preview.target_sha, stage: 'resolve', action: 'restart', cancellable: true,
-    }) })
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(parkedResolver()) })
   })
   let opened = false
   await page.route('**/api/platform/conflict-resolver-chat', route => {
-    expect(route.request().postDataJSON()).toEqual({ agent: UPDATE_AGENT })
+    expect(route.request().postDataJSON()).toEqual(resolverRequest())
     opened = true
     return route.fulfill({ status: 200, contentType: 'application/json',
       body: JSON.stringify({ chat_id: 'resolver-chat', created: true, started: true }) })
@@ -511,13 +518,11 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
     })
     await park.promise
     state.current = 'conflict'
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
-      target_sha: preview.target_sha, stage: 'resolve', action: 'restart', cancellable: true,
-    }) })
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(parkedResolver()) })
   })
   await page.route('**/api/platform/conflict-resolver-chat', route => {
     resolverCount += 1
-    expect(route.request().postDataJSON()).toEqual({ agent: UPDATE_AGENT })
+    expect(route.request().postDataJSON()).toEqual(resolverRequest())
     return route.fulfill({ status: 200, contentType: 'application/json',
       body: JSON.stringify({ chat_id: 'resolver-chat', created: true, started: true }) })
   })
@@ -564,7 +569,7 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
     { path: '/api/platform/park-for-agent', body: {
       plan_id: preview.plan_id, current_sha: preview.current_sha, target_sha: preview.target_sha,
     } },
-    { path: '/api/platform/conflict-resolver-chat', body: { agent: UPDATE_AGENT } },
+    { path: '/api/platform/conflict-resolver-chat', body: resolverRequest() },
   ])
   expect(state.unexpectedMutations).toEqual([])
 })
@@ -626,7 +631,7 @@ for (const failure of ['http', 'network']) test(`agent handoff reports ${failure
 })
 
 test('an update waiting for its resolver can be cancelled from Settings', async ({ page }) => {
-  const waiting = { target_sha: preview.target_sha, stage: 'resolve', action: 'restart', cancellable: true }
+  const waiting = parkedResolver()
   const state = { current: 'conflict', overrides: { unfinished_update: waiting } }
   await mockPlatform(page, state)
   let cancelled = false

@@ -542,27 +542,30 @@ def test_restart_refusal_names_the_package_gap(client, auth, monkeypatch):
   assert response.json()["detail"] == expected
 
 
-def test_conflict_resolver_chat_resume_restarts_the_stalled_resolver(client, auth, monkeypatch):
+def test_conflict_resolver_route_requires_and_passes_the_expected_episode(client, auth, monkeypatch):
   calls = []
+  expectation = {"target_sha": "a" * 40, "resolver_episode": "b" * 64}
 
-  async def resume(db):
-    calls.append("resume")
+  async def resume(db, *, agent, expected):
+    calls.append(("resume", expected))
     return {"chat_id": "resolver", "created": False, "started": True}
 
-  async def create(db):
-    calls.append("create")
+  async def create(db, *, agent, expected):
+    calls.append(("create", expected))
     return {"chat_id": "resolver", "created": False, "started": False}
 
   monkeypatch.setattr("app.routes.platform.platform_update.resume_platform_conflict_resolver", resume)
   monkeypatch.setattr("app.routes.platform.platform_update.create_platform_conflict_resolver_chat", create)
 
-  resumed = client.post("/api/platform/conflict-resolver-chat", headers=auth, json={"resume": True})
-  opened = client.post("/api/platform/conflict-resolver-chat", headers=auth)
+  path = "/api/platform/conflict-resolver-chat"
+  assert client.post(path, headers=auth, json={"resume": True}).status_code == 422
+  resumed = client.post(path, headers=auth, json={**expectation, "resume": True})
+  opened = client.post(path, headers=auth, json=expectation)
 
   assert resumed.status_code == 200 and resumed.json()["started"] is True
   assert opened.status_code == 200
-  assert calls == ["resume", "create"]
-
+  expected = (expectation["target_sha"], expectation["resolver_episode"])
+  assert calls == [("resume", expected), ("create", expected)]
 
 def test_overlay_finish_requires_owner(client):
   response = client.post(

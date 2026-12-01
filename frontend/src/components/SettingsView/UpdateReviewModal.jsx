@@ -115,7 +115,8 @@ export default function UpdateReviewModal({
           || 'Couldn’t prepare this update for an agent. Check its status before trying again.')
       }
       const parked = await response.json().catch(() => null)
-      if (parked?.stage !== 'resolve' || parked.target_sha !== preview.target_sha) {
+      if (parked?.stage !== 'resolve' || parked.target_sha !== preview.target_sha
+        || parked.resolver_target_sha !== preview.target_sha || !parked.resolver_episode) {
         throw new Error('Möbius didn’t confirm the reviewed update. Recheck before starting a resolver.')
       }
       if (mountedRef.current) {

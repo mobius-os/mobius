@@ -297,6 +297,8 @@ class UnfinishedUpdate(TypedDict):
   cancellable: bool
   # Set by ``with_update_stall`` when nothing has moved it for a while.
   stalled: NotRequired[StalledUpdate]
+  resolver_episode: NotRequired[str]
+  resolver_target_sha: NotRequired[str]
 
 
 class StalledUpdate(TypedDict):
@@ -1526,9 +1528,17 @@ def _read_conflict_flag() -> dict | None:
 
   ``upstream`` is the target sha (named for backward compatibility with the
   status field, not the ``upstream`` branch)."""
-  if not CONFLICT_FLAG.exists():
+  try:
+    # Read the bytes and generation from the same atomic flag publication.
+    with CONFLICT_FLAG.open() as handle:
+      stat = os.fstat(handle.fileno())
+      content = handle.read()
+  except FileNotFoundError:
     return None
-  lines = CONFLICT_FLAG.read_text().splitlines()
+  episode = hashlib.sha256(
+    f"{stat.st_dev}:{stat.st_ino}:{stat.st_ctime_ns}:{content}".encode()
+  ).hexdigest()
+  lines = content.splitlines()
   target = lines[0].strip() if lines else ""
   chat_id: str | None = None
   overlay: dict | None = None
@@ -1554,6 +1564,7 @@ def _read_conflict_flag() -> dict | None:
     "chat_id": chat_id,
     "overlay": overlay,
     "paths": paths,
+    "resolver_episode": episode,
   }
 
 
@@ -5553,22 +5564,21 @@ def boot_guard_sync() -> str:
     return boot_guard_clean_served_tree(PLATFORM_REPO)
 
 
-def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
-  """The update that must finish before another starts, if any.
+def _unfinished_conflict(flag: dict, prepared: PreparedUpdate | None) -> UnfinishedUpdate:
+  # The resolver can be bound to late edits beneath a prepared update.
+  return UnfinishedUpdate(
+    target_sha=prepared["target"] if prepared else str(flag["upstream"]), stage="resolve", action="replace",
+    cancellable=prepared is None or prepared["state"] == "prepared",
+    resolver_episode=flag["resolver_episode"], resolver_target_sha=str(flag["upstream"]),
+  )
 
-  Derived from records the updater already keeps: the parked merge and the
-  activation remainder an update recorded for its release.
-  """
+
+def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
+  """The update that must finish before another starts, if any."""
   prepared = read_prepared_update()
-  flag = _read_conflict_flag() if CONFLICT_FLAG.exists() else None
+  flag = _read_conflict_flag()
   if flag and flag.get("upstream"):
-    # Parked before its swap, nothing is live yet; parked after it, the
-    # update has booted and only its late edits are waiting.
-    return UnfinishedUpdate(
-      target_sha=prepared["target"] if prepared else str(flag["upstream"]),
-      stage="resolve", action="replace",
-      cancellable=prepared is None or prepared["state"] == "prepared",
-    )
+    return _unfinished_conflict(flag, prepared)
   if prepared and prepared["state"] == "swapped" and prepared["operation"]:
     return UnfinishedUpdate(
       target_sha=prepared["target"], stage="settling", action="none",
@@ -6040,6 +6050,7 @@ def platform_status(
 
   if conflict:
     flag = _read_conflict_flag() or {}
+    pending = _unfinished_conflict(flag, read_prepared_update()) if flag.get("upstream") else None
     paths = flag.get("paths") or _unmerged_paths(repo)
     return PlatformStatus(
       state=PlatformUpdateState.CONFLICT.value, available=False,
@@ -6993,80 +7004,75 @@ def overlay_finish_check(operation_id: str) -> int:
 _resolver_creation_lock = asyncio.Lock()
 
 
-async def create_platform_conflict_resolver_chat(
-  db: Session, repo: Path = PLATFORM_REPO, *, replace_chat_id: str | None = None,
-  agent=None,
+def _require_resolver_episode(flag: dict, expected: tuple[str, str] | None) -> None:
+  if expected is not None and (flag.get("upstream"), flag.get("resolver_episode")) != expected:
+    raise PlatformUpdateError("The parked update changed. Recheck status before starting a resolver.")
+
+
+async def _open_resolver_for_flag(
+  db: Session, repo: Path, flag: dict, *, replace_chat_id: str | None = None, agent=None,
 ) -> PlatformConflictResolverChatOut:
-  """Create or return the owner-clicked resolver chat for a platform conflict.
+  """Open the resolver for a flag already read and validated under the lock."""
+  existing = _bound_resolver_chat(db, flag)
+  if existing is not None and existing.id != replace_chat_id:
+    return PlatformConflictResolverChatOut(chat_id=existing.id, created=False, started=False)
 
-  The conflict flag's ``chat_id`` is the resolver's identity.
-  ``replace_chat_id`` names a bound chat the caller found unusable (it cannot
-  take a system turn): a new resolver replaces it and is bound to the update,
-  unless a concurrent caller already replaced it, whose chat is returned.
-  """
+  conflict_paths = flag.get("paths") or _unmerged_paths(repo)
+  target_sha = flag.get("upstream") or _rev(repo, DEFAULT_TARGET_REF)
+  parked = flag.get("overlay")
+  if not target_sha:
+    raise PlatformUpdateError("Platform conflict target is unavailable.")
+  if agent is None:
+    result = await spawn_platform_conflict_chat(db, conflict_paths, target_sha, parked)
+  else:
+    result = await spawn_platform_conflict_chat(db, conflict_paths, target_sha, parked, agent=agent)
+  if result is None:
+    raise PlatformUpdateError("Could not open resolver chat.")
+  _write_conflict_flag(target_sha, conflict_paths, result["chat_id"], overlay=parked)
+  return result
+
+
+async def create_platform_conflict_resolver_chat(
+  db: Session, repo: Path = PLATFORM_REPO, *, agent=None, expected: tuple[str, str] | None = None,
+) -> PlatformConflictResolverChatOut:
+  """Open the verified conflict, or during startup recover the current conflict."""
   async with _resolver_creation_lock:
-    flag = _read_conflict_flag() or {}
-    if not (CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)):
-      raise PlatformUpdateError("No unresolved platform update conflict.")
-
-    existing = _bound_resolver_chat(db, flag)
-    if existing is not None and existing.id != replace_chat_id:
-      return PlatformConflictResolverChatOut(
-        chat_id=existing.id, created=False, started=False,
-      )
-
-    conflict_paths = flag.get("paths") or _unmerged_paths(repo)
-    target_sha = flag.get("upstream") or _rev(repo, DEFAULT_TARGET_REF)
-    parked = flag.get("overlay")
-    if not target_sha:
-      raise PlatformUpdateError("Platform conflict target is unavailable.")
-    if agent is None:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked,
-      )
-    else:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked, agent=agent,
-      )
-    if result is None:
-      raise PlatformUpdateError("Could not open resolver chat.")
-
-    _write_conflict_flag(
-      target_sha,
-      conflict_paths,
-      result["chat_id"],
-      overlay=parked,
-    )
-    return result
+    # Mutations of the parked candidate use this same cross-process lock.
+    # Do not block the event loop waiting for another reconciliation.
+    with _reconcile_flock(blocking=False):
+      flag = _read_conflict_flag() or {}
+      _require_resolver_episode(flag, expected)
+      if not (flag or _reconcile_in_progress(repo)):
+        raise PlatformUpdateError("No unresolved platform update conflict.")
+      return await _open_resolver_for_flag(db, repo, flag, agent=agent)
 
 
 async def resume_platform_conflict_resolver(
-  db: Session, repo: Path = PLATFORM_REPO, *, agent=None,
+  db: Session, repo: Path = PLATFORM_REPO, *, agent=None, expected: tuple[str, str] | None = None,
 ) -> PlatformConflictResolverChatOut:
-  """Start the stalled resolver again: a new turn in its bound chat when it
-  exists and is idle, otherwise a new resolver chat bound to the update.
-
-  A bound chat with no explicitly selected model cannot take a system turn
-  (``require_programmatic_chat_model``), so it is replaced the same way.
-  """
+  """Resume or replace the resolver without retargeting the candidate."""
   from app.chat_start import ProgrammaticChatModelRequired, start_programmatic_chat_turn
 
-  flag = _read_conflict_flag() or {}
-  if not flag.get("upstream"):
-    raise PlatformUpdateError("No unresolved platform update conflict.")
-  chat = _bound_resolver_chat(db, flag)
-  if chat is None:
-    return await create_platform_conflict_resolver_chat(db, repo, agent=agent)
-  if _resolver_is_busy(db, chat):
-    return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=False)
-  try:
-    started = await start_programmatic_chat_turn(
-      chat_id=chat.id, title=chat.title, provider=chat.provider,
-      content=_platform_conflict_resolver_resume_message(flag),
-    )
-  except ProgrammaticChatModelRequired:
-    return await create_platform_conflict_resolver_chat(db, repo, replace_chat_id=chat.id, agent=agent)
-  return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=started)
+  observed = _read_conflict_flag() or {}
+  async with _resolver_creation_lock:
+    with _reconcile_flock(blocking=False):
+      flag = _read_conflict_flag() or {}
+      _require_resolver_episode(flag, expected)
+      if not flag.get("upstream"):
+        raise PlatformUpdateError("No unresolved platform update conflict.")
+      chat = _bound_resolver_chat(db, flag)
+      if chat is None:
+        return await _open_resolver_for_flag(db, repo, flag, agent=agent)
+      if chat.id != observed.get("chat_id") or _resolver_is_busy(db, chat):
+        return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=False)
+      try:
+        started = await start_programmatic_chat_turn(
+          chat_id=chat.id, title=chat.title, provider=chat.provider,
+          content=_platform_conflict_resolver_resume_message(flag),
+        )
+      except ProgrammaticChatModelRequired:
+        return await _open_resolver_for_flag(db, repo, flag, replace_chat_id=chat.id, agent=agent)
+      return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=started)
 
 
 def _platform_conflict_resolver_resume_message(flag: dict) -> str:

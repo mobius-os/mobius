@@ -4523,7 +4523,9 @@ def test_conflict_flag_roundtrips_chat_id_and_reads_legacy(clone_env):
     ["backend/app/a.py", "backend/app/b.py"],
     "chat-42",
   )
-  assert pu._read_conflict_flag() == {
+  flag = pu._read_conflict_flag()
+  assert len(flag.pop("resolver_episode")) == 64
+  assert flag == {
     "upstream": "tgt-sha", "chat_id": "chat-42", "overlay": None,
     "paths": ["backend/app/a.py", "backend/app/b.py"],
   }
@@ -10054,6 +10056,35 @@ async def test_concurrent_resumes_of_a_model_less_resolver_open_one_replacement(
   assert first == {"chat_id": "replacement-1", "created": True, "started": True}
   assert second == {"chat_id": "replacement-1", "created": False, "started": False}
   assert pu._read_conflict_flag()["chat_id"] == "replacement-1"
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("new_target", [False, True])
+@pytest.mark.asyncio
+async def test_resolver_rejects_an_earlier_parked_candidate(clone_env, db, monkeypatch, resume, new_target):
+  _origin, platform = clone_env
+  old_target = _served_sha(platform)
+  pu._write_conflict_flag(old_target, ["backend/app/main.py"], overlay={"mode": "net"})
+  old = pu.unfinished_update(platform)
+  # Recreating a candidate can reuse the same target, pathname and contents.
+  target = "a" * 40 if new_target else old_target
+  pu._write_conflict_flag(target, ["backend/app/main.py"], overlay={"mode": "net"})
+  current = pu.unfinished_update(platform)
+  spawned = []
+
+  async def spawn(_session, _paths, target_sha, _overlay):
+    spawned.append(target_sha)
+    return {"chat_id": "new-resolver", "created": True, "started": True}
+
+  monkeypatch.setattr(pu, "spawn_platform_conflict_chat", spawn)
+  open_chat = pu.resume_platform_conflict_resolver if resume else pu.create_platform_conflict_resolver_chat
+  assert current["resolver_episode"] != old["resolver_episode"]
+  with pytest.raises(pu.PlatformUpdateError, match="The parked update changed"):
+    await open_chat(db, platform, expected=(old["resolver_target_sha"], old["resolver_episode"]))
+  assert spawned == []
+  result = await open_chat(db, platform, expected=(current["resolver_target_sha"], current["resolver_episode"]))
+  assert result["chat_id"] == "new-resolver"
+  assert spawned == [target]
 
 
 @pytest.mark.asyncio
