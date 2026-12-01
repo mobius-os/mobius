@@ -416,7 +416,7 @@
 .chat__list > :is(.owner-requests-row, .owner-requests-record) + :is(.owner-requests-row, .owner-requests-record) {
   margin-block-start: calc(4px - var(--chat-list-gap));
 }
-.chat__list > :is(.owner-requests-row, .owner-requests-record) + .chat__reply--foot {
+.chat__list > :is(.owner-requests-row, .owner-requests-record, .chat__reply--split) + .chat__reply--foot {
   margin-block-start: calc(0px - var(--chat-list-gap));
 }
 .chat__list > :is(.owner-requests-row, .owner-requests-record)

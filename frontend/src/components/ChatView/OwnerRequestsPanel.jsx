@@ -6,7 +6,6 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { CustomAnswerArea } from './QuestionCard.jsx'
-import Attachments from './Attachments.jsx'
 import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
 import { optionRow } from './optionRow.jsx'
@@ -336,6 +335,12 @@ export default function OwnerRequestsPanel({
   )
 }
 
+/** Sent files as the cards they were while attached: a record's are the
+ * answer's attachments (name and type), this tab's the upload chips. */
+const sentFileChips = files => (files || []).map((file, index) => ({
+  ...file, id: file.id || `sent-${index}-${file.name}`, status: 'done',
+}))
+
 /** An entry still open, which a block stepped aside folds into its line. */
 const foldsAside = entry => isEditable(entry.state) || entry.state === SECRET_OPEN || entry.state === SECRET_CONSUMING
 
@@ -409,9 +414,10 @@ function answerEntry({
         <div className={`qcard__composer${answer?.text ? ' qcard__composer--active' : ''}`}>
           {withFiles && (
             <div className="qcard__answer-files" role="group" aria-label="Files for this answer">
+              {/* Sent, the same cards without their remove, so nothing moves. */}
               {editable
                 ? <FileChips files={files} onRemove={onRemoveFile} chatId={chatId} disabled={locked} />
-                : <Attachments attachments={files} chatId={chatId} />}
+                : <FileChips files={sentFileChips(files)} chatId={chatId} readOnly />}
             </div>
           )}
           <CustomAnswerArea

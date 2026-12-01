@@ -96,10 +96,11 @@ test('a file sent with an answer shows under that answer in its record', () => {
       { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['EU'] },
     ],
   }))
-  // The file link itself waits for a media token, which a static render lacks.
+  // The card it was attached as, read-only: no remove, the same size.
   const [tone, regions] = html.split('Which regions?')
-  assert.match(tone, /class="chat__attachments"/)
-  assert.doesNotMatch(regions, /chat__attachments/)
+  assert.match(tone, /class="chat__attach-card chat__attach-card--file" title="brief\.pdf"/)
+  assert.doesNotMatch(tone, /chat__attach-card-remove/)
+  assert.doesNotMatch(regions, /chat__attach-card/)
 })
 
 test('an owner_input row says what was asked, by kind, and a stretch counts them', () => {

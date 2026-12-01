@@ -265,7 +265,8 @@ test('a file attached to one answer travels with it, tagged by its request, and 
     view.show({ requests: [publish, restart] })
     // In place and read-only: the chip became the sent attachment.
     const shown = filesOf(view, 'r-tone')
-    assert.deepEqual(shown.props.attachments.map(file => file.name), ['brief.pdf'])
+    assert.deepEqual(shown.props.files.map(file => file.name), ['brief.pdf'])
+    assert.equal(shown.props.readOnly, true, 'the same card it was attached as, without its remove, so nothing moves')
     assert.equal(byClass(entryNode(view, 'r-tone'), 'qcard__attach')[0].props.disabled, true, 'the paperclip stays, inert')
     assert.deepEqual(filesOf(view, 'r-publish').props.files, [], 'no other answer holds it')
   } finally { view.panel.unmount(); server.restore() }

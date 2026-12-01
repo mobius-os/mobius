@@ -6380,8 +6380,11 @@ export default function ChatView({
   // reply's footer (time, Copy, Branch, References) follows them, drawn apart
   // after the last of them (AssistantReply's footerPart).
   const ownerRecordPlaces = recordPlaces(displayedMessages, assistantReplyRoot)
+  // The block counts while it draws something: open requests, or answers
+  // this view still shows as sent.
+  const ownerBlockShows = (!ownerRequestsHidden && ownerRequests.length > 0) || ownerBlockHeldCids.length > 0
   const ownerPlacedAt = [
-    ownerBlockAt,
+    ownerBlockShows ? ownerBlockAt : null,
     ...ownerTraceRows.map(trace => trace.after),
     ...displayedMessages.flatMap((msg, i) => {
       const projected = peerTimeline.messages[i] || msg
