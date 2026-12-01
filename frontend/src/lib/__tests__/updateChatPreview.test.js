@@ -11,10 +11,12 @@ Object.assign(window, { setTimeout, clearTimeout })
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'update-preview-transcript-fixture',
   transform(_source, id) {
-    if (id.endsWith('/ChatView/MsgContent.jsx')) return `export default function Message({ msg }) {
-      if (msg.id === 'unrenderable') throw new Error('Unrenderable fixture message')
-      return null
-    }`
+    // The test DOM does not parse highlighted HTML. Keep code on the real
+    // Markdown renderer's plain-text path and still exercise app-block parsing.
+    if (id.endsWith('/ChatView/markdown/highlight.js')) return `
+      export const highlightSync = () => null
+      export const highlightCode = async () => null
+    `
     if (id.endsWith('/SettingsView/useUpdateAgentChoice.jsx')) return `export default function useChoice() {
       return { chooseAgent: async () => ({ model: 'example-model' }) }
     }`
@@ -407,7 +409,8 @@ test('a resolver reply without a chat still reconciles Settings without trying a
 })
 
 test('an unrenderable preview leaves Settings available with a direct repair link', async () => {
-  useChatFetch({ messages: [{ id: 'unrenderable', role: 'assistant' }], total: 1 })
+  const message = { id: 'unrenderable', get role() { throw new Error('Unrenderable fixture message') } }
+  useChatFetch({ messages: [message], total: 1 })
   const { view, button } = fixture(1400)
   click(button('Finish in chat'))
   for (let i = 0; i < 40 && !view.container.querySelector('[role="alert"]'); i += 1) {
@@ -419,6 +422,34 @@ test('an unrenderable preview leaves Settings available with a direct repair lin
     '/shell/?chat=repair-1&repair=1')
   click(button('Close'))
   assert.equal(view.container.querySelector('[role="alert"]'), null)
+})
+
+test('a passive app block in a real assistant message renders as text, not an app', async () => {
+  const appBlock = { app: 'example', title: 'Interactive card', intent: 'open:example', session: true }
+  const body = ['Readable reply', '', '```mobius-app', JSON.stringify(appBlock), '```'].join('\n')
+  useChatFetch({ messages: [
+    { id: 'owner', role: 'user', content: 'Owner message\n<app_state>hidden context</app_state>' },
+    { id: 'assistant', role: 'assistant', blocks: [{ type: 'text', content: body }] },
+  ], total: 2 })
+  const { view, button } = fixture(1400)
+  click(button('Finish in chat'))
+  const panel = await find(view, 'Readable reply')
+  assert.match(panel.textContent, /Owner message/)
+  assert.doesNotMatch(panel.textContent, /hidden context/)
+  assert.match(panel.querySelector('code').textContent, /Interactive card/)
+  assert.equal(panel.querySelector('.md-app-block'), null)
+  assert.equal(panel.querySelector('iframe'), null)
+})
+
+test('a routine unpinned restart leaves Review update available for batching', async () => {
+  const { button } = controllerFixture({
+    state: 'restart_needed', available: true,
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+  })
+  await act(async () => {})
+  assert.ok(button('Review update'))
+  assert.ok(button('Restart'))
+  assert.equal(button('Restart to finish'), undefined)
 })
 
 test('a removed repair chat is reported without a broken Open chat action', async () => {

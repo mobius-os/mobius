@@ -47,10 +47,10 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   // A new container is running the update and its replacement is not yet
   // confirmed; nothing else may start until it is.
   const settling = platform?.unfinished_update?.stage === 'settling'
-  const finishingWithRestart = unfinished?.action === 'restart' || (!unfinished && restartNeeded)
   const stall = platformUpdateStall(platform, rebuild)
   const packageWarning = platformPackageWarning(platform, rebuild)
   const available = platform?.available
+  const finishingWithRestart = unfinished?.action === 'restart' || (!unfinished && !available && !imageNeeded && restartNeeded)
   // A newer release waits behind the update in flight. Only a suggestion:
   // finishing this update stays the primary action.
   const newerBehind = platform?.newer_updates_available ? platform.unfinished_update : null
@@ -65,7 +65,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const cardErrorCode = update.obsoleteReviewError ? '' : update.errorCode
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
-    : !conflict && !settling && !finishingWithRestart
+    : !conflict && !settling && !restartNeeded && !finishingWithRestart
       && platformUpdateRepairReason({ preview: update.repairPreview, platform, rebuild, error: cardError, errorCode: cardErrorCode })
 
   useEffect(() => {
