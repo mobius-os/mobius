@@ -1,0 +1,198 @@
+"""Which files of a project count as its files, and what each one holds now.
+
+Every reader that looks at a project as a whole (today the file checks
+after a combination, ``file_checks``) has to agree on which paths take
+part. The rules:
+
+- Only project files: Share a copy's exclusions (``project_copies.eligible``:
+  version control, dependencies, build output, saved data, credentials),
+  except the project's own ``.mobius/`` folder, which everyone working on
+  the project reads and edits; symbolic links never; nothing over the file
+  API's 10 MB write limit; and nothing the project's root ``.gitignore``
+  excludes. A path that is (or becomes) excluded simply stops taking part;
+  becoming excluded never deletes anything.
+- A scan tracks at most ``MAX_TRACKED_FILES`` files. Beyond it the scan is
+  partial (``complete`` is False), and a partial scan never implies that a
+  file was deleted.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from app import workspace_files
+from app.routes import project_copies
+
+# Project knowledge (memory, skills, references) is part of what a
+# collaborator works with, unlike a copy handed to a stranger.
+EXCLUDED = project_copies.EXCLUDED - {".mobius"}
+
+MAX_FILE_BYTES = workspace_files.WRITE_MAX
+MAX_TRACKED_FILES = 2000
+
+
+@dataclass(frozen=True)
+class Scan:
+  """Path -> revision (sha256) of every included file under a root.
+
+  ``oversized`` files exist but are not included (and must not read as
+  deleted); ``complete`` is False when the file cap cut the walk short."""
+  files: dict[str, str]
+  oversized: frozenset[str]
+  complete: bool
+
+
+def revision_of(data: bytes) -> str:
+  return hashlib.sha256(data).hexdigest()
+
+
+class IgnoreRules:
+  """The project's root ``.gitignore``, for the common pattern forms:
+  comments, ``!`` negation, a trailing ``/`` for folders only, a leading or
+  inner ``/`` anchoring to the root, and ``*``, ``?``, ``**`` wildcards.
+  Nested ``.gitignore`` files are not read."""
+
+  def __init__(self, text: str = ""):
+    self._rules: list[tuple[re.Pattern[str], bool, bool]] = []
+    for raw in text.splitlines():
+      line = raw.rstrip()
+      if not line or line.startswith("#"):
+        continue
+      negate = line.startswith("!")
+      if negate:
+        line = line[1:]
+      line = line.replace("\\ ", " ")
+      folder_only = line.endswith("/")
+      line = line.strip("/") if folder_only else line
+      anchored = line.startswith("/") or "/" in line
+      line = line.lstrip("/")
+      if not line:
+        continue
+      self._rules.append((self._compile(line, anchored), negate, folder_only))
+
+  @staticmethod
+  def _compile(pattern: str, anchored: bool) -> re.Pattern[str]:
+    out = []
+    index = 0
+    while index < len(pattern):
+      char = pattern[index]
+      if pattern.startswith("**/", index):
+        out.append("(?:.*/)?")
+        index += 3
+        continue
+      if pattern.startswith("**", index):
+        out.append(".*")
+        index += 2
+        continue
+      out.append("[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char))
+      index += 1
+    body = "".join(out)
+    return re.compile(("^" if anchored else "^(?:.*/)?") + body + "$")
+
+  @classmethod
+  def for_root(cls, root: Path) -> "IgnoreRules":
+    target = root / ".gitignore"
+    try:
+      if target.is_file() and not target.is_symlink() and target.stat().st_size <= 256 * 1024:
+        return cls(target.read_text("utf-8", errors="replace"))
+    except OSError:
+      pass
+    return cls()
+
+  def ignores(self, path: str) -> bool:
+    """Whether ``path`` (a file) or any folder containing it is ignored."""
+    parts = path.split("/")
+    for depth in range(1, len(parts) + 1):
+      candidate = "/".join(parts[:depth])
+      is_folder = depth < len(parts)
+      ignored = False
+      for pattern, negate, folder_only in self._rules:
+        if folder_only and not is_folder:
+          continue
+        if pattern.match(candidate):
+          ignored = not negate
+      if ignored:
+        return True
+    return False
+
+
+def eligible(path: str) -> bool:
+  """Whether a project-relative path may ever be one of the project's files
+  (``.gitignore`` aside)."""
+  return project_copies.eligible(path, EXCLUDED)
+
+
+def included(path: str, rules: IgnoreRules) -> bool:
+  """Whether a project-relative path is one of the project's files."""
+  return eligible(path) and not rules.ignores(path)
+
+
+class RevisionCache:
+  """Remembers file revisions by (size, mtime) so a scan rereads only what
+  changed. One per root; bounded by the tracked-file cap."""
+
+  def __init__(self):
+    self._known: dict[str, tuple[int, int, str]] = {}
+
+  def revision(self, path: str, target: Path, stat: os.stat_result) -> str | None:
+    key = (stat.st_size, stat.st_mtime_ns)
+    known = self._known.get(path)
+    if known is not None and known[:2] == key:
+      return known[2]
+    revision = workspace_files.file_revision(target)
+    if revision is not None:
+      self._known[path] = (*key, revision)
+    return revision
+
+  def retain(self, paths) -> None:
+    for path in set(self._known) - set(paths):
+      self._known.pop(path, None)
+
+
+def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | None = None) -> Scan:
+  """Every included file under ``root`` with its revision."""
+  rules = rules if rules is not None else IgnoreRules.for_root(root)
+  files: dict[str, str] = {}
+  oversized: set[str] = set()
+  complete = True
+  if not root.is_dir():
+    return Scan({}, frozenset(), True)
+  stack = [root]
+  while stack and complete:
+    folder = stack.pop()
+    try:
+      children = sorted(os.scandir(folder), key=lambda entry: entry.name)
+    except OSError:
+      continue
+    for entry in children:
+      if entry.is_symlink():
+        continue
+      path = Path(entry.path).relative_to(root).as_posix()
+      if entry.is_dir(follow_symlinks=False):
+        # Prune whole excluded folders (node_modules, .git, ignored builds).
+        if eligible(path + "/x") and not rules.ignores(path + "/x"):
+          stack.append(Path(entry.path))
+        continue
+      if not entry.is_file(follow_symlinks=False) or not included(path, rules):
+        continue
+      try:
+        stat = entry.stat(follow_symlinks=False)
+      except OSError:
+        continue
+      if stat.st_size > MAX_FILE_BYTES:
+        oversized.add(path)
+        continue
+      if len(files) >= MAX_TRACKED_FILES:
+        complete = False
+        break
+      revision = (cache.revision(path, Path(entry.path), stat) if cache is not None
+                  else workspace_files.file_revision(Path(entry.path)))
+      if revision is not None:
+        files[path] = revision
+  if cache is not None and complete:
+    cache.retain(files)
+  return Scan(files, frozenset(oversized), complete)
