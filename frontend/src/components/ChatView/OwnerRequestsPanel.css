@@ -416,10 +416,24 @@
 .chat__list > :is(.owner-requests-row, .owner-requests-record) + :is(.owner-requests-row, .owner-requests-record) {
   margin-block-start: calc(4px - var(--chat-list-gap));
 }
-.chat__list > :is(.owner-requests-row, .owner-requests-record, .chat__reply--split) + .chat__reply--foot {
+.chat__list > :is(.owner-requests-row, .owner-requests-record, .chat__reply--split) + .chat__reply.chat__reply--foot {
   margin-block-start: calc(0px - var(--chat-list-gap));
 }
 .chat__list > :is(.owner-requests-row, .owner-requests-record)
   + :is(.chat__reply, .chat__msg--peer, .chat__msg--pending-reply):not(.chat__reply--foot) {
   margin-block-start: calc(8px - var(--chat-list-gap));
+}
+/* Pointing at the message, the block or what it left reveals the footer
+   drawn apart below them, as pointing at a reply reveals its own. */
+@media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
+  .chat__list > :is(.chat__reply--split, .owner-requests-row, .owner-requests-record):hover
+    + .chat__reply--foot > .chat__msg-meta--start,
+  .chat__list > :is(.chat__reply--split, .owner-requests-row, .owner-requests-record):hover
+    + :not(.chat__reply) + .chat__reply--foot > .chat__msg-meta--start,
+  .chat__list > .chat__reply--split:hover
+    + :not(.chat__reply) + :not(.chat__reply) + .chat__reply--foot > .chat__msg-meta--start {
+    opacity: 1;
+    pointer-events: auto;
+    transition-delay: 0s;
+  }
 }
