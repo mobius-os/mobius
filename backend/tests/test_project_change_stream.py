@@ -212,3 +212,32 @@ def test_a_live_copy_syncs_on_each_push_and_looks_again_when_the_stream_ends(mon
     assert runtime.pushed is False
   finally:
     live_copy_sync._runtimes.pop("copy-1", None)
+
+
+def test_an_edit_arriving_during_a_pass_drives_an_immediate_next_pass(monkeypatch):
+  """A wake set while ``sync_once`` runs (an edit made after the pass has
+  already read the remote feed and scanned local files) must survive the pass
+  and trigger an immediate next pass, not be cleared and left to wait out the
+  idle interval."""
+  import asyncio
+
+  from app import live_copy_sync
+
+  runtime = live_copy_sync._Runtime()
+  sweeps: list[bool] = []
+
+  async def fake_sync_once(project_id, *, sweep):
+    assert project_id == "copy-1"
+    sweeps.append(sweep)
+    if len(sweeps) == 1:
+      # An edit lands mid-pass, after the feed and scan were already read.
+      runtime.wake.set()
+      return live_copy_sync.Outcome("connected", moved=0)
+    return live_copy_sync.Outcome("ended")
+
+  monkeypatch.setattr(live_copy_sync, "sync_once", fake_sync_once)
+  # The idle interval is seconds long; only a wake that survives the pass
+  # makes the second pass run inside this short bound.
+  asyncio.run(asyncio.wait_for(
+    live_copy_sync._sync_until_done("copy-1", runtime), timeout=0.5))
+  assert len(sweeps) == 2

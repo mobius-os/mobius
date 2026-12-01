@@ -1682,6 +1682,11 @@ async def _sync_until_done(project_id: str, runtime: _Runtime) -> None:
   while True:
     sweep = first or time.monotonic() - runtime.swept_at >= SWEEP_S
     first = False
+    # Clear the wake we are about to consume *before* the pass, so an edit
+    # that arrives while the pass runs (after it has read the feed or scanned
+    # files) stays signalled and triggers an immediate next pass instead of
+    # waiting out the idle interval.
+    runtime.wake.clear()
     try:
       outcome = await sync_once(project_id, sweep=sweep)
     except asyncio.CancelledError:
@@ -1698,7 +1703,6 @@ async def _sync_until_done(project_id: str, runtime: _Runtime) -> None:
       delay = FAST_S if outcome.moved else min(delay * 1.5, idle_max)
     else:
       delay = min(max(delay * 2, 5.0), OFFLINE_MAX_S)
-    runtime.wake.clear()
     try:
       await asyncio.wait_for(runtime.wake.wait(), delay)
     except TimeoutError:
