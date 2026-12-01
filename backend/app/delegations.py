@@ -48,6 +48,46 @@ _HELPER_ANSWER_RUN_PREFIX = "helper-answer-"
 REVIEW_REQUIRED_MARKER = "DELEGATION_WRITE_REVIEW_REQUIRED"
 
 
+def held_helper_may_start_fresh(
+  db: Session, chat: models.Chat, run_token: str | None,
+) -> bool:
+  """Whether a sessionless helper's history is only one turn held at admission.
+
+  The write-replay review gate exists because a helper with history but no
+  resumable session may already have changed state. A helper whose every
+  earlier turn was deferred at admission (for memory, storage or processes)
+  never reached a provider, so it did no work and its resource-park
+  continuation is its first real start. Proof is the run ledger, never
+  transcript text: every earlier run must be recorded as not admitted, and
+  every assistant row must belong to one of those runs. A row without a run
+  identity, or a run upgraded with unknown admission (NULL), counts as work.
+
+  The earlier runs must also be one logical turn (one root): the fresh
+  provider learns its task only from ``continuations.undelivered_input``,
+  which re-sends the input of that turn's own held attempts and stops at
+  another root's row. Held turns of several roots keep the review gate.
+  """
+  from app.chat_message_identity import assistant_message_run_id
+
+  earlier = models.ChatRun.chat_id == chat.id
+  if run_token:
+    earlier = and_(earlier, models.ChatRun.id != run_token)
+  runs = db.query(
+    models.ChatRun.id, models.ChatRun.root_run_id,
+    models.ChatRun.provider_execution_admitted,
+  ).filter(earlier).all()
+  if any(admitted is not False for _id, _root, admitted in runs):
+    return False
+  if len({root or run_id for run_id, root, _admitted in runs}) > 1:
+    return False
+  held = {run_id for run_id, _root, _admitted in runs}
+  return all(
+    assistant_message_run_id(row.get("id")) in held
+    for row in transcript_rows.history(chat)
+    if row.get("role") == "assistant"
+  )
+
+
 @dataclass(frozen=True)
 class RunPolicy:
   """Immutable execution policy projected from a Delegation record."""
