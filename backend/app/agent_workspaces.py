@@ -35,9 +35,14 @@ What a workspace publishes is exactly the set live copies sync
 (``project_scan.included``: no dependencies, build output, version control,
 credentials or saved data, and nothing the project's .gitignore excludes); everything else
 in it (``.env`` edits, ``node_modules``, build output, logs) stays private
-to the workspace. It starts as a copy of the whole project tree with its
-own Git clone (copied, never hard-linked), so destructive Git in it touches
-nobody else, and the project's own history is out of the room's reach.
+to the workspace. It starts as a copy of exactly those files, after a free
+space check, with its own Git clone (copied, never hard-linked), so
+destructive Git in it touches nobody else, and the project's own history is
+out of the room's reach. Idle workspaces are reclaimed when the disk runs
+low (``reclaim_idle``); the next run starts a fresh copy.
+
+The server itself works in a folder the agent controls, so it never follows
+a link there (``read_file``, ``write_file``, ``remove_file``, ``move_file``).
 
 Projects nobody else works on are left as they are: no workspace, no room.
 A read-only room (a shared project on an app's source folder) needs none.
@@ -63,8 +68,6 @@ from app.config import get_settings
 log = logging.getLogger(__name__)
 
 WORKSPACES_DIRNAME = "agent-workspaces"
-# Seeding copies the whole tree except these (Git is cloned instead).
-_NOT_COPIED = frozenset({".git", "artifacts"})
 WATCH_QUIET_MS = 800
 WATCH_BURST_MAX_MS = 3000
 
@@ -91,6 +94,9 @@ class Workspace:
   workspace_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   kept_newer: list = field(default_factory=list)  # set by the last publish
   held_deletions: list = field(default_factory=list)  # set by the last publish (mass removal)
+  too_large: list = field(default_factory=list)  # published files grown past the size limit (last publish)
+  partial: bool = False  # the last publish's scan stopped at the file cap
+  told_partial: bool = False
 
   @property
   def actor_key(self) -> str:
@@ -107,6 +113,12 @@ class StepReport:
   kept_newer: list[str] = field(default_factory=list)
   # Removals held back because there were many at once (``_hold_mass_deletions``).
   held_deletions: list[str] = field(default_factory=list)
+  removed_earlier: int = 0  # removals already published before the held ones
+  # Files that publish but grew past the size limit: neither published nor removed.
+  too_large: list[str] = field(default_factory=list)
+  partial: bool = False  # the copy has more files than a scan follows (said once per run)
+  # Not taken in: a link stands where the file or one of its folders should be.
+  blocked: list[str] = field(default_factory=list)
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -132,10 +144,26 @@ class StepReport:
         "lines in it were kept alongside your changes. Read it again; if you meant to remove them, edit it again."
       )
     if self.held_deletions:
+      earlier = f", after {self.removed_earlier} removed earlier in this chat" if self.removed_earlier else ""
       parts.append(
-        f"Not removed yet: {len(self.held_deletions)} files at once ({_names(self.held_deletions)}). "
+        f"Not removed yet: {len(self.held_deletions)} files ({_names(self.held_deletions)}){earlier}. "
         "Removing that many needs the owner's OK: call request_deletion_confirmation, then "
         "settle_deletions with its question_id after they answer. Everything else you changed was published."
+      )
+    if self.too_large:
+      parts.append(
+        f"Over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, so neither published nor removed: "
+        f"{_names(self.too_large)}. The project keeps its last published version."
+      )
+    if self.partial:
+      parts.append(
+        f"This project has more than {project_scan.MAX_TRACKED_FILES} files, more than Möbius follows: "
+        "changes to files past that point may not publish, and none of them is removed from the project."
+      )
+    if self.blocked:
+      parts.append(
+        f"Not updated in your copy, because a link stands where the file or one of its folders should be: "
+        f"{_names(self.blocked)}. Others' version stays in the project."
       )
     if self.incoming:
       parts.append(f"Others changed, now updated in your workspace: {_names(self.incoming)}. Read them again before editing.")
@@ -178,13 +206,214 @@ def _publishes(path: str, rules: project_scan.IgnoreRules) -> bool:
   return project_scan.included(path, rules)
 
 
+# -- the server's own reads and writes in a workspace -----------------------------
+#
+# The agent controls everything under ``ws.folder``, including which names are
+# links. The server runs outside the room, so it never resolves a path there:
+# it walks from the workspace's own folder one name at a time, refusing a link
+# at every step (and at the final name), and acts relative to the folder it
+# opened. A link where a folder or file should be means the agent changed that
+# path; the caller treats it so (never follows it out of the workspace).
+
+class AgentChanged(Exception):
+  """The path is not a plain file under plain folders in the workspace."""
+
+
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_parent(folder: Path, path: str, *, create: bool) -> tuple[int, str]:
+  """An open descriptor of ``path``'s folder inside ``folder``, and its last
+  name. Raises AgentChanged on a link (or a non-folder) on the way, and
+  FileNotFoundError for a missing folder unless ``create``."""
+  parts = path.split("/")
+  if any(part in ("", ".", "..") for part in parts):
+    raise AgentChanged(path)
+  fd = os.open(folder, _DIR)
+  try:
+    for name in parts[:-1]:
+      try:
+        child = os.open(name, _DIR, dir_fd=fd)
+      except FileNotFoundError:
+        if not create:
+          raise
+        with contextlib.suppress(FileExistsError):
+          os.mkdir(name, 0o755, dir_fd=fd)
+        try:
+          child = os.open(name, _DIR, dir_fd=fd)
+        except OSError as exc:
+          raise AgentChanged(path) from exc
+      except OSError as exc:  # ELOOP (a link) or ENOTDIR
+        raise AgentChanged(path) from exc
+      os.close(fd)
+      fd = child
+    return fd, parts[-1]
+  except BaseException:
+    os.close(fd)
+    raise
+
+
+def _kind(name: str, parent: int) -> str | None:
+  """"file" for a plain file, "other" for anything else (a link, a
+  folder), None when nothing is there."""
+  import stat
+  try:
+    mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+  except FileNotFoundError:
+    return None
+  return "file" if stat.S_ISREG(mode) else "other"
+
+
+def read_file(folder: Path, path: str) -> tuple[bytes, bool]:
+  """(content, executable) of a plain file in the workspace."""
+  parent, name = _open_parent(folder, path, create=False)
+  try:
+    try:
+      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    except OSError as exc:
+      if isinstance(exc, FileNotFoundError):
+        raise
+      raise AgentChanged(path) from exc
+  finally:
+    os.close(parent)
+  with os.fdopen(fd, "rb") as handle:
+    import stat
+    mode = os.fstat(handle.fileno()).st_mode
+    if not stat.S_ISREG(mode):
+      raise AgentChanged(path)
+    return handle.read(), bool(mode & 0o111)
+
+
+def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644) -> None:
+  """Replace (or create) a workspace file atomically, never through a link:
+  a link at the name is replaced by the file, not followed."""
+  import secrets
+  parent, name = _open_parent(folder, path, create=True)
+  try:
+    temp = f".{name[:200]}.{secrets.token_hex(4)}.mobius-tmp"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=parent)
+    try:
+      with os.fdopen(fd, "wb") as handle:
+        handle.write(content)
+        os.fchmod(handle.fileno(), mode)
+      os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException as exc:
+      with contextlib.suppress(OSError):
+        os.unlink(temp, dir_fd=parent)
+      if isinstance(exc, IsADirectoryError):
+        raise AgentChanged(path) from exc
+      raise
+  finally:
+    os.close(parent)
+
+
+def remove_file(folder: Path, path: str) -> None:
+  """Remove a plain workspace file; a missing one is already gone."""
+  try:
+    parent, name = _open_parent(folder, path, create=False)
+  except FileNotFoundError:
+    return
+  try:
+    kind = _kind(name, parent)
+    if kind == "other":
+      raise AgentChanged(path)
+    if kind == "file":
+      os.unlink(name, dir_fd=parent)
+  finally:
+    os.close(parent)
+
+
+def move_file(folder: Path, old: str, new: str) -> bool:
+  """Rename a plain workspace file to a free name. False when there is
+  nothing to move or the new name is taken."""
+  try:
+    source, old_name = _open_parent(folder, old, create=False)
+  except FileNotFoundError:
+    return False
+  try:
+    if _kind(old_name, source) != "file":
+      return False
+    target, new_name = _open_parent(folder, new, create=True)
+    try:
+      try:
+        os.stat(new_name, dir_fd=target, follow_symlinks=False)
+        return False
+      except FileNotFoundError:
+        pass
+      os.rename(old_name, new_name, src_dir_fd=source, dst_dir_fd=target)
+      return True
+    finally:
+      os.close(target)
+  finally:
+    os.close(source)
+
+
 # -- seeding ----------------------------------------------------------------------
+
+def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str], int]:
+  """The project files a workspace starts with (exactly what publishes, so
+  no dependencies, build output or links) and their size in bytes."""
+  import stat
+  paths, size = [], 0
+  for current, dirs, files in os.walk(root, followlinks=False):
+    relative = Path(current).relative_to(root).as_posix()
+
+    def project_path(name: str) -> str:
+      return name if relative == "." else f"{relative}/{name}"
+    dirs[:] = [name for name in dirs if not os.path.islink(os.path.join(current, name))
+               and _publishes(project_path(name) + "/x", rules)]
+    for name in files:
+      path = project_path(name)
+      if not _publishes(path, rules):
+        continue
+      try:
+        info = os.stat(os.path.join(current, name), follow_symlinks=False)
+      except OSError:
+        continue
+      if stat.S_ISREG(info.st_mode):
+        paths.append(path)
+        size += info.st_size
+  return paths, size
+
+
+def _tree_bytes(folder: Path) -> int:
+  total = 0
+  for current, _dirs, files in os.walk(folder, followlinks=False):
+    for name in files:
+      with contextlib.suppress(OSError):
+        total += os.stat(os.path.join(current, name), follow_symlinks=False).st_size
+  return total
+
+
+def _make_room_for(needed: int) -> None:
+  """Refuse a copy that would push the data volume into low space: the turn
+  waits for storage like any other (``agent_admission``) instead of filling
+  the disk before it starts."""
+  from app.agent_admission import AgentTurnDeferred
+  from app.resource_pressure import MIB, disk_status
+  status = disk_status(get_settings().data_dir)
+  pressure = status["pressure"]
+  if pressure.get("state") == "unknown":
+    return
+  if int(status["facts"]["free_bytes"]) - needed < int(pressure["constrained_below_bytes"]):
+    raise AgentTurnDeferred(
+      f"This chat's own copy of the shared project needs about {max(needed // MIB, 1)} MB, "
+      "more than the free space allows.",
+      resource="storage",
+    )
+
 
 def _seed(ws: Workspace) -> None:
   """Create the workspace: its own Git clone (when the project has one),
-  then a copy of the project's current files over it, and the bases."""
+  then a copy of the project's files that publish over it, and the bases.
+  Dependencies and build output are not copied; the agent installs or
+  builds them in its copy when it needs them."""
+  rules = project_scan.IgnoreRules.for_root(ws.root)
+  paths, size = _seed_files(ws.root, rules)
+  has_git = (ws.root / ".git").is_dir()
+  _make_room_for(size + (_tree_bytes(ws.root / ".git") if has_git else 0))
   ws.meta.mkdir(parents=True, exist_ok=True)
-  if (ws.root / ".git").exists():
+  if has_git:
     # A local clone copies the objects and writes a fresh config, so nothing a
     # confined project's own settings name (hooks, filters, the file-system
     # monitor; project_git) runs here.
@@ -196,24 +425,12 @@ def _seed(ws: Workspace) -> None:
                    capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
   else:
     ws.folder.mkdir(parents=True, exist_ok=True)
-  for current, dirs, files in os.walk(ws.root, followlinks=False):
-    relative = Path(current).relative_to(ws.root)
-    if relative == Path("."):
-      dirs[:] = [name for name in dirs if name not in _NOT_COPIED]
-    linked_dirs = [name for name in dirs if (Path(current) / name).is_symlink()]
-    dirs[:] = [name for name in dirs if name not in linked_dirs]
-    for name in [*files, *linked_dirs]:
-      source = Path(current) / name
-      target = ws.folder / relative / name
-      target.parent.mkdir(parents=True, exist_ok=True)
-      if source.is_symlink():
-        # Links stay links (node_modules/.bin needs them). One pointing into
-        # the project folder is still read-only to the agent: the room
-        # judges where a write lands, not the path it came through.
-        if not os.path.lexists(target):
-          os.symlink(os.readlink(source), target)
-        continue
-      shutil.copy2(source, target)  # a real copy: never a hard link
+  for path in paths:
+    # The agent has not run here yet, so plain paths are safe.
+    target = ws.folder / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileNotFoundError):  # removed meanwhile
+      shutil.copy2(ws.root / path, target, follow_symlinks=False)  # a real copy: never a hard link
   _write_bases(ws, _agree_bases(ws))
   storage_io.atomic_write(_identity_path(ws), json.dumps({"project_id": ws.project_id}), mode=0o600)
 
@@ -291,8 +508,8 @@ def _stale_bases(ws: Workspace, bases: dict[str, str], local: dict[str, str]) ->
     before = project_versions.read(ws.project_id, prior) if prior else None
     newer = project_versions.read(ws.project_id, base)
     try:
-      written = (ws.folder / path).read_bytes()
-    except OSError:
+      written, _executable = read_file(ws.folder, path)
+    except (OSError, AgentChanged):
       continue
     if before is None or newer is None:
       continue
@@ -362,34 +579,54 @@ def _reset(ws: Workspace) -> None:
 
 # -- one step: publish, then take in ------------------------------------------------
 
-def _scan_published(folder: Path, rules: project_scan.IgnoreRules, cache) -> dict[str, str]:
-  return {path: rev for path, rev in project_scan.scan(folder, rules, cache).files.items() if _publishes(path, rules)}
+@dataclass(frozen=True)
+class _Seen:
+  """What one scan saw of a folder's published files. A file it could not
+  include (over the size limit, or past the file cap of a partial scan) is
+  unknown, never gone (``project_scan``)."""
+  files: dict[str, str]
+  oversized: frozenset[str]
+  complete: bool
+
+  def gone(self, path: str) -> bool:
+    return path not in self.files and self.complete and path not in self.oversized
+
+
+def _scan_published(folder: Path, rules: project_scan.IgnoreRules, cache) -> _Seen:
+  scan = project_scan.scan(folder, rules, cache)
+  return _Seen({path: rev for path, rev in scan.files.items() if _publishes(path, rules)},
+               scan.oversized, scan.complete)
 
 
 async def publish(ws: Workspace) -> list:
   """Publish the workspace's changes since their bases as one changeset:
   edits, new files, removals and renames (a file gone from one path with
-  the same or a similar text at a new one moves, with its edits) all land together or not at all."""
+  the same or a similar text at a new one moves, with its edits) all land together or not at all.
+  Only a file the scan saw is gone (``_Seen.gone``): one over the size limit,
+  or past the file cap, is unknown and never published as removed."""
   from app import project_mutations as pm
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = await asyncio.to_thread(_read_bases, ws)
-  local = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
+  seen = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
+  local = seen.files
+  ws.too_large = sorted(path for path in seen.oversized if path in bases)
+  ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
-  gone = {path: base for path, base in bases.items() if path not in local}
+  gone = {path: base for path, base in bases.items() if seen.gone(path)}
   new = {path: revision for path, revision in local.items() if path not in bases}
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
   try:
-    return await _publish_changes(ws, pm, bases, local, stale, renames)
+    return await _publish_changes(ws, pm, bases, local, gone, stale, renames)
   except pm.MoveBlocked:
     # The new name is taken in the project meanwhile: the old file goes and
     # the new one comes as separate changes (combined with the one there).
-    return await _publish_changes(ws, pm, bases, local, stale, {})
+    return await _publish_changes(ws, pm, bases, local, gone, stale, {})
 
 
-async def _publish_changes(ws, pm, bases, local, stale, renames: dict[str, str]) -> list:
+async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str]) -> list:
   moved_to = set(renames.values())
   changes, sent = [], {}
-  for path in sorted(set(local) | set(bases)):
+  for path in sorted(set(local) | set(gone)):
     mine, base = local.get(path), bases.get(path)
     if mine == base or path in moved_to:
       continue
@@ -401,18 +638,19 @@ async def _publish_changes(ws, pm, bases, local, stale, renames: dict[str, str])
       changes.append(pm.Change(path=path, content=None, base_revision=base))
       continue
     try:
-      content = (ws.folder / path).read_bytes()
-    except OSError:
+      content, executable = read_file(ws.folder, path)
+    except (OSError, AgentChanged):
       continue
     if project_versions.revision_of(content) != mine:
       continue  # still being written; the next step sees it settled
-    executable = os.access(ws.folder / path, os.X_OK)
     made_on = source or path
     changes.append(pm.Change(path=path, content=content, base_revision=stale.get(made_on, base),
                              executable=executable, from_path=source))
     sent[path] = mine
-  changes, ws.held_deletions = _hold_mass_deletions(ws, changes, len(bases))
+  changes, ws.held_deletions, approved = _hold_mass_deletions(ws, changes, len(bases))
+  removals = {change.path for change in changes if change.content is None and not change.from_path}
   if not changes:
+    _record_removals(ws, [], approved, [])
     return []
   _txn, outcomes = await pm.apply_changeset(
     project_id=ws.project_id, root=ws.root, changes=changes,
@@ -425,11 +663,9 @@ async def _publish_changes(ws, pm, bases, local, stale, renames: dict[str, str])
       bases.pop(sources[outcome.path], None)
     if outcome.moved_from and outcome.moved_from in sent:
       # Written to a file renamed since: it landed on the renamed file; this
-      # workspace follows the rename.
-      old, new = ws.folder / outcome.moved_from, ws.folder / outcome.path
-      if old.exists() and not new.exists():
-        new.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(old, new)
+      # workspace follows the rename (never through a link the agent made).
+      with contextlib.suppress(OSError, AgentChanged):
+        await asyncio.to_thread(move_file, ws.folder, outcome.moved_from, outcome.path)
       sent[outcome.path] = sent.pop(outcome.moved_from)
       bases.pop(outcome.moved_from, None)
     if outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
@@ -442,6 +678,10 @@ async def _publish_changes(ws, pm, bases, local, stale, renames: dict[str, str])
     elif outcome.result == pm.KEPT:
       bases.pop(outcome.path, None)  # their edit stands; taking in brings it back
   await asyncio.to_thread(_write_bases, ws, bases)
+  _record_removals(
+    ws, [o.path for o in outcomes if o.path in removals and o.result in (pm.APPLIED, pm.UNCHANGED)],
+    approved, list(sent),
+  )
   if sent:
     # Published: the next write of these files is made on what they hold now.
     taken = _meta_json(ws, "taken.json")
@@ -455,11 +695,13 @@ async def _publish_changes(ws, pm, bases, local, stale, renames: dict[str, str])
 
 RENAME_SIMILARITY = 0.5
 
-# One publish removing at least MASS_DELETE_MIN files that are at least
-# MASS_DELETE_SHARE of the project, or MASS_DELETE_COUNT files whatever the
-# share, waits for the owner: an honest `rm -rf` in the wrong folder, or a
-# hidden instruction, should not empty a shared project in one step. (Every
-# removed version stays in project_versions either way.)
+# Removals reaching MASS_DELETE_MIN files that are at least MASS_DELETE_SHARE
+# of the project, or MASS_DELETE_COUNT files whatever the share, wait for the
+# owner: an honest `rm -rf` in the wrong folder, or a hidden instruction,
+# should not empty a shared project. They are counted over the workspace's
+# life until the owner's last OK (``removed.json``), so removing a few files
+# at a time, step after step, reaches the same card. (Every removed version
+# stays in project_versions either way.)
 MASS_DELETE_MIN = 5
 MASS_DELETE_SHARE = 0.25
 MASS_DELETE_COUNT = 20
@@ -470,29 +712,55 @@ def deletion_digest(paths) -> str:
   return hashlib.sha256("\n".join(sorted(paths)).encode()).hexdigest()
 
 
-def _hold_mass_deletions(ws: Workspace, changes: list, tracked: int) -> tuple[list, list[str]]:
-  """``changes`` without removals that need the owner's OK, and those held
-  paths. An owner-confirmed set (``confirm_deletions``) goes through once."""
+def _removed_before(ws: Workspace) -> set[str]:
+  return set(_meta_json(ws, "removed.json").get("paths") or [])
+
+
+def _hold_mass_deletions(ws: Workspace, changes: list, tracked: int) -> tuple[list, list[str], list[str]]:
+  """(``changes`` without the removals that need the owner's OK, those held
+  paths, the removals the owner already confirmed). ``tracked`` is the number
+  of files this publish starts from."""
   removals = sorted(c.path for c in changes if c.content is None and not c.from_path)
-  many = len(removals) >= MASS_DELETE_COUNT or (
-    len(removals) >= MASS_DELETE_MIN and len(removals) >= MASS_DELETE_SHARE * max(tracked, 1)
-  )
+  confirmed = set(_meta_json(ws, "confirmed-deletions.json").get("paths") or [])
+  approved = [path for path in removals if path in confirmed]
+  pending = [path for path in removals if path not in confirmed]
+  earlier = _removed_before(ws) - set(pending)
+  count = len(earlier) + len(pending)
+  many = bool(pending) and (count >= MASS_DELETE_COUNT or (
+    count >= MASS_DELETE_MIN and count >= MASS_DELETE_SHARE * max(tracked + len(earlier), 1)
+  ))
   if not many:
     if _meta_json(ws, "held-deletions.json"):
       _write_meta_json(ws, "held-deletions.json", {})
-    return changes, []
-  confirmed = _meta_json(ws, "confirmed-deletions.json")
-  if set(removals) <= set(confirmed.get("paths") or []):
+    return changes, [], approved
+  _write_meta_json(ws, "held-deletions.json", {
+    "paths": pending, "digest": deletion_digest(pending), "earlier": len(earlier),
+  })
+  held = set(pending)
+  return [c for c in changes if c.path not in held or c.content is not None], pending, approved
+
+
+def _record_removals(ws: Workspace, removed: list[str], approved: list[str], republished: list[str]) -> None:
+  """After a publish: the owner's OK covered exactly this one publish (so a
+  confirmation never outlives its card, whether the removals went or the
+  agent brought the files back), and the running count of removals goes on,
+  starting over after an OK."""
+  if _meta_json(ws, "confirmed-deletions.json"):
     _write_meta_json(ws, "confirmed-deletions.json", {})
-    _write_meta_json(ws, "held-deletions.json", {})
-    return changes, []
-  _write_meta_json(ws, "held-deletions.json", {"paths": removals, "digest": deletion_digest(removals)})
-  held = set(removals)
-  return [c for c in changes if c.path not in held or c.content is not None], removals
+  before = _removed_before(ws)
+  after = (set() if approved else before) | set(removed)
+  after -= set(approved) | set(republished)
+  if after != before:
+    _write_meta_json(ws, "removed.json", {"paths": sorted(after)})
 
 
 def held_deletions(ws: Workspace) -> list[str]:
   return list(_meta_json(ws, "held-deletions.json").get("paths") or [])
+
+
+def removed_earlier(ws: Workspace) -> int:
+  """How many files this workspace already removed before the held ones."""
+  return int(_meta_json(ws, "held-deletions.json").get("earlier") or 0)
 
 
 def confirm_deletions(ws: Workspace, paths: list[str]) -> None:
@@ -502,7 +770,8 @@ def confirm_deletions(ws: Workspace, paths: list[str]) -> None:
 
 def restore_held_deletions(ws: Workspace, paths: list[str]) -> list[str]:
   """The owner said keep them: put each back in the workspace as the version
-  it was based on. Returns the paths restored."""
+  it was based on. Returns the paths restored. A path the agent has since
+  turned into a link (or put under one) is left alone."""
   bases = _read_bases(ws)
   restored = []
   for path in paths:
@@ -510,9 +779,10 @@ def restore_held_deletions(ws: Workspace, paths: list[str]) -> list[str]:
     content = project_versions.read(ws.project_id, revision) if revision else None
     if content is None:
       continue
-    target = ws.folder / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(content)
+    try:
+      write_file(ws.folder, path, content)
+    except (OSError, AgentChanged):
+      continue
     restored.append(path)
   _write_meta_json(ws, "held-deletions.json", {})
   return restored
@@ -541,8 +811,8 @@ def _rename_pairs(ws: Workspace, gone: dict[str, str], new: dict[str, str]) -> l
       continue
     for path in left_new:
       try:
-        after = (ws.folder / path).read_bytes()
-      except OSError:
+        after, _executable = read_file(ws.folder, path)
+      except (OSError, AgentChanged):
         continue
       if not line_merge.is_text(after):
         continue
@@ -557,17 +827,19 @@ def _rename_pairs(ws: Workspace, gone: dict[str, str], new: dict[str, str]) -> l
   return pairs
 
 
-def _take_in(ws: Workspace) -> tuple[list[str], list[str]]:
-  """Bring others' changes into every file this workspace has not changed."""
+def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
+  """Bring others' changes into every file this workspace has not changed.
+  Returns (taken in, waiting for the agent's own change to publish, blocked
+  by a link the agent put where the file or a folder of it should be)."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = _read_bases(ws)
 
-  def read_project() -> tuple[dict[str, str], dict[str, tuple[bytes, bool]]]:
+  def read_project() -> tuple[_Seen, dict[str, tuple[bytes, bool]]]:
     """The project's files and every changed one's content, never part of
     a changeset (``project_writes.consistent``)."""
     found = _scan_published(ws.root, rules, ws.project_cache)
     contents = {}
-    for path, revision in found.items():
+    for path, revision in found.files.items():
       if revision != bases.get(path):
         try:
           contents[path] = ((ws.root / path).read_bytes(), os.access(ws.root / path, os.X_OK))
@@ -575,11 +847,14 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str]]:
           continue
     return found, contents
 
-  project, contents = project_writes.consistent(ws.project_id, read_project)
-  local = _scan_published(ws.folder, rules, ws.workspace_cache)
-  incoming, waiting = [], []
+  project_seen, contents = project_writes.consistent(ws.project_id, read_project)
+  local_seen = _scan_published(ws.folder, rules, ws.workspace_cache)
+  project, local = project_seen.files, local_seen.files
+  incoming, waiting, blocked = [], [], []
   for path in sorted(set(project) | set(bases)):
     theirs, base, mine = project.get(path), bases.get(path), local.get(path)
+    if (theirs is None and not project_seen.gone(path)) or (mine is None and not local_seen.gone(path)):
+      continue  # unknown on one side (too large, or past a partial scan): never a removal
     if theirs == base:
       continue
     if mine == theirs:
@@ -590,26 +865,32 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str]]:
     if mine != base:
       waiting.append(path)
       continue
-    target = ws.folder / path
-    if theirs is None:
-      target.unlink(missing_ok=True)
-      bases.pop(path, None)
-    else:
-      content, executable = contents.get(path, (b"", False))
-      if project_versions.revision_of(content) != theirs:
-        continue  # changing right now; the next step takes it in
-      project_versions.keep(ws.project_id, content)
-      storage_io.atomic_write(target, content, mode=0o755 if executable else 0o644)
-      if base is not None:
-        # What the agent may still be working from: the version before this one.
-        taken = _meta_json(ws, "taken.json")
-        previous = taken.get(path) if isinstance(taken.get(path), dict) else None
-        taken[path] = {"prior": (previous or {}).get("prior", base), "at": time.time()}
-        _write_meta_json(ws, "taken.json", taken)
-      bases[path] = theirs
+    try:
+      if theirs is None:
+        remove_file(ws.folder, path)
+        bases.pop(path, None)
+      else:
+        content, executable = contents.get(path, (b"", False))
+        if project_versions.revision_of(content) != theirs:
+          continue  # changing right now; the next step takes it in
+        project_versions.keep(ws.project_id, content)
+        write_file(ws.folder, path, content, mode=0o755 if executable else 0o644)
+        if base is not None:
+          # What the agent may still be working from: the version before this one.
+          taken = _meta_json(ws, "taken.json")
+          previous = taken.get(path) if isinstance(taken.get(path), dict) else None
+          taken[path] = {"prior": (previous or {}).get("prior", base), "at": time.time()}
+          _write_meta_json(ws, "taken.json", taken)
+        bases[path] = theirs
+    except AgentChanged:
+      blocked.append(path)
+      continue
+    except OSError:
+      log.warning("could not take %s into the workspace of chat %s", path, ws.chat_id, exc_info=True)
+      continue
     incoming.append(path)
   _write_bases(ws, bases)
-  return incoming, waiting
+  return incoming, waiting, blocked
 
 
 async def step(ws: Workspace, *, take_in: bool = True) -> StepReport:
@@ -618,8 +899,11 @@ async def step(ws: Workspace, *, take_in: bool = True) -> StepReport:
     ws.kept_newer = []
     published = await publish(ws)
     kept_newer, held = list(ws.kept_newer), list(ws.held_deletions)
-    incoming, waiting = (await settled.run_settled(_take_in, ws)) if take_in else ([], [])
-  return StepReport(published, incoming, waiting, kept_newer, held)
+    partial = ws.partial and not ws.told_partial
+    ws.told_partial = ws.told_partial or ws.partial
+    incoming, waiting, blocked = (await settled.run_settled(_take_in, ws)) if take_in else ([], [], [])
+  return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
+                    list(ws.too_large), partial, blocked)
 
 
 async def step_note(chat_id: str) -> str | None:
@@ -655,28 +939,86 @@ async def _follow_background_writes(ws: Workspace) -> None:
       log.exception("background publish failed for chat %s", ws.chat_id)
 
 
+# Chats whose workspace a run is using, from before it is prepared until the
+# run's last publish: reclaim never touches them.
+_in_use: dict[str, int] = {}
+
+
 @contextlib.asynccontextmanager
 async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
   """Around one agent run: prepare the workspace (or nothing for a project
   only the owner works on), take in what changed since the last run, follow
   background writes, and publish what is left at the end. A shared project
   whose workspace cannot be prepared fails the run rather than letting the
-  agent work in the project folder."""
-  ws = await prepare(chat_id)
-  if ws is None:
-    yield None
-    return
-  _active[chat_id] = ws
-  watcher = asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")
+  agent work in the project folder (or, short of disk space, waits for it)."""
+  _in_use[chat_id] = _in_use.get(chat_id, 0) + 1  # before any await: reclaim_idle decides on the same loop
   try:
-    await step(ws)
-    yield ws
-  finally:
-    watcher.cancel()
-    await asyncio.gather(watcher, return_exceptions=True)
+    ws = await prepare(chat_id)
+    if ws is None:
+      yield None
+      return
+    _active[chat_id] = ws
+    watcher = asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")
     try:
-      await step(ws, take_in=False)
-    except Exception:
-      log.exception("final publish failed for chat %s", chat_id)
-    _active.pop(chat_id, None)
+      await step(ws)
+      yield ws
+    finally:
+      watcher.cancel()
+      await asyncio.gather(watcher, return_exceptions=True)
+      try:
+        await step(ws, take_in=False)
+      except Exception:
+        log.exception("final publish failed for chat %s", chat_id)
+      _active.pop(chat_id, None)
+      with contextlib.suppress(OSError):
+        os.utime(_identity_path(ws))  # last used: reclaim_idle measures idleness from here
+  finally:
+    if _in_use.get(chat_id, 0) <= 1:
+      _in_use.pop(chat_id, None)
+    else:
+      _in_use[chat_id] -= 1
 
+
+_RECLAIMING = ".reclaiming-"
+
+
+async def reclaim_idle(idle_seconds: float) -> int:
+  """Remove workspaces no run has used for ``idle_seconds`` (the storage
+  guard's reclaim, when the disk runs low). Everything they published is in
+  the project; what stays private to a workspace (installed dependencies,
+  build output, its clone's own commits) is what a fresh copy rebuilds or
+  never shared. Returns the bytes freed."""
+  root = workspaces_root()
+  try:
+    entries = list(os.scandir(root))
+  except FileNotFoundError:
+    return 0
+  now = time.time()
+  doomed: list[Path] = []
+  for entry in entries:
+    if entry.name.startswith(_RECLAIMING):
+      doomed.append(Path(entry.path))  # left by an interrupted reclaim
+      continue
+    if entry.name in _in_use or not entry.is_dir(follow_symlinks=False):
+      continue
+    try:
+      used = os.stat(Path(entry.path) / "meta" / "workspace.json").st_mtime
+    except OSError:
+      used = 0.0
+    if now - used < idle_seconds:
+      continue
+    # Moved aside on this loop, with no await since the _in_use check, so a
+    # run starting now finds no workspace and seeds a fresh one.
+    target = root / f"{_RECLAIMING}{entry.name}-{int(now)}"
+    with contextlib.suppress(OSError):
+      os.rename(entry.path, target)
+      doomed.append(target)
+
+  def remove() -> int:
+    freed = 0
+    for folder in doomed:
+      freed += _tree_bytes(folder)
+      shutil.rmtree(folder, ignore_errors=True)
+    return freed
+
+  return await asyncio.to_thread(remove) if doomed else 0

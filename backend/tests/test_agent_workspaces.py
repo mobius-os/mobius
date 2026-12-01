@@ -443,7 +443,7 @@ def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_sil
   }).status_code == 200
   # The agent's command changed the file after this step's publish ran.
   (claude.folder / "app.py").write_text("one by Claude\ntwo\nthree\nfour\nfive\n")
-  incoming, waiting = agent_workspaces._take_in(claude)
+  incoming, waiting, _blocked = agent_workspaces._take_in(claude)
   assert incoming == [] and waiting == ["app.py"]
   note = agent_workspaces.StepReport(waiting=waiting).note()
   assert "app.py" in note and "combined when your changes publish" in note
@@ -517,3 +517,197 @@ def test_the_codex_hook_asks_nothing_outside_a_project_copy(monkeypatch):
   monkeypatch.setattr(sys, "stdout", out)
   module.main()
   assert calls == [] and out.getvalue().strip() == "{}"
+
+
+# -- the server never follows a link the agent made in its copy ---------------------
+
+def test_taking_in_never_writes_through_a_folder_the_agent_linked_elsewhere(client, auth, db, tmp_path):
+  project, mo = _project(client, auth)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-link")
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (ws.folder / "plugins").symlink_to(outside)
+  assert client.put(f"/api/projects/{project}/file?path=plugins/evil.py", headers=mo,
+                    json={"content": "print('hi')\n", "expected_revision": None}).status_code == 200
+  report = _step(ws)
+  assert list(outside.iterdir()) == []
+  assert report.blocked == ["plugins/evil.py"] and "a link stands where" in report.note()
+  assert (root / "plugins" / "evil.py").read_text() == "print('hi')\n"  # the member's file stays
+
+
+def test_keeping_held_removals_never_writes_through_a_link_the_agent_left_in_their_place(client, auth, db, tmp_path):
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(6)}
+  project, _mo = _project(client, auth, files=files)
+  ws = _ws(db, project, "agent-keep-link")
+  target = tmp_path / "precious.txt"
+  target.write_text("precious\n")
+  for i in range(5):
+    (ws.folder / f"f{i}.txt").unlink()
+  (ws.folder / "f0.txt").symlink_to(target)
+  assert len(_step(ws).held_deletions) == 5
+  restored = agent_workspaces.restore_held_deletions(ws, agent_workspaces.held_deletions(ws))
+  assert target.read_text() == "precious\n"
+  assert sorted(restored) == [f"f{i}.txt" for i in range(5)]
+  # The link itself is replaced by the kept file, never written through.
+  assert not (ws.folder / "f0.txt").is_symlink() and (ws.folder / "f0.txt").read_text() == "file 0\n"
+
+
+def test_workspace_file_operations_refuse_links_on_the_way_and_at_the_name(tmp_path):
+  folder, outside = tmp_path / "ws", tmp_path / "outside"
+  folder.mkdir()
+  outside.mkdir()
+  (outside / "victim.txt").write_text("victim\n")
+  (folder / "dir").symlink_to(outside)
+  (folder / "name.txt").symlink_to(outside / "victim.txt")
+  for operation in (
+    lambda: agent_workspaces.write_file(folder, "dir/victim.txt", b"x"),
+    lambda: agent_workspaces.read_file(folder, "dir/victim.txt"),
+    lambda: agent_workspaces.read_file(folder, "name.txt"),
+    lambda: agent_workspaces.remove_file(folder, "dir/victim.txt"),
+    lambda: agent_workspaces.write_file(folder, "../outside/victim.txt", b"x"),
+  ):
+    with pytest.raises(agent_workspaces.AgentChanged):
+      operation()
+  (folder / "real.txt").write_text("real\n")
+  assert not agent_workspaces.move_file(folder, "real.txt", "name.txt")  # taken: never replaced
+  assert agent_workspaces.move_file(folder, "real.txt", "sub/moved.txt")
+  with pytest.raises(agent_workspaces.AgentChanged):
+    agent_workspaces.move_file(folder, "sub/moved.txt", "dir/moved.txt")
+  agent_workspaces.write_file(folder, "name.txt", b"replaced\n")  # the link is replaced, not followed
+  assert (outside / "victim.txt").read_text() == "victim\n"
+  assert not (folder / "name.txt").is_symlink() and (folder / "name.txt").read_text() == "replaced\n"
+  assert sorted(p.name for p in outside.iterdir()) == ["victim.txt"]
+
+
+# -- a file the scan cannot see is unknown, never removed -----------------------------
+
+def test_a_partial_scan_never_publishes_a_removal_or_removes_from_the_copy(client, auth, db, monkeypatch):
+  from app import project_scan
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(8)}
+  project, mo = _project(client, auth, files=files)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-partial")
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 6)
+  (ws.folder / "a_new.txt").write_text("new\n")
+  report = _step(ws)
+  assert all((root / name).exists() for name in files)
+  assert not any(o.result == pm.APPLIED and o.path in files for o in report.published)
+  assert report.partial and "more than 6 files" in report.note()
+  assert not _step(ws).partial  # said once per run
+  # A member's edit on the project side is still not read as the others going away.
+  assert client.put(f"/api/projects/{project}/file?path=f0.txt", headers=mo, json={
+    "content": "edited\n", "expected_revision": _rev("file 0\n"), "opened_revision": _rev("file 0\n"),
+  }).status_code == 200
+  _step(ws)
+  assert all((ws.folder / name).exists() for name in files)
+
+
+def test_a_file_grown_past_the_size_limit_is_neither_published_nor_removed(client, auth, db, monkeypatch):
+  from app import project_scan
+  project, _mo = _project(client, auth, files={"data.csv": "a,b\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-big")
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  (ws.folder / "data.csv").write_text("a,b\n" + "1,2\n" * 40)
+  report = _step(ws)
+  assert (root / "data.csv").read_text() == "a,b\n"
+  assert report.too_large == ["data.csv"] and "neither published nor removed" in report.note()
+  # The same on the project side: a file grown too large there stays in the copy.
+  (root / "app.py").write_text("y\n" * 100)
+  _step(ws)
+  assert (ws.folder / "app.py").read_text() == "x\n"
+
+
+# -- removals are counted across steps -------------------------------------------------
+
+def test_removing_a_few_files_at_a_time_still_reaches_the_owners_card(client, auth, db):
+  from app import deletion_cards
+  files = {f"f{i:02}.txt": f"file {i}\n" for i in range(40)}
+  project, _mo = _project(client, auth, files=files)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-slow-rm")
+  removed = 0
+  report = None
+  for batch in range(10):
+    for i in range(batch * 4, batch * 4 + 4):
+      (ws.folder / f"f{i:02}.txt").unlink()
+    report = _step(ws)
+    if report.held_deletions:
+      break
+    removed += 4
+  assert report.held_deletions and removed < 10 and report.removed_earlier == removed
+  assert sum((root / name).exists() for name in files) == 40 - removed
+  card = deletion_cards.deletion_card_payload(report.held_deletions, agent_workspaces.removed_earlier(ws))
+  assert f"has removed {removed} files" in card["questions"][0]["question"]
+  # The owner's OK lets the held ones go and starts the count over.
+  agent_workspaces.confirm_deletions(ws, report.held_deletions)
+  assert _step(ws).held_deletions == []
+  (ws.folder / "f39.txt").unlink()
+  assert _step(ws).held_deletions == [] and not (root / "f39.txt").exists()
+
+
+def test_an_owners_ok_covers_only_the_next_publish(client, auth, db):
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(8)}
+  project, _mo = _project(client, auth, files=files)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-ok-once")
+  for i in range(6):
+    (ws.folder / f"f{i}.txt").unlink()
+  held = _step(ws).held_deletions
+  agent_workspaces.confirm_deletions(ws, held)
+  for i in range(6):  # the agent brings them back instead
+    (ws.folder / f"f{i}.txt").write_text(f"file {i}\n")
+  _step(ws)
+  for i in range(6):  # and removes them again later: that needs a new OK
+    (ws.folder / f"f{i}.txt").unlink()
+  assert _step(ws).held_deletions == held
+  assert all((root / path).exists() for path in held)
+
+
+# -- disk ------------------------------------------------------------------------------
+
+def test_a_copy_holds_only_what_publishes(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  (root / "node_modules" / "pkg").mkdir(parents=True)
+  (root / "node_modules" / "pkg" / "index.js").write_text("big\n")
+  (root / "dist").mkdir()
+  (root / "dist" / "bundle.js").write_text("built\n")
+  (root / "linked.txt").symlink_to(root / "README.md")
+  ws = _ws(db, project, "agent-lean")
+  assert (ws.folder / "app.py").exists() and (ws.folder / "README.md").exists()
+  assert not (ws.folder / "node_modules").exists() and not (ws.folder / "dist").exists()
+  assert not os.path.lexists(ws.folder / "linked.txt")
+
+
+def test_a_copy_that_would_leave_the_disk_low_waits_for_storage(client, auth, db, monkeypatch):
+  from app import resource_pressure
+  from app.agent_admission import AgentTurnDeferred
+  project, _mo = _project(client, auth)
+
+  def nearly_full(_data_dir, **_kwargs):
+    return {"facts": {"free_bytes": 10}, "pressure": {"state": "normal", "constrained_below_bytes": 5}}
+
+  monkeypatch.setattr(resource_pressure, "disk_status", nearly_full)
+  with pytest.raises(AgentTurnDeferred) as refused:
+    _ws(db, project, "agent-no-room")
+  assert refused.value.resource == "storage"
+  assert not agent_workspaces.folder_for(f"agent-no-room-{project[:8]}").exists()
+
+
+def test_idle_copies_are_reclaimed_and_one_in_use_never_is(client, auth, db):
+  project, _mo = _project(client, auth)
+  idle, busy = _ws(db, project, "agent-idle"), _ws(db, project, "agent-busy")
+  past = time.time() - 3600
+  for ws in (idle, busy):
+    os.utime(ws.meta / "workspace.json", (past, past))
+  agent_workspaces._in_use[busy.chat_id] = 1
+  try:
+    freed = asyncio.run(agent_workspaces.reclaim_idle(60))
+  finally:
+    agent_workspaces._in_use.pop(busy.chat_id, None)
+  assert freed > 0 and not idle.folder.exists() and busy.folder.exists()
+  assert [p.name for p in agent_workspaces.workspaces_root().iterdir() if p.name.startswith(".")] == []
+  again = asyncio.run(agent_workspaces.prepare(idle.chat_id))  # the next run starts afresh
+  assert (again.folder / "app.py").exists()

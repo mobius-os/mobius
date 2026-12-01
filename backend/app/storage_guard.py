@@ -9,8 +9,8 @@ The guard watches free space on a short tick and acts in order, each step
 only if the previous one was not enough (thresholds from resource_pressure):
 
 * below *constrained*: reclaim what Möbius already treats as disposable
-  (agent scratch idle past its ordinary retention, provider session logs past
-  theirs), once per episode;
+  (agent scratch and shared projects' agent copies idle past scratch's
+  ordinary retention, provider session logs past theirs), once per episode;
 * below *critical*: stop the commands agent runs and app jobs started and
   pause their turns into a durable storage wait that resumes by itself,
   except turns the owner continued anyway from that wait; reclaim once more,
@@ -148,6 +148,13 @@ async def _reclaim_disposable(data_dir: str, tier: str) -> int:
     reclaimed += int(scratch.get("bytes") or 0)
   except Exception:
     log.warning("storage guard: scratch reclaim failed", exc_info=True)
+  try:
+    # Shared projects' agent copies no run is using; the next run makes a
+    # fresh one (agent_workspaces).
+    from app.agent_workspaces import reclaim_idle
+    reclaimed += await reclaim_idle(idle_seconds)
+  except Exception:
+    log.warning("storage guard: agent workspace reclaim failed", exc_info=True)
   try:
     sessions = await asyncio.to_thread(sweep_stale_provider_sessions, data_dir)
     reclaimed += int(sessions.get("reclaimed_bytes") or 0)

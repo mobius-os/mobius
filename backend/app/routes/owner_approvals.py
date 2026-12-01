@@ -524,7 +524,8 @@ async def request_deletion_confirmation(
     raise HTTPException(409, detail="No removals are waiting for the owner's OK.")
   action = deletion_cards.deletion_action(paths, agent_workspaces.deletion_digest(paths))
   receipt = await save_owner_question(
-    chat_id, deletion_cards.deletion_card_payload(paths), principal, db,
+    chat_id, deletion_cards.deletion_card_payload(paths, agent_workspaces.removed_earlier(workspace)),
+    principal, db,
     identity_payload={"type": "confirm_deletions", "digest": action["digest"]},
   )
   deletion_cards.remember(receipt["question_id"], chat_id, action)

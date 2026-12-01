@@ -33,14 +33,21 @@ def deletion_action(paths: list[str], digest: str) -> dict:
   return {"type": "confirm_deletions", "paths": paths, "digest": digest}
 
 
-def deletion_card_payload(paths: list[str]) -> dict:
+def deletion_card_payload(paths: list[str], earlier: int = 0) -> dict:
+  """The card for ``paths``; ``earlier`` files this chat's agent already
+  removed (each step too few to ask about) count toward the question."""
   shown = "\n".join(paths[:15]) + (f"\n…and {len(paths) - 15} more" if len(paths) > 15 else "")
+  intro = (
+    f"Your agent has removed {earlier} files from the shared project in this chat, and its changes "
+    f"would now remove {len(paths)} more:" if earlier else
+    f"Your agent's changes would remove {len(paths)} files from the shared project at once:"
+  )
   return {
     "questions": [{
       "id": QUESTION_ID,
       "header": "Remove files",
       "question": (
-        f"Your agent's changes would remove {len(paths)} files from the shared project at once:\n\n"
+        f"{intro}\n\n"
         f"{shown}\n\nRemoved files stay restorable from the project's history either way."
       ),
       "options": [
