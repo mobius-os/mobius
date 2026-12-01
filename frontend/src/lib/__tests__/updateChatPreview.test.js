@@ -2,6 +2,7 @@
 import test, { after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { act, createElement as h } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { click, mount, unmountAll } from '../../components/ChatView/__tests__/mountedRender.js'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
@@ -18,6 +19,8 @@ const vite = await createSsrRenderServer({ plugins: [{
 const { PlatformUpdatesView } = await vite.ssrLoadModule('/src/components/SettingsView/PlatformUpdates.jsx')
 await vite.ssrLoadModule('/src/components/SettingsView/UpdateChatPreview.jsx')
 const { notifyChatRun, notifyChatRunsReopened } = await vite.ssrLoadModule('/src/lib/chatRunEvents.js')
+const { default: usePlatformUpdates } = await vite.ssrLoadModule('/src/components/SettingsView/usePlatformUpdates.js')
+const { platformStatusQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const originalFetch = globalThis.fetch
 afterEach(() => {
   unmountAll()
@@ -27,12 +30,10 @@ after(() => vite.close())
 
 function fixture(width) {
   const opened = []
-  let statusRefreshes = 0
   const hostRef = { current: null }
   const update = {
     platform: { state: 'conflict', conflict_chat_id: 'repair-1' },
     phase: 'idle', resolve: async () => 'repair-1',
-    refreshUpdateStatus: () => { statusRefreshes++ },
   }
   const settings = (active = true) => h(PlatformUpdatesView, {
     update, active, previewHostRef: hostRef, onOpenChat: id => opened.push(id),
@@ -42,7 +43,7 @@ function fixture(width) {
     h('div', { ref: node => { if (node) node.clientWidth = width; hostRef.current = node } },
       h('div', { className: 'settings' }, node)))
   const view = mount(settings(), { wrap })
-  return { view, opened, hostRef, settings, refreshes: () => statusRefreshes,
+  return { view, opened, hostRef, settings,
     button: label => view.container.querySelectorAll('button').find(node => node.textContent === label) }
 }
 
@@ -100,20 +101,103 @@ test('hiding Settings closes the preview and does not revive it when returning',
   assert.deepEqual(opened, [])
 })
 
-test('opening, repair run events, and closing all refresh update status', async () => {
-  useChatFetch({})
-  const { view, button, refreshes } = fixture(1400)
-  click(button('Finish in chat'))
+const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
+function controllerFixture(initialPlatform) {
+  let platform = initialPlatform
+  let holdStatus
+  const calls = []
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  globalThis.fetch = async (target, options) => {
+    const path = String(target).split('/api').at(-1)
+    calls.push(path)
+    if (path === '/platform/status') {
+      if (holdStatus) {
+        const held = holdStatus
+        holdStatus = null
+        return held
+      }
+      return reply(platform)
+    }
+    if (path === '/platform/conflict-resolver-chat') {
+      const request = JSON.parse(options.body)
+      assert.equal(request.agent?.model, 'example-model')
+      platform = { ...platform, conflict_chat_id: 'repair-1' }
+      return reply({ chat_id: 'repair-1' })
+    }
+    if (path === '/platform/check') return reply({ state: 'up_to_date' })
+    if (path === '/platform/apply') return reply({ detail: 'Example apply error' }, 409)
+    if (path === '/platform/update-progress') return reply({})
+    if (path === '/admin/rebuild') return reply({ state: 'idle' })
+    if (path === '/version') return reply({})
+    if (path.startsWith('/chats/repair-1?')) {
+      return reply({ title: 'Update repair', messages: [], offset: 0, total: 0 })
+    }
+    throw new Error(`Unexpected fixture request: ${path}`)
+  }
+  const hostRef = { current: null }
+  let update
+  function Controller() {
+    update = usePlatformUpdates({ active: true, chooseAgent: async () => ({ model: 'example-model' }) })
+    return h(PlatformUpdatesView, { update, previewHostRef: hostRef, onOpenChat() {} })
+  }
+  const view = mount(h(QueryClientProvider, { client },
+    h('div', { ref: node => { if (node) node.clientWidth = 1400; hostRef.current = node } },
+      h('div', { className: 'settings' }, h(Controller)))))
+  return { view, client, update: () => update, calls,
+    setPlatform: value => { platform = value },
+    holdStatus: () => {
+      let release
+      holdStatus = new Promise(resolve => { release = resolve })
+      return body => release(reply(body))
+    },
+    button: label => view.container.querySelectorAll('button').find(node => node.textContent === label) }
+}
+
+test('a newly created repair stays followed after its preview closes', async () => {
+  const { view, button, calls, setPlatform } = controllerFixture({ state: 'conflict' })
+  await act(async () => {})
+  click(button('Finish update'))
   await find(view, 'Update repair')
-  assert.equal(refreshes(), 1)
-  await act(async () => { notifyChatRun('another-chat') })
-  assert.equal(refreshes(), 1)
-  await act(async () => { notifyChatRun('repair-1'); notifyChatRunsReopened() })
-  assert.equal(refreshes(), 3)
+  assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
+  assert.ok(button('Finish in chat'))
   click(view.container.querySelector('[aria-label="Close conversation preview"]'))
-  assert.equal(refreshes(), 4)
+  await act(async () => {})
+  const count = calls.filter(path => path === '/platform/status').length
+  await act(async () => { notifyChatRun('another-chat') })
+  assert.equal(calls.filter(path => path === '/platform/status').length, count)
+  setPlatform({ state: 'up_to_date' })
+  await act(async () => { notifyChatRun('repair-1'); notifyChatRunsReopened() })
+  assert.equal(calls.filter(path => path === '/platform/status').length, count + 2)
+  assert.equal(view.container.querySelector('[role="dialog"]'), null)
+  assert.ok(button('Check for updates'), 'the completed repair replaces the conflict action')
+})
+
+test('an older repair-event status read cannot overwrite Check or its cached result', async () => {
+  const { update, holdStatus, client } = controllerFixture({ state: 'conflict', conflict_chat_id: 'repair-1' })
+  await act(async () => { update().followRepairChat('repair-1', 'resolver') })
+  const release = holdStatus()
   await act(async () => { notifyChatRun('repair-1') })
-  assert.equal(refreshes(), 4, 'the closed preview unsubscribes')
+  await act(async () => { await update().check() })
+  assert.equal(update().platform.state, 'up_to_date')
+  await act(async () => { release({ state: 'conflict', conflict_chat_id: 'repair-1' }) })
+  assert.equal(update().platform.state, 'up_to_date')
+  assert.equal(client.getQueryData(platformStatusQueries.current.key).state, 'up_to_date')
+})
+
+test('opening and closing an agent repair keeps an error-only blocker and its chat reachable', async () => {
+  const { view, update, button, calls } = controllerFixture({ state: 'ready' })
+  await act(async () => { await update().execute({ plan_id: 'example' }, 'apply') })
+  assert.ok(button('Ask Möbius'))
+  await act(async () => { update().followRepairChat('repair-1', 'agent') })
+  click(button('Open chat'))
+  await find(view, 'Update repair')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  assert.equal(update().error, 'Example apply error')
+  assert.ok(button('Open chat'))
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'), 'reopening does not start a new repair')
+  await act(async () => { await update().check() })
+  assert.equal(update().error, '')
+  assert.ok(button('Check for updates'), 'a fresh successful check retires the error-only affordance')
 })
 
 test('an unrenderable preview leaves Settings available with a direct repair link', async () => {

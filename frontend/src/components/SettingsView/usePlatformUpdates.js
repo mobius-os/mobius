@@ -8,6 +8,7 @@ import { observedApplyResult, waitForApplyOutcome } from '../../lib/platformAppl
 import { platformStatusFromApply, platformStatusUnavailable } from '../../lib/platformUpdateState.js'
 import { restartCanReload, restartPollDecision } from '../../lib/restartReadiness.js'
 import { inspectShellUpdate, releaseWaitingShellUpdate } from '../../lib/shellUpdate.js'
+import { subscribeChatRun } from '../../lib/chatRunEvents.js'
 
 async function responseBody(response) {
   const body = await response.json().catch(() => null)
@@ -75,7 +76,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [progress, setProgress] = useState(null)
   const [reconnect, setReconnect] = useState(null)
   const [slow, setSlow] = useState(false)
+  const [repairChat, setRepairChat] = useState(null)
   const pending = useRef(false)
+  // Reads and confirmed action results share a sequence. A passive request
+  // can be in flight when Check, Apply, or a replacement commits newer state.
   const platformRead = useRef(0)
   const rebuildRead = useRef(0)
   const busy = phase !== 'idle' || rebuildIsActive(rebuild) || !!reconnect
@@ -85,10 +89,9 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     try {
       const body = await responseBody(await api.platform.status())
       if (!body || typeof body.state !== 'string') throw new Error('Unreadable update status')
-      if (read === platformRead.current) {
-        setPlatform(body)
-        cachePlatform(body)
-      }
+      if (read !== platformRead.current) return null
+      setPlatform(body)
+      cachePlatform(body)
       return body
     } catch {
       if (read !== platformRead.current) return null
@@ -102,7 +105,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     try {
       const body = await responseBody(await api.admin.rebuildStatus())
       if (!body || typeof body.state !== 'string') throw new Error('Unreadable container status')
-      if (read === rebuildRead.current) setRebuild(body)
+      if (read !== rebuildRead.current) return null
+      setRebuild(body)
       return body
     } catch {
       // Keep the durable job visible during the expected cutover disconnect.
@@ -115,6 +119,23 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     void refreshPlatform()
     void refreshRebuild()
   }, [refreshPlatform, refreshRebuild])
+
+  const followRepairChat = useCallback((chatId, kind) => {
+    setRepairChat(previous => previous?.chatId === chatId && previous.kind === kind
+      ? previous : { chatId, kind })
+  }, [])
+  const forgetRepairChat = useCallback(chatId => {
+    setRepairChat(previous => previous?.chatId === chatId ? null : previous)
+  }, [])
+  const repairChatId = repairChat?.chatId
+  useEffect(() => {
+    if (!active || !repairChatId) return undefined
+    // The repair outlives its preview. Reopening the system stream also
+    // refreshes status if a repair finished during a disconnect.
+    const unsubscribe = subscribeChatRun(repairChatId, refreshUpdateStatus)
+    refreshUpdateStatus()
+    return unsubscribe
+  }, [active, repairChatId, refreshUpdateStatus])
 
   useEffect(() => {
     if (!active) return
@@ -206,12 +227,14 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   async function check() {
     if (pending.current || busy) return
     pending.current = true
-    setPhase('checking'); setError(''); setCheckResult('')
+    setPhase('checking'); setCheckResult('')
     const results = await Promise.allSettled([
       (async () => {
         const body = await responseBody(await api.platform.check())
+        ++platformRead.current
         setPlatform(body)
         cachePlatform(body)
+        setError(''); setErrorCode('')
         return body
       })(),
       (async () => {
@@ -221,7 +244,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         if (result.isError) throw result.error
       })(),
     ])
-    if (results[0].status === 'rejected') setPlatform(current => platformStatusUnavailable(current))
+    if (results[0].status === 'rejected') {
+      ++platformRead.current
+      setPlatform(current => platformStatusUnavailable(current))
+    }
     const failure = results.find(result => result.status === 'rejected')
     setCheckResult(failure ? 'Couldn’t finish checking. Try again.' : 'Checked just now')
     await refreshRebuild()
@@ -243,6 +269,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       const body = await responseBody(await (kind === 'rebuild'
         ? api.platform.rebuild(plan) : api.platform.apply(plan)))
       if (kind === 'rebuild' && body?.state !== 'conflict' && (body?.state !== 'rolled_back' || body?.supported !== undefined)) {
+        ++rebuildRead.current
         setRebuild(body)
         const outcome = rebuildRequestOutcome(body, { reviewedUpdate: true })
         if (outcome.cutoverAccepted) setReconnect({ kind: 'rebuild', bootId: before.bootId, plan, requestedAt, previousOperationId })
@@ -252,6 +279,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       }
       const state = body?.state
       if (['restart_needed', 'activation_needed', 'up_to_date', 'conflict', 'rolled_back'].includes(state)) {
+        ++platformRead.current
         setPlatform(current => platformStatusFromApply(current, body))
         await refreshPlatform({ preserveCurrentOnFailure: true })
         if (state === 'conflict' || state === 'rolled_back') {
@@ -387,7 +415,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     setPhase('cancelling'); setError(''); setErrorCode('')
     try {
       const body = await responseBody(await api.admin.withdrawRebuildRequest())
-      if (body && typeof body.state === 'string') setRebuild(body)
+      if (body && typeof body.state === 'string') {
+        ++rebuildRead.current
+        setRebuild(body)
+      }
       await refreshPlatform()
     } catch (cause) { setError(cause.message || 'Could not withdraw this request.') }
     finally { pending.current = false; setPhase('idle') }
@@ -399,5 +430,6 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
+    repairChat, followRepairChat, forgetRepairChat,
   }
 }
