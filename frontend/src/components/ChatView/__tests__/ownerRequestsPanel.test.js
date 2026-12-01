@@ -660,6 +660,58 @@ test('the owner’s own reply is the last row of an entry, numbered after the op
   } finally { view.panel.unmount() }
 })
 
+// "it's not clear ... what is multiple choice and what is multi selection":
+// round number chips for one choice (radio), square ones for several
+// (checkbox) that show a tick once chosen, and a quiet "Select all that
+// apply" under a multiple-selection question only, in the record too.
+test('one choice reads as round chips, several as square ones with a tick and a hint', async () => {
+  const view = mount([regions, publish, restart, tone])
+  const shapes = node => byClass(node, 'qcard__mark--num').map(mark => mark.props.className.split(' ').filter(name => /^qcard__mark--num-/.test(name)).join())
+  const hints = node => byClass(node, 'owner-requests__hint').map(hint => hint.props.children)
+  try {
+    assert.deepEqual(shapes(entryNode(view, 'r-regions')), ['qcard__mark--num-box', 'qcard__mark--num-box', 'qcard__mark--num-box'],
+      'several: square, the own reply row too')
+    assert.deepEqual(shapes(entryNode(view, 'r-publish')), ['qcard__mark--num-round', 'qcard__mark--num-round', 'qcard__mark--num-round'],
+      'an approval is one choice: round')
+    assert.deepEqual(shapes(entryNode(view, 'r-restart')), ['qcard__mark--num-round', 'qcard__mark--num-round'], 'a restart is one choice: round')
+    assert.deepEqual(hints(entryNode(view, 'r-regions')), ['Select all that apply'])
+    for (const id of ['r-publish', 'r-restart', 'r-tone']) assert.deepEqual(hints(entryNode(view, id)), [], `${id}: no hint`)
+    // The hint is plain text in reading order, named by nothing, so it is read once.
+    assert.doesNotMatch(text(entryNode(view, 'r-regions')), /aria-describedby":"[^"]*hint/)
+    // The roles stay: a radio group and a group of checkboxes.
+    assert.equal(byClass(entryNode(view, 'r-regions'), 'qcard__opts')[0].props.role, 'group')
+    assert.equal(option(view.tree(), 'EU').props.role, 'checkbox')
+    assert.equal(option(view.tree(), 'Publish').props.role, 'radio')
+
+    const marks = id => byClass(entryNode(view, id), 'qcard__mark--num')
+    const ticked = mark => elements(mark.props.children).some(child => child?.props?.className === 'qcard__mark-tick')
+    click(option(view.tree(), 'US'))
+    click(option(view.tree(), 'Publish'))
+    assert.deepEqual(marks('r-regions').map(ticked), [false, true, false], 'a chosen square chip shows a tick in place of its number')
+    assert.deepEqual(marks('r-regions').map(mark => (ticked(mark) ? 'tick' : mark.props.children)), [1, 'tick', 3])
+    assert.deepEqual(marks('r-publish').map(mark => mark.props.children), [1, 2, 3], 'a chosen round chip keeps its number')
+    type(view, 'Which regions?', 'and APAC')
+    assert.equal(ticked(marks('r-regions')[2]), true, 'the own reply row, once typed in, is chosen too')
+
+    // Sent, and in the record the block leaves, the hint and the shapes stay.
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(hints(entryNode(view, 'r-regions')), ['Select all that apply'])
+    const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
+      { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], text: 'and APAC', asked: asked(regions) },
+      { key: 'publish', kind: 'approval', prompt: 'Publish the notes?', selected: ['Publish'], chosen: ['0'], asked: asked(publish) },
+    ] })
+    try {
+      const inRecord = id => elements(record.result.current).find(node => node.props?.['data-request-id'] === id)
+      assert.deepEqual(hints(inRecord('r-regions')), ['Select all that apply'])
+      assert.deepEqual(shapes(inRecord('r-regions')), ['qcard__mark--num-box', 'qcard__mark--num-box', 'qcard__mark--num-box'])
+      assert.deepEqual(byClass(inRecord('r-regions'), 'qcard__mark--num').map(ticked), [false, true, true])
+      assert.deepEqual(hints(inRecord('r-publish')), [])
+      assert.deepEqual(shapes(inRecord('r-publish')), ['qcard__mark--num-round', 'qcard__mark--num-round', 'qcard__mark--num-round'])
+    } finally { record.unmount() }
+  } finally { view.panel.unmount() }
+})
+
 // "submit to be a button like other buttons, and to be at the bottom right":
 // the Submit button alone in the block's foot, which the stylesheet ends at
 // the right.

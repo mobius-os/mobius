@@ -8,7 +8,7 @@ import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { CustomAnswerArea } from './QuestionCard.jsx'
 import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
-import { optionRow } from './optionRow.jsx'
+import { numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
@@ -389,7 +389,8 @@ function entryHead(entry) {
 
 /**
  * A question, approval or restart: its options (a restart's is Restart now)
- * as numbered rows, and the owner's own reply as the last row, which stays,
+ * as numbered rows (round chips for one choice, square ones for several),
+ * and the owner's own reply as the last row, in the same shape, which stays,
  * read-only, once sent. A plain render function, so the panel's own tree
  * holds the controls.
  */
@@ -415,6 +416,12 @@ function answerEntry({
       {entryHead(entry)}
       <div className="qcard__text" id={textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>
       {request.context && <div className="owner-requests__context">{request.context}</div>}
+      {/* Several answers can be chosen: said once, in the context's style,
+          and shown in the record too, so the entry keeps its height. The
+          checkboxes' own role already tells assistive technology. */}
+      {role === 'checkbox' && options.length > 0 && (
+        <div className="owner-requests__context owner-requests__hint">Select all that apply</div>
+      )}
       {options.length > 0 && (
         <div className="qcard__opts" role={role === 'checkbox' ? 'group' : 'radiogroup'} aria-labelledby={textId}>
           {options.map((option, index) => {
@@ -441,7 +448,7 @@ function answerEntry({
         <div className="qcard__action-status" role="status">{PRESS_NOTES[entry.note]}</div>
       )}
       <div className={`qcard__answer-row owner-requests__own${answer?.text ? ' owner-requests__own--on' : ''}`}>
-        {options.length > 0 && <span className="qcard__mark qcard__mark--num" aria-hidden="true">{options.length + 1}</span>}
+        {options.length > 0 && numberMark({ number: options.length + 1, role, active: !!answer?.text })}
         <div className={`qcard__composer${answer?.text ? ' qcard__composer--active' : ''}`}>
           {withFiles && (
             <div className="qcard__answer-files" role="group" aria-label="Files for this answer">

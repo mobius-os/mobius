@@ -170,7 +170,10 @@
   line-height: 1.4;
 }
 
-/* The number: a small rounded chip; chosen, it fills with the strong neutral. */
+/* The number: a small chip in its question's shape, as radio buttons and
+   checkboxes are told apart: round for one choice, square with slightly
+   rounded corners for several. Chosen, it fills with the strong neutral; a
+   square one then shows a tick in place of its number. */
 .qcard.owner-requests .qcard__mark--num {
   display: grid;
   place-items: center;
@@ -179,7 +182,7 @@
   width: 22px;
   height: 22px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 50%;
   background: none;
   color: var(--muted);
   font-size: 12px;
@@ -187,6 +190,12 @@
   font-weight: 500;
   line-height: 1;
   opacity: 1;
+}
+.qcard.owner-requests .qcard__mark--num-box {
+  border-radius: 5px;
+}
+.qcard.owner-requests .qcard__mark-tick {
+  display: block;
 }
 /* Level with the first line of the label beside it. */
 .qcard.owner-requests .qcard__opt .qcard__mark--num {
