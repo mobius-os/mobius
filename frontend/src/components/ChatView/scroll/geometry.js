@@ -338,12 +338,13 @@ export function entryHoldOnWork(scrollEl, mode, target) {
 
 /** After an answer typed in the block starts its turn: following again when
  * the entry hold replaced following (`followedAt`, the reader generation it
- * did so at) and the reader has not moved since (`intentVersion`), so the
- * reply the answer starts is followed as a picked answer's is. Null
- * otherwise: a reader who scrolled, or held a place before, keeps it. */
+ * did so at), the reader has not moved since (`intentVersion`) and the hold
+ * is still on an entry, so the reply the answer starts is followed as a
+ * picked answer's is. Null otherwise: a reader who scrolled, or whose place
+ * something else set since, keeps it. */
 export function followAfterEntryAnswer({ mode, followedAt, intentVersion }) {
   if (followedAt == null || followedAt !== intentVersion || mode?.kind !== 'ANCHOR_AT') return null
-  if (isQuestionSubmissionMode(mode)) return null
+  if (isQuestionSubmissionMode(mode) || !String(mode.targetKey || '').startsWith('request:')) return null
   return { kind: 'FOLLOW_BOTTOM' }
 }
 

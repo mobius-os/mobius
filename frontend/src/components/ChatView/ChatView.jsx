@@ -4276,8 +4276,9 @@ export default function ChatView({
       setSending(true)
       setServerRunningState(true)
       attachStartedTurn()
-      resumeFollowAfterEntryAnswer()
     }
+    // Started or queued behind the running turn: followed as a picked answer is.
+    if (data.status === 'started' || data.status === 'queued') resumeFollowAfterEntryAnswer()
     onOwnerActivityRef.current?.()
     return data
   }, [chatId, commitMessages, readOwnerRequests, attachStartedTurn, bridgeHook, setServerRunningState, resumeFollowAfterEntryAnswer])

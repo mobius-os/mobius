@@ -2605,8 +2605,8 @@ export default function useScrollMode({
     if (run) run()
   }, [])
 
-  // An answer from the owner-requests block started its turn: the reply is
-  // followed again if the entry hold only replaced following
+  // An answer from the owner-requests block was accepted (its turn started or
+  // queued): the conversation below is followed again if the entry hold only replaced following
   // (followAfterEntryAnswer). Mode only: following moves with the reply.
   const resumeFollowAfterEntryAnswer = useCallback(() => {
     const next = followAfterEntryAnswer({

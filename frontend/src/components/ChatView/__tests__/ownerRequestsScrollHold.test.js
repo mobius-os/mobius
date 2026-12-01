@@ -282,4 +282,6 @@ test('an answer typed after following hands the reply back to following, unless 
   assert.equal(followAfterEntryAnswer({ mode: hold, followedAt: 4, intentVersion: 5 }), null, 'the reader scrolled since')
   assert.equal(followAfterEntryAnswer({ mode: hold, followedAt: null, intentVersion: 4 }), null, 'the hold did not replace following')
   assert.equal(followAfterEntryAnswer({ mode: { kind: 'PIN_USER_MSG', cid: 'c' }, followedAt: 4, intentVersion: 4 }), null)
+  assert.equal(followAfterEntryAnswer({ mode: { kind: 'ANCHOR_AT', key: 'a1', offset: 0 }, followedAt: 4, intentVersion: 4 }), null,
+    'a place set since on a row, not the entry')
 })
