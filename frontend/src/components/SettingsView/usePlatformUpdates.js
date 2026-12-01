@@ -289,6 +289,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     // outage cannot prove that source repair is safe to start.
     if (!sourceVerified() || verifiedRebuildScope.current !== activeScope.current
       || replacement?.status_unavailable) return 'unverified'
+    if (rebuildIsActive(replacement)) return 'changed'
     if ((!canContinueReview()) !== Boolean(context?.replacementRecovery)) return 'changed'
     if (context?.operation === 'replacement') return sameReplacement(replacement, context.replacement) ? null : 'changed'
     if (context?.failure && context.failure !== latestFailure.current) return 'changed'
@@ -364,8 +365,9 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const resolverChatId = resolverChatMissing ? null : boundResolverId
   const resolverStatusUnverified = repairStatusUnverified || !sourceVerified()
   function appliedResolverBlock(expected) {
+    if (!expected) return 'missing'
     if (resolverStatusUnverified) return 'unverified'
-    if (!expected || !sameResolverEpisode(expected, resolverEpisode(platform))) return 'changed'
+    if (!sameResolverEpisode(expected, resolverEpisode(platform))) return 'changed'
     return null
   }
   const resolverWriteNeedsRecheck = resolverStatusUnverified || !resolverEpisode(platform)
@@ -629,8 +631,27 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
 
   // Open a known resolver without a write. Starting or resuming is a separate
   // explicit click, including when a preview proved the bound chat was deleted.
-  function captureParkRequest() {
-    return { scope: activeScope.current, read: platformRead.current }
+  function captureParkRequest(preview) {
+    const scope = activeScope.current
+    const context = {
+      stage: updateRepairStage(latestPlatform.current),
+      targetSha: preview.target_sha, operation: preview.operation,
+    }
+    return async () => {
+      if (!scope || scope !== activeScope.current || pending.current || repairAdmissionBlock(context)) {
+        throw new Error('The update or Settings visit changed. Recheck status before starting a resolver.')
+      }
+      const parkRequest = { scope, read: platformRead.current }
+      const parked = await responseBody(await api.platform.parkForAgent({
+        plan_id: preview.plan_id, current_sha: preview.current_sha,
+        target_sha: preview.target_sha, image_digest: preview.image_digest,
+      }))
+      if (parked?.stage !== 'resolve' || parked.target_sha !== preview.target_sha
+        || parked.resolver_target_sha !== preview.target_sha || !parked.resolver_episode) {
+        throw new Error('Möbius didn’t confirm the reviewed update. Recheck before starting a resolver.')
+      }
+      return { parked, parkRequest }
+    }
   }
 
   async function openResolver({ resume = false, selectedAgent, parked, parkRequest, expectedResolver } = {}) {
@@ -665,7 +686,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
           conflict_chat_id: null, status_unavailable: false, unfinished_update: parked }))
       }
     }
-    if (!canContinueReview()) return null
+    if (!canContinueReview() || rebuildIsActive(latestRebuild.current)) return null
     const selected = latestPlatform.current
     const expected = resolverEpisode(selected)
     const pinned = expectedResolver !== undefined
@@ -681,7 +702,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     try {
       const agent = existing ? null : selectedAgent?.model ? selectedAgent : await chooseAgent()
       if ((!existing && !agent) || scope !== activeScope.current || !canContinueReview() || !sourceVerified()
-        || resolverEpisode(latestPlatform.current)?.resolver_episode !== expected.resolver_episode
+        || rebuildIsActive(latestRebuild.current) || resolverEpisode(latestPlatform.current)?.resolver_episode !== expected.resolver_episode
         || !resolverIsCurrent(selected, latestPlatform.current, existing, previousId)) return null
       setPhase('resolving'); clearError()
       try {

@@ -119,7 +119,7 @@ function resolverFixtureStatus(status) {
   const unfinished = status.unfinished_update || { stage: 'resolve', action: 'restart', target_sha: status.checked_target_sha || reviewedTarget }
   return { ...status, unfinished_update: { resolver_episode: 'd'.repeat(64), resolver_target_sha: unfinished.target_sha, ...unfinished } }
 }
-function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false } = {}) {
+function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, lostApplyPlan = 'lost', chooseResolverAgent = async () => ({ model: 'example-model' }), missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false } = {}) {
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let rebuild = { state: 'idle' }
   let holdStatus
@@ -195,7 +195,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       return reply({ detail: 'Example apply error' }, lostApply ? 503 : 409)
     }
     if (path === '/platform/update-progress') return reply(lostApply && applySent
-      ? { plan_id: 'lost', phase: 'failed', active: false, error: 'Conflict found', updated_at: 2 }
+      ? { plan_id: lostApplyPlan, phase: 'failed', active: false, error: 'Conflict found', updated_at: 2 }
       : { updated_at: 1 })
     if (path === '/health') return reply({ boot_id: 'before-restart' })
     if (path === '/admin/restart') return reply({ detail: 'The prepared source cannot start.' }, 409)
@@ -229,7 +229,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   const hostRef = { current: null }
   let update
   function Controller({ active }) {
-    update = usePlatformUpdates({ active, chooseAgent: async () => ({ model: 'example-model' }) })
+    update = usePlatformUpdates({ active, chooseAgent: chooseResolverAgent })
     return h(PlatformUpdatesView, { update, active, previewHostRef: hostRef, onOpenChat: id => opened.push(id) })
   }
   const settings = (shown, active = true) => h(QueryClientProvider, { client },
@@ -365,6 +365,24 @@ test('a stale available read during Park triggers one exact reconciliation befor
   assert.ok(resolverAt >= 0)
   assert.deepEqual(after.slice(0, resolverAt), ['/platform/status'])
   assert.equal(calls.filter(path => path === '/platform/park-for-agent').length, 1)
+})
+
+test('a Park picker from a previous Settings visit cannot write after returning', async () => {
+  let choose
+  const picker = new Promise(resolve => { choose = resolve })
+  const { view, settings, button, calls } = controllerFixture({ state: 'available', available: true }, {
+    overlaps: true, chooseResolverAgent: () => picker,
+  })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  await act(async () => { view.rerender(settings(true, false)) })
+  await act(async () => { view.rerender(settings(true)) })
+  await act(async () => { choose({ model: 'example-model' }) })
+  assert.ok(!calls.includes('/platform/park-for-agent'))
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
 })
 
 test('a late Park reply cannot replace a newer parked release or start its resolver', async () => {
@@ -1037,6 +1055,22 @@ test('a picker for an older rollback cannot create a chat or send a goal after s
   assert.ok(button('Ask Möbius'))
 })
 
+test('a rollback repair cannot send its goal after a container replacement starts', async () => {
+  const { update, button, setRebuild, repairRequests, sentRepairs, holdCreate } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  const acceptCreate = holdCreate()
+  click(button('Ask Möbius'))
+  await act(async () => {})
+  assert.equal(repairRequests.size, 1)
+  setRebuild({ state: 'replacing', expected_sha: reviewedTarget, operation_id: 'replacement-1' })
+  await act(async () => { await update().refreshUpdateStatus() })
+  assert.ok(update().busy)
+  await act(async () => { acceptCreate('agent-1') })
+  assert.equal(sentRepairs.size, 0)
+})
+
 test('a chat created for a rollback does not send its goal after the blocker changes', async () => {
   const { update, button, setPlatform, repairRequests, sentRepairs, holdCreate } = controllerFixture({
     state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
@@ -1433,6 +1467,28 @@ test('a completed rebuild reconciles a settling snapshot taken before retirement
   assert.equal(statusReads(), before + 2)
   assert.ok(button('Check for updates'))
   assert.doesNotMatch(view.container.textContent, /Confirming the new container/)
+})
+
+test('a lost Apply dialog without a conflict episode returns to Updates without a write', async () => {
+  const { view, button, calls, holdStatus, setPlatform } = controllerFixture({ state: 'available', available: true }, {
+    lostApply: true, lostApplyPlan: 'reviewed-plan',
+  })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const confirmStatus = holdStatus()
+  click(button('Apply update'))
+  await act(async () => {})
+  const conflict = { state: 'conflict', checked_target_sha: reviewedTarget }
+  setPlatform(conflict)
+  await act(async () => { confirmStatus(conflict) })
+  assert.ok(button('Back to Updates'))
+  assert.equal(button('Resolve in chat'), undefined)
+  click(button('Back to Updates'))
+  await act(async () => {})
+  assert.equal(view.container.querySelector('[aria-labelledby="urm-title"]'), null)
+  assert.ok(button('Finish update'))
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
 })
 
 test('lost Apply recovery can use a successful status read superseded for display', async () => {

@@ -104,23 +104,11 @@ export default function UpdateReviewModal({
     parkingRef.current = true
     setFixError('')
     try {
+      const park = captureParkRequest(preview)
       const agent = await onChooseAgent()
-      if (!agent || !mountedRef.current || canContinueReview?.() === false) return
+      if (!agent || !mountedRef.current) return
       setParking(true)
-      const parkRequest = captureParkRequest?.()
-      const response = await api.platform.parkForAgent({ plan_id: preview.plan_id,
-        current_sha: preview.current_sha, target_sha: preview.target_sha, image_digest: preview.image_digest })
-      if (!response.ok) {
-        const body = await response.json().catch(() => null)
-        const detail = body?.detail
-        throw new Error(detail?.message || (typeof detail === 'string' && detail)
-          || 'Couldn’t prepare this update for an agent. Check its status before trying again.')
-      }
-      const parked = await response.json().catch(() => null)
-      if (parked?.stage !== 'resolve' || parked.target_sha !== preview.target_sha
-        || parked.resolver_target_sha !== preview.target_sha || !parked.resolver_episode) {
-        throw new Error('Möbius didn’t confirm the reviewed update. Recheck before starting a resolver.')
-      }
+      const { parked, parkRequest } = await park()
       if (mountedRef.current) {
         const chatId = await onResolve({ selectedAgent: agent, parked, parkRequest })
         if (!chatId && mountedRef.current) {
@@ -263,8 +251,10 @@ export default function UpdateReviewModal({
                 </>}
           {busy && <p className="urm__notice" role="status">{parking ? 'Preparing the reviewed update for an agent…' : progressLabel}</p>}
         </div>
-        {resolverBlock === 'changed' && <p role="status" className="urm__notice">
-          This review can’t verify its original conflict. Recheck status or close the review to see the current update in Settings.
+        {(resolverBlock === 'changed' || resolverBlock === 'missing') && <p role="status" className="urm__notice">
+          {resolverBlock === 'missing'
+            ? 'The response did not identify this review’s conflict. Go back to Updates to see what the server confirmed.'
+            : 'This review can’t verify its original conflict. Recheck status or close the review to see the current update in Settings.'}
         </p>}
         {fixError && <div className="urm__error"><Alert color="danger" variant="soft" description={fixError} /></div>}
         {applyError && <div className="urm__error">{repairReason
@@ -281,6 +271,8 @@ export default function UpdateReviewModal({
           : repairReason ? <>
             <UpdateRepairAction preview={preview} observedPlatform={platform} platform={{ ...platform, state: resultState || platform?.state }} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} failure={repairFailure} disabled={busy || loading} buttonRef={resultActionRef} activationTarget={activationTarget} confirmedRepair={confirmedRepair} unavailableChatId={unavailableChatId} beginRepairAdmission={beginRepairAdmission} pendingRepairs={pendingRepairs} recheckRepairStatus={recheckRepairStatus} repairAdmissionBlock={repairAdmissionBlock} onRefreshPlan={loadPreview} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
           </>
+          : resolverBlock === 'missing' ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
+            onClick={requestClose} disabled={busy}>Back to Updates</button>
           : resolverBlock ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
             onClick={recheckRepairStatus} disabled={busy}>Recheck status</button>
           : hasResult ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
