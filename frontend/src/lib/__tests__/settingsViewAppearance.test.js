@@ -86,6 +86,9 @@ function mountUpdates(t) {
   let restarts = 0
   t.mock.timers.enable({ apis: ['setTimeout'] })
   t.mock.method(performance, 'now', () => now)
+  // The view's update repair listens for a page restore on window.
+  const stubbedWindow = !globalThis.window
+  if (stubbedWindow) globalThis.window = new EventTarget()
   const update = {
     platform: {
       state: 'restart_needed', needs_restart: true, available: false,
@@ -95,7 +98,10 @@ function mountUpdates(t) {
     clearError() {}, restart() { restarts++ },
   }
   const view = renderHook(() => PlatformUpdatesView({ update }))
-  t.after(() => view.unmount())
+  t.after(() => {
+    view.unmount()
+    if (stubbedWindow) delete globalThis.window
+  })
   return {
     view,
     restarts: () => restarts,
@@ -297,7 +303,9 @@ test('Updates is a grouped list: the update row and the restart row, each with i
 test('Updates offers one repair-or-next-step action and hides raw error dumps', () => {
   // The repair path is folded into the single primary action, not a second
   // button competing with "Review update".
-  assert.match(updates, /platform-updates__actions">\s*\{repairReason \? \([\s\S]*?<UpdateRepairAction[\s\S]*?buttonRef=\{actionRef\}[\s\S]*?\) : \(\s*<button ref=\{actionRef\}/)
+  assert.match(updates, /platform-updates__actions">\s*\{repairReason \? \(\s*<button ref=\{actionRef\}[^>]*onClick=\{repair\.start\}[\s\S]*?\) : \(\s*<button ref=\{actionRef\}/)
+  // Its failure note sits in the row's notes panel, never in the actions.
+  assert.match(updates, /platform-updates__notes">\s*\{repairReason && repair\.failed && <UpdateRepairFailedNote \/>\}/)
   assert.doesNotMatch(updates, /Finish installed update|Review all updates|Check for more/)
   // Raw npm/build/rollback error text is not shown in Settings; it goes to the
   // repair chat instead. Human-facing activation guidance stays visible.
@@ -348,4 +356,13 @@ test('every Settings layout scrolls its last rows clear of the device bottom bar
 
 test('AI providers shows the Möbius logo through the shared colour mark, not a Settings-only override', () => {
   assert.doesNotMatch(css, /\.csp__mobius-logo/)
+})
+
+test('the Updates row keeps its status readable on a phone: actions wrap and stack', () => {
+  // The status keeps a readable width beside the actions; two actions or a
+  // long label move under it instead of squeezing it to a few letters.
+  assert.match(updateCss, /\.platform-updates__row \{ flex-wrap: wrap;/)
+  assert.match(updateCss, /\.platform-updates__row > \.settings-item__body \{ flex: 1 1 160px; \}/)
+  assert.match(updateCss, /\.platform-updates__actions \{ flex: 0 1 auto; min-width: 0; flex-wrap: wrap;/)
+  assert.match(updateCss, /@container settings \(max-width: 340px\) \{[\s\S]*?\.platform-updates__row \{ flex-direction: column;/)
 })

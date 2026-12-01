@@ -8,7 +8,7 @@ import { formatUpstreamCommitDate } from '../../lib/platformProvenance.js'
 import usePlatformUpdates from './usePlatformUpdates.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import UpdateReviewModal from './UpdateReviewModal.jsx'
-import UpdateRepairAction from './UpdateRepairAction.jsx'
+import { UpdateRepairFailedNote, useUpdateRepair } from './UpdateRepairAction.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import './PlatformUpdates.css'
 
@@ -55,6 +55,9 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
     : !conflict && platformUpdateRepairReason({ platform, rebuild, error: update.error, errorCode: update.errorCode })
+  // The repair's button sits with the row's actions; its failure note sits in
+  // the row's notes panel, where it has the full width to wrap.
+  const repair = useUpdateRepair({ platform, rebuild, error: update.error, errorCode: update.errorCode, enabled: !!repairReason })
 
   useEffect(() => {
     if (!confirmRestart || busy) return
@@ -136,8 +139,9 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
           </span>
           <span className="settings-item__trail platform-updates__actions">
             {repairReason ? (
-              <UpdateRepairAction platform={platform} rebuild={rebuild} error={update.error} errorCode={update.errorCode}
-                disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
+              <button ref={actionRef} type="button" className="settings__btn settings__btn--sm" disabled={busy || repair.repairActive} onClick={repair.start}>
+                {repair.repairActive ? 'Opening chat…' : 'Ask Möbius'}
+              </button>
             ) : (
               <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} onClick={primary.act}>
                 {busy ? (phase === 'checking' ? 'Checking…' : phase === 'restarting' ? 'Restarting…' : phase === 'cancelling' ? 'Cancelling…' : 'Updating…') : primary.label}
@@ -155,6 +159,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
           </span>
         </div>
         <div className="settings-item-panel platform-updates__notes">
+          {repairReason && repair.failed && <UpdateRepairFailedNote />}
           {newerBehind && !stall && !repairReason && !busy && !recoveryRequired && (
             <div className="platform-updates__description">
               <p role="status">A version newer than the update in progress is available.{newerBehind.cancellable
@@ -247,6 +252,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
           onResolve={update.resolve} onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
+      {repair.agentPicker}
     </section>
   )
 }
