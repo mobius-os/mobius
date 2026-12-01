@@ -2,6 +2,7 @@
 import useAgentRepair from '../../hooks/useAgentRepair.js'
 import { errorRecoveryFingerprint } from '../../lib/errorRecovery.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
+import { replacementRepairIdentity } from './usePlatformUpdates.js'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
@@ -22,9 +23,8 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
   const installedBlocker = !recovery && !rollbackTarget && !restartTarget
     && (!review || (review.operation === 'finish' && review.target_sha === activationTarget))
     ? activationTarget : null
-  const replacementTarget = !rollbackTarget && !installedBlocker && !restartTarget && !review
-    && ['needs_recovery', 'failed', 'rolled_back'].includes(evidence.replacement?.state)
-    ? evidence.replacement.expected_sha : null
+  const replacement = !rollbackTarget && !installedBlocker && !restartTarget && !review
+    ? replacementRepairIdentity(evidence.replacement) : null
   const legacyFingerprint = platformUpdateRepairFingerprint(evidence)
   const fingerprint = rollbackTarget
     ? errorRecoveryFingerprint('platform-update', JSON.stringify({ rollbackTarget }))
@@ -32,11 +32,11 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
       installedBlocker, actions: [...platform.activation.required_actions].sort(),
     })) : legacyFingerprint
   const context = {
-    preview: review, replacementRecovery, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacementTarget || restartTarget,
+    preview: review, replacementRecovery, replacement, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacement?.targetSha || restartTarget,
     operation: rollbackTarget ? 'rollback'
-      : replacementTarget ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation,
+      : replacement ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation,
     kind: restartTarget ? 'restart'
-      : !rollbackTarget && !installedBlocker && (reviewedUpdateUsesContainerRebuild(review) || replacementTarget) ? 'rebuild' : 'apply',
+      : !rollbackTarget && !installedBlocker && (reviewedUpdateUsesContainerRebuild(review) || replacement) ? 'rebuild' : 'apply',
   }
   // The old fingerprint did not encode a bare rollback_target_sha. Reuse
   // a pre-upgrade attempt only if its old evidence actually named this target.

@@ -1,5 +1,5 @@
 /** Owns update requests and reconnects; durable rebuild state stays with its controller. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
 import { platformStatusQueries, versionQueries } from '../../hooks/queries.js'
@@ -69,17 +69,18 @@ let latestConfirmation = 0
 function readRepairLink() {
   try {
     const link = JSON.parse(sessionStorage.getItem(REPAIR_LINK_KEY))
-    if (typeof link?.chatId === 'string' && typeof link.targetSha === 'string') return link
+    if (typeof link?.chatId === 'string'
+      && (typeof link.targetSha === 'string' || typeof link.replacement?.key === 'string')) return link
   } catch { /* Settings still works without session storage. */ }
   return null
 }
 
 function saveRepairLink(repair) {
   try {
-    if (!repair?.targetSha) sessionStorage.removeItem(REPAIR_LINK_KEY)
+    if (!repair?.targetSha && !repair?.replacement?.key) sessionStorage.removeItem(REPAIR_LINK_KEY)
     else {
-      const { chatId, fingerprint, targetSha, operation, kind, unavailable } = repair
-      sessionStorage.setItem(REPAIR_LINK_KEY, JSON.stringify({ chatId, fingerprint, targetSha, operation, kind, unavailable }))
+      const { chatId, fingerprint, targetSha, operation, kind, unavailable, replacement } = repair
+      sessionStorage.setItem(REPAIR_LINK_KEY, JSON.stringify({ chatId, fingerprint, targetSha, operation, kind, unavailable, replacement }))
     }
   } catch { /* The current mounted view still has the link. */ }
 }
@@ -97,8 +98,22 @@ function currentReviewTarget(platform, operation) {
     || (operation === 'finish' ? platform?.installed_release_sha : platform?.checked_target_sha)
 }
 
+export function replacementRepairIdentity(rebuild) {
+  if (rebuild?.status_unavailable || !['needs_recovery', 'failed', 'rolled_back'].includes(rebuild?.state)) return null
+  return {
+    targetSha: rebuild.expected_sha || null,
+    key: rebuild.request_nonce ? `host:${rebuild.request_nonce}`
+      : rebuild.operation_id ? `operation:${rebuild.operation_id}` : null,
+  }
+}
+
+function sameReplacement(rebuild, selected) {
+  const current = replacementRepairIdentity(rebuild)
+  return !!(selected && current && current.targetSha === selected.targetSha && current.key === selected.key)
+}
+
 function observedTarget(platform, rebuild, operation) {
-  if (operation === 'replacement') return rebuild?.status_unavailable ? null : rebuild?.expected_sha
+  if (operation === 'replacement') return replacementRepairIdentity(rebuild)?.targetSha
   if (platform?.status_unavailable) return null
   if (operation === 'activation') return installedActivationTarget(platform)
   if (operation === 'rollback') return platform?.state === 'rolled_back' ? platform.rollback_target_sha : null
@@ -145,6 +160,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [pendingRepairs, setPendingRepairs] = useState(() => new Set(pendingRepairAdmissions))
   const [unavailableChatId, setUnavailableChatId] = useState(null)
   const [confirmedResolverId, setConfirmedResolverId] = useState(null)
+  const mounted = useRef(true)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const pending = useRef(false)
   // Reads and confirmed action results share a sequence. A passive request
   // can be in flight when Check, Apply, or a replacement commits newer state.
@@ -206,20 +226,18 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   // The pane can unmount while an already requested repair is admitted.
   // Persist only the linkage and tell whichever Settings view is mounted now.
   const beginRepairAdmission = useCallback((fingerprint, context = null) => {
-    const recovery = context?.replacementRecovery
-    function matchesRecoveryScope() {
-      if (canContinueReview()) return !recovery
-      const latest = latestRebuild.current
-      // Only the separately selected control owns this recovery. A host
-      // nonce stays stable when the helper subsequently assigns an ID.
-      return recovery && latest.expected_sha === recovery.expected_sha
-        && (recovery.request_nonce ? latest.request_nonce === recovery.request_nonce
-          : latest.operation_id === recovery.operation_id)
-    }
     const operation = context?.operation
+    const replacement = context?.replacement
     const currentTarget = () => observedTarget(latestPlatform.current, latestRebuild.current, operation)
     const targetAtStart = context?.targetSha || currentTarget()
-    const isCurrent = () => !!matchesRecoveryScope() && (!targetAtStart || currentTarget() === targetAtStart)
+    const isCurrent = () => {
+      // Unmount only ends permission for future writes. A response to an
+      // already-sent goal can still be recorded by accept().
+      const recoveryRequired = !canContinueReview()
+      if (!mounted.current || recoveryRequired !== Boolean(context?.replacementRecovery)) return false
+      if (operation === 'replacement') return sameReplacement(latestRebuild.current, replacement)
+      return !targetAtStart || currentTarget() === targetAtStart
+    }
     // The agent picker may have been open while status selected another
     // blocker. Validate before either creating a chat or sending its goal.
     if (!isCurrent() || !fingerprint || pendingRepairAdmissions.has(fingerprint)) return null
@@ -237,8 +255,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         if (sequence < latestConfirmation) return false
         latestConfirmation = sequence
         const { preview, targetSha, operation, kind } = context || {}
-        const accepted = { chatId, fingerprint, preview, targetSha, operation, kind }
-        if (targetSha) saveRepairLink(accepted)
+        const accepted = { chatId, fingerprint, preview, targetSha, operation, kind, replacement }
+        if (targetSha || replacement?.key) saveRepairLink(accepted)
         publishRepairAdmissions(accepted)
         // Admission remains recorded even when the owner moved to another
         // blocker. Only its automatic preview requires the current match.
@@ -267,7 +285,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   // A saved link is not evidence that the same release is still current.
   const activationTarget = installedActivationTarget(platform)
   const observedRepairTarget = observedTarget(platform, rebuild, repair?.operation)
-  const currentRepair = !repair?.targetSha || observedRepairTarget === repair.targetSha ? repair : null
+  const repairMatches = repair?.operation === 'replacement'
+    ? sameReplacement(rebuild, repair.replacement)
+    : !repair?.targetSha || observedRepairTarget === repair.targetSha
+  const currentRepair = repairMatches ? repair : null
   // Hide the link while status is unknown, but keep listening: the stream
   // reconnect or finishing run can be what restores authoritative status.
   const repairChatId = repair?.unavailable || (observedRepairTarget && !currentRepair) ? null : repair?.chatId

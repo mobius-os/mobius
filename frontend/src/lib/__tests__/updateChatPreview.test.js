@@ -770,6 +770,50 @@ test('a chat created for a rollback does not send its goal after the blocker cha
   assert.ok(button('Ask Möbius'))
 })
 
+test('an unmounted controller cannot send a goal after its pending chat creation returns', async () => {
+  const { view, settings, button, setPlatform, repairRequests, sentRepairs, holdCreate } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  const acceptCreate = holdCreate()
+  click(button('Ask Möbius'))
+  await act(async () => {})
+  assert.equal(repairRequests.size, 1)
+  view.rerender(settings(false))
+  setPlatform({ state: 'rolled_back', available: true, rollback_target_sha: 'c'.repeat(40) })
+  view.rerender(settings(true))
+  await act(async () => {})
+  await act(async () => { acceptCreate('agent-1') })
+  assert.equal(sentRepairs.size, 0)
+  assert.ok(button('Ask Möbius'))
+})
+
+for (const outcome of ['succeeded', 'different-operation']) {
+  test(`a replacement that is ${outcome} cannot receive an older repair goal`, async () => {
+    const { update, button, setPlatform, setRebuild, repairRequests, sentRepairs, holdCreate } = controllerFixture({
+      state: 'activation_needed', installed_release_sha: reviewedTarget,
+      activation: { level: 'image_rebuild', required_actions: ['image_rebuild'] },
+      unfinished_update: { stage: 'finish', action: 'replace', target_sha: reviewedTarget },
+    })
+    setRebuild({ state: 'failed', expected_sha: reviewedTarget, operation_id: 'operation-first' })
+    await act(async () => { await update().refreshUpdateStatus() })
+    const acceptCreate = holdCreate()
+    click(button('Ask Möbius'))
+    await act(async () => {})
+    assert.equal(repairRequests.size, 1)
+
+    if (outcome === 'succeeded') {
+      setPlatform({ state: 'up_to_date', installed_release_sha: reviewedTarget, contained_upstream_sha: reviewedTarget })
+      setRebuild({ state: 'succeeded', expected_sha: reviewedTarget, operation_id: 'operation-first' })
+    } else {
+      setRebuild({ state: 'failed', expected_sha: reviewedTarget, operation_id: 'operation-second' })
+    }
+    await act(async () => { await update().refreshUpdateStatus() })
+    await act(async () => { acceptCreate('agent-1') })
+    assert.equal(sentRepairs.size, 0)
+  })
+}
+
 test('the same rollback can reopen a legacy retry without creating another chat', async () => {
   const platform = { state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
     unfinished_update: { stage: 'finish', action: 'replace', target_sha: reviewedTarget },
@@ -897,7 +941,7 @@ test('card-started host maintenance reopens the installed release after retry ex
     activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] },
   })
   setRebuild({ state: 'succeeded', expected_sha: installed })
-  await act(async () => {})
+  await act(async () => { await update().refreshUpdateStatus() })
   click(button('Ask Möbius'))
   await find(view, 'Update repair agent-1')
   assert.equal(update().repair?.targetSha, installed)
