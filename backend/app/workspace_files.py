@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+import os
 import re
+import stat
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -221,12 +223,26 @@ def read_file(target: Path, path: str) -> tuple[dict | None, str]:
 
 
 def file_revision(target: Path) -> str | None:
-  """Content identity for one regular file, or ``None`` when it is absent."""
-  if not target.is_file():
+  """Content identity for one regular file, or ``None`` when it is absent, is
+  not a plain file, or is larger than a workspace file may be.
+
+  The final name is opened without following a link and without blocking, so
+  a link, FIFO or device swapped in at the path (an agent can do this in its
+  own copy between a scan's lstat and here) yields ``None`` rather than being
+  hashed through or waited on, and a file that vanishes reads as absent."""
+  try:
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+  except OSError:
     return None
-  digest = hashlib.sha256()
-  with target.open("rb") as handle:
+  with os.fdopen(fd, "rb") as handle:
+    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+      return None  # a link, FIFO, device or directory at the name: not a tracked file
+    digest = hashlib.sha256()
+    read = 0
     for chunk in iter(lambda: handle.read(128 * 1024), b""):
+      read += len(chunk)
+      if read > WRITE_MAX:
+        return None  # grew past the limit since it was sized; treated as oversized elsewhere
       digest.update(chunk)
   return digest.hexdigest()
 

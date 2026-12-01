@@ -1016,12 +1016,15 @@ def _clean_marker(ws: Workspace) -> Path:
 
 
 def _holds_unpublished(ws: Workspace) -> bool:
-  """Whether the workspace holds something the project does not: a change
-  not yet published, a file too large or past the file cap to publish,
-  held removals, or removals still counting toward the owner's card."""
+  """Whether the workspace holds something the project does not: a change not
+  yet published, a file too large or past the file cap to publish, or removals
+  still held for the owner's OK. Removals already published (``removed.json``,
+  the running count toward the card) are in the project, so they do not keep a
+  copy from being reclaimed — otherwise one ordinary deletion would pin a copy,
+  and those are the large ones once the agent installs dependencies in them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   seen = _scan_published(ws.folder, rules, ws.workspace_cache)
-  if not seen.complete or seen.oversized or held_deletions(ws) or _removed_before(ws):
+  if not seen.complete or seen.oversized or held_deletions(ws):
     return True
   bases = _read_bases(ws)
   return any(seen.files.get(path) != bases.get(path) for path in set(seen.files) | set(bases))

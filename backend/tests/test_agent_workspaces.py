@@ -815,3 +815,53 @@ def test_a_member_newly_ignoring_a_file_retires_it_without_deleting(client, auth
   assert (root / "README.md").read_text() == "# Team\n"
   assert "README.md" not in agent_workspaces._read_bases(ws)
   assert (ws.folder / "README.md").read_text() == "# Team\nedited by the agent\n"
+
+
+# -- hashing a copy never blocks on, or follows, what the agent swaps in --------------
+
+def test_file_revision_never_blocks_or_follows_a_pipe_or_link(tmp_path):
+  import threading
+  from app import workspace_files
+  (tmp_path / "real.txt").write_text("hi\n")
+  os.symlink(tmp_path / "real.txt", tmp_path / "link.txt")
+  os.mkfifo(tmp_path / "pipe")
+  result = {}
+
+  def run():
+    result["real"] = workspace_files.file_revision(tmp_path / "real.txt")
+    result["link"] = workspace_files.file_revision(tmp_path / "link.txt")
+    result["pipe"] = workspace_files.file_revision(tmp_path / "pipe")
+    result["gone"] = workspace_files.file_revision(tmp_path / "missing")
+
+  worker = threading.Thread(target=run, daemon=True)
+  worker.start()
+  worker.join(timeout=10)
+  assert not worker.is_alive(), "file_revision blocked (a FIFO open waited for a writer)"
+  assert result["real"] == _rev("hi\n")
+  # A link, a FIFO and a vanished file are all "not a plain file here", never followed.
+  assert result["link"] is None and result["pipe"] is None and result["gone"] is None
+
+
+def test_file_revision_refuses_a_file_over_the_limit(tmp_path, monkeypatch):
+  from app import workspace_files
+  monkeypatch.setattr(workspace_files, "WRITE_MAX", 8)
+  (tmp_path / "big.bin").write_bytes(b"x" * 9)
+  (tmp_path / "ok.bin").write_bytes(b"x" * 8)
+  assert workspace_files.file_revision(tmp_path / "big.bin") is None
+  assert workspace_files.file_revision(tmp_path / "ok.bin") == hashlib.sha256(b"x" * 8).hexdigest()
+
+
+# -- a copy with only already-published removals can be reclaimed ---------------------
+
+def test_a_published_removal_does_not_keep_a_copy_from_being_reclaimed(client, auth, db):
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(10)}
+  project, _mo = _project(client, auth, files=files)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-one-rm")
+  (ws.folder / "f0.txt").unlink()
+  report = _step(ws)
+  # One removal: published straight away (not held for the owner), counted toward the card.
+  assert not report.held_deletions and not (root / "f0.txt").exists()
+  assert "f0.txt" in agent_workspaces._removed_before(ws)
+  # It is already in the project, so it leaves nothing unpublished: the copy is reclaimable.
+  assert not agent_workspaces._holds_unpublished(ws)
