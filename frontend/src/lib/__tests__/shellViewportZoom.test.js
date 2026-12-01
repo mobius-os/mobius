@@ -1,4 +1,4 @@
-/* Browser pinch stays locked, and the desktop shell renders at native scale. */
+/* Browser pinch stays locked; intentional desktop author zoom owns shell density. */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -30,13 +30,18 @@ function viewportContent(html) {
   return html.match(/<meta name="viewport" content="([^"]+)"/)?.[1] || ''
 }
 
-test('the desktop shell renders at native scale so text and edges land on whole pixels', () => {
-  // A root zoom (formerly 0.9) put every size on fractional pixels, so the
-  // shell read smaller and softer than other desktop apps.
-  for (const css of [shellCss, indexCss]) {
-    assert.doesNotMatch(css, /(?:^|[}\s,])(?::root|html|body|\.shell)\s*\{[^}]*(?:^|[;\s])zoom:/m)
+test('desktop density belongs to the shell and never scales standalone apps', () => {
+  assert.match(shellCss, /@media \(min-width: 1024px\)[\s\S]*:root\s*\{[\s\S]*zoom:\s*0\.9/)
+  assert.doesNotMatch(indexCss, /:root\s*\{[^}]*zoom:/)
+})
+
+test('WebKit pane-filling app frames cancel the desktop density so apps fill their pane', () => {
+  const rule = shellCss.match(
+    /@supports \(hanging-punctuation: first\)\s*\{([\s\S]*?zoom:\s*calc\(1 \/ 0\.9\);)/,
+  )?.[1] || ''
+  for (const frame of ['iframe.canvas', '.artifact-preview__frame', '.shared-app__frame']) {
+    assert.ok(rule.includes(frame), `missing WebKit counter-zoom for ${frame}`)
   }
-  assert.doesNotMatch(shellCss, /zoom:\s*calc\(1 \/ 0\.9\)/, 'no frame counter-zoom is left behind')
 })
 
 test('browser pinch cannot scale the shell chrome and active app together', () => {

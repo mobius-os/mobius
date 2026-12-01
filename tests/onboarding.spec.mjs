@@ -188,7 +188,7 @@ test('a short desktop window keeps the chat preview reachable instead of squashi
   const { guide } = await openGuide(page)
   await goToScreen(guide, 'Meet your agent')
   const preview = guide.locator('.wt-chatmock')
-  // Layout pixels, so the check does not depend on any page zoom.
+  // Layout pixels: the shell zooms the page on desktop, which would skew an on-screen measurement.
   expect(await preview.evaluate(element => element.offsetHeight)).toBeGreaterThanOrEqual(334)
   const composer = guide.locator('.wt-chatmock__composer')
   await composer.scrollIntoViewIfNeeded()

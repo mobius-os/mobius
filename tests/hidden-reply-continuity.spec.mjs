@@ -139,8 +139,8 @@ test.describe('reply footer', () => {
         const copy = reply.querySelector('.chat__msg-meta--start .chat__msg-copy').getBoundingClientRect()
         const time = reply.querySelector('.chat__msg-meta--start .chat__ts').getBoundingClientRect()
         const paragraph = reply.querySelector('.md-paragraph')
-        // Range geometry and the footer rect share viewport coordinates
-        // (computed padding is in layout space, which differs under any zoom).
+        // Range geometry and the footer rect share viewport coordinates,
+        // including the shell's desktop zoom (computed padding does not).
         const text = document.createRange()
         text.selectNodeContents(paragraph)
         const textLeft = text.getBoundingClientRect().left
