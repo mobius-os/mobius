@@ -105,7 +105,9 @@ def live_copy_manifest(
   response.headers["Cache-Control"] = "no-store"
   return {
     "cursor": cursor,
-    "complete": result.complete,
+    # A copy reads a file missing from a complete manifest as deleted, so a
+    # manifest with anything the scan could not read is not complete.
+    "complete": result.complete and not result.unread,
     "files": result.files,
     "oversized": sorted(result.oversized),
   }

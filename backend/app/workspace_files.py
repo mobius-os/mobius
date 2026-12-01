@@ -9,6 +9,7 @@ bookkeeping around these helpers.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import mimetypes
 import os
@@ -222,9 +223,18 @@ def read_file(target: Path, path: str) -> tuple[dict | None, str]:
   return None, media_type
 
 
+# What an open of the final name may fail with when there is no plain file
+# there: nothing at the name or a folder of it, a link (``O_NOFOLLOW``), or a
+# socket. Every other failure (no permission, too many open files, I/O)
+# says nothing about whether the file exists.
+_NOT_A_FILE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO})
+
+
 def file_revision(target: Path) -> str | None:
-  """Content identity for one regular file, or ``None`` when it is absent or
-  is not a plain file.
+  """Content identity for one regular file, or ``None`` when there is no
+  plain file at the name. A file that is there but cannot be read raises
+  ``OSError``: callers must never take "could not read" for "absent", which
+  would turn an unreadable file into a deletion.
 
   The final name is opened without following a link and without blocking, so a
   link, FIFO or device swapped in at the path (an agent can do this in its own
@@ -237,15 +247,18 @@ def file_revision(target: Path) -> str | None:
   read, in bounded chunks, so nothing unbounded is held."""
   try:
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-  except OSError:
-    return None
+  except OSError as error:
+    if error.errno in _NOT_A_FILE:
+      return None
+    raise
   # Confirm a plain file on the raw descriptor first: a link, FIFO, device or
   # directory at the name is not a tracked file, and opening a directory as a
   # stream would raise rather than return None.
   try:
     regular = stat.S_ISREG(os.fstat(fd).st_mode)
-  except OSError:
-    regular = False
+  except BaseException:
+    os.close(fd)
+    raise
   if not regular:
     os.close(fd)
     return None

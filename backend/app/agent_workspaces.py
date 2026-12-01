@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import time
 import logging
@@ -94,6 +95,7 @@ class Workspace:
   kept_newer: list = field(default_factory=list)  # set by the last publish
   held_deletions: list = field(default_factory=list)  # set by the last publish (mass removal)
   too_large: list = field(default_factory=list)  # published files grown past the size limit (last publish)
+  unread: list = field(default_factory=list)  # files or folders the last publish's scan could not read
   partial: bool = False  # the last publish's scan stopped at the file cap
   told_partial: bool = False
 
@@ -118,6 +120,8 @@ class StepReport:
   partial: bool = False  # the copy has more files than a scan follows (said once per run)
   # Not taken in: a link stands where the file or one of its folders should be.
   blocked: list[str] = field(default_factory=list)
+  # Files or folders the scan could not read: neither published nor removed.
+  unread: list[str] = field(default_factory=list)
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -153,6 +157,11 @@ class StepReport:
       parts.append(
         f"Over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, so neither published nor removed: "
         f"{_names(self.too_large)}. The project keeps its last published version."
+      )
+    if self.unread:
+      parts.append(
+        f"Could not be read, so neither published nor removed: {_names(self.unread)}. "
+        "The project keeps its last published version; make them readable again to publish your changes."
       )
     if self.partial:
       parts.append(
@@ -595,37 +604,28 @@ def _reset(ws: Workspace) -> None:
 
 # -- one step: publish, then take in ------------------------------------------------
 
-@dataclass(frozen=True)
-class _Seen:
-  """What one scan saw of a folder's published files. A file it could not
-  include (over the size limit, or past the file cap of a partial scan) is
-  unknown, never gone (``project_scan``)."""
-  files: dict[str, str]
-  oversized: frozenset[str]
-  complete: bool
-
-  def gone(self, path: str) -> bool:
-    return path not in self.files and self.complete and path not in self.oversized
-
-
-def _scan_published(folder: Path, rules: project_scan.IgnoreRules, cache) -> _Seen:
+def _scan_published(folder: Path, rules: project_scan.IgnoreRules, cache) -> project_scan.Scan:
+  """What one scan sees of a folder's published files. A file it could not
+  look at (over the size limit, unreadable, in a folder it could not list,
+  or past the file cap of a partial scan) is unknown, never gone
+  (``project_scan.Scan.gone``)."""
   scan = project_scan.scan(folder, rules, cache)
-  return _Seen({path: rev for path, rev in scan.files.items() if _publishes(path, rules)},
-               scan.oversized, scan.complete)
+  return dataclasses.replace(scan, files={path: rev for path, rev in scan.files.items() if _publishes(path, rules)})
 
 
 async def publish(ws: Workspace) -> list:
   """Publish the workspace's changes since their bases as one changeset:
   edits, new files, removals and renames (a file gone from one path with
   the same or a similar text at a new one moves, with its edits) all land together or not at all.
-  Only a file the scan saw is gone (``_Seen.gone``): one over the size limit,
-  or past the file cap, is unknown and never published as removed."""
+  Only a file the scan saw is missing is gone (``Scan.gone``): one it could
+  not look at is unknown and never published as removed."""
   from app import project_mutations as pm
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = await asyncio.to_thread(_read_bases, ws)
   seen = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
   local = seen.files
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
+  ws.unread = sorted(seen.unread)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
   # A base absent from the scan because a new ignore rule now excludes it
@@ -862,7 +862,7 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = _read_bases(ws)
 
-  def read_project() -> tuple[_Seen, dict[str, tuple[bytes, bool]]]:
+  def read_project() -> tuple[project_scan.Scan, dict[str, tuple[bytes, bool]]]:
     """The project's files and every changed one's content, never part of
     a changeset (``project_writes.consistent``)."""
     found = _scan_published(ws.root, rules, ws.project_cache)
@@ -882,7 +882,7 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
   for path in sorted(set(project) | set(bases)):
     theirs, base, mine = project.get(path), bases.get(path), local.get(path)
     if (theirs is None and not project_seen.gone(path)) or (mine is None and not local_seen.gone(path)):
-      continue  # unknown on one side (too large, or past a partial scan): never a removal
+      continue  # unknown on one side (too large, unreadable, or past a partial scan): never a removal
     if theirs == base:
       continue
     if mine == theirs:
@@ -931,7 +931,7 @@ async def step(ws: Workspace, *, take_in: bool = True) -> StepReport:
     ws.told_partial = ws.told_partial or ws.partial
     incoming, waiting, blocked = (await settled.run_settled(_take_in, ws)) if take_in else ([], [], [])
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
-                    list(ws.too_large), partial, blocked)
+                    list(ws.too_large), partial, blocked, unread=list(ws.unread))
 
 
 async def step_note(chat_id: str) -> str | None:
@@ -1024,7 +1024,7 @@ def _holds_unpublished(ws: Workspace) -> bool:
   and those are the large ones once the agent installs dependencies in them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   seen = _scan_published(ws.folder, rules, ws.workspace_cache)
-  if not seen.complete or seen.oversized or held_deletions(ws):
+  if not seen.complete or seen.oversized or seen.unread or held_deletions(ws):
     return True
   bases = _read_bases(ws)
   return any(seen.files.get(path) != bases.get(path) for path in set(seen.files) | set(bases))

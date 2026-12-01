@@ -887,6 +887,81 @@ def test_a_copy_edit_over_the_hash_cap_is_not_published_as_a_removal(client, aut
   assert (root / "f0.txt").exists()
 
 
+# -- only a file the scan saw is missing is gone; one it could not read is unknown ----
+
+def test_file_revision_raises_for_a_file_that_is_there_but_cannot_be_read(tmp_path, monkeypatch):
+  # "Absent" (None) is only a missing name or something other than a plain
+  # file; no permission or too many open files says nothing about existence.
+  import errno
+  from app import workspace_files
+  locked = tmp_path / "locked.txt"
+  locked.write_text("hi\n")
+  locked.chmod(0o200)
+  with pytest.raises(PermissionError):
+    workspace_files.file_revision(locked)
+  real_open = os.open
+
+  def crowded(path, *args, **kwargs):
+    if str(path).endswith("busy.txt"):
+      raise OSError(errno.EMFILE, "Too many open files")
+    return real_open(path, *args, **kwargs)
+
+  (tmp_path / "busy.txt").write_text("hi\n")
+  monkeypatch.setattr(workspace_files.os, "open", crowded)
+  with pytest.raises(OSError):
+    workspace_files.file_revision(tmp_path / "busy.txt")
+
+
+def _six_files(client, auth, db, chat):
+  # Five top-level files and one in a folder: removing one is below the
+  # mass-removal card, so a wrong removal would land straight away.
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(5)} | {"sub/a.txt": "in a folder\n"}
+  project, _mo = _project(client, auth, files=files)
+  return _root(db, project), _ws(db, project, chat)
+
+
+def test_an_edit_the_agent_left_unreadable_is_not_published_as_a_removal(client, auth, db):
+  root, ws = _six_files(client, auth, db, "agent-unreadable")
+  (ws.folder / "f0.txt").write_text("edited, then locked\n")
+  (ws.folder / "f0.txt").chmod(0o200)
+  report = _step(ws)
+  assert (root / "f0.txt").read_text() == "file 0\n"
+  assert "f0.txt" in report.note() and agent_workspaces._holds_unpublished(ws)
+  # Readable again, the edit publishes as an edit.
+  (ws.folder / "f0.txt").chmod(0o644)
+  _step(ws)
+  assert (root / "f0.txt").read_text() == "edited, then locked\n"
+
+
+def test_a_failed_open_is_not_published_as_a_removal(client, auth, db, monkeypatch):
+  import errno
+  from app import workspace_files
+  root, ws = _six_files(client, auth, db, "agent-emfile")
+  (ws.folder / "f1.txt").write_text("edited\n")
+  edited = str(ws.folder / "f1.txt")
+  real_open = os.open
+
+  def crowded(path, *args, **kwargs):
+    if str(path) == edited:
+      raise OSError(errno.EMFILE, "Too many open files")
+    return real_open(path, *args, **kwargs)
+
+  monkeypatch.setattr(workspace_files.os, "open", crowded)
+  _step(ws)
+  assert (root / "f1.txt").read_text() == "file 1\n"
+
+
+def test_a_folder_the_copy_cannot_list_is_not_published_as_removed(client, auth, db):
+  root, ws = _six_files(client, auth, db, "agent-unlistable")
+  (ws.folder / "sub").chmod(0o300)  # searchable, not listable
+  try:
+    report = _step(ws)
+  finally:
+    (ws.folder / "sub").chmod(0o755)
+  assert (root / "sub/a.txt").read_text() == "in a folder\n"
+  assert "sub" in report.note()
+
+
 # -- a copy with only already-published removals can be reclaimed ---------------------
 
 def test_a_published_removal_does_not_keep_a_copy_from_being_reclaimed(client, auth, db):

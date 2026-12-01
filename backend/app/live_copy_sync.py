@@ -52,8 +52,9 @@ answer ("Bring mine back" or "OK") on (``answer_replaced_note``).
 
 Safety: a copy never deletes on the shared project because its own files
 vanished — a missing root, or every tracked file gone at once, pauses the
-copy instead; an incomplete scan never implies a deletion; ignored or
-oversized paths leave the sync rather than reading as deleted. Access that
+copy instead; an incomplete scan never implies a deletion; ignored,
+oversized or unreadable paths leave the sync rather than reading as deleted
+(``project_scan.Scan.gone``). Access that
 ended (revoked, expired, project deleted) stops syncing and keeps the files.
 """
 
@@ -849,7 +850,7 @@ class _Pass:
       return set(), False
     origin = {path: moves.get(path, path) for path in final}
     involved = set(final) | set(moves.values())
-    if involved & set(self.local.oversized):
+    if any(self.local.unknown(path) for path in involved):
       return set(), False
     if all(final[path] == self.bases.get(path) for path in final if path not in moves.values()) and not any(
         old in self.bases for old in moves.values()):
@@ -1372,7 +1373,7 @@ async def _sync(copy: _Copy, peer: Peer, runtime: _Runtime, sweep: bool) -> Outc
     return Outcome("paused", detail=detail)
 
   def tracked(path: str) -> bool:
-    return project_scan.included(path, rules) and path not in local.oversized
+    return project_scan.included(path, rules) and not local.unknown(path)
 
   # What is known of each shared file that may differ from its base; a path
   # not in here is SAME. Revisions equal to the base are this copy's echoes.
@@ -1390,7 +1391,7 @@ async def _sync(copy: _Copy, peer: Peer, runtime: _Runtime, sweep: bool) -> Outc
     for path in manifest.oversized:
       remote.pop(path, None)
   local_changed = {path for path, revision in local.files.items() if revision != bases.get(path)}
-  local_deleted = {path for path in bases if path not in local.files} if local.complete else set()
+  local_deleted = {path for path in bases if local.gone(path)}
   candidates = {path for path in (set(remote) | local_changed | local_deleted) if tracked(path)}
 
   work = _Pass(copy, peer, bases, local)
