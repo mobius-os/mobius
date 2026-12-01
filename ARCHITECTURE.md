@@ -468,8 +468,8 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 The desktop shell renders at native scale. It once used a document-level
 `zoom: 0.9` for density, but every size then landed on fractional pixels and
 text read small and soft; the density that mattered is kept instead by the
-sidebar's default width (`useDesktopSidebar.js`) and the wide pane tier's
-threshold (`paneModel.js`), both set to their former on-screen sizes.
+sidebar's default width (`useDesktopSidebar.js`): 320px, which leaves a
+common 1280px window the 960px of content the wide pane tier needs.
 
 Any CSS zoom (an embedding context or a future rule could still apply one)
 creates one boundary. Painted pointer/touch coordinates, DOMRects,

@@ -8,7 +8,7 @@
    to rgba(..., <1) will leak whatever sits behind through every
    surface that paints it. */
 .shell {
-  --desktop-sidebar-width: 324px;
+  --desktop-sidebar-width: 320px;
   /* Shared geometry contract for fixed shell-level overlays. The notice rail
      reads this instead of guessing at chrome height from the root font size.
      Shell publishes --shell-tabstrip-height from paneModel.STRIP_H. */

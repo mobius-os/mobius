@@ -114,7 +114,7 @@
    after any mobile history sentinel has been consumed. Keeping CSS free of a
    second breakpoint authority prevents a one-frame modal/non-modal mismatch. */
 .drawer--persistent {
-  width: var(--desktop-sidebar-width, 324px);
+  width: var(--desktop-sidebar-width, 320px);
   transition: none;
   will-change: auto;
   touch-action: auto;

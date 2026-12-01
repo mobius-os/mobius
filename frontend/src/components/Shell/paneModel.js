@@ -34,14 +34,10 @@ export const MAX_DEPTH = 2
 // the user agent (design §4). A mode needs BOTH dimensions to qualify; the
 // otherwise-clause is the phone stack. modeForRect is the single authority the
 // renderer, canSplit, and the (later) resolver all read.
-// The desktop shell once ran at a 0.9 zoom, where these tiers measured
-// 960x600 and 700x520 layout px. Both are kept at their former on-screen
-// sizes, so desktop windows switch pane modes exactly where they used to;
-// narrower, never-zoomed screens reach each tier about 10% sooner.
-export const WIDE_MIN_W = 864
-export const WIDE_MIN_H = 540
-export const COMPACT_MIN_W = 630
-export const COMPACT_MIN_H = 468
+export const WIDE_MIN_W = 960
+export const WIDE_MIN_H = 600
+export const COMPACT_MIN_W = 700
+export const COMPACT_MIN_H = 520
 
 // Render geometry (pixels are a RENDER concern — the model never stores them).
 // PANE_GAP sits between two sibling panes and is where a divider is drawn.

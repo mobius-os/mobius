@@ -543,7 +543,7 @@ test('beside-source + background · COMPACT multi-pane: a split would hide the s
   // focused pane to add a 3rd leaf makes the projection drop the OTHER visible
   // pane. A background placement must not do that — degrade to a tab beside source.
   const ws = twoPaneWs([CHAT('a')], [CHAT('b')])
-  const rect = { w: 800, h: 500 } // compact (≥630×468, <864×540)
+  const rect = { w: 800, h: 560 } // compact (≥700×520, <960×600)
   const out = resolveWorkspaceRequest(
     ws, req(APP(9), CHAT('a'), PLACE_BESIDE_SOURCE, ACTIVATE_IN_BACKGROUND),
     env(ws, { mode: 'compact', rect }),

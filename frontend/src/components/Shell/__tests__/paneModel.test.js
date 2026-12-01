@@ -693,12 +693,12 @@ function twoPaneWs(edge) {
 
 test('modeForRect maps usable content size to a mode (both dims must clear)', () => {
   assert.equal(paneModel.modeForRect({ w: 1000, h: 700 }), 'wide')
-  assert.equal(paneModel.modeForRect({ w: 864, h: 540 }), 'wide', 'exact threshold is wide')
-  assert.equal(paneModel.modeForRect({ w: 863, h: 540 }), 'compact', 'a hair under width drops a tier')
-  assert.equal(paneModel.modeForRect({ w: 1000, h: 539 }), 'compact', 'height under 540 drops to compact')
-  assert.equal(paneModel.modeForRect({ w: 630, h: 468 }), 'compact', 'exact compact threshold')
-  assert.equal(paneModel.modeForRect({ w: 629, h: 468 }), 'phone', 'under compact width is phone')
-  assert.equal(paneModel.modeForRect({ w: 1000, h: 467 }), 'phone', 'height under 468 is phone')
+  assert.equal(paneModel.modeForRect({ w: 960, h: 600 }), 'wide', 'exact threshold is wide')
+  assert.equal(paneModel.modeForRect({ w: 959, h: 600 }), 'compact', 'a hair under width drops a tier')
+  assert.equal(paneModel.modeForRect({ w: 1000, h: 599 }), 'compact', 'height under 600 drops to compact')
+  assert.equal(paneModel.modeForRect({ w: 700, h: 520 }), 'compact', 'exact compact threshold')
+  assert.equal(paneModel.modeForRect({ w: 699, h: 520 }), 'phone', 'under compact width is phone')
+  assert.equal(paneModel.modeForRect({ w: 1000, h: 519 }), 'phone', 'height under 520 is phone')
   assert.equal(paneModel.modeForRect({ w: 400, h: 800 }), 'phone', 'a tall narrow phone')
   assert.equal(paneModel.modeForRect(), 'phone', 'a missing rect is the phone floor')
 })
