@@ -189,6 +189,12 @@ export default function OwnerRequestsPanel({
       restoreFiles(filesRef.current.filter(file => !dropped.has(file.group)))
     }
   }, [requests, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per list, not per held change
+  // Focus can leave without a blur: the entry or the whole block it was in
+  // left the page. Then the owner is no longer in the block.
+  useLayoutEffect(() => {
+    if (!engagedRef.current || pressRef.current || typeof document === 'undefined') return
+    if (!rowRef.current?.contains?.(document.activeElement)) reportEngaged()
+  })
   const { entries, submit } = ownerRequestsView(requests, local)
   if (!entries.length) return null
 
