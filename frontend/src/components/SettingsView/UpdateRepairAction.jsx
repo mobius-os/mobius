@@ -6,7 +6,7 @@ import { replacementRepairIdentity, updateRepairStage } from './usePlatformUpdat
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
-export default function UpdateRepairAction({ preview, platform, observedPlatform = platform, rebuild, error, errorCode, failure, restartTarget, activationTarget, replacementRecovery, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, observedPlatform = platform, rebuild, error, errorCode, failure, restartTarget, activationTarget, replacementRecovery, disabled, buttonRef, confirmedRepair, unavailableChatId, beginRepairAdmission, pendingRepairs, recheckRepairStatus, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   // Recovery belongs to the blocked replacement, not to an unrelated Apply
   // review. Use the same evidence for the prompt, fingerprint and chat link.
@@ -74,9 +74,10 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
   }
   const opening = repairActive || admissionPending
   return <>
-    <button ref={buttonRef} type="button" className={className} disabled={disabled || opening} onClick={start}>
-      {opening ? 'Opening chat…' : reopenChatId ? 'Open chat' : label}
+    <button ref={buttonRef} type="button" className={className} disabled={disabled || opening} onClick={recheckRepairStatus || start}>
+      {opening ? 'Opening chat…' : recheckRepairStatus ? 'Recheck status' : reopenChatId ? 'Open chat' : label}
     </button>
+    {recheckRepairStatus && <p role="status" className="platform-updates__description">Möbius couldn’t verify the update status. Recheck before starting a repair.</p>}
     {attempt?.phase === 'agent-failed' && <p role="status" className="platform-updates__description">Couldn’t open the chat. Try again; the same request will be reused.</p>}
     {agentPicker}
   </>

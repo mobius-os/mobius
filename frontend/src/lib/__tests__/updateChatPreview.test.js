@@ -363,6 +363,31 @@ test('the same error-only blocker reopens its chat and offers a visible recheck'
   assert.ok(button('Check for updates'), 'a fresh successful check retires the error-only affordance')
 })
 
+for (const surface of ['review', 'card']) {
+  test(`an unknown update status offers a read-only recheck from the ${surface}`, async () => {
+    const { button, calls, holdStatus, repairRequests, sentRepairs } = controllerFixture({
+      state: 'available', available: true, checked_target_sha: reviewedTarget,
+    })
+    await act(async () => {})
+    click(button('Review update'))
+    await act(async () => {})
+    const failRead = holdStatus()
+    click(button('Apply update'))
+    await act(async () => { failRead({}, 503) })
+    if (surface === 'card') click(button('Not now'))
+    await act(async () => {})
+    const recheck = button('Recheck status')
+    assert.ok(recheck)
+    const reads = calls.filter(path => path === '/platform/status').length
+    click(recheck)
+    await act(async () => {})
+    assert.equal(calls.filter(path => path === '/platform/status').length, reads + 1)
+    assert.equal(repairRequests.size, 0)
+    assert.equal(sentRepairs.size, 0)
+    assert.ok(button(surface === 'review' ? 'Fix with an agent' : 'Ask Möbius'))
+  })
+}
+
 test('clearing an Apply error with Check revokes its repair without a release change', async () => {
   const { update, button, repairRequests, sentRepairs, holdCreate } = controllerFixture({
     state: 'available', available: true, checked_target_sha: reviewedTarget,
@@ -1293,6 +1318,30 @@ test('a deleted resolver offers an explicit new chat instead of opening the same
   click(view.container.querySelector('[aria-label="Close conversation preview"]'))
   assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
   click(button('Start a new chat'))
+  await find(view, 'Update repair repair-2')
+  assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
+})
+
+test('a replacement resolver opens even if an intervening status read still names the deleted chat', async () => {
+  const prior = { state: 'conflict', conflict_chat_id: 'repair-1', checked_target_sha: reviewedTarget }
+  const { view, update, button, calls, holdResolver, missingChats, setPlatform } = controllerFixture(prior)
+  missingChats.add('repair-1')
+  await act(async () => {})
+  click(button('Finish in chat'))
+  await find(view, 'This update chat is no longer available.')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  await act(async () => {})
+  const acceptResolver = holdResolver()
+  click(button('Start a new chat'))
+  await act(async () => {})
+  setPlatform(prior)
+  await act(async () => { await update().refreshUpdateStatus() })
+  await act(async () => { acceptResolver('repair-2') })
+  await find(view, 'Update repair repair-2')
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  await act(async () => {})
+  assert.equal(update().boundResolverId, 'repair-2')
+  click(button('Finish in chat'))
   await find(view, 'Update repair repair-2')
   assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
 })

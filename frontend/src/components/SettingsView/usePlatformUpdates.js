@@ -133,11 +133,17 @@ function resolverTarget(platform) {
   return platform?.unfinished_update?.target_sha || platform?.checked_target_sha
 }
 
-function resolverIsCurrent(selected, observed, chatId) {
+function resolverIsCurrent(selected, observed, chatId, previousId) {
+  if (!observed || observed.status_unavailable) return false
   if (observed === selected) return true
-  if (!observed || observed.status_unavailable || observed.state !== 'conflict') return false
-  if (resolverTarget(observed) !== resolverTarget(selected)) return false
-  return !observed.conflict_chat_id || observed.conflict_chat_id === chatId
+  if (observed.state !== 'conflict' || resolverTarget(observed) !== resolverTarget(selected)) return false
+  return !observed.conflict_chat_id || observed.conflict_chat_id === chatId || observed.conflict_chat_id === previousId
+}
+
+function keepProvisionalResolver(confirmed, status) {
+  return confirmed?.previousId && status.state === 'conflict'
+    && resolverTarget(status) === confirmed.target && status.conflict_chat_id === confirmed.previousId
+    ? confirmed : null
 }
 
 // Asynchronous admissions read the controller's newest observation even if
@@ -183,7 +189,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [repair, setRepair] = useState(readRepairLink)
   const [pendingRepairs, setPendingRepairs] = useState(() => new Set(pendingRepairAdmissions))
   const [unavailableChatId, setUnavailableChatId] = useState(null)
-  const [confirmedResolverId, setConfirmedResolverId] = useState(null)
+  const [confirmedResolver, setConfirmedResolver] = useState(null)
+  const [repairStatusUnverified, setRepairStatusUnverified] = useState(false)
   // Each visible lifetime owns new repair writes, not already-sent replies.
   const activeScope = useRef(null)
   useLayoutEffect(() => {
@@ -210,7 +217,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       if (read === platformRead.current) {
         // A current server observation supersedes the admitted resolver
         // reply; stale reads and outages do not.
-        setConfirmedResolverId(null)
+        setConfirmedResolver(confirmed => keepProvisionalResolver(confirmed, body))
+        setRepairStatusUnverified(false)
         publishPlatform(body)
         cachePlatform(body)
       }
@@ -220,6 +228,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       // An unavailable read is not evidence to auto-open a new preview,
       // even if recovery keeps an admitted result visible on the card.
       latestPlatform.current = platformStatusUnavailable(latestPlatform.current)
+      setRepairStatusUnverified(true)
       if (!preserveCurrentOnFailure) setPlatform(current => platformStatusUnavailable(current))
       return null
     }
@@ -322,7 +331,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   // reconnect or finishing run can be what restores authoritative status.
   const repairChatId = repair?.unavailable || (observedRepairTarget && !currentRepair) ? null : repair?.chatId
   const repairPreview = failedUpdate?.preview || repair?.preview
-  const boundResolverId = confirmedResolverId || platform?.conflict_chat_id
+  const boundResolverId = confirmedResolver?.id || platform?.conflict_chat_id
   const resolverChatMissing = !!(boundResolverId && boundResolverId === unavailableChatId)
   const resolverChatId = resolverChatMissing ? null : boundResolverId
   useEffect(() => {
@@ -455,7 +464,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       (async () => {
         const body = await responseBody(await api.platform.check())
         ++platformRead.current
-        setConfirmedResolverId(null)
+        setConfirmedResolver(confirmed => keepProvisionalResolver(confirmed, body))
+        setRepairStatusUnverified(false)
         publishPlatform(body)
         cachePlatform(body)
         const finish = body?.unfinished_update
@@ -586,22 +596,23 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     const scope = activeScope.current
     if (!scope || !canContinueReview()) return null
     const selected = latestPlatform.current
+    const previousId = resolverChatMissing ? boundResolverId : null
     pending.current = true
     try {
       const agent = existing ? null : selectedAgent?.model ? selectedAgent : await chooseAgent()
       if ((!existing && !agent) || scope !== activeScope.current || !canContinueReview()
-        || !resolverIsCurrent(selected, latestPlatform.current, existing)) return null
+        || !resolverIsCurrent(selected, latestPlatform.current, existing, previousId)) return null
       setPhase('resolving'); clearError()
       try {
         const body = await responseBody(await api.platform.conflictResolverChat({
           ...(resume ? { resume: true } : {}), ...(agent ? { agent } : {}),
         }))
         if (body?.chat_id) {
-          if (scope !== activeScope.current || !resolverIsCurrent(selected, latestPlatform.current, body.chat_id)) return null
+          if (scope !== activeScope.current || !resolverIsCurrent(selected, latestPlatform.current, body.chat_id, previousId)) return null
           // The POST itself confirmed a binding. Reopen it without writing
           // while waiting for the follow-up status, invalidating older GETs.
           ++platformRead.current
-          setConfirmedResolverId(body.chat_id)
+          setConfirmedResolver({ id: body.chat_id, previousId, target: resolverTarget(selected) })
           return body.chat_id
         }
         setError('Möbius did not return a repair chat. Check the update status before trying again.')
@@ -685,6 +696,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, failure, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
+    recheckRepairStatus: repairStatusUnverified || platform?.status_unavailable
+      ? () => refreshUpdateStatus({ preserveCurrentOnFailure: true }) : null,
     beginRepairAdmission, pendingRepairs, canContinueReview, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,
   }
 }

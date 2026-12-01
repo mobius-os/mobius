@@ -200,7 +200,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
             activationTarget={update.activationTarget}
             restartTarget={update.restartRefused && !recoveryRequired ? unfinished.target_sha : null}
             confirmedRepair={update.repair} unavailableChatId={update.unavailableChatId}
-            beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs}
+            beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs} recheckRepairStatus={update.recheckRepairStatus}
             onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
         ) : (
@@ -314,7 +314,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
           onResolve={resolveInPreview} activationTarget={update.activationTarget} confirmedRepair={update.repair} unavailableChatId={update.unavailableChatId}
-          beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs}
+          beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs} recheckRepairStatus={update.recheckRepairStatus}
           onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} repairFailure={update.failure} onRefreshReview={update.clearError} applyProgress={update.progress} />
