@@ -153,8 +153,11 @@ test('the handoff stack respects measured keyboard room and owns the only helper
   assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
 })
 
-test('the idle field and Brain share one frosted backdrop', () => {
+test('the field and Brain share one see-through frost while empty and while typing', () => {
   const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
+  assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/, 'typing keeps the see-through field')
+  assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/, 'an expanded multi-line draft keeps the same material')
+  assert.doesNotMatch(css, /\.chat__pill::before/, 'the field border and focus line stay on top')
   assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
   assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
   // Strong enough to dissolve chat text behind into a wash; a light blur leaves
@@ -227,10 +230,4 @@ test('every blurred surface keeps the standard backdrop-filter after minificatio
     return standard === prefixed ? [] : [`${relative(src, path)}: ${standard} standard, ${prefixed} prefixed`]
   })
   assert.deepEqual(lost, [], 'write only backdrop-filter; the build adds the -webkit- form')
-})
-
-test('a field being written in is solid, so nothing behind it shows through the words', () => {
-  const rule = css.match(/\n\.chat__pill:focus-within,\n\.chat__pill:not\(:has\(\.cm-placeholder\)\) \{([^}]*)\}/)?.[1] || ''
-  assert.match(rule, /background-color: var\(--bg\);/)
-  assert.match(rule, /backdrop-filter: none;/)
 })
