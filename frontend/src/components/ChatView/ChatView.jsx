@@ -6209,12 +6209,14 @@ export default function ChatView({
       })
     }
   })
+  // The turn's Thinking row is drawn (the pending reply below).
+  const thinkingShown = turnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface
   const footers = useMemo(() => replyFooters({
     messages: peerTimeline.messages, replyGroups, liveIndex: footerLiveIndex,
     lastVisibleIndex: lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot,
-    questionPending,
+    questionPending, thinkingShown,
   }), [peerTimeline.messages, replyGroups, footerLiveIndex,
-    lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot, questionPending])
+    lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot, questionPending, thinkingShown])
   const footerEnd = footers.current?.end ?? null
   useLayoutEffect(() => {
     if (!turnStarting) {
@@ -6675,7 +6677,7 @@ export default function ChatView({
           // A fresh branch with nothing after its copied history yet.
           branchOriginAtEnd && branchOriginRow,
 
-          turnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface && (
+          thinkingShown && (
             <li key="pending-reply" className="chat__msg chat__msg--assistant chat__msg--pending-reply">
               {/* The placeholder occupies the same wrapper and shared header as
                   the first real activity stretch, so event promotion cannot

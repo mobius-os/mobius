@@ -1,0 +1,153 @@
+// The real App over an in-page fake backend, opened on a chat whose last
+// reply asks the owner three things (the block of open requests, with that
+// reply's footer below it). Submitting the block starts a turn whose stream
+// stays open and quiet, so the turn shows its Thinking row. `?delay=<ms>`
+// is how long the answers request takes. All content is invented.
+const json = (value, status = 200) => new Response(JSON.stringify(value), {
+  status, headers: { 'Content-Type': 'application/json' },
+})
+const params = new URLSearchParams(location.search)
+const answerDelay = Number(params.get('delay') || 150)
+const CHAT = 'asks'
+const now = Date.now()
+const iso = offset => new Date(now - offset).toISOString()
+const chats = [{
+  id: CHAT, title: 'Release notes', created_at: iso(3600000), updated_at: iso(60000),
+  running: false, has_messages: true, provider: 'claude', model: null,
+}]
+const para = 'The changelog lists every merged change since the winter release, grouped by area, and the style guide asks for short sentences, plain words and product names in full. '
+const messages = []
+for (let i = 0; i < 8; i += 1) {
+  messages.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: now - 3000000 + i * 60000, content: `Draft part ${i + 1} of the release notes, please.` })
+  messages.push({ role: 'assistant', id: `a${i}`, ts: now - 2990000 + i * 60000, run_ended_ts: now - 2980000 + i * 60000, blocks: [{ type: 'text', content: para + para }] })
+}
+messages.push({ role: 'user', id: 'u-ask', cid: 'c-ask', ts: now - 600000, content: 'Please get them ready and published.' })
+messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: now - 580000, blocks: [
+  { type: 'tool', tool: 'WebSearch', status: 'done', input: { query: 'release notes style guide' }, sources: [
+    { url: 'https://example.com/style-guide', title: 'Release notes style guide' },
+    { url: 'https://docs.example.org/changelog', title: 'Changelog conventions' }] },
+  { type: 'text', content: 'The notes are ready and match the style guide. Three things are yours; they are below.' },
+] })
+
+const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
+  prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
+    { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
+    { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
+const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
+  { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
+  { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
+const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, prompt: 'What should the announcement be called?', options: [] }
+let open = [publish, tone, title]
+let running = false
+
+const detail = () => ({
+  ...chats[0], messages, offset: 0, total: messages.length,
+  run_id: running ? 'run-answer' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : 3,
+  active_assistant_message_id: running ? 'a-answer' : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+  waits: [], background_helpers: [], owner_requests: open, running,
+})
+const runtime = () => {
+  const { messages: _messages, offset: _offset, total: _total, ...rest } = detail()
+  return rest
+}
+
+const nativeFetch = window.fetch.bind(window)
+const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
+// The started turn's stream as the server opens it: an empty snapshot of the
+// new reply, the end of catch-up, then nothing (the agent is still starting).
+const quietStream = () => new Response(new ReadableStream({ start(controller) {
+  controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: 'a-answer' }))
+  controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
+} }), { headers: { 'Content-Type': 'text/event-stream' } })
+
+window.fetch = async (input, options = {}) => {
+  const parsed = new URL(String(input?.url || input), location.href)
+  if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
+  const method = (options.method || input?.method || 'GET').toUpperCase()
+  const path = parsed.pathname
+  if (path === `/api/chats/${CHAT}/input-requests/answers` && method === 'POST') {
+    const body = JSON.parse(options.body)
+    await new Promise(resolve => setTimeout(resolve, answerDelay))
+    const ids = new Set(body.answers.map(item => item.request_id))
+    const answers = body.answers.map(item => {
+      const request = open.find(entry => entry.id === item.request_id)
+      const labels = (item.selected || []).map(id => request.options.find(option => option.id === id)?.label)
+      return {
+        key: request.key, kind: request.kind, prompt: request.prompt,
+        ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options },
+      }
+    })
+    const unanswered = open.filter(entry => !ids.has(entry.id))
+      .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context, options: entry.options }))
+    const row = {
+      role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
+      ts: Date.now(), cid: body.cid, owner_answers: answers, ...(unanswered.length ? { owner_unanswered: unanswered } : {}),
+    }
+    messages.push(row)
+    open = open.filter(entry => !ids.has(entry.id))
+    running = true
+    return json({ status: 'started', answer_turn: 'new', message: row, requests: open }, 202)
+  }
+  // Every other response takes a little time, as it does over a real network.
+  await new Promise(resolve => setTimeout(resolve, 20))
+  if (path === '/api/events/system') {
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(encode({ type: 'system_stream_open', subscriptionId: 'sub-1' }))
+    } }), { headers: { 'Content-Type': 'text/event-stream' } })
+  }
+  if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, running })))
+  if (path === `/api/chats/${CHAT}`) return json(detail())
+  if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
+  if (path === `/api/chats/${CHAT}/stream`) return running ? quietStream() : new Response(null, { status: 204 })
+  if (/\/activity$/.test(path)) return json({ events: [], next_before: null })
+  if (/\/compact-progress$/.test(path)) return json({ progress: null })
+  if (path.startsWith('/api/apps/chat-artifacts/')) return json([])
+  if (['/api/apps/', '/api/projects', '/api/projects/templates', '/api/shared-apps'].includes(path)) return json([])
+  if (path === '/api/notifications/unread-count' || path === '/api/notifications/new-count') return json({ count: 0 })
+  if (path === '/api/version') return json({ version: 'test', serving_source: 'platform', frontend_source: 'platform' })
+  if (path === '/api/ready') return json({ ready: true, boot_id: 'boot-1' })
+  if (path === '/api/owner/walkthrough') return json({ completed: true })
+  if (path === '/api/auth/providers/status') return json({ providers: [] })
+  if (path === '/api/models') return json({ providers: [], models: [] })
+  return json({})
+}
+
+localStorage.setItem('token', 'fixture-token')
+
+// Every frame from `start()` until `stop()`: the block's top (or the answered
+// record's, once it replaces it) relative to the scroller, and which rows sit
+// below it.
+window.blockFrames = {
+  frames: [],
+  start() {
+    this.frames = []
+    this.running = true
+    const tick = () => {
+      if (!this.running) return
+      const block = document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)')
+        || document.querySelector('.owner-requests-record')
+      const scroller = block?.closest('.chat__scroll')
+      const list = block?.closest('.chat__list')
+      this.frames.push({
+        t: Math.round(performance.now()),
+        top: block && scroller ? Math.round(block.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
+        scrollTop: scroller ? Math.round(scroller.scrollTop) : null,
+        scrollHeight: scroller?.scrollHeight ?? null,
+        tail: list ? [...list.children].slice(-4).map(node => `${node.className.replace(/chat__msg--assistant |chat__msg /g, '')}:${Math.round(node.getBoundingClientRect().height)}`) : [],
+        footer: !!document.querySelector('.chat__reply--foot'),
+        thinking: !!document.querySelector('.chat__msg--pending-reply'),
+        sent: !!document.querySelector('.owner-requests-row .qcard--sent, .owner-requests-row [data-sent="true"]'),
+      })
+      requestAnimationFrame(tick)
+    }
+    requestAnimationFrame(tick)
+  },
+  stop() { this.running = false; return this.frames },
+}
+
+const [{ default: App }, { createRoot }] = await Promise.all([
+  import('../../../App.jsx'),
+  import('react-dom/client'),
+])
+createRoot(document.getElementById('root')).render(<App />)

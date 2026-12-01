@@ -383,8 +383,13 @@ test('a new turn leaves the old answer’s line to its own reply', () => {
   const messages = [ownerRow, row('a')]
   const settledEnd = footerOf(messages).end
   for (const options of [{}, { liveIndex: 1 }, { questionPending: true }, { questionPending: true, liveIndex: 1 }]) {
-    assert.equal(footerOf(messages, { turnStarting: true, settledEnd, runningRoot: 'next', ...options }).state, null,
+    const starting = { turnStarting: true, settledEnd, runningRoot: 'next', ...options }
+    assert.equal(footerOf(messages, { ...starting, thinkingShown: true }).state, null,
       'another run is starting: its Thinking takes the line’s place, even if the live surface briefly reselects the old reply')
+    // Before that row is drawn the line keeps its box, empty: dropping it
+    // first would shorten the chat and, at the bottom, move what is above.
+    assert.equal(footerOf(messages, starting).state, 'working',
+      'until the Thinking row is drawn, the line stays, so the swap happens in one frame')
   }
   // A hidden trigger continues the stretch, so the new reply holds its footer
   // and the earlier reply keeps none.
