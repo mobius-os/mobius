@@ -560,3 +560,21 @@ test('every action row reads time, then Copy, then Branch', () => {
       && at('aria-label="Copy message"') < at('aria-label="Branch in new chat"'), side)
   }
 })
+
+// The old request card was part of the message that asked, its footer below
+// it. The chat draws what it places after a reply (the block, an answered
+// block, the line one left) between the reply drawn without its footer and
+// that footer drawn apart.
+test('a reply’s footer can be drawn apart, after what the chat places in that message', () => {
+  const whole = renderReply([turn], { metaVisible: true })
+  const apart = renderReply([turn], { metaVisible: true, footerPart: 'apart' })
+  const only = renderReply([turn], { metaVisible: true, footerPart: 'only' })
+  assert.equal(metaRows(apart).length, 0, 'the reply itself without its footer')
+  assert.match(apart, /^<li class="chat__reply chat__reply--split"/)
+  assert.match(apart, /Nothing else is pending\./)
+  assert.match(only, /^<li class="chat__reply chat__reply--foot"><div class="chat__msg-meta/, 'the footer alone, as a reply row')
+  assert.doesNotMatch(only, /Nothing else is pending\./)
+  const meta = html => html.slice(html.indexOf('<div class="chat__msg-meta'), html.lastIndexOf('</li>'))
+  assert.equal(meta(only), meta(whole), 'the same footer')
+  assert.equal(renderReply([turn], { footer: null, footerPart: 'only' }), '', 'no footer: nothing drawn apart')
+})
