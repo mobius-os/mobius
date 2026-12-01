@@ -126,21 +126,25 @@
   color: var(--muted);
   font-weight: 400;
 }
-.qcard.owner-requests .qcard__opt:hover:not(.qcard__opt--static) .qcard__opt-label {
-  color: var(--text);
+@media (hover: hover) {
+  .qcard.owner-requests .qcard__opt:hover:not(.qcard__opt--static) .qcard__opt-label {
+    color: var(--text);
+  }
 }
 .qcard.owner-requests .qcard__opt--on .qcard__opt-label {
   color: var(--text);
   font-weight: 600;
 }
 .qcard.owner-requests .qcard__opt-tag {
-  color: var(--owner-faint);
+  color: var(--muted);
   font-size: 12px;
   font-weight: 400;
   white-space: nowrap;
 }
+/* The dot is decoration: hidden from assistive technology where supported. */
 .qcard.owner-requests .qcard__opt-tag::before {
-  content: " · " / "";
+  content: "· ";
+  content: "· " / "";
 }
 .qcard.owner-requests .qcard__opt > .qcard__opt-desc {
   padding-left: 32px; /* number + gap */
@@ -242,9 +246,9 @@
 .qcard.owner-requests .qcard__attach {
   width: 44px;
   height: 44px;
-  margin: 1px -10px 0 0;
+  margin: 1px -6px 0 0;
   border-radius: 8px;
-  color: var(--owner-faint);
+  color: var(--muted);
 }
 .qcard.owner-requests .qcard__attach:hover:not(:disabled) {
   color: var(--text);
@@ -335,8 +339,7 @@
   font-size: 13px;
 }
 .qcard.owner-requests .secure-card__actions {
-  flex-direction: row-reverse;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 18px;
   margin-top: 6px;
 }
@@ -403,6 +406,10 @@
    record it leaves where it was asked; its layout does not change. */
 .owner-requests__entry[data-state="sent"] {
   opacity: 0.55;
+}
+/* Inside a greyed entry the unchosen rows dim less, so the record stays legible. */
+.qcard.owner-requests .owner-requests__entry[data-state="sent"] .qcard__opt--dim {
+  opacity: .7;
 }
 
 /* The record an answer leaves where its block was asked: the block, read-only. */

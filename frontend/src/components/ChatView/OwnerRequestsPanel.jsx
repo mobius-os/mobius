@@ -468,11 +468,11 @@ export function SecretEntry({ chatId, entry, onDone }) {
           <SecureFields fields={fields} disabled={submitting || cancelling} />
           {error && <p className="secure-card__error" role="alert">{error}</p>}
           <div className="secure-card__actions">
-            <button className="secure-card__cancel" type="button" onClick={cancel} disabled={submitting || cancelling}>
-              {cancelling ? 'Cancelling…' : 'Cancel'}
-            </button>
             <button className="secure-card__submit" type="submit" disabled={submitting || cancelling}>
               {submitting ? 'Entering…' : 'Enter securely'}
+            </button>
+            <button className="secure-card__cancel" type="button" onClick={cancel} disabled={submitting || cancelling}>
+              {cancelling ? 'Cancelling…' : 'Cancel'}
             </button>
           </div>
         </form>

@@ -74,7 +74,7 @@ export function optionRow({
           : <span className="qcard__mark qcard__mark--num" aria-hidden="true">{number}</span>}
         <span className="qcard__opt-label">
           <InlineMarkdown text={label} />
-          {tag && <span className="qcard__opt-tag">{tag}</span>}
+          {tag && <>{' '}<span className="qcard__opt-tag">{tag}</span></>}
         </span>
       </div>
       {description && (
