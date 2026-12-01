@@ -154,8 +154,8 @@ test('the handoff stack respects measured keyboard room and owns the only helper
 })
 
 test('the field and Brain share one see-through frost on a layer behind their content', () => {
-  // The filter sits on ::before, never on the element that holds the live
-  // editor: Chrome left blurred square patches over typed text otherwise.
+  // The field's filter sits on ::before, never on the element that holds the
+  // live editor.
   const host = css.match(/\n\.chat__pill \{\n  position: relative;([^}]*)\}/)?.[1] || ''
   assert.ok(host, 'the field hosts its frost layer')
   assert.doesNotMatch(host, /backdrop-filter/)

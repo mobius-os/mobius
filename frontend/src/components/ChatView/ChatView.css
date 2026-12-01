@@ -2834,10 +2834,9 @@
   .chat__input-row { --composer-backdrop-blur: 6px; }
 }
 /* The + button carries the frost itself. The field carries it on a ::before
-   layer behind its content: with backdrop-filter on the element that also
-   holds the live editor (CodeMirror's composited cursor/selection layers),
-   Chrome left blurred square patches over the typed text, while a filter
-   layer with no live content inside it renders cleanly. Same look. */
+   layer behind its content, so the backdrop filter never wraps the live
+   editor. Blurred square patches seen over typed text are not yet traced to a
+   cause; this keeps the filter off the editor's element either way. */
 .chat__plus {
   background-color: var(--composer-backdrop-color);
   backdrop-filter: blur(var(--composer-backdrop-blur));
@@ -2850,7 +2849,7 @@
 .chat__pill::before {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: calc(-1 * var(--pill-border, 1px)); /* under the border, so the corners frost too */
   z-index: -1;
   border-radius: inherit;
   background-color: var(--composer-backdrop-color);
