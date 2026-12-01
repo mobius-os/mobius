@@ -1058,7 +1058,7 @@ export default function SettingsView({
     ) : selectedProvider === 'gemini' ? (
       <GeminiConnection
         key={connectionEpoch}
-        active={geminiAuthenticated ? providerStatusQuery.data?.gemini?.connection : null}
+        connected={geminiAuthenticated}
         onConnected={onGeminiAuthDone}
         onDisconnected={() => onProviderDisconnected('gemini')}
       />

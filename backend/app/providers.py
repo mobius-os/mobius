@@ -838,10 +838,6 @@ class BaseProvider:
   def codex_config_overrides(self) -> list[str]:
     return []
 
-  def connection_kind(self, data_dir: str) -> str | None:
-    """Which of several connection methods is in use, for providers that offer more than one."""
-    return None
-
   def measured_run_accounting(
     self, cost_usd: float | None, usage: dict | None,
   ) -> tuple[float | None, dict | None]:
@@ -1474,10 +1470,6 @@ def model_relay_token(provider_id: str, consent_scope: str = "") -> str:
 class RelayKeyRead(NamedTuple):
   key: str | None
   unavailable: str | None
-  # The API root this key belongs to, when a provider has more than one.
-  base_url: str | None = None
-  # Request headers that carry the credential, when it is not a plain key.
-  headers: dict[str, str] | None = None
 
 
 def app_engine_home(data_dir: str | Path, app_id: int) -> Path:
@@ -1732,14 +1724,6 @@ class AppModelProvider(BaseProvider):
 
 
 GEMINI_KEY_NAME = "gemini"
-# Each way to connect: the vault key the owner saves from Settings and the
-# Gemini API root it belongs to. One is in use at a time; Settings removes the
-# other key when the owner switches.
-GEMINI_CONNECTIONS: dict[str, tuple[str, str]] = {
-  "ai_studio": (GEMINI_KEY_NAME, "https://generativelanguage.googleapis.com/v1beta"),
-  # Gemini Enterprise Agent Platform (formerly Vertex AI) in express mode.
-  "agent_platform": ("gemini-agent-platform", "https://aiplatform.googleapis.com/v1/publishers/google"),
-}
 # Google's Gemini API for AI Studio keys. Consumer subscription sign-in is not
 # a supported credential for third-party agents, so the owner saves a key.
 GEMINI_DECLARATION: dict[str, Any] = {
@@ -1747,9 +1731,7 @@ GEMINI_DECLARATION: dict[str, Any] = {
   "base_url": "https://generativelanguage.googleapis.com/v1beta",
   "secret_name": GEMINI_KEY_NAME,
   "protocol": "gemini",
-  # The default must be one both AI Studio and Agent Platform serve: the Google
-  # Cloud sign-in checks the chosen project with it (gemini-3.6-flash was retired
-  # on Agent Platform on 19 Nov 2026 while AI Studio still lists it).
+  # On AI Studio's free tier, so a key works before billing is turned on.
   "default_model": "gemini-3.8-flash",
   # Effort levels and defaults are each model's thinking levels as Google's
   # Gemini API documents them (https://ai.google.dev/gemini-api/docs/thinking).
@@ -1783,43 +1765,14 @@ class GeminiProvider(AppModelProvider):
     self.provider_id = "gemini"
     self.auth_dir = "gemini"
 
-  def connection_kind(self, data_dir: str) -> str | None:
-    from app import gemini_google_cloud, key_vault
-    if gemini_google_cloud.project(data_dir):
-      return "google_cloud"
-    return next((
-      kind for kind, (name, _) in GEMINI_CONNECTIONS.items()
-      if key_vault.platform_key_sync(name, reveal=False, caller="platform:gemini")
-    ), None)
-
   def read_relay_key(self, data_dir, *, authorize=True, endpoint=None):
     if not provider_enabled(data_dir, self.provider_id):
       return RelayKeyRead(None, "Google Gemini is turned off in Settings.")
-    kind = self.connection_kind(data_dir)
-    if kind is None:
-      return RelayKeyRead(None, "Connect Google Gemini in Settings › AI providers.")
-    if kind == "google_cloud":
-      return self._google_cloud_credential(data_dir, authorize)
-    name, base_url = GEMINI_CONNECTIONS[kind]
-    if not authorize:
-      return RelayKeyRead(None, None, base_url)
     from app import key_vault
-    key = key_vault.platform_key_sync(name, reveal=True, caller="platform:gemini")
+    key = key_vault.platform_key_sync(GEMINI_KEY_NAME, reveal=authorize, caller="platform:gemini")
     if key:
-      return RelayKeyRead(key, None, base_url)
-    return RelayKeyRead(None, "Google Gemini's key could not be read from the key vault.")
-
-  def _google_cloud_credential(self, data_dir: str, authorize: bool) -> RelayKeyRead:
-    from app import gemini_google_cloud
-    project_id = gemini_google_cloud.project(data_dir)
-    base_url = gemini_google_cloud.endpoint_root(project_id)
-    if not authorize:
-      return RelayKeyRead(None, None, base_url)
-    token = gemini_google_cloud.access_token(data_dir)
-    if not token:
-      return RelayKeyRead(None, "Google Cloud sign-in expired. Sign in again in Settings › AI providers.")
-    headers = {"authorization": f"Bearer {token}", "x-goog-user-project": project_id}
-    return RelayKeyRead(token, None, base_url, headers)
+      return RelayKeyRead(key if authorize else None, None)
+    return RelayKeyRead(None, "Connect Google Gemini with your AI Studio key in Settings › AI providers.")
 
   def _runtime_home(self, data_dir: str) -> Path:
     return Path(data_dir) / "cli-auth" / "gemini"
@@ -2594,14 +2547,12 @@ async def disconnect_provider(data_dir: str, provider_id: str) -> None:
   elif provider_id == "codex":
     (Path(data_dir) / "cli-auth" / "codex" / "auth.json").unlink(missing_ok=True)
   elif provider_id == "gemini":
-    from app import gemini_google_cloud, key_vault
-    gemini_google_cloud.forget(data_dir)
-    for name, _ in GEMINI_CONNECTIONS.values():
-      try:
-        await key_vault.vault_call("DELETE", f"/keys/{name}", caller="owner")
-      except key_vault.VaultRefused as exc:
-        if exc.status != 404:
-          raise OSError("The key vault did not remove a Gemini key.") from exc
+    from app import key_vault
+    try:
+      await key_vault.vault_call("DELETE", f"/keys/{GEMINI_KEY_NAME}", caller="owner")
+    except key_vault.VaultRefused as exc:
+      if exc.status != 404:
+        raise OSError("The key vault did not remove the Gemini key.") from exc
   else:
     raise ValueError("This provider's connection is managed elsewhere")
 

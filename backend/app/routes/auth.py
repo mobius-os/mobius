@@ -11,7 +11,6 @@ refuses it, so an agent cannot turn its bearer into a clean app credential there
 """
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import logging
@@ -26,7 +25,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.security import OAuth2PasswordRequestForm
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from slowapi import Limiter
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -931,13 +930,6 @@ async def providers_status(
       "error": error,
       "available": enabled,
     }
-    if error is None:
-      connection = await run_in_threadpool(provider.connection_kind, data_dir)
-      if connection is not None:
-        out[pid]["connection"] = connection
-      if connection == "google_cloud":
-        from app import gemini_google_cloud
-        out[pid]["project"] = gemini_google_cloud.project_label(data_dir)
     if pid == "mobius" and error is None and is_owner_caller:
       try:
         out[pid]["trial"] = await run_in_threadpool(provider.trial_status)
@@ -1726,73 +1718,6 @@ async def codex_login_status_view(
       return {"status": result}
     return {"status": "none"}
   return {"status": "pending"}
-
-
-class GoogleCloudSignInCode(BaseModel):
-  code: str = Field(min_length=1, max_length=512)
-  state: str = Field(min_length=1, max_length=4096)
-
-
-class GoogleCloudSignInProject(BaseModel):
-  project: str = Field(min_length=1, max_length=64)
-  name: str | None = Field(default=None, max_length=200)
-
-
-@router.post("/provider/gemini/google-cloud/start", dependencies=[Depends(reject_cross_site)])
-async def gemini_google_cloud_start(
-  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
-):
-  """Google's sign-in link for Gemini; the flow state travels sealed inside it."""
-  from app import gemini_google_cloud
-  return {"url": gemini_google_cloud.start()}
-
-
-@router.post("/provider/gemini/google-cloud/code", dependencies=[Depends(reject_cross_site)])
-async def gemini_google_cloud_code(
-  body: GoogleCloudSignInCode,
-  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
-):
-  """Exchange the code Google showed and list the owner's Cloud projects."""
-  from app import gemini_google_cloud
-  async with _provider_login_locks["gemini"]:
-    try:
-      projects = await gemini_google_cloud.accept_code(get_settings().data_dir, body.code, body.state)
-    except gemini_google_cloud.GoogleCloudSignInError as exc:
-      raise HTTPException(400, str(exc)) from exc
-  return {"projects": projects}
-
-
-@router.post("/provider/gemini/google-cloud/project", dependencies=[Depends(reject_cross_site)])
-async def gemini_google_cloud_project(
-  body: GoogleCloudSignInProject,
-  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
-):
-  """Finish the sign-in with the project Gemini bills to; it replaces any Gemini key."""
-  from app import gemini_google_cloud, key_vault
-  from app.providers import GEMINI_CONNECTIONS
-  data_dir = get_settings().data_dir
-  async with _provider_login_locks["gemini"]:
-    try:
-      await gemini_google_cloud.choose_project(data_dir, body.project, body.name)
-    except gemini_google_cloud.GoogleCloudSignInError as exc:
-      raise HTTPException(400, str(exc)) from exc
-    for name, _ in GEMINI_CONNECTIONS.values():
-      with contextlib.suppress(key_vault.VaultRefused, key_vault.VaultUnavailable):
-        await key_vault.vault_call("DELETE", f"/keys/{name}", caller="owner")
-    await _provider_signin_changed("gemini")
-  return {"ok": True}
-
-
-@router.delete("/provider/gemini/google-cloud", dependencies=[Depends(reject_cross_site)])
-async def gemini_google_cloud_forget(
-  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
-):
-  """Remove the Google Cloud sign-in when the owner switches to a key."""
-  from app import gemini_google_cloud
-  async with _provider_login_locks["gemini"]:
-    gemini_google_cloud.forget(get_settings().data_dir)
-    await _provider_signin_changed("gemini")
-  return {"ok": True}
 
 
 @router.post(

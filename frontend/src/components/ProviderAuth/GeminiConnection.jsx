@@ -1,47 +1,39 @@
 import { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import { ExternalLink } from '@openai/apps-sdk-ui/components/Icon'
 import { api } from '../../api/client.js'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import { detailToMessage } from '../../lib/errorDetail.js'
 import { useProviderDisconnect } from './ProviderConnection.jsx'
-import GoogleCloudSignIn, { CloudSetupSteps, ENABLE_API_URL, GoogleLink } from './GoogleCloudSignIn.jsx'
 
-const CHECK_BODY = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] })
+/** AI Studio pages the Connection box links to: the key, the project's billing tier, and the balance. */
+export const AI_STUDIO = {
+  keys: 'https://aistudio.google.com/app/apikey',
+  projects: 'https://aistudio.google.com/projects',
+  billing: 'https://aistudio.google.com/billing',
+}
 
 /**
- * The two ways to connect Gemini, matching providers.GEMINI_CONNECTIONS: the
- * vault key each one is saved under, the only paths it may be used on, and one
- * free request Google answers only for a valid key.
+ * The owner's AI Studio key, matching providers.GEMINI_KEY_NAME: the vault
+ * name, the only paths it may be used on, and one free request Google answers
+ * only for a valid key.
  */
-export const GEMINI_CONNECTIONS = [
-  {
-    id: 'ai_studio', key: 'gemini', label: 'AI Studio key', detail: 'Google AI Studio',
-    link: 'https://aistudio.google.com/app/apikey', linkLabel: 'Open Google AI Studio',
-    help: 'First time? AI Studio makes a project and a key for you when you first open it. The free tier covers some models; Gemini 4 Neon needs billing on the project.',
-    setup: { link: 'https://aistudio.google.com/projects', label: 'Set up billing' },
-    host: 'generativelanguage.googleapis.com', paths: ['/v1beta/models', '/v1beta/models/*'],
-    check: { destination: 'generativelanguage.googleapis.com/v1beta/models?pageSize=1' },
-  },
-  {
-    id: 'agent_platform', key: 'gemini-agent-platform', label: 'Agent Platform key',
-    detail: 'Google Cloud project · Gemini Enterprise Agent Platform',
-    link: 'https://console.cloud.google.com/apis/credentials', linkLabel: 'Open Google Cloud credentials',
-    help: 'Express mode keys work without billing for new accounts, for up to 90 days. Other projects need billing and the Agent Platform API turned on.',
-    setup: { link: ENABLE_API_URL, label: 'Turn on the API' },
-    host: 'aiplatform.googleapis.com', paths: ['/v1/publishers/google/models', '/v1/publishers/google/models/*'],
-    check: {
-      destination: 'aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.8-flash:countTokens',
-      init: { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: CHECK_BODY },
-    },
-  },
-]
+export const GEMINI_KEY = {
+  name: 'gemini',
+  host: 'generativelanguage.googleapis.com',
+  paths: ['/v1beta/models', '/v1beta/models/*'],
+  check: 'generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+}
+
+/** Models Google offers only on AI Studio's paid tier (aistudio.google.com/docs/pricing). */
+export const GEMINI_PAID_ONLY_MODELS = new Set(['gemini-4-neon', 'gemini-4-carbon'])
 
 /** The vault record: kept from agents, sent in Google's own header, only to Gemini's model paths. */
-export function geminiKeyRecord(connection, value) {
+export function geminiKeyRecord(value) {
   return {
     value,
     inject: { type: 'header', name: 'x-goog-api-key' },
-    grants: { agents: false, sites: [{ host: connection.host, methods: ['GET', 'POST'], paths: connection.paths }] },
+    grants: { agents: false, sites: [{ host: GEMINI_KEY.host, methods: ['GET', 'POST'], paths: GEMINI_KEY.paths }] },
   }
 }
 
@@ -49,9 +41,9 @@ export function geminiKeyRecord(connection, value) {
 const REFUSED = new Set([400, 401, 403])
 
 /** 'works' when Google accepts the key, 'refused' when it refuses it, 'unknown' when no verdict came back. */
-async function keyVerdict(keys, name, connection) {
+async function keyVerdict(keys, name) {
   try {
-    const response = await keys.use(name, connection.check.destination, connection.check.init)
+    const response = await keys.use(name, GEMINI_KEY.check)
     if (response.headers.get('X-Vault-Denied')) return 'unknown'
     if (response.ok) return 'works'
     return REFUSED.has(response.status) ? 'refused' : 'unknown'
@@ -60,82 +52,94 @@ async function keyVerdict(keys, name, connection) {
   }
 }
 
+async function saveFailure(response) {
+  const data = await response.json().catch(() => ({}))
+  return new Error(detailToMessage(data.detail, 'Could not save the key.'))
+}
+
 /**
- * Check one connection's key, then save it; the other connection's key and the
- * Google Cloud sign-in are removed only once it works. The key is checked under
- * a staging name first, so a mistyped key, or a check Google could not answer,
- * never touches the key already saved under the connection's own name.
+ * Check the key, then save it. It is checked under a staging name first, so a
+ * mistyped key, or a check Google could not answer, never touches the key
+ * already saved.
  */
-export async function connectWith(connection, value, { keys = api.keys, forgetCloud = api.auth.provider.geminiGoogleCloud.forget } = {}) {
-  const staging = `${connection.key}-checking`
-  const record = geminiKeyRecord(connection, value)
+export async function connectWith(value, { keys = api.keys } = {}) {
+  const staging = `${GEMINI_KEY.name}-checking`
+  const record = geminiKeyRecord(value)
   const saved = await keys.put(staging, record)
-  if (!saved.ok) {
-    const data = await saved.json().catch(() => ({}))
-    throw new Error(detailToMessage(data.detail, 'Could not save the key.'))
-  }
-  const verdict = await keyVerdict(keys, staging, connection)
+  if (!saved.ok) throw await saveFailure(saved)
+  const verdict = await keyVerdict(keys, staging)
   if (verdict !== 'works') {
     await keys.revoke(staging).catch(() => null)
     throw new Error(verdict === 'refused'
       ? 'Google did not accept this key. Check it and try again.'
       : 'Could not check the key with Google just now. Please try again.')
   }
-  const final = await keys.put(connection.key, record)
+  const final = await keys.put(GEMINI_KEY.name, record)
   await keys.revoke(staging).catch(() => null)
-  if (!final.ok) {
-    const data = await final.json().catch(() => ({}))
-    throw new Error(detailToMessage(data.detail, 'Could not save the key.'))
-  }
-  const others = GEMINI_CONNECTIONS.filter(other => other.id !== connection.id)
-  await Promise.all([
-    ...others.map(other => keys.revoke(other.key).catch(() => null)),
-    Promise.resolve(forgetCloud()).catch(() => null),
-  ])
+  if (!final.ok) throw await saveFailure(final)
 }
 
-const METHOD_LABELS = {
-  ai_studio: 'AI Studio key',
-  agent_platform: 'Agent Platform key',
-  google_cloud: 'Google Cloud sign-in',
-}
 const OUTLINE = 'settings__btn settings__btn--sm settings__btn--outline'
 const PRIMARY = 'settings__btn settings__btn--sm'
 const DANGER = 'settings__btn settings__btn--sm settings__btn--danger'
 
+/** A link to one of Google's pages, opened in a new tab and marked as leaving Möbius. */
+export function GoogleLink({ href, className = 'pa__external-link', children }) {
+  return (
+    <a className={className} href={href} target="_blank" rel="noopener noreferrer">
+      {children}
+      <ExternalLink width={12} height={12} aria-hidden="true" focusable="false" />
+    </a>
+  )
+}
+
 /** The Connection box's label and value rows for a connected Gemini, as Claude's shows its version. */
 export function geminiConnectionDetails(status) {
-  const kind = status?.authenticated ? status.connection : null
-  if (!METHOD_LABELS[kind]) return []
-  const rows = [{ label: 'Connected with', value: METHOD_LABELS[kind] }]
-  if (kind !== 'google_cloud') return [...rows, { label: 'Key', value: 'Saved in Settings › Keys' }]
-  if (!status.project) return rows
-  const { id, name } = status.project
-  return [...rows, {
-    label: 'Project',
-    value: (
-      <span className="gemini-connection__project">
-        {name !== id && <span>{name}</span>}
-        <span className="gemini-connection__project-id">{id}</span>
-      </span>
-    ),
-  }]
+  if (!status?.authenticated) return []
+  return [
+    { label: 'Connected with', value: 'AI Studio key' },
+    { label: 'Key', value: 'Saved in Settings › Keys' },
+    { label: 'Billing and usage', value: <GoogleLink href={AI_STUDIO.billing}>Open in AI Studio</GoogleLink> },
+  ]
 }
 
-const DISCONNECT_COPY = {
-  // Möbius never revokes at Google: its sign-in uses the Cloud SDK's shared client, so a
-  // revocation would also end the owner's other sessions on that client.
-  google_cloud: (
-    <>
-      Möbius forgets this sign-in; your Cloud project and billing don’t change. Its access to your Google
-      account stays until you remove it in{' '}
-      <GoogleLink href="https://myaccount.google.com/permissions">Google’s account permissions</GoogleLink>
-    </>
-  ),
-  key: 'The saved key is deleted from this Möbius; it keeps working in Google’s console until you delete it there.',
+/** One numbered step, as the Codex sign-in shows them. */
+function Step({ state, number, title, children }) {
+  return (
+    <li className={`gemini-step gemini-step--${state}`}>
+      <span className={`gemini-step__n gemini-step__n--${state}`} aria-hidden="true">{number}</span>
+      <div className="gemini-step__body">
+        <span className="gemini-step__title">{title}</span>
+        {children}
+      </div>
+    </li>
+  )
 }
 
-function KeyForm({ connection, switching, onConnected, onCancel }) {
+/** How to move the key's project to the paid tier, each step on its AI Studio page. */
+export function BillingSteps() {
+  return (
+    <div className="gemini-billing">
+      <ol className="gemini-steps">
+        <Step state="plan" number={1} title="Open your projects in AI Studio">
+          <span className="pa__muted"><GoogleLink href={AI_STUDIO.projects}>Open AI Studio projects</GoogleLink></span>
+        </Step>
+        <Step state="plan" number={2} title="Press “Set up billing” next to your project">
+          <span className="pa__muted">It’s in the Billing tier column. Add your country, contact details and a card.</span>
+        </Step>
+        <Step state="plan" number={3} title="Prepay at least $5">
+          <span className="pa__muted">Keys in that project then use the paid tier. You can set a spend cap there too.</span>
+        </Step>
+      </ol>
+      <p className="pa__muted gemini-billing__note">
+        Have Google AI Pro or Ultra? Claim your monthly credits in AI Studio. They’re spent first, while your
+        prepaid balance stays above $0.
+      </p>
+    </div>
+  )
+}
+
+function KeyForm({ replacing, onConnected, onCancel }) {
   const queryClient = useQueryClient()
   const [value, setValue] = useState('')
   const [saving, setSaving] = useState(false)
@@ -148,7 +152,7 @@ function KeyForm({ connection, switching, onConnected, onCancel }) {
     setSaving(true)
     setError('')
     try {
-      await connectWith(connection, key)
+      await connectWith(key)
       setValue('')
       void authQueries.provider.statuses.invalidate(queryClient)
       void modelQueries.registry.invalidate(queryClient)
@@ -162,26 +166,17 @@ function KeyForm({ connection, switching, onConnected, onCancel }) {
 
   return (
     <form className="pa__form gemini-connection__form" onSubmit={submit}>
-      <label className="pa__field">
-        <span className="pa__input-label">{connection.label.replace('key', 'API key')}</span>
-        <input
-          className="pa__input" type="password" autoComplete="off" spellCheck={false} enterKeyHint="go"
-          value={value} onChange={(event) => setValue(event.target.value)} disabled={saving}
-        />
-      </label>
-      <p className="pa__muted">
-        {switching ? 'When Google accepts the key, it replaces the current connection. ' : ''}
-        {connection.help}
-      </p>
-      <p className="pa__muted gemini-connection__links">
-        <GoogleLink href={connection.link}>{connection.linkLabel}</GoogleLink>
-        <GoogleLink href={connection.setup.link}>{connection.setup.label}</GoogleLink>
-      </p>
+      <input
+        className="pa__input" type="password" aria-label="AI Studio API key" placeholder="AI Studio API key"
+        autoComplete="off" spellCheck={false} enterKeyHint="go"
+        value={value} onChange={(event) => setValue(event.target.value)} disabled={saving}
+      />
+      {replacing && <p className="pa__muted">When Google accepts the new key, it replaces the saved one.</p>}
       <div className="provider-connection__actions">
         <button type="submit" className={PRIMARY} disabled={saving || !value.trim()}>
-          {saving ? 'Checking key…' : switching ? 'Save and switch' : 'Save and connect'}
+          {saving ? 'Checking key…' : replacing ? 'Save new key' : 'Save and connect'}
         </button>
-        <button type="button" className={OUTLINE} disabled={saving} onClick={onCancel}>Cancel</button>
+        {onCancel && <button type="button" className={OUTLINE} disabled={saving} onClick={onCancel}>Cancel</button>}
       </div>
       {error && <p className="pa__error" role="alert">{error}</p>}
     </form>
@@ -197,10 +192,11 @@ function Chevron() {
 }
 
 /** An expandable row: a title and detail that open its content in place. */
-function Disclosure({ title, detail, open, onToggle, children }) {
+function Disclosure({ title, detail, children }) {
+  const [open, setOpen] = useState(false)
   return (
     <div className={`gemini-disclosure${open ? ' gemini-disclosure--open' : ''}`}>
-      <button type="button" className="gemini-disclosure__head" aria-expanded={open} onClick={onToggle}>
+      <button type="button" className="gemini-disclosure__head" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span>
           <span className="gemini-connection__label">{title}</span>
           {detail && <span className="pa__muted gemini-connection__detail">{detail}</span>}
@@ -212,52 +208,16 @@ function Disclosure({ title, detail, open, onToggle, children }) {
   )
 }
 
-/** The two keys as expandable rows; one opens at a time, the one in use is left out. */
-function KeyChoices({ active, done }) {
-  const [open, setOpen] = useState(null)
-  return (
-    <div className="gemini-disclosures">
-      {GEMINI_CONNECTIONS.filter(connection => connection.id !== active).map(connection => (
-        <Disclosure
-          key={connection.id} title={connection.label} detail={connection.detail}
-          open={open === connection.id} onToggle={() => setOpen(open === connection.id ? null : connection.id)}
-        >
-          <KeyForm connection={connection} switching={Boolean(active)} onConnected={done} onCancel={() => setOpen(null)} />
-        </Disclosure>
-      ))}
-    </div>
-  )
-}
+const BILLING_DETAIL = 'For Gemini 4 Neon and Carbon, and higher limits'
 
-/** Everything but the connection in use: the Google sign-in and the keys, each expandable. */
-function OtherMethods({ active, done }) {
-  const [open, setOpen] = useState(null)
-  const toggle = (id) => setOpen(open === id ? null : id)
-  return (
-    <>
-      {active !== 'google_cloud' && (
-        <Disclosure
-          title="Sign in with Google" detail="Google Cloud (Agent Platform), billed to a project you choose"
-          open={open === 'google'} onToggle={() => toggle('google')}
-        >
-          <GoogleCloudSignIn onConnected={done} onCancel={() => setOpen(null)} />
-        </Disclosure>
-      )}
-      <Disclosure title="Connect with an API key" detail="AI Studio key or Agent Platform key" open={open === 'keys'} onToggle={() => toggle('keys')}>
-        <KeyChoices active={active} done={done} />
-      </Disclosure>
-    </>
-  )
-}
-
-export function DisconnectConfirm({ active, onCancel, onDisconnected }) {
+export function DisconnectConfirm({ onCancel, onDisconnected }) {
   const { disconnect, busy, error } = useProviderDisconnect('gemini', onDisconnected)
   return (
     <div className="provider-connection" aria-busy={busy}>
       <p>Disconnect Google Gemini from this Möbius?</p>
       <p className="pa__muted">
-        Your chats and settings stay. New Gemini tasks will need a connection.{' '}
-        {DISCONNECT_COPY[active === 'google_cloud' ? 'google_cloud' : 'key']}
+        Your chats and settings stay. New Gemini tasks will need a key. The saved key is deleted from this
+        Möbius; it keeps working in AI Studio until you delete it there.
       </p>
       <div className="provider-connection__actions">
         <button type="button" className={OUTLINE} disabled={busy} onClick={onCancel}>Cancel</button>
@@ -270,67 +230,49 @@ export function DisconnectConfirm({ active, onCancel, onDisconnected }) {
   )
 }
 
-function Reconnect({ active, done, onCancel }) {
-  if (active === 'google_cloud') return <GoogleCloudSignIn onConnected={done} onCancel={onCancel} />
-  const connection = GEMINI_CONNECTIONS.find(row => row.id === active)
-  return <KeyForm connection={connection} onConnected={done} onCancel={onCancel} />
-}
-
-function Connected({ active, onConnected, onDisconnected }) {
+function Connected({ onConnected, onDisconnected }) {
   const [view, setView] = useState('manage')
-  const done = () => { setView('manage'); onConnected?.() }
-  if (view === 'reconnect') return <Reconnect active={active} done={done} onCancel={() => setView('manage')} />
-  if (view === 'disconnect') {
-    return <DisconnectConfirm active={active} onCancel={() => setView('manage')} onDisconnected={onDisconnected} />
+  const back = () => setView('manage')
+  if (view === 'replace') {
+    return <KeyForm replacing onConnected={() => { back(); onConnected?.() }} onCancel={back} />
   }
+  if (view === 'disconnect') return <DisconnectConfirm onCancel={back} onDisconnected={onDisconnected} />
   return (
     <div className="gemini-connection">
       <div className="provider-connection__actions">
-        <button type="button" className={OUTLINE} onClick={() => setView('reconnect')}>Reconnect</button>
+        <button type="button" className={OUTLINE} onClick={() => setView('replace')}>Replace key</button>
         <button type="button" className={DANGER} onClick={() => setView('disconnect')}>Disconnect…</button>
       </div>
-      <button
-        type="button" className="gemini-connection__fold" aria-expanded={view === 'others'}
-        onClick={() => setView(view === 'others' ? 'manage' : 'others')}
-      >
-        <span>Other ways to connect</span>
-        <Chevron />
-      </button>
-      {view === 'others' && <OtherMethods active={active} done={done} />}
+      <Disclosure title="How to turn on billing" detail={BILLING_DETAIL}><BillingSteps /></Disclosure>
     </div>
   )
 }
 
 function NotConnected({ onConnected }) {
-  const [open, setOpen] = useState(null)
-  const toggle = (id) => setOpen(open === id ? null : id)
   return (
     <div className="gemini-connection">
-      <GoogleCloudSignIn onConnected={onConnected} />
-      <Disclosure
-        title="New to Google Cloud?" detail="Set up a project first, then sign in"
-        open={open === 'setup'} onToggle={() => toggle('setup')}
-      >
-        <CloudSetupSteps />
-      </Disclosure>
-      <Disclosure
-        title="Connect with an API key instead" detail="AI Studio key or Agent Platform key"
-        open={open === 'keys'} onToggle={() => toggle('keys')}
-      >
-        <KeyChoices active={null} done={onConnected} />
-      </Disclosure>
+      <ol className="gemini-steps">
+        <Step state="now" number={1} title="Get your key in Google AI Studio">
+          <span className="pa__muted">Free, no card. Google makes a key for you the first time; copy it.</span>
+          <span><GoogleLink href={AI_STUDIO.keys} className={`${OUTLINE} gemini-connection__open`}>Open AI Studio</GoogleLink></span>
+        </Step>
+        <Step state="now" number={2} title="Paste it here">
+          <KeyForm onConnected={onConnected} />
+        </Step>
+      </ol>
+      <Disclosure title="Optional: turn on billing" detail={BILLING_DETAIL}><BillingSteps /></Disclosure>
     </div>
   )
 }
 
 /**
- * Gemini's Connection box, laid out like Claude's and Codex's. Google allows
- * no subscription sign-in for third-party agents, so the main way in is a
- * Google Cloud sign-in, with an AI Studio or Agent Platform key as the
- * alternatives. Once connected, the box shows Reconnect and Disconnect… and
- * folds the other ways to connect away.
+ * Gemini's Connection box. Google allows no subscription sign-in for
+ * third-party agents, and its Google-account sign-in for AI Studio needs an
+ * OAuth app of the owner's own, so Gemini connects with an AI Studio key:
+ * free to start, with billing turned on in AI Studio when the owner wants the
+ * paid models. Once connected, the box shows Replace key and Disconnect….
  */
-export default function GeminiConnection({ active, onConnected, onDisconnected }) {
-  if (!active) return <NotConnected onConnected={onConnected} />
-  return <Connected key={active} active={active} onConnected={onConnected} onDisconnected={onDisconnected} />
+export default function GeminiConnection({ connected, onConnected, onDisconnected }) {
+  if (!connected) return <NotConnected onConnected={onConnected} />
+  return <Connected onConnected={onConnected} onDisconnected={onDisconnected} />
 }

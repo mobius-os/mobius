@@ -151,19 +151,13 @@ removes a provider from pickers and blocks new turns without deleting chats.
 ## Boundaries and next steps
 
 - Google Gemini is built in on the same `gemini` relay path. Settings ›
-  AI providers › Google Gemini › Connection offers two keys, one in use at a
-  time: an AI Studio key (vault key `gemini`, Google's Gemini API) or a Gemini
-  Enterprise Agent Platform express-mode key (vault key
-  `gemini-agent-platform`, `aiplatform.googleapis.com/v1/publishers/google`).
-  Both are kept from agents; the platform fixes each key's destination
-  (`providers.GEMINI_CONNECTIONS`), the status reports which `connection` is
-  in use, and Disconnect deletes both keys. A third way is a Google Cloud
-  sign-in (`gemini_google_cloud`) built on the connectors' Google-account
-  sign-in (`connector_oauth`): the Cloud SDK's published client and Google's
-  "copy this code" page, then a project picked from the owner's Cloud
-  projects. Möbius ships no gcloud and registers no Google app; it seals the
-  tokens, refreshes them before expiry, and sends Bearer plus
-  `x-goog-user-project` to that project's Agent Platform. Its model list is the
+  AI providers › Google Gemini › Connection takes one AI Studio key (vault key
+  `gemini`, kept from agents); the platform fixes its destination to Google's
+  Gemini API, and Disconnect deletes it. The key works on AI Studio's free
+  tier; the Connection box links to AI Studio for turning on billing, which the
+  paid-only models need. A Google-account sign-in is not offered: Google's
+  AI Studio sign-in needs an OAuth app of the owner's own, and subscriptions are
+  not a supported credential for third-party agents. Its model list is the
   platform's declaration in `providers.GEMINI_DECLARATION`, with each model's
   documented thinking levels and default as its effort scale.
 - Claude, Codex and Möbius are built in. The Möbius provider keeps the stable
