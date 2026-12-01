@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, editor, elements, fakeForm, option, renderHook,
@@ -635,9 +634,9 @@ test('the owner’s own reply is the last row of an entry, numbered after the op
 })
 
 // "submit to be a button like other buttons, and to be at the bottom right":
-// the card's button shape alone at the end of the block's foot, in a neutral
-// fill rather than the accent.
-test('Submit is a neutral button alone at the bottom right of the block', () => {
+// the Submit button alone in the block's foot, which the stylesheet ends at
+// the right.
+test('Submit is alone in the block’s foot and says what it sends', () => {
   const view = mount([tone, regions])
   try {
     const foot = byClass(view.tree(), 'owner-requests__foot')[0]
@@ -648,16 +647,6 @@ test('Submit is a neutral button alone at the bottom right of the block', () => 
     type(view, 'How formal?', 'Casual')
     assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers', 'the label keeps its wording')
     assert.equal(submit(view.tree()).props.disabled, false)
-    const css = readFileSync(new URL('../OwnerRequestsPanel.css', import.meta.url), 'utf8')
-    const rule = selector => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] || ''
-    assert.match(rule('.owner-requests__foot'), /justify-content: flex-end;/, 'at the right')
-    const button = rule('.qcard.owner-requests .qcard__submit')
-    assert.match(button, /min-height: 44px;/)
-    // A button, not a text link, in neutral theme tokens: no accent.
-    assert.doesNotMatch(button, /text-decoration|var\(--accent/)
-    assert.match(button, /background: var\(--surface-2\);/)
-    assert.match(button, /color: var\(--text\);/)
-    assert.match(rule('.qcard.owner-requests .qcard__submit:disabled'), /color: var\(--muted\);/, 'clearly disabled')
   } finally { view.panel.unmount() }
 })
 

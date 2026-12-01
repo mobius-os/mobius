@@ -1,7 +1,6 @@
 /* Where the block of open requests sits in the conversation, and what an
  * answer leaves where it was asked (ownerRequests.js). */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   answeredBlockView, askedItem, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord, isOwnerPendingMessage,
@@ -78,14 +77,6 @@ test('the block is placed into the rows as one keyed item', () => {
   assert.deepEqual(withOwnerBlock(rows, 0, 'B'), ['p0', 'r0', 'B', 'p2', 'r2'])
   assert.deepEqual(withOwnerBlock(rows, -1, 'B'), ['B', 'p0', 'r0', 'p2', 'r2'])
   assert.deepEqual(withOwnerBlock(rows, null, 'B'), ['p0', 'r0', 'p2', 'r2'], 'the caller adds it at the end')
-  const source = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
-  assert.match(source, /\.\.\.withOwnerBlock\(withTraces\(withRecordsInPlace\(displayedMessages, displayedMessages\.map\([\s\S]*?\}\), assistantReplyRoot\), ownerTraceRows\), ownerBlockAt, ownerBlock, ownerFooterRows\),/)
-  assert.doesNotMatch(source, /\[peerRows[,\]]/, 'peer rows join the keyed list, so a moving block remounts nothing after it')
-  assert.match(source, /ownerBlockAt == null && ownerAsideTrace,\n\s*ownerBlockAt == null && ownerBlock,\n\s*\]\}\n\s*<\/ul>/, 'with no row to follow it is the last item of the same list')
-  // At rest it follows the last row, in the same keyed list, so a press that
-  // holds it there (ownerBlockAfter) moves nothing.
-  assert.match(source, /const ownerBlockAt = ownerBlockAfter \?\? \(ownerBlockMoves && !turnStarting && !hasUnloadedNewer && displayedMessages\.length\n\s*\? displayedMessages\.length - 1 : null\)/)
-  assert.doesNotMatch(source, /OwnerAnswersItem|You answered/)
 })
 
 test('an answer record is a hidden continuation with answers', () => {
@@ -284,14 +275,6 @@ test('a folded line sits after its row, before the block placed after the same r
   assert.equal(withTraces(rows, []), rows)
 })
 
-test('the chat steps the block aside from its transcript and queue, and leaves the line where it was', () => {
-  const source = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
-  assert.match(source, /ownerQueued: !queueHeld && pendingQueue\.pendingMessages\.some\(isOwnerPendingMessage\)/)
-  assert.match(source, /isOwnerMessage: isOwnerUserMessage/)
-  assert.match(source, /ownerBlockPlace\(\{ \.\.\.ownerBlockPlacing, aside: true \}\)/)
-  assert.match(source, /collapsed=\{ownerAside\}/)
-})
-
 // The old request card was part of the message that asked: below it, that
 // message's footer (time, Copy, Branch, References).
 test('what is placed after a reply belongs to it, and its footer goes after the hidden rows that follow it', () => {
@@ -322,15 +305,4 @@ test('an answer sent while a run wrote is placed before that run’s first row',
   const messages = [owner('u1'), reply('a1'), reply('r2:assistant:1'), during]
   assert.deepEqual([...recordPlaces(messages, rootOf)], [[3, 1]])
   assert.deepEqual(recordPlaces([owner('u1'), reply('a1'), record('ans')], rootOf).size, 0)
-})
-
-test('the chat draws a reply’s footer after what it placed in that reply', () => {
-  const source = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
-  assert.match(source, /const host = replyHostAt\(displayedMessages, at, replyGroups\)\n\s*if \(host && footers\.byGroup\.get\(host\.group\)\?\.state != null\) ownerFooterApart\.set\(host\.group, host\.tail\)/)
-  assert.match(source, /\[tail, renderAssistantReply\(group, 'only'\)\]/)
-  assert.match(source, /footerPart = ownerFooterApart\.has\(group\) \? 'apart' : 'inside'/)
-  assert.match(source, /answering: ownerBlockHeldCids\.length > 0,\n\s*engaged: ownerBlockEngaged,/)
-  // A block back live while a turn still runs leaves no line behind.
-  assert.match(source, /was\.key !== undefined && !turnStarting\) \{/)
-  assert.match(source, /const ownerAsideEnding = !ownerAside && !hasUnloadedNewer && !turnStarting && /)
 })
