@@ -170,7 +170,7 @@ def _deferral(
   status: dict[str, Any],
   *,
   owner_overrides: frozenset[str] = frozenset(),
-  owner_turn: bool,
+  owner_turn: bool = False,
   starting_turns: int,
 ) -> AgentTurnDeferred | None:
   """One attempt: the owner-facing deferral for measured critical memory,
@@ -179,7 +179,8 @@ def _deferral(
 
   ``owner_overrides`` names the floors one warned Continue anyway lifts
   (``storage``, ``processes``); memory admission always applies.
-  ``owner_turn`` selects the owner's memory line (see :func:`_memory_deferral`).
+  ``owner_turn`` selects the owner's memory line (see :func:`_memory_deferral`);
+  like the public entry points it defaults to the stricter background line.
   ``starting_turns`` is required so every caller accounts for admitted turns
   the measured task count does not include yet."""
   memory_reason = _memory_deferral(status, owner_turn=owner_turn)
