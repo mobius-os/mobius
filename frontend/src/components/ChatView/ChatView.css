@@ -2869,7 +2869,7 @@
 
 /* Multi-line: pill grows downward and the send/mic anchor to the
    bottom-right so the action stays near the cursor. An expanded draft keeps
-   the shared material above; it does not switch to a solid surface. */
+   the shared see-through material. */
 [data-composer-tall] { align-items: flex-end; }
 [data-composer-tall] .chat__send,
 [data-composer-tall] .chat__stop,

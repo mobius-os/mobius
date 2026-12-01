@@ -153,8 +153,11 @@ test('the handoff stack respects measured keyboard room and owns the only helper
   assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
 })
 
-test('the field and Brain share one backdrop while idle and typing', () => {
+test('the field and Brain share one see-through frost while empty and while typing', () => {
   const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
+  assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/, 'typing keeps the see-through field')
+  assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/, 'an expanded multi-line draft keeps the same material')
+  assert.doesNotMatch(css, /\.chat__pill::before/, 'the field border and focus line stay on top')
   assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
   assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
   // Strong enough to dissolve chat text behind into a wash; a light blur leaves
@@ -169,12 +172,8 @@ test('the field and Brain share one backdrop while idle and typing', () => {
   assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
   assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
     'both themes take the tint from the page colour, with no separate dark value')
-  assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/,
-    'filling the editor must not select a different surface')
   assert.doesNotMatch(css, /\.chat__input-row:has\(\.chat__pill:focus-within/,
     'focusing the editor must not switch the Brain surface')
-  assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/,
-    'an expanded multi-line draft must not select a different surface')
 })
 
 test('every error card keeps its icon on the title line', () => {

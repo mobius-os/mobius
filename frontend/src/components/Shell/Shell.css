@@ -8,7 +8,7 @@
    to rgba(..., <1) will leak whatever sits behind through every
    surface that paints it. */
 .shell {
-  --desktop-sidebar-width: 360px;
+  --desktop-sidebar-width: 320px;
   /* Shared geometry contract for fixed shell-level overlays. The notice rail
      reads this instead of guessing at chrome height from the root font size.
      Shell publishes --shell-tabstrip-height from paneModel.STRIP_H. */
@@ -929,26 +929,10 @@
    turns that same rail into the drawer header (brand + notification bell);
    collapsing it leaves a stable Möbius mark plus compact quick actions. */
 @media (min-width: 1024px) {
-  /* Intentional desktop shell density. Keep this in the shell-owned stylesheet:
-     index.css also serves standalone apps, which must retain native sizing. */
-  :root {
-    zoom: 0.9;
-  }
-
-  /* WebKit applies the root zoom to a frame's content without growing the
-     frame's viewport to match, so an app filling its pane paints at 90% of it
-     and leaves a blank strip right and bottom. Blink compensates, so its
-     density is left untouched. hanging-punctuation is WebKit-only. Pane-filling
-     frames only: element zoom also scales a fixed-size embed's own px box. */
-  @supports (hanging-punctuation: first) {
-    iframe.canvas,
-    .artifact-preview__frame,
-    .shared-app__frame,
-    .project-preview iframe,
-    .project-finder__live-preview iframe {
-      zoom: calc(1 / 0.9);
-    }
-  }
+  /* The desktop shell renders at native scale. A root `zoom: 0.9` once bought
+     density, but it put text and edges on fractional pixels, so the shell read
+     smaller and softer than other desktop apps; the sidebar keeps its former
+     on-screen width instead (useDesktopSidebar). */
 
   .shell {
     --desktop-rail-width: 58px;
