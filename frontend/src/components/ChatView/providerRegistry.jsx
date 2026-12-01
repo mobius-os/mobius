@@ -42,9 +42,8 @@ function OpenAILogo() {
 }
 
 
-/** Möbius provider mark — the same silhouette Android uses for the shell's
- *  monochrome notification badge. CSS masks it with the surrounding semantic
- *  color so it follows the shell's off-white/light-theme ink automatically. */
+/** Möbius provider mark — its colour logo (CSS paints /moebius.png), as the
+ *  Claude mark keeps its brand orange; only OpenAI's mark is monochrome. */
 function MobiusLogo() {
   return <span className="csp__mobius-logo" aria-hidden="true" />
 }

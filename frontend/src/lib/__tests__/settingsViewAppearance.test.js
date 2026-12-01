@@ -335,6 +335,6 @@ test('every Settings layout scrolls its last rows clear of the device bottom bar
   }
 })
 
-test('AI providers shows the Möbius logo in colour, like the Claude Code mark', () => {
-  assert.match(css, /\.settings-provider-summary__icon \.csp__mobius-logo \{[^}]*background: url\('\/moebius\.png'\) center \/ contain no-repeat;[^}]*mask: none;/s)
+test('AI providers shows the Möbius logo through the shared colour mark, not a Settings-only override', () => {
+  assert.doesNotMatch(css, /\.csp__mobius-logo/)
 })

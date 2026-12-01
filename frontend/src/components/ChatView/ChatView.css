@@ -31,11 +31,12 @@
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
    ║        - Same background: the page colour at 60%           ║
    ║          (--composer-backdrop-color).                      ║
-   ║        - Same backdrop-filter: blur(0.8px)                 ║
-   ║          (--composer-backdrop-blur). Write only the        ║
-   ║          standard property: the build adds the -webkit-    ║
-   ║          form, and a hand-written one after it would       ║
-   ║          replace the standard one (Chrome ignores it).     ║
+   ║        - Same backdrop-filter: blur(16px), 6px with a      ║
+   ║          desktop pointer (--composer-backdrop-blur).       ║
+   ║          Write only the standard property: the build       ║
+   ║          adds the -webkit- form, and a hand-written one    ║
+   ║          after it would replace the standard one (Chrome   ║
+   ║          ignores it).                                      ║
    ║        - Pill min-height 48px === + button 48×48.          ║
    ║        - Same hairline border-color.                       ║
    ║      Touching one without the other breaks the visual      ║
@@ -1539,9 +1540,7 @@
   flex: 0 0 14px;
   width: 14px;
   height: 14px;
-  /* Activity glyphs carry the accent so the tool lane reads as one system;
-     the label next to them stays muted. */
-  color: var(--accent-text);
+  color: var(--muted); /* CONTRACT: low-contrast structural glyphs */
 }
 .chat__tool-icon--running { color: var(--accent); /* CONTRACT: vivid accent marks the active child step */ }
 
@@ -2094,19 +2093,6 @@
   word-break: break-word;
 }
 
-.chat__tool-spin {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border: 1.5px solid var(--border); /* CONTRACT: 1.5px ring on opaque fill (used for spinner track) */
-  border-top-color: var(--accent); /* CONTRACT: vivid accent — spinning arc on top of the track */
-  border-radius: 50%;
-  animation: spin 0.75s linear infinite;
-  flex-shrink: 0;
-}
-
-@keyframes spin { to { transform: rotate(360deg); } }
-
 /* ── Activity stretch (thinking + tools, unified) ───── */
 
 /* A MULTI-STEP contiguous run of thinking and tool blocks collapses to one
@@ -2162,7 +2148,7 @@
   flex-shrink: 0;
   width: 14px;
   height: 14px;
-  color: var(--accent-text); /* the same accent as the tool glyphs */
+  color: var(--muted); /* CONTRACT: low-contrast status glyph */
 }
 
 .chat__activity-label {
@@ -2567,8 +2553,8 @@
    in Drawer.css + the android-scroll-jank note). This paints on a cheap static
    layer. z-index -1 keeps it inside the foot's stacking context (z:5) so it sits
    ABOVE the scrolling message list (fading the text) but BEHIND the composer pill
-   (the pill's backdrop-blur stays crisp). `top` extends above the composer only so
-   the blur band below can share its box. The ramp is pinned to the field, not to a
+   (the pill's backdrop-blur stays crisp). `top` extends above the composer so the
+   ramp has room above the field. The ramp is pinned to the field, not to a
    percentage of the footer (which is taller on phones and covered the last content
    with black): clear all the way down to the pill's bottom edge, so the last reply
    line and its copy actions stay readable, 70% page colour where the safe area
@@ -2590,24 +2576,6 @@
     color-mix(in srgb, var(--bg) 70%, transparent) calc(100% - var(--chat-foot-safe-bottom)),
     var(--bg) 100%
   );
-  pointer-events: none;
-  z-index: -1;
-}
-
-/* The composer's light blur continues in the band above it, at 0.5px (the
-   field uses 0.8px), easing in from nothing at the top of the band to full strength near the
-   field, so the last reply line and its copy actions stay sharp. Same box as
-   the fade; a mask, not a gradient colour, controls only where the blur shows. */
-.chat__foot::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: -100px;
-  bottom: calc(0px - var(--chat-foot-safe-bottom));
-  backdrop-filter: blur(0.5px);
-  -webkit-mask-image: linear-gradient(to bottom, transparent 30%, #000 70%);
-  mask-image: linear-gradient(to bottom, transparent 30%, #000 70%);
   pointer-events: none;
   z-index: -1;
 }
@@ -2634,8 +2602,7 @@
    `.chat-embed .chat` rule), so there is no device gesture strip to fill and
    the shorter, flat-bottomed foot doesn't want the tall fade. Keep it subtle:
    just enough to soften content under the pill. */
-.chat-embed .chat__foot::before,
-.chat-embed .chat__foot::after {
+.chat-embed .chat__foot::before {
   top: -44px;
 }
 
@@ -2850,17 +2817,21 @@
   opacity: 0.5;
 }
 
-/* The pill: SEE-THROUGH surface — chat text behind it stays visible,
-   dimmed and softened by the shared material below. The hairline border marks the
-   field; the placeholder and typed text read over the content. ~48px tall to
-   match a WhatsApp-style composer; send/mic buttons live INSIDE
-   at 32×32. */
-/* One translucent material for the field and Brain button: the page colour at
-   60% with a 0.8px blur, in both themes. It is the same when the field is empty
-   and while typing, so chat text behind stays a dim, soft trace under both. */
+/* The pill: a frosted surface over the chat. ~48px tall to match a
+   WhatsApp-style composer; send/mic buttons live INSIDE at 32×32. */
+/* One material for the field and Brain button: the page colour at 60% over a
+   16px blur, in both themes, the same when the field is empty and while typing.
+   The blur must be strong enough to dissolve the chat text behind into an even
+   wash: a light blur leaves that text as a smeared ghost that makes the Brain
+   glyph, the placeholder and typed words look blurred themselves. */
 .chat__input-row {
   --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
-  --composer-backdrop-blur: 0.8px;
+  --composer-backdrop-blur: 16px;
+}
+/* A wide desktop pane has more open space around the field, where the strong
+   phone blur reads as an opaque slab; a pointer device gets a lighter frost. */
+@media (hover: hover) and (pointer: fine) {
+  .chat__input-row { --composer-backdrop-blur: 6px; }
 }
 .chat__pill,
 .chat__plus {
@@ -3805,12 +3776,6 @@
   position: absolute;
   bottom: 6px;
   left: 6px;
-  width: 12px;
-  height: 12px;
-  border: 1.5px solid var(--border); /* CONTRACT: 1.5px ring on opaque fill (used for spinner track) */
-  border-top-color: var(--accent); /* CONTRACT: vivid accent — spinning arc on top of the track */
-  border-radius: 50%;
-  animation: spin 0.75s linear infinite;
 }
 
 /* ── Message attachments ─────────────────────────────── */

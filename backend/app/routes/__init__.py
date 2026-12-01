@@ -118,6 +118,9 @@ browser_access_router = _load("browser_access")
 projects_router = _load("projects")
 project_copies_router = _load("project_copies")
 project_handle_invites_router = _load("project_handle_invites")
+project_clashes_router = _load("project_clashes")
+live_copy_source_router = _load("live_copy_source")
+live_copies_router = _load("live_copies")
 shared_apps_router = _load("shared_apps")
 
 __all__ = [
@@ -186,5 +189,8 @@ __all__ = [
   "projects_router",
   "project_copies_router",
   "project_handle_invites_router",
+  "project_clashes_router",
+  "live_copy_source_router",
+  "live_copies_router",
   "shared_apps_router",
 ]
