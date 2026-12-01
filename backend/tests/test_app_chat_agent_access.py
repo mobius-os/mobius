@@ -7,6 +7,8 @@ to reach more than the owner accepted for the app.
 """
 
 import uuid
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -258,6 +260,18 @@ def test_a_room_may_write_only_its_own_chats_outbox(tmp_path):
   assert writable == {str(outbox)}  # a Tools room has no app data
 
 
+def test_a_room_may_read_only_its_own_chats_uploads(tmp_path):
+  from app import upload_lifecycle
+
+  data_dir, _outbox, room = _outbox_room(tmp_path)
+  args = room.fence_args()
+  pairs = {(args[i], args[i + 1]) for i in range(len(args) - 1)}
+  with patch.object(upload_lifecycle, "get_settings", return_value=SimpleNamespace(data_dir=data_dir)):
+    uploads = upload_lifecycle.upload_dir("c1")
+  assert ("--ro", str(uploads)) in pairs and uploads.is_dir()
+  assert ("--rw", str(uploads)) not in pairs
+
+
 def _rooms_available():
   import subprocess
   import sys
@@ -303,3 +317,37 @@ def test_a_rooms_outbox_hands_over_its_files_and_never_a_file_outside(tmp_path):
   assert generated_files._freeze_file(data_dir, "c1", "planted.csv") is None
   frozen = generated_files._freeze_file(data_dir, "c1", "report.csv")
   assert frozen is not None and frozen["size"] == 4
+
+
+@pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
+def test_a_room_reads_its_chats_uploads_but_cannot_change_them_or_see_another_chats(tmp_path):
+  import subprocess
+  import sys
+
+  from app import generated_files
+
+  data_dir, _outbox, room = _outbox_room(tmp_path)
+  mine = generated_files.chat_folder(data_dir, "c1") / "uploads" / "shot.png"
+  mine.write_bytes(b"PNG")
+  theirs = generated_files.chat_folder(data_dir, "c2") / "uploads" / "other.png"
+  theirs.parent.mkdir(parents=True)
+  theirs.write_bytes(b"PNG")
+  probe = (
+    "import sys\n"
+    "mine, theirs = sys.argv[1:]\n"
+    "def attempt(fn):\n"
+    "  try:\n    fn(); return 'ok'\n  except OSError as exc:\n    return type(exc).__name__\n"
+    "print(attempt(lambda: open(mine, 'rb').read()),\n"
+    "      attempt(lambda: open(mine, 'ab').write(b'x')),\n"
+    "      attempt(lambda: open(mine + '.new', 'wb').write(b'x')),\n"
+    "      attempt(lambda: open(theirs, 'rb').read()))\n"
+  )
+  ran = subprocess.run(
+    [*room.fence_args(), sys.executable, "-I", "-c", probe, str(mine), str(theirs)],
+    capture_output=True, text=True, timeout=30,
+  )
+  assert ran.returncode == 0, ran.stderr
+  read, appended, created, other = ran.stdout.split()
+  assert read == "ok"
+  assert "ok" not in (appended, created, other)
+  assert mine.read_bytes() == b"PNG"

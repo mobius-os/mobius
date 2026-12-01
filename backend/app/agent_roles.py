@@ -636,6 +636,9 @@ class Room:
   # out only flat regular files, never following a link
   # (generated_files._freeze_file).
   outbox: Path
+  # The chat's own uploads (the files its messages attach), read-only, so a
+  # confined agent can open what it was sent and nothing else of the chat's.
+  uploads: Path
 
   @classmethod
   def for_run(
@@ -658,7 +661,9 @@ class Room:
     if role.spec.data is not None:
       storage_dir.mkdir(parents=True, exist_ok=True)
       data = storage_dir
-    return cls(role, home, tmp, config, data, room_url(), outbox)
+    uploads = chat_dir / "uploads"  # upload_lifecycle.upload_dir
+    uploads.mkdir(parents=True, exist_ok=True)
+    return cls(role, home, tmp, config, data, room_url(), outbox, uploads)
 
   @property
   def cwd(self) -> Path:
@@ -714,7 +719,7 @@ class Room:
     ]
     if self.data is not None:
       args += ["--rw" if self.role.spec.data == "write" else "--ro", str(self.data)]
-    args += ["--rw", str(self.outbox)]
+    args += ["--rw", str(self.outbox), "--ro", str(self.uploads)]
     for name in ROOM_ENV:
       args += ["--keep-env", name]
     return [*args, "--"]
