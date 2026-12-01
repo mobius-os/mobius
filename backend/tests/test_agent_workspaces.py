@@ -701,6 +701,7 @@ def test_idle_copies_are_reclaimed_and_one_in_use_never_is(client, auth, db):
   idle, busy = _ws(db, project, "agent-idle"), _ws(db, project, "agent-busy")
   past = time.time() - 3600
   for ws in (idle, busy):
+    (ws.meta / "clean").touch()  # their last runs ended with everything published
     os.utime(ws.meta / "workspace.json", (past, past))
   agent_workspaces._in_use[busy.chat_id] = 1
   try:
@@ -711,3 +712,61 @@ def test_idle_copies_are_reclaimed_and_one_in_use_never_is(client, auth, db):
   assert [p.name for p in agent_workspaces.workspaces_root().iterdir() if p.name.startswith(".")] == []
   again = asyncio.run(agent_workspaces.prepare(idle.chat_id))  # the next run starts afresh
   assert (again.folder / "app.py").exists()
+
+
+def test_a_copy_holding_unpublished_work_is_never_reclaimed(client, auth, db, monkeypatch):
+  from app import project_scan
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "README.md": "# Team\n"})
+  chat_id = f"agent-dirty-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+
+  async def run():
+    async with agent_workspaces.session(chat_id) as ws:
+      (ws.folder / "app.py").write_text("y\n" * 100)  # too large to publish
+    return ws
+
+  ws = asyncio.run(run())
+  assert not (ws.meta / "clean").exists()
+  past = time.time() - 3600
+  os.utime(ws.meta / "workspace.json", (past, past))
+  asyncio.run(agent_workspaces.reclaim_idle(60))
+  assert (ws.folder / "app.py").read_text() == "y\n" * 100
+
+
+def test_a_run_that_ends_with_everything_published_leaves_its_copy_reclaimable(client, auth, db):
+  project, _mo = _project(client, auth)
+  chat_id = f"agent-clean-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+
+  async def run():
+    async with agent_workspaces.session(chat_id) as ws:
+      (ws.folder / "app.py").write_text("edited\n")
+    return ws
+
+  ws = asyncio.run(run())
+  assert (ws.meta / "clean").exists() and (_root(db, project) / "app.py").read_text() == "edited\n"
+
+
+def test_reading_a_fifo_or_an_overgrown_file_in_a_copy_never_blocks_or_overreads(tmp_path, monkeypatch):
+  from app import project_scan
+  folder = tmp_path / "ws"
+  folder.mkdir()
+  os.mkfifo(folder / "pipe")
+  started = time.monotonic()
+  with pytest.raises(agent_workspaces.AgentChanged):
+    agent_workspaces.read_file(folder, "pipe")
+  assert time.monotonic() - started < 2
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 10)
+  (folder / "big.txt").write_bytes(b"x" * 11)
+  with pytest.raises(agent_workspaces.AgentChanged):
+    agent_workspaces.read_file(folder, "big.txt")
+
+
+def test_a_temp_file_left_by_the_server_is_never_published(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-tmp")
+  (ws.folder / ".0123456789abcdef.mobius-tmp").write_text("half written\n")
+  _step(ws)
+  assert not (root / ".0123456789abcdef.mobius-tmp").exists()

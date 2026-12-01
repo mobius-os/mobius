@@ -21,7 +21,7 @@ The project folder changes only through the gateway (``project_mutations``):
   after every tool call (Claude's hook in-process, Codex's hook script via
   ``/api/project-agent/<chat>/notes``) and at the start and end of each run.
 - While a run is active, a watcher on the workspace publishes writes from
-  processes that keep running between tool calls (``_follow_background_writes``).
+  processes that keep running between tool calls (``_follow_background_writes``, a periodic scan).
   It only publishes: taking in waits for the next tool boundary, so it never
   changes a file under a running command.
 
@@ -68,8 +68,7 @@ from app.config import get_settings
 log = logging.getLogger(__name__)
 
 WORKSPACES_DIRNAME = "agent-workspaces"
-WATCH_QUIET_MS = 800
-WATCH_BURST_MAX_MS = 3000
+BACKGROUND_PUBLISH_SECS = 3.0
 
 
 def workspaces_root() -> Path:
@@ -202,8 +201,13 @@ def _shared_project(chat_id: str) -> tuple[str, Path, str] | None:
     return str(project.id), _project_root(project), chat.title or "Project agent"
 
 
+# The server's own half-written files in a workspace (``write_file``); one a
+# crash left behind is never published.
+_TEMP_SUFFIX = ".mobius-tmp"
+
+
 def _publishes(path: str, rules: project_scan.IgnoreRules) -> bool:
-  return project_scan.included(path, rules)
+  return project_scan.included(path, rules) and not path.endswith(_TEMP_SUFFIX)
 
 
 # -- the server's own reads and writes in a workspace -----------------------------
@@ -265,11 +269,13 @@ def _kind(name: str, parent: int) -> str | None:
 
 
 def read_file(folder: Path, path: str) -> tuple[bytes, bool]:
-  """(content, executable) of a plain file in the workspace."""
+  """(content, executable) of a plain file in the workspace, at most the
+  publish size limit. Opened without blocking, so a FIFO or device the agent
+  put at the name is refused rather than waited on."""
   parent, name = _open_parent(folder, path, create=False)
   try:
     try:
-      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
     except OSError as exc:
       if isinstance(exc, FileNotFoundError):
         raise
@@ -278,10 +284,14 @@ def read_file(folder: Path, path: str) -> tuple[bytes, bool]:
     os.close(parent)
   with os.fdopen(fd, "rb") as handle:
     import stat
-    mode = os.fstat(handle.fileno()).st_mode
-    if not stat.S_ISREG(mode):
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode):
       raise AgentChanged(path)
-    return handle.read(), bool(mode & 0o111)
+    limit = project_scan.MAX_FILE_BYTES
+    content = handle.read(limit + 1)
+    if len(content) > limit:
+      raise AgentChanged(path)  # grew past the limit since the scan
+    return content, bool(info.st_mode & 0o111)
 
 
 def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644) -> None:
@@ -290,7 +300,7 @@ def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644) ->
   import secrets
   parent, name = _open_parent(folder, path, create=True)
   try:
-    temp = f".{name[:200]}.{secrets.token_hex(4)}.mobius-tmp"
+    temp = f".{secrets.token_hex(8)}{_TEMP_SUFFIX}"  # short: any valid name fits
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=parent)
     try:
       with os.fdopen(fd, "wb") as handle:
@@ -638,7 +648,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       changes.append(pm.Change(path=path, content=None, base_revision=base))
       continue
     try:
-      content, executable = read_file(ws.folder, path)
+      content, executable = await asyncio.to_thread(read_file, ws.folder, path)
     except (OSError, AgentChanged):
       continue
     if project_versions.revision_of(content) != mine:
@@ -664,9 +674,13 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     if outcome.moved_from and outcome.moved_from in sent:
       # Written to a file renamed since: it landed on the renamed file; this
       # workspace follows the rename (never through a link the agent made).
-      with contextlib.suppress(OSError, AgentChanged):
-        await asyncio.to_thread(move_file, ws.folder, outcome.moved_from, outcome.path)
-      sent[outcome.path] = sent.pop(outcome.moved_from)
+      try:
+        moved = await asyncio.to_thread(move_file, ws.folder, outcome.moved_from, outcome.path)
+      except (OSError, AgentChanged):
+        moved = False
+      sent_revision = sent.pop(outcome.moved_from)
+      if moved:
+        sent[outcome.path] = sent_revision
       bases.pop(outcome.moved_from, None)
     if outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
       # What this workspace sent is now part of the project; a combined
@@ -922,17 +936,14 @@ async def step_note(chat_id: str) -> str | None:
 # -- a run's session ----------------------------------------------------------------
 
 async def _follow_background_writes(ws: Workspace) -> None:
-  """Publish writes made between tool calls (a process that keeps running)."""
-  import watchfiles
-  stop = asyncio.Event()
+  """Publish writes made between tool calls (a process that keeps running).
 
-  def relevant(_change, path: str) -> bool:
-    return "/.git/" not in path and not path.endswith("/.git")
-
-  async for _events in watchfiles.awatch(
-    ws.folder, stop_event=stop, watch_filter=relevant,
-    debounce=WATCH_BURST_MAX_MS, step=WATCH_QUIET_MS,
-  ):
+  A periodic scan rather than a file-system watcher: a watcher follows links
+  the agent leaves in its copy and would watch (and wake on) whatever they
+  point at, while the scan never follows one, and its revision cache rereads
+  only files whose size or time changed."""
+  while True:
+    await asyncio.sleep(BACKGROUND_PUBLISH_SECS)
     try:
       await step(ws, take_in=False)
     except Exception:
@@ -958,6 +969,8 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
       yield None
       return
     _active[chat_id] = ws
+    with contextlib.suppress(OSError):
+      _clean_marker(ws).unlink(missing_ok=True)
     watcher = asyncio.create_task(_follow_background_writes(ws), name=f"workspace-{chat_id}")
     try:
       await step(ws)
@@ -967,6 +980,8 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
       await asyncio.gather(watcher, return_exceptions=True)
       try:
         await step(ws, take_in=False)
+        if not await asyncio.to_thread(_holds_unpublished, ws):
+          await asyncio.to_thread(_clean_marker(ws).touch)
       except Exception:
         log.exception("final publish failed for chat %s", chat_id)
       _active.pop(chat_id, None)
@@ -982,10 +997,27 @@ async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
 _RECLAIMING = ".reclaiming-"
 
 
+def _clean_marker(ws: Workspace) -> Path:
+  return ws.meta / "clean"
+
+
+def _holds_unpublished(ws: Workspace) -> bool:
+  """Whether the workspace holds something the project does not: a change
+  not yet published, a file too large or past the file cap to publish,
+  held removals, or removals still counting toward the owner's card."""
+  rules = project_scan.IgnoreRules.for_root(ws.root)
+  seen = _scan_published(ws.folder, rules, ws.workspace_cache)
+  if not seen.complete or seen.oversized or held_deletions(ws) or _removed_before(ws):
+    return True
+  bases = _read_bases(ws)
+  return any(seen.files.get(path) != bases.get(path) for path in set(seen.files) | set(bases))
+
+
 async def reclaim_idle(idle_seconds: float) -> int:
   """Remove workspaces no run has used for ``idle_seconds`` (the storage
-  guard's reclaim, when the disk runs low). Everything they published is in
-  the project; what stays private to a workspace (installed dependencies,
+  guard's reclaim, when the disk runs low), and only those whose last run
+  ended with everything published (``_holds_unpublished``; the ``clean``
+  marker). What stays private to such a workspace (installed dependencies,
   build output, its clone's own commits) is what a fresh copy rebuilds or
   never shared. Returns the bytes freed."""
   root = workspaces_root()
@@ -1001,6 +1033,8 @@ async def reclaim_idle(idle_seconds: float) -> int:
       continue
     if entry.name in _in_use or not entry.is_dir(follow_symlinks=False):
       continue
+    if not (Path(entry.path) / "meta" / "clean").exists():
+      continue  # holds unpublished work, or a run never finished cleanly
     try:
       used = os.stat(Path(entry.path) / "meta" / "workspace.json").st_mtime
     except OSError:

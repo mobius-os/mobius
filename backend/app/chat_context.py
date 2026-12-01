@@ -220,8 +220,9 @@ def _build_app_context(
         "every tool call your changes there are published to the project, combined "
         "with others' edits when needed, and their changes are brought into files "
         "you have not changed; a note after the tool call says what moved. "
-        "Dependencies, build output, .env and other files the project does not "
-        "share stay in your copy only."
+        "Your copy starts with only the files the project shares: install "
+        "dependencies and build what you need there. Dependencies, build output, "
+        ".env and other files the project does not share stay in your copy only."
       )
     compact = json_block_data(context)
     block = "\n".join([

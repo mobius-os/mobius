@@ -138,7 +138,10 @@ async def settle_deletions(question_id: str, workspace: Workspace, action: dict,
       os.close(fd)
     return record
 
-  record = await asyncio.to_thread(settle)
+  # Under the workspace's lock, so no publish already under way can clear
+  # the new confirmation or scan a file while it is being restored.
+  async with workspace.lock:
+    record = await asyncio.to_thread(settle)
   if record["state"] == "confirmed":
     await agent_workspaces.step(workspace, take_in=False)
   return record
