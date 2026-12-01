@@ -20,7 +20,8 @@ from app import (
 )
 from app.platform_auto_schedule import AutoUpdateSchedule, due_slot
 from app.platform_auto_update import (
-  Outcome, iso, now, parse_time, pending_step, read_state, record_run, write_state,
+  Outcome, PendingStep, iso, now, parse_time, pending_step, read_state,
+  record_run, write_state,
 )
 from app.run_state import running_chat_ids
 
