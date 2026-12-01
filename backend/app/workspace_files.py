@@ -234,9 +234,17 @@ def file_revision(target: Path) -> str | None:
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
   except OSError:
     return None
-  with os.fdopen(fd, "rb") as handle:
-    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-      return None  # a link, FIFO, device or directory at the name: not a tracked file
+  # Confirm a plain file on the raw descriptor first: a link, FIFO, device or
+  # directory at the name is not a tracked file, and opening a directory as a
+  # stream would raise rather than return None.
+  try:
+    regular = stat.S_ISREG(os.fstat(fd).st_mode)
+  except OSError:
+    regular = False
+  if not regular:
+    os.close(fd)
+    return None
+  with os.fdopen(fd, "rb") as handle:  # fdopen now owns the fd and closes it
     digest = hashlib.sha256()
     read = 0
     for chunk in iter(lambda: handle.read(128 * 1024), b""):

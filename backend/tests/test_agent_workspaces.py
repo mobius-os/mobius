@@ -825,12 +825,14 @@ def test_file_revision_never_blocks_or_follows_a_pipe_or_link(tmp_path):
   (tmp_path / "real.txt").write_text("hi\n")
   os.symlink(tmp_path / "real.txt", tmp_path / "link.txt")
   os.mkfifo(tmp_path / "pipe")
+  (tmp_path / "adir").mkdir()
   result = {}
 
   def run():
     result["real"] = workspace_files.file_revision(tmp_path / "real.txt")
     result["link"] = workspace_files.file_revision(tmp_path / "link.txt")
     result["pipe"] = workspace_files.file_revision(tmp_path / "pipe")
+    result["dir"] = workspace_files.file_revision(tmp_path / "adir")
     result["gone"] = workspace_files.file_revision(tmp_path / "missing")
 
   worker = threading.Thread(target=run, daemon=True)
@@ -838,8 +840,10 @@ def test_file_revision_never_blocks_or_follows_a_pipe_or_link(tmp_path):
   worker.join(timeout=10)
   assert not worker.is_alive(), "file_revision blocked (a FIFO open waited for a writer)"
   assert result["real"] == _rev("hi\n")
-  # A link, a FIFO and a vanished file are all "not a plain file here", never followed.
-  assert result["link"] is None and result["pipe"] is None and result["gone"] is None
+  # A link, FIFO, directory or vanished path is "not a plain file here": None, never
+  # followed, and a directory yields None rather than raising IsADirectoryError.
+  assert result["link"] is None and result["pipe"] is None
+  assert result["dir"] is None and result["gone"] is None
 
 
 def test_file_revision_refuses_a_file_over_the_limit(tmp_path, monkeypatch):
