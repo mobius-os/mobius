@@ -1,6 +1,6 @@
-/* The chat's open owner requests as one standing panel at the transcript's tail, and the "You answered" history row an answer leaves. */
+/* The chat's open owner requests as one block in the conversation, and the read-only record of it an answer leaves where it was asked. */
 
-import { useEffect, useId, useReducer, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { Paperclip } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
@@ -10,12 +10,14 @@ import Attachments from './Attachments.jsx'
 import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
 import { optionRow } from './optionRow.jsx'
+import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
+import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
-  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN,
-  UPDATED, answerAttachments, answerItems, initialOwnerRequestsLocal, isEditable, isRestartPress,
-  ownerRequestsReducer, ownerRequestsView, takesFiles,
+  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENT,
+  UPDATED, answerAttachments, answerItems, answeredBlockView, heldAnswerCids, initialOwnerRequestsLocal, isEditable,
+  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -73,9 +75,19 @@ function newCid() {
  * `onPressRestart(entry)` reach the server and throw on failure;
  * `onPressRestart` reads the chat once after a failure and throws with
  * `pressOutcome` set to what that read showed.
+ *
+ * Where the block sits is the chat's choice; it tells the chat
+ * `onEngagedChange(engaged)` whether the owner is in it (focus inside, or a
+ * press held on it), so it is never moved under them, and
+ * `onHeldAnswers(cids)` which submissions it still shows as sent, so their
+ * records do not show twice. `onRescue({text, files, focus})` takes what the
+ * owner had typed or attached for an entry closed by anything but their own
+ * submit here (another tab or participant, the agent), so nothing typed is
+ * dropped with it; `focus` is whether the owner was in that entry.
  */
 export default function OwnerRequestsPanel({
   chatId, requests, hidden = false, turnActive, onSubmitAnswers, onPressRestart, onInternalNav,
+  onEngagedChange, onHeldAnswers, onRescue,
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
@@ -93,34 +105,88 @@ export default function OwnerRequestsPanel({
   const attachTargetRef = useRef(null)
   const selectionRef = useRef(null)
   const panelId = useId()
-  useEffect(() => { dispatch({ type: 'turn', active: Boolean(turnActive) }) }, [turnActive])
+  // Before paint, so a turn's end never shows sent entries both here and in
+  // their record.
+  useLayoutEffect(() => { dispatch({ type: 'turn', active: Boolean(turnActive) }) }, [turnActive])
+  const heldCids = heldAnswerCids(local).join('\n')
+  useLayoutEffect(() => { onHeldAnswers?.(heldCids ? heldCids.split('\n') : []) }, [heldCids]) // eslint-disable-line react-hooks/exhaustive-deps -- reported per change
+  // Whether the owner is in the block: focus inside it, or a press held on it.
+  const rowRef = useRef(null)
+  const pressRef = useRef(false)
+  const engagedRef = useRef(false)
+  const focusedEntryRef = useRef(null)
+  const reportEngaged = () => {
+    const engaged = pressRef.current || Boolean(rowRef.current?.contains?.(document.activeElement))
+    if (engaged === engagedRef.current) return
+    engagedRef.current = engaged
+    onEngagedChange?.(engaged)
+  }
+  useEffect(() => () => { if (engagedRef.current) onEngagedChange?.(false) }, []) // eslint-disable-line react-hooks/exhaustive-deps -- on unmount only
+  const onRowFocus = event => {
+    focusedEntryRef.current = event.target?.closest?.('[data-request-id]')?.dataset?.requestId || null
+    reportEngaged()
+  }
+  // Leaving the window keeps focus where it was; only a real move away counts.
+  const onRowBlur = event => {
+    if (rowRef.current?.contains(event.relatedTarget)) return
+    setTimeout(() => {
+      if (!rowRef.current?.contains(document.activeElement)) focusedEntryRef.current = null
+      reportEngaged()
+    }, 0)
+  }
+  const onRowPointerDown = () => {
+    pressRef.current = true
+    reportEngaged()
+    const release = () => {
+      window.removeEventListener('pointerup', release, true)
+      window.removeEventListener('pointercancel', release, true)
+      pressRef.current = false
+      reportEngaged()
+    }
+    window.addEventListener('pointerup', release, true)
+    window.addEventListener('pointercancel', release, true)
+  }
   useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
   // A request this panel showed that left the open list closed elsewhere
-  // (answered in another tab, withdrawn, resolved): its draft and its file
-  // chips go. Never on a list that is only `hidden` by a barring card, and
-  // only once two lists in a row lack it, so one late or racing snapshot
-  // cannot drop a live draft.
+  // (answered in another tab or by another participant, withdrawn or
+  // resolved by the agent): what the owner typed or attached for it moves to
+  // the chat's message box at once, since the entry is gone from view, and
+  // only then is its draft dropped. Anything else of it (picks) goes once two
+  // lists in a row lack it, so one late or racing snapshot cannot drop a live
+  // draft. Never on a list that is only `hidden` by a barring card.
   const shownIdsRef = useRef(new Set())
   const missingRef = useRef(new Set())
-  useEffect(() => {
+  useLayoutEffect(() => {
     // A hidden list restarts the count: an empty list just before it was
     // most likely the same barring card, reported without the flag.
     if (hidden) { missingRef.current.clear(); return }
     const open = new Set((requests || []).map(request => request?.id))
     for (const id of open) { shownIdsRef.current.add(id); missingRef.current.delete(id) }
-    const closed = []
+    const gone = []
     for (const id of shownIdsRef.current) {
       if (open.has(id) || local.held[id]) continue
-      if (missingRef.current.has(id)) closed.push(id)
-      else missingRef.current.add(id)
+      gone.push(id)
+    }
+    const rescue = rescuedDrafts(gone, local.drafts, filesRef.current)
+    const rescued = new Set(rescue.ids)
+    const closed = gone.filter(id => rescued.has(id) || missingRef.current.has(id))
+    for (const id of gone) if (!rescued.has(id)) missingRef.current.add(id)
+    if (rescue.ids.length) {
+      // Focus follows only from the entry the owner was in, which has just
+      // left the page and taken focus with it.
+      const active = typeof document === 'undefined' ? null : document.activeElement
+      const focus = rescued.has(focusedEntryRef.current) && (!active || active === document.body)
+      if (focus) focusedEntryRef.current = null
+      onRescue?.({ text: rescue.text, files: rescue.files, focus })
     }
     if (!closed.length) return
     for (const id of closed) { shownIdsRef.current.delete(id); missingRef.current.delete(id) }
     dispatch({ type: 'closed', ids: closed })
-    // Dropped locally; the server discards unsent uploads on its own.
-    const gone = new Set(closed)
-    if (filesRef.current.some(file => gone.has(file.group))) {
-      restoreFiles(filesRef.current.filter(file => !gone.has(file.group)))
+    // Dropped locally (or moved to the message box); the server discards
+    // unsent uploads on its own.
+    const dropped = new Set(closed)
+    if (filesRef.current.some(file => dropped.has(file.group))) {
+      restoreFiles(filesRef.current.filter(file => !dropped.has(file.group)))
     }
   }, [requests, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per list, not per held change
   const { entries, submit } = ownerRequestsView(requests, local)
@@ -181,7 +247,8 @@ export default function OwnerRequestsPanel({
     // Keyed like a transcript row so the scroll controller can hold the
     // reader's place on it, by entry (data-anchor-entries): the entry worked
     // in, or the one at the top of the view.
-    <li className="chat__msg chat__msg--assistant owner-requests-row" data-key={OWNER_REQUESTS_ROW_KEY} data-anchor-entries="">
+    <li ref={rowRef} className="chat__msg chat__msg--assistant owner-requests-row" data-key={OWNER_REQUESTS_ROW_KEY} data-anchor-entries=""
+      onFocus={onRowFocus} onBlur={onRowBlur} onPointerDown={onRowPointerDown}>
     <section className="qcard qcard--grouped owner-requests" aria-label="What the agent needs from you">
       <div className="qcard__questions">
         {entries.map(entry => (
@@ -383,27 +450,81 @@ export function SecretEntry({ chatId, entry, onDone }) {
   )
 }
 
-/** The transcript row a hidden answer continuation leaves: what was answered,
- * and by whom when it was not the owner. */
-export function OwnerAnswersItem({ answers, attachments = [], chatId }) {
-  const byParticipant = answers.some(item => item.by === 'participant')
+/**
+ * The record an answer leaves where its block was asked: the block as it was
+ * answered, read-only, in the block's own layout (the picks marked, the typed
+ * reply in its box, the files under it), and the rest of the block folded
+ * into one line that opens to what was asked. `answers` and `unanswered` are
+ * a hidden answer continuation's `owner_answers` and `owner_unanswered`.
+ */
+export function AnsweredBlock({ answers, unanswered = [], attachments = [], chatId, onInternalNav }) {
+  const baseId = useId()
+  const selectionRef = useRef(null)
+  const view = answeredBlockView(answers, unanswered, attachments)
   return (
-    <div className="owner-answers">
-      <div className="owner-answers__title">{byParticipant ? 'An agent or app answered' : 'You answered'}</div>
-      {answers.map((item, index) => (
-        <div key={item.key || index} className="owner-answers__item">
-          <span className="owner-answers__prompt">{item.prompt}</span>
-          <span className="owner-answers__value">{ownerAnswerText(item)}</span>
-          {item.files?.length > 0 && (
-            <Attachments attachments={attachments.filter(file => item.files.includes(file.name))} chatId={chatId} />
-          )}
-        </div>
-      ))}
-    </div>
+    <section className="qcard qcard--grouped owner-requests owner-requests--record" aria-label="Your answers">
+      {view.byParticipant && <div className="owner-requests__by">An agent or app answered</div>}
+      <div className="qcard__questions">
+        {view.entries.map(entry => (
+          <div key={entry.id} className={`qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}`} data-request-id={entry.id} data-state={SENT}>
+            {entry.request.kind === 'secret'
+              ? (
+                <>
+                  <div className="qcard__header owner-requests__secret-head">
+                    <span className="secure-card__receipt-lock" aria-hidden="true" />
+                    Secure input
+                  </div>
+                  <div className="qcard__text">{entry.request.prompt}</div>
+                  {entry.answer.text && <p className="owner-requests__context" role="status">{entry.answer.text}</p>}
+                </>
+              )
+              : answerEntry({
+                  entry,
+                  textId: `${baseId}-${entry.index}`,
+                  selectionRef,
+                  dispatch: () => {},
+                  canSubmit: false,
+                  onInternalNav,
+                  chatId,
+                  locked: true,
+                  withFiles: takesFiles(entry.request),
+                })}
+          </div>
+        ))}
+      </div>
+      {view.unanswered.length > 0 && <UnansweredTrace asked={view.unanswered} onInternalNav={onInternalNav} />}
+    </section>
   )
 }
 
-/** One answer as read back: picked labels, then the typed text. */
-export function ownerAnswerText(item) {
-  return [...(item.selected || []), item.text].filter(Boolean).join(' · ')
+/** The requests of a block not answered there, as one line in the tool-call
+ * style that opens to what each asked. */
+function UnansweredTrace({ asked, onInternalNav }) {
+  const [open, setOpen] = useState(false)
+  const detailId = useId()
+  const iconKind = toolActivityIcon('owner_input')
+  return (
+    <div className="chat__tool chat__tool--done owner-requests__unanswered">
+      <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={detailId} onClick={() => setOpen(value => !value)}>
+        <span className="chat__tool-icon" data-tool-kind={iconKind} aria-hidden="true"><ActivityTypeIcon kind={iconKind} /></span>
+        <span className="chat__tool-name">
+          {asked.length === 1 ? 'Asked, not answered here' : `${asked.length} more asked, not answered here`}
+        </span>
+      </button>
+      <div id={detailId} className="chat__tool-detail chat__asked-detail" role="region" hidden={!open}>
+        {open && asked.map(item => (
+          <div key={item.id} className="chat__tool-section">
+            {item.kind === 'approval' && <span className="chat__tool-section-label">Approval</span>}
+            <div className="chat__asked-prompt"><StandardMarkdown text={item.prompt} literalTags onInternalNav={onInternalNav} /></div>
+            {item.context && <div className="chat__asked-context">{item.context}</div>}
+            {item.options.length > 0 && (
+              <ul className="chat__asked-options">
+                {item.options.map(option => <li key={option.id}>{option.label}</li>)}
+              </ul>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
 }

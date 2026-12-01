@@ -194,7 +194,7 @@ export function ownerRequestsReducer(state, action) {
       for (const entry of action.entries) {
         held[entry.id] = {
           request: entry.request, index: entry.index, status: SENDING, answer: entry.answer,
-          files: entry.files.filter(file => file.status === 'done'), turnSeen: state.turnActive,
+          files: entry.files.filter(file => file.status === 'done'), turnSeen: state.turnActive, cid: action.cid,
         }
       }
       return { ...state, held, submitting: true, error: '', cid: action.cid }
@@ -261,6 +261,132 @@ export function ownerRequestsReducer(state, action) {
     default:
       return state
   }
+}
+
+/** The submissions (their cids) whose entries this tab still shows as sent
+ * or sending, in place: their records stay out of the transcript meanwhile. */
+export function heldAnswerCids(local) {
+  return [...new Set(Object.values(local.held)
+    .filter(held => (held.status === SENDING || held.status === SENT) && held.cid)
+    .map(held => held.cid))].sort()
+}
+
+/**
+ * What the owner typed or attached for requests that closed without their
+ * submit here (`ids`): the typed text, oldest entry first, and the uploaded
+ * files, to move into the chat's message box. Only entries with something
+ * typed or attached are named in `ids` of the result.
+ */
+export function rescuedDrafts(ids, drafts, files) {
+  const rescued = []
+  const texts = []
+  const moved = []
+  for (const id of ids) {
+    const text = String(drafts[id]?.text || '').trim()
+    const own = (files || []).filter(file => file.group === id && file.status === 'done')
+    if (!text && !own.length) continue
+    rescued.push(id)
+    if (text) texts.push(text)
+    moved.push(...own)
+  }
+  return { ids: rescued, text: texts.join('\n\n'), files: moved }
+}
+
+function plainOptions(options) {
+  return (Array.isArray(options) ? options : [])
+    .filter(option => option && typeof option === 'object' && typeof option.label === 'string')
+    .map((option, index) => ({
+      id: typeof option.id === 'string' ? option.id : String(index),
+      label: option.label,
+      ...(typeof option.description === 'string' && option.description ? { description: option.description } : {}),
+    }))
+}
+
+/**
+ * An answer continuation's record as its block shows it: `entries` (each an
+ * answered request, its `answer` and `files`, in the block's entry shape) and
+ * the requests of the block not answered there. A record saved before answers
+ * kept their request (no `asked`) shows what it can: its picks as the chosen
+ * options, its typed text.
+ */
+export function answeredBlockView(answers, unanswered = [], attachments = []) {
+  const items = (Array.isArray(answers) ? answers : []).filter(item => item && typeof item === 'object')
+  const entries = items.map((item, index) => {
+    const asked = item.asked && typeof item.asked === 'object' ? item.asked : null
+    const labels = Array.isArray(item.selected) ? item.selected.filter(label => typeof label === 'string') : []
+    const options = asked ? plainOptions(asked.options) : labels.map((label, i) => ({ id: String(i), label }))
+    const chosen = asked
+      ? (Array.isArray(item.chosen) ? item.chosen : options.filter(option => labels.includes(option.label)).map(option => option.id))
+      : options.map(option => option.id)
+    const kind = typeof item.kind === 'string' ? item.kind : asked?.kind || 'question'
+    const request = {
+      id: String(asked?.id || item.key || `answer-${index}`),
+      kind,
+      prompt: String(asked?.prompt || item.prompt || ''),
+      ...(asked?.context ? { context: String(asked.context) } : {}),
+      options,
+      ...(asked?.multiple ? { multiple: true } : {}),
+    }
+    const names = Array.isArray(item.files) ? item.files : []
+    return {
+      id: request.id,
+      index,
+      request,
+      state: SENT,
+      answer: { selected: chosen, text: typeof item.text === 'string' ? item.text : '' },
+      files: (Array.isArray(attachments) ? attachments : []).filter(file => names.includes(file?.name)),
+    }
+  })
+  const answered = new Set(entries.map(entry => entry.id))
+  const rest = (Array.isArray(unanswered) ? unanswered : [])
+    .filter(item => item && typeof item === 'object' && !answered.has(item.id))
+    .map((item, index) => ({
+      id: String(item.id || `asked-${index}`),
+      kind: typeof item.kind === 'string' ? item.kind : 'question',
+      prompt: String(item.prompt || ''),
+      context: typeof item.context === 'string' ? item.context : '',
+      options: plainOptions(item.options),
+    }))
+  return { entries, unanswered: rest, byParticipant: items.some(item => item.by === 'participant') }
+}
+
+/** Whether a transcript row is an answer's record (a hidden continuation
+ * carrying `owner_answers`). */
+export const isAnswerRecord = msg => Boolean(msg?.hidden) && Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0
+
+/**
+ * Where the block of open requests sits in the conversation `messages`.
+ * At rest (no turn starting or running, and the owner not in the block:
+ * focus inside it or a press on it) it is the end, `{ moves: true, after:
+ * null }`, and the caller remembers the key of the last row as `rest`. Once
+ * a turn starts it stays after that row, and after the records of answers
+ * given right there, so the turn writes below it; when the turn ends it
+ * moves to the new end, but not while the owner is in it. `rest` is
+ * `undefined` when the chat was opened mid-turn: the block then sits before
+ * the message that started the turn (`isTurnStart`). `after` is the index
+ * of the row the block follows (-1: before every row), or null for the end.
+ */
+export function ownerBlockPlace({ messages, keyOf, rest, turnStarting, engaged, isTurnStart }) {
+  if (!turnStarting && !engaged) return { moves: true, after: null }
+  let after = null
+  if (rest !== undefined) {
+    after = rest === null ? -1 : messages.findIndex((msg, i) => keyOf(msg, i) === rest)
+    if (rest !== null && after < 0) after = null
+  } else if (turnStarting) {
+    const start = messages.findLastIndex(msg => isTurnStart(msg))
+    after = start >= 0 ? start - 1 : null
+  }
+  if (after != null) {
+    while (after + 1 < messages.length && isAnswerRecord(messages[after + 1])) after += 1
+  }
+  return { moves: false, after }
+}
+
+/** The transcript's rows (one array per message) with the block after row
+ * `after`, flattened; the block is added at the end by the caller when
+ * `after` is null. */
+export function withOwnerBlock(rows, after, block) {
+  return (after == null ? rows : [...rows.slice(0, after + 1), [block], ...rows.slice(after + 1)]).flat()
 }
 
 /** The `owner_requests` of a chat detail, runtime or cache value. */

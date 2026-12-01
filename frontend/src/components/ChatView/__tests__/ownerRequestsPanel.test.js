@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, editor, elements, fakeForm, option, renderHook,
+  AnsweredBlock, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, editor, elements, fakeForm, option, renderHook,
   submit, text, tick,
 } from './ownerCardHarness.js'
 
@@ -28,14 +28,18 @@ const secret = {
 function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }) } = {}) {
   const sent = []
   const presses = []
+  const rescued = []
+  const held = []
   const props = {
     chatId: 'panel-chat', requests, turnActive: false,
     onSubmitAnswers: async body => { sent.push(structuredClone(body)); return answer(body) },
     onPressRestart: async entry => { presses.push(entry.id); return press(entry) },
+    onRescue: rescue => rescued.push({ ...rescue, files: rescue.files.map(file => file.name) }),
+    onHeldAnswers: cids => held.push(cids),
   }
   const panel = renderHook(OwnerRequestsPanel, props)
   return {
-    panel, sent, presses,
+    panel, sent, presses, rescued, held,
     tree: () => panel.result.current,
     show: next => { Object.assign(props, next); panel.rerender(props) },
   }
@@ -295,7 +299,7 @@ test('an entry answered by a pick alone keeps its reply box, read-only, so nothi
   } finally { view.panel.unmount() }
 })
 
-test('a hidden request keeps its draft and files; one that closed elsewhere drops them, never deleting uploads', async () => {
+test('a hidden request keeps its draft and files; one closed elsewhere moves what was typed to the message box', async () => {
   const server = uploadServer()
   server.release()
   const deleted = []
@@ -309,33 +313,41 @@ test('a hidden request keeps its draft and files; one that closed elsewhere drop
     type(view, 'How formal?', 'Casual')
     editor(view.tree(), 'How formal?').props.onPasteFiles(
       Array.from({ length: 20 }, (_, i) => new File(['abc'], `page-${i}.pdf`, { type: 'application/pdf' })))
+    click(option(view.tree(), 'US'))
     await tick(); await tick()
     // Hidden while a barring card is pending, then shown again: all kept.
     view.show({ requests: [], hidden: true })
     view.show({ requests: [tone, regions], hidden: false })
     assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
-    // One late or racing list without it drops nothing, nor does an
-    // unflagged empty list right before a hidden one.
+    assert.deepEqual(view.rescued, [])
+    // Answered in another tab (or withdrawn): the entry leaves the page, so
+    // what was typed and attached for it moves to the message box at once.
     view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: Array.from({ length: 20 }, (_, i) => `page-${i}.pdf`), focus: false }])
+    assert.equal(entryNode(view, 'r-tone'), undefined)
+    // Moved, not dropped: no upload is deleted, and new files fit.
     view.show({ requests: [tone, regions] })
-    view.show({ requests: [] })
-    view.show({ requests: [], hidden: true })
-    view.show({ requests: [regions], hidden: false })
-    view.show({ requests: [tone, regions] })
-    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
-    // Answered in another tab: two lists in a row lack it; its draft and
-    // chips go, and new files fit.
-    view.show({ requests: [regions] })
-    view.show({ requests: [regions, { ...regions, id: 'r-other', key: 'other', prompt: 'Other?' }] })
-    await tick()
-    view.show({ requests: [tone, regions] })
-    assert.equal(editor(view.tree(), 'How formal?').props.value, '', 'its draft is gone')
+    assert.equal(editor(view.tree(), 'How formal?').props.value, '', 'its draft moved out')
     assert.deepEqual(filesOf(view, 'r-tone').props.files, [])
-    editor(view.tree(), 'Which regions?').props.onPasteFiles([new File(['x'], 'map.pdf', { type: 'application/pdf' })])
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['x'], 'map.pdf', { type: 'application/pdf' })])
     await tick(); await tick()
-    assert.deepEqual(filesOf(view, 'r-regions').props.files.map(file => file.name), ['map.pdf'])
-    assert.deepEqual(deleted, [], 'dropped locally; the server discards unsent uploads itself')
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['map.pdf'])
+    assert.deepEqual(deleted, [], 'the server discards unsent uploads itself')
+    // A pick alone survives one late or racing list without its request,
+    // and an unflagged empty list right before a hidden one; two lists in a
+    // row drop it, and only what was typed or attached ever moves.
+    const count = view.rescued.length
+    view.show({ requests: [tone] })
+    view.show({ requests: [tone, regions] })
+    view.show({ requests: [], hidden: true })
+    view.show({ requests: [tone, regions], hidden: false })
+    assert.equal(option(view.tree(), 'US').props['aria-checked'], true)
+    view.show({ requests: [tone] })
+    view.show({ requests: [tone, { ...tone, id: 'r-other', key: 'other', prompt: 'Other?' }] })
+    view.show({ requests: [tone, regions] })
+    assert.equal(option(view.tree(), 'US').props['aria-checked'], false)
+    assert.equal(view.rescued.length, count, 'a pick is not typed text')
   } finally { view.panel.unmount(); server.restore() }
 })
 
@@ -394,5 +406,87 @@ test('the panel is a keyed row of entries the scroll controller can hold by key'
       elements(view.tree()).filter(node => node.props?.['data-request-id']).map(node => node.props['data-scroll-anchor-key']),
       ['request:r-tone', 'request:r-regions'],
     )
+  } finally { view.panel.unmount() }
+})
+
+// What a record keeps of an entry: the same element tree the block drew once
+// the answer was sent, so the entry keeps its height when the block leaves.
+// The block's scroll hold key is its own, not layout.
+const entryTree = node => text(node).replace(/"data-scroll-anchor-key":"[^"]*",/, '')
+const asked = request => Object.fromEntries(Object.entries(request).filter(([name]) => ['id', 'kind', 'prompt', 'context', 'options', 'multiple'].includes(name)))
+
+test('an answered entry looks the same sent in the block and in the record it leaves', async () => {
+  const view = mount([tone, regions, publish])
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(option(view.tree(), 'US'))
+    type(view, 'Which regions?', 'and APAC')
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [publish], turnActive: true })
+    const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
+      { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Casual', asked: asked(tone) },
+      { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], text: 'and APAC', asked: asked(regions) },
+    ], unanswered: [asked(publish)] })
+    try {
+      const inRecord = id => elements(record.result.current).find(node => node.props?.['data-request-id'] === id)
+      for (const id of ['r-tone', 'r-regions']) {
+        assert.equal(entryNode(view, id).props['data-state'], 'sent')
+        assert.equal(entryTree(inRecord(id)), entryTree(entryNode(view, id)), `${id} keeps its layout`)
+      }
+      // The rest of the block is one folded line, and no answer is restated.
+      assert.equal(inRecord('r-publish'), undefined)
+      const folded = elements(record.result.current).find(node => Array.isArray(node.props?.asked))
+      assert.deepEqual(folded.props.asked.map(item => item.prompt), ['Publish the notes?'])
+      assert.doesNotMatch(text(record.result.current), /You answered|qcard__submit/)
+    } finally { record.unmount() }
+  } finally { view.panel.unmount() }
+})
+
+test('the block reports which submissions it still shows as sent, until their turn ends', async () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    const cid = view.sent[0].cid
+    assert.deepEqual(view.held.at(-1), [cid])
+    view.show({ requests: [regions], turnActive: true })
+    assert.deepEqual(view.held.at(-1), [cid])
+    view.show({ turnActive: false })
+    assert.deepEqual(view.held.at(-1), [])
+    assert.deepEqual(view.rescued, [], 'an answer sent from here is never rescued')
+  } finally { view.panel.unmount() }
+})
+
+test('a press held on the block keeps the owner in it until it is released', () => {
+  const listeners = new Map()
+  globalThis.window = { addEventListener: (type, fn) => listeners.set(type, fn), removeEventListener: type => listeners.delete(type) }
+  const engaged = []
+  const view = mount([tone])
+  try {
+    view.show({ onEngagedChange: value => engaged.push(value) })
+    const row = elements(view.tree()).find(node => node.props?.['data-key'] === 'owner-requests')
+    row.props.onPointerDown({})
+    assert.deepEqual(engaged, [true])
+    listeners.get('pointerup')()
+    assert.deepEqual(engaged, [true, false])
+    assert.equal(listeners.size, 0)
+  } finally { view.panel.unmount(); delete globalThis.window }
+})
+
+test('focus follows rescued text to the message box only from the entry the owner was in', () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual')
+    type(view, 'Which regions?', 'Europe first')
+    const row = () => elements(view.tree()).find(node => node.props?.['data-key'] === 'owner-requests')
+    row().props.onFocus({ target: { closest: () => ({ dataset: { requestId: 'r-regions' } }) } })
+    // Withdrawn by the agent: not the entry the owner was in.
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+    // Resolved under the owner's caret.
+    view.show({ requests: [] })
+    assert.deepEqual(view.rescued.at(-1), { text: 'Europe first', files: [], focus: true })
   } finally { view.panel.unmount() }
 })

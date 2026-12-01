@@ -37,22 +37,14 @@
   margin: -8px 16px 16px;
 }
 
-/* A hidden answer continuation, read back in the transcript. */
-.owner-answers {
-  display: grid;
-  gap: 2px;
+/* The record an answer leaves where its block was asked: the block, read-only. */
+.owner-requests__by {
+  padding: 12px 16px 0;
   color: var(--muted);
-  font-size: 12.5px;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-}
-.owner-answers__title {
+  font-size: 12px;
   font-weight: 600;
 }
-.owner-answers__prompt::after {
-  content: ' — ';
-}
-.owner-answers__value {
-  color: var(--text);
-  white-space: pre-line;
+/* The rest of the block, folded into one tool-call style line. */
+.owner-requests__unanswered {
+  margin: 0 16px 12px;
 }

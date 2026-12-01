@@ -1,6 +1,6 @@
-/* What owner requests leave in the transcript: a "You answered" row for each
- * answer the agent received, and the agent's own owner_input tool row, which
- * expands to what it asked. */
+/* What owner requests leave in the transcript: the answered block, read-only,
+ * where it was asked, and the agent's own owner_input tool row, which expands
+ * to what it asked. */
 import { after, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
@@ -25,7 +25,7 @@ const vite = await createSsrRenderServer({
   }],
 })
 after(() => vite.close())
-const { OwnerAnswersItem } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
+const { AnsweredBlock } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
 const { ownerInputAsked, toolCallLabel } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
 const { toolGroupPastSummary } = await vite.ssrLoadModule('/src/components/ChatView/groupBlocks.js')
@@ -33,29 +33,59 @@ const { _resetDisclosureStateForTests, persistDisclosureOpen } = await vite.ssrL
 
 beforeEach(() => { values.clear(); _resetDisclosureStateForTests() })
 
-test('an answer continuation reads back as one "You answered" row', () => {
-  const html = renderToStaticMarkup(createElement(OwnerAnswersItem, { answers: [
+const regionsAsked = { id: 'r-regions', kind: 'question', prompt: 'Which regions?', multiple: true,
+  options: [{ id: '0', label: 'EU' }, { id: '1', label: 'US' }, { id: '2', label: 'APAC' }] }
+
+test('an answer leaves the block where it was asked, read-only: picks marked, the reply in its box, the rest folded', () => {
+  const html = renderToStaticMarkup(createElement(AnsweredBlock, {
+    answers: [
+      { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['EU', 'US'], chosen: ['0', '1'], text: 'and APAC soon', asked: regionsAsked },
+      { key: 'publish', kind: 'approval', prompt: 'Publish the notes?', selected: ['Not now'], chosen: ['1'],
+        asked: { id: 'r-publish', kind: 'approval', prompt: 'Publish the notes?', options: [{ id: '0', label: 'Publish' }, { id: '1', label: 'Not now' }] } },
+    ],
+    unanswered: [
+      { id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] },
+      { id: 'r-tone', kind: 'question', prompt: 'How formal?', options: [{ id: '0', label: 'Plain' }] },
+    ],
+  }))
+  assert.doesNotMatch(html, /You answered/)
+  // Every option is still there, the picked ones marked, like the block drew them.
+  assert.equal((html.match(/role="checkbox"/g) || []).length, 3)
+  assert.equal((html.match(/aria-checked="true"/g) || []).length, 3, 'EU, US and Not now')
+  assert.match(html, /qcard__opt--on[^"]*"[\s\S]*EU/)
+  assert.match(html, /qcard__opt--dim[^"]*"[\s\S]*APAC/)
+  assert.match(html, /<textarea[^>]*readOnly=""[^>]*>and APAC soon<\/textarea>|<textarea[^>]*readonly=""[^>]*>and APAC soon<\/textarea>/i)
+  assert.match(html, />Approval</)
+  // The rest of the block: one folded line, its prompts a tap away.
+  assert.match(html, /aria-expanded="false"[^>]*>[\s\S]*2 more asked, not answered here/)
+  assert.doesNotMatch(html, /What is it called\?/)
+  assert.doesNotMatch(html, /qcard__submit/, 'nothing to submit')
+})
+
+test('a record saved before answers kept their request shows its picks and text in the block layout', () => {
+  const html = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
     { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['EU', 'US'], text: 'and APAC' },
     { key: 'publish', kind: 'approval', prompt: 'Publish the notes?', text: 'After the review' },
     { key: 'mail', kind: 'secret', prompt: 'Mail key', text: 'Connected.' },
   ] }))
-  assert.match(html, /You answered/)
-  assert.match(html, /Which regions\?<\/span><span class="owner-answers__value">EU · US · and APAC/)
-  assert.match(html, /Publish the notes\?<\/span><span class="owner-answers__value">After the review/)
-  assert.match(html, /Mail key<\/span><span class="owner-answers__value">Connected\./)
-  assert.doesNotMatch(html, /<textarea|<input|<button/, 'history, nothing to act on')
+  assert.doesNotMatch(html, /You answered/)
+  assert.equal((html.match(/aria-checked="true"/g) || []).length, 2)
+  assert.match(html, />and APAC<\/textarea>/)
+  assert.match(html, />After the review<\/textarea>/)
+  assert.match(html, /Secure input[\s\S]*Mail key[\s\S]*Connected\./)
+  assert.doesNotMatch(html, /not answered here/)
 })
 
 test('an answer another participant gave is not credited to the owner', () => {
-  const html = renderToStaticMarkup(createElement(OwnerAnswersItem, { answers: [
+  const html = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
     { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Plain', by: 'participant' },
   ] }))
   assert.match(html, /An agent or app answered/)
   assert.doesNotMatch(html, /You answered/)
 })
 
-test('a file sent with an answer shows under that answer in its history row', () => {
-  const html = renderToStaticMarkup(createElement(OwnerAnswersItem, {
+test('a file sent with an answer shows under that answer in its record', () => {
+  const html = renderToStaticMarkup(createElement(AnsweredBlock, {
     chatId: 'chat-1',
     attachments: [{ name: 'brief.pdf', size: 3, mime_type: 'application/pdf', request_id: 'r-tone' }],
     answers: [
