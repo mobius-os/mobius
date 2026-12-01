@@ -165,8 +165,8 @@ def test_deleting_a_file_keeps_it_and_records_what_it_replaced(client, auth, db)
 
 
 def test_deleting_a_folder_removes_it_at_once_and_records_one_change(client, auth, db):
-  """A folder delete keeps nothing: kept versions serve combining and
-  rollback of files that still exist, and copying a dependency tree would hold
+  """A folder delete keeps nothing: kept versions serve rollback and
+  recovery of files that still exist, and copying a dependency tree would hold
   the project's lock and spend disk on a delete."""
   project_id, mo, root = _shared_file(client, auth, db)
   (root / "web" / "node_modules" / "dep").mkdir(parents=True)

@@ -6,8 +6,7 @@ someone presses Commit, so on their own they leave a window in which an
 accepted edit exists only as the file on disk, and the next writer can
 replace it. This store closes that window: **a version is kept here before
 Möbius acknowledges it**, and every writer keeps the version it is about to
-replace, so a replaced edit is never lost and two edits can always be
-combined from their common base (``project_mutations``).
+replace, so a replaced edit is never lost (``project_mutations``).
 
 Contract for writers (callers hold the project's source lock):
 
