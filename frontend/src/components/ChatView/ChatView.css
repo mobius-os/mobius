@@ -31,8 +31,8 @@
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
    ║        - Same background: the page colour at 60%           ║
    ║          (--composer-backdrop-color).                      ║
-   ║        - Same backdrop-filter: blur(16px) on touch, none   ║
-   ║          with a desktop pointer (tint only there).         ║
+   ║        - Same backdrop-filter: blur(16px), none from       ║
+   ║          1024px (the zoomed desktop layout; tint only).    ║
    ║          Write only the standard property: the build       ║
    ║          adds the -webkit- form, and a hand-written one    ║
    ║          after it would replace the standard one (Chrome   ║
@@ -2828,19 +2828,20 @@
   --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
   --composer-backdrop-blur: 16px;
 }
-/* Desktop pointers: the see-through tint only, no backdrop blur. Under the
-   desktop shell's root zoom, Chrome painted blurred ghost copies of the Brain
-   and send/stop buttons at unzoomed page positions over the field whenever
-   these elements carried a backdrop filter; before the blur reached
-   production Chrome the field was this plain tint and showed none. */
-@media (hover: hover) and (pointer: fine) {
-  .chat__pill,
-  .chat__plus { backdrop-filter: none; }
-}
 .chat__pill,
 .chat__plus {
   background-color: var(--composer-backdrop-color);
   backdrop-filter: blur(var(--composer-backdrop-blur));
+}
+/* The zoomed desktop layout (the shell's 0.9 root zoom from 1024px): the
+   see-through tint only, no backdrop blur. Under that zoom Chrome painted
+   blurred ghost copies of the Brain and send/stop buttons over the field at
+   unzoomed page positions whenever these carried a backdrop filter; before the
+   blur reached production Chrome the field was this plain tint and showed
+   none. Declared after the shared rule above so it wins. */
+@media (min-width: 1024px) {
+  .chat__pill,
+  .chat__plus { backdrop-filter: none; }
 }
 
 .chat__pill {
