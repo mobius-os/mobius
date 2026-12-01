@@ -99,7 +99,7 @@ function currentReviewTarget(platform, operation) {
 }
 
 export function replacementRepairIdentity(rebuild) {
-  if (rebuild?.status_unavailable || !['needs_recovery', 'failed', 'rolled_back'].includes(rebuild?.state)) return null
+  if (!['needs_recovery', 'failed', 'rolled_back'].includes(rebuild?.state)) return null
   return {
     targetSha: rebuild.expected_sha || null,
     key: rebuild.request_nonce ? `host:${rebuild.request_nonce}`
@@ -109,7 +109,7 @@ export function replacementRepairIdentity(rebuild) {
 
 function sameReplacement(rebuild, selected) {
   const current = replacementRepairIdentity(rebuild)
-  return !!(selected && current && current.targetSha === selected.targetSha && current.key === selected.key)
+  return !!(!rebuild?.status_unavailable && selected && current && current.targetSha === selected.targetSha && current.key === selected.key)
 }
 
 function observedTarget(platform, rebuild, operation) {
@@ -257,25 +257,26 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   }, [refreshPlatform, refreshRebuild])
 
   const canContinueReview = useCallback(() => latestRebuild.current?.state !== 'needs_recovery', [latestRebuild])
-  // The pane can unmount while an already requested repair is admitted.
-  // Persist only the linkage and tell whichever Settings view is mounted now.
+  const recheckRepairStatus = useCallback(() => refreshUpdateStatus({ preserveCurrentOnFailure: true }), [refreshUpdateStatus])
+  const repairAdmissionBlock = useCallback(context => {
+    const source = latestPlatform.current
+    const replacement = latestRebuild.current
+    if (source?.status_unavailable || (context?.operation === 'replacement' && replacement?.status_unavailable)) return 'unverified'
+    if ((!canContinueReview()) !== Boolean(context?.replacementRecovery)) return 'changed'
+    if (context?.operation === 'replacement') return sameReplacement(replacement, context.replacement) ? null : 'changed'
+    if (context?.failure && context.failure !== latestFailure.current) return 'changed'
+    if (context?.stage !== undefined && (!context.stage || context.stage !== updateRepairStage(source))) return 'changed'
+    if (context?.targetSha && observedTarget(source, replacement, context.operation) !== context.targetSha) return 'changed'
+    return null
+  }, [canContinueReview, latestFailure, latestPlatform, latestRebuild])
+  // A response to an already-sent goal can be recorded after its pane closes,
+  // but no new writes or automatic preview belong to that closed visit.
   const beginRepairAdmission = useCallback((fingerprint, context = null) => {
     const scope = activeScope.current
-    const operation = context?.operation
-    const replacement = context?.replacement
-    const currentTarget = () => observedTarget(latestPlatform.current, latestRebuild.current, operation)
-    const targetAtStart = context?.targetSha || currentTarget()
-    const isCurrent = () => {
-      // Unmount only ends permission for future writes. A response to an
-      // already-sent goal can still be recorded by accept().
-      const recoveryRequired = !canContinueReview()
-      if (!scope || scope !== activeScope.current || recoveryRequired !== Boolean(context?.replacementRecovery)) return false
-      if (operation === 'replacement') return sameReplacement(latestRebuild.current, replacement)
-      if (context?.failure && context.failure !== latestFailure.current) return false
-      if (context?.stage !== undefined
-        && (!context.stage || context.stage !== updateRepairStage(latestPlatform.current))) return false
-      return !targetAtStart || currentTarget() === targetAtStart
-    }
+    const selected = context && !context.targetSha ? {
+      ...context, targetSha: observedTarget(latestPlatform.current, latestRebuild.current, context.operation),
+    } : context
+    const isCurrent = () => scope && scope === activeScope.current && !repairAdmissionBlock(selected)
     // The agent picker may have been open while status selected another
     // blocker. Validate before either creating a chat or sending its goal.
     if (!isCurrent() || !fingerprint || pendingRepairAdmissions.has(fingerprint)) return null
@@ -293,15 +294,15 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         if (sequence < latestConfirmation) return false
         latestConfirmation = sequence
         const { preview, targetSha, operation, kind } = context || {}
-        const accepted = { chatId, fingerprint, preview, targetSha, operation, kind, replacement }
-        if (targetSha || replacement?.key) saveRepairLink(accepted)
+        const accepted = { chatId, fingerprint, preview, targetSha, operation, kind, replacement: context?.replacement }
+        if (targetSha || accepted.replacement?.key) saveRepairLink(accepted)
         publishRepairAdmissions(accepted)
         // Admission remains recorded even when the owner moved to another
         // blocker. Only its automatic preview requires the current match.
         return isCurrent()
       },
     }
-  }, [canContinueReview, latestFailure, latestPlatform, latestRebuild])
+  }, [repairAdmissionBlock, latestPlatform, latestRebuild])
   useEffect(() => {
     const receive = (pending, accepted) => {
       setPendingRepairs(pending)
@@ -334,6 +335,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const boundResolverId = confirmedResolver?.id || platform?.conflict_chat_id
   const resolverChatMissing = !!(boundResolverId && boundResolverId === unavailableChatId)
   const resolverChatId = resolverChatMissing ? null : boundResolverId
+  const resolverNeedsRecheck = (repairStatusUnverified || !!platform?.status_unavailable) && !resolverChatId
   useEffect(() => {
     if (!active) return undefined
     // Follow the server-bound resolver even if its preview was never opened.
@@ -696,8 +698,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, failure, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    recheckRepairStatus: repairStatusUnverified || platform?.status_unavailable
-      ? () => refreshUpdateStatus({ preserveCurrentOnFailure: true }) : null,
+    recheckRepairStatus, repairAdmissionBlock, resolverNeedsRecheck,
     beginRepairAdmission, pendingRepairs, canContinueReview, forgetRepairChat, repairPreview: currentRepairPreview, repair: currentRepair, obsoleteReviewError, restartRefused, resolverChatMissing, boundResolverId, unavailableChatId, activationTarget,
   }
 }

@@ -164,7 +164,9 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }
 
   const primary = conflict
-    ? { label: update.resolverChatMissing ? 'Start a new chat'
+    ? update.resolverNeedsRecheck
+      ? { label: 'Recheck status', act: update.recheckRepairStatus }
+      : { label: update.resolverChatMissing ? 'Start a new chat'
       : resolverId ? 'Finish in chat' : 'Finish update', act: resolveInPreview }
     : settling
       ? { label: phase === 'checking' ? 'Checking…' : 'Check again', act: check }
@@ -200,7 +202,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
             activationTarget={update.activationTarget}
             restartTarget={update.restartRefused && !recoveryRequired ? unfinished.target_sha : null}
             confirmedRepair={update.repair} unavailableChatId={update.unavailableChatId}
-            beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs} recheckRepairStatus={update.recheckRepairStatus}
+            beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs} recheckRepairStatus={update.recheckRepairStatus} repairAdmissionBlock={update.repairAdmissionBlock}
             onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
         ) : (
@@ -243,7 +245,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       {stall && !repairReason && !busy && (
         <div className="platform-updates__description">
           <p role="status">{stall.message}</p>
-          {stall.canResume && onOpenChat && (
+          {stall.canResume && !update.resolverNeedsRecheck && onOpenChat && (
             <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={resumeInPreview}>Resume</button>
           )}
           {stall.canRetry && (
@@ -251,6 +253,9 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           )}
         </div>
       )}
+      {conflict && update.resolverNeedsRecheck && !review && <p role="status" className="platform-updates__description">
+        Möbius couldn’t verify which update still needs a resolver. Recheck before starting a chat.
+      </p>}
       {packageWarning && !review && (
         <Alert color="warning" variant="soft" title={packageWarning.title} description={packageWarning.message} />
       )}
@@ -314,7 +319,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
           onResolve={resolveInPreview} activationTarget={update.activationTarget} confirmedRepair={update.repair} unavailableChatId={update.unavailableChatId}
-          beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs} recheckRepairStatus={update.recheckRepairStatus}
+          beginRepairAdmission={update.beginRepairAdmission} pendingRepairs={update.pendingRepairs} recheckRepairStatus={update.recheckRepairStatus} repairAdmissionBlock={update.repairAdmissionBlock}
           onRepairReady={onOpenChat ? openPreviewFromRepair : undefined}
           onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} repairFailure={update.failure} onRefreshReview={update.clearError} applyProgress={update.progress} />

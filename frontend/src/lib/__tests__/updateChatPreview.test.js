@@ -114,7 +114,7 @@ test('hiding Settings closes the preview and does not revive it when returning',
 
 const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
 const reviewedTarget = 'b'.repeat(40)
-function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, missingResolverReply = false } = {}) {
+function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, missingResolverReply = false, previewTarget = null } = {}) {
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let rebuild = { state: 'idle' }
   let holdStatus
@@ -161,7 +161,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     }
     if (path === '/platform/check') return reply(platform.available || platform.unfinished_update ? platform : { state: 'up_to_date' })
     if (path.startsWith('/platform/update-preview?')) return reply({
-      actionable: true, plan_id: 'reviewed-plan', target_sha: platform.checked_target_sha || reviewedTarget,
+      actionable: true, plan_id: 'reviewed-plan', target_sha: previewTarget || platform.checked_target_sha || reviewedTarget,
       current_sha: 'a'.repeat(40), activation,
     })
     if (path === '/platform/apply') {
@@ -232,7 +232,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     holdRebuild: () => {
       let release
       holdRebuild = new Promise(resolve => { release = resolve })
-      return body => release(reply(body))
+      return (body, status) => release(reply(body, status))
     },
     holdStatus: () => {
       let release
@@ -387,6 +387,43 @@ for (const surface of ['review', 'card']) {
     assert.ok(button(surface === 'review' ? 'Fix with an agent' : 'Ask Möbius'))
   })
 }
+
+test('a review for a different release offers reconciliation, not a dead repair button', async () => {
+  const previewTarget = 'c'.repeat(40)
+  const { button, calls, setPlatform, repairRequests, sentRepairs } = controllerFixture({
+    state: 'available', available: true, checked_target_sha: reviewedTarget,
+  }, { previewTarget, activation: { level: 'host_maintenance', required_actions: ['host_maintenance'] } })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  assert.equal(button('Fix with an agent'), undefined)
+  const recheck = button('Recheck status')
+  assert.ok(recheck)
+  const reads = calls.filter(path => path === '/platform/status').length
+  setPlatform({ state: 'available', available: true, checked_target_sha: previewTarget })
+  click(recheck)
+  await act(async () => {})
+  assert.equal(calls.filter(path => path === '/platform/status').length, reads + 1)
+  assert.equal(repairRequests.size, 0)
+  assert.equal(sentRepairs.size, 0)
+  assert.ok(button('Fix with an agent'))
+})
+
+test('cached replacement recovery cannot become a generic repair during a status outage', async () => {
+  const { update, button, setRebuild, holdRebuild, repairRequests, sentRepairs } = controllerFixture({
+    state: 'available', available: true, checked_target_sha: reviewedTarget,
+  })
+  setRebuild({ state: 'needs_recovery', expected_sha: reviewedTarget, operation_id: 'recovery-job' })
+  await act(async () => { await update().refreshUpdateStatus() })
+  const failed = holdRebuild()
+  await act(async () => { await update().refreshUpdateStatus(); failed({}, 503) })
+  assert.equal(button('Ask Möbius'), undefined)
+  click(button('Recheck status'))
+  await act(async () => {})
+  assert.equal(repairRequests.size, 0)
+  assert.equal(sentRepairs.size, 0)
+  assert.ok(button('Ask Möbius'))
+})
 
 test('clearing an Apply error with Check revokes its repair without a release change', async () => {
   const { update, button, repairRequests, sentRepairs, holdCreate } = controllerFixture({
@@ -1320,6 +1357,26 @@ test('a deleted resolver offers an explicit new chat instead of opening the same
   click(button('Start a new chat'))
   await find(view, 'Update repair repair-2')
   assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
+})
+
+test('an unavailable status after viewing a deleted resolver offers a read-only recheck', async () => {
+  const { view, button, calls, missingChats, holdStatus } = controllerFixture({
+    state: 'conflict', conflict_chat_id: 'repair-1',
+  })
+  missingChats.add('repair-1')
+  await act(async () => {})
+  click(button('Finish in chat'))
+  await find(view, 'This update chat is no longer available.')
+  const failRead = holdStatus()
+  click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  await act(async () => { failRead({}, 503) })
+  const reads = calls.filter(path => path === '/platform/status').length
+  assert.equal(button('Start a new chat'), undefined)
+  click(button('Recheck status'))
+  await act(async () => {})
+  assert.equal(calls.filter(path => path === '/platform/status').length, reads + 1)
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+  assert.ok(button('Start a new chat'))
 })
 
 test('a replacement resolver opens even if an intervening status read still names the deleted chat', async () => {
