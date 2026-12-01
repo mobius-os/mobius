@@ -4302,7 +4302,7 @@ export default function ChatView({
   }, [appendToComposer, restoreFiles])
 
   // Restart now on one restart request. Sent once: after a failure the chat
-  // is read once and the panel says whether the press was recorded, is still
+  // is read once and the block says whether the press was recorded, is still
   // offered, or is no longer offered; it is never resent by itself.
   const pressOwnerRestart = useCallback(async ({ request }) => {
     try {

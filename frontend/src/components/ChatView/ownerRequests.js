@@ -4,7 +4,7 @@
 // `local` is this tab's part: drafts, the files attached to them (`files`,
 // the upload chips, each grouped by its request id), what it sent or pressed,
 // and refusals.
-// Every entry the panel draws has exactly one of these states.
+// Every entry the block draws has exactly one of these states.
 export const OFFERED = 'offered' // open, nothing typed or picked
 export const DRAFTED = 'drafted' // open, with an answer for this revision
 export const UPDATED = 'updated' // open, with a draft typed for an older revision
@@ -67,7 +67,7 @@ function openState(request, local) {
 }
 
 /**
- * What the panel shows: `entries` in place order, each `{ id, index, request,
+ * What the block shows: `entries` in place order, each `{ id, index, request,
  * state, answer, files, note }`, and the shared Submit's `{ visible, ready,
  * count, total, label }`. `answer` and `files` are what the entry shows as
  * picked, typed and attached: the draft while open, what was sent once sent. An entry this tab settled stays where
