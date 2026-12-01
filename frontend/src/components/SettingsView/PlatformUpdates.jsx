@@ -94,14 +94,14 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
-  function showRepairChat(chatId) {
+  function showRepairChat(chatId, fingerprint) {
     if (!chatId || !activeRef.current) return
     if (!previewHostRef?.current) {
       onOpenChat?.(chatId)
       return
     }
     setReview(null)
-    update.followRepairChat?.(chatId)
+    update.followRepairChat?.(chatId, fingerprint)
     setPreviewChatId(chatId)
   }
   async function resolveInPreview(agent) { showRepairChat(await update.resolve(agent)) }
@@ -162,7 +162,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       </div>
       <div className="platform-updates__actions">
         {repairReason ? (
-          <UpdateRepairAction platform={platform} rebuild={rebuild} error={update.error} errorCode={update.errorCode}
+          <UpdateRepairAction preview={update.repairPreview} platform={platform} rebuild={rebuild} error={update.error} errorCode={update.errorCode}
+            confirmedRepair={update.repair}
             onRepairReady={onOpenChat ? showRepairChat : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
         ) : (

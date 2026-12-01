@@ -130,7 +130,7 @@ export default function UpdateReviewModal({
   async function handleApply() {
     applyAttemptedRef.current = true
     const plan = { plan_id: preview.plan_id, current_sha: preview.current_sha,
-      target_sha: preview.target_sha, image_digest: preview.image_digest }
+      target_sha: preview.target_sha, image_digest: preview.image_digest, preview }
     const result = await (reviewedUpdateUsesContainerRebuild(preview) ? onRebuild(plan) : onApply(plan))
     if (result?.state === 'conflict' || result?.state === 'rolled_back') setResultState(result.state)
     // The request owner returns ok only for an explicit accepted domain outcome.

@@ -92,7 +92,7 @@ export default function useAgentRepair({
         archiveOnGoalComplete,
       })
       if (controllerRef.current === controller && !controller.signal.aborted) {
-        if (onRepairReady) onRepairReady(result.chatId)
+        if (onRepairReady) onRepairReady(result.chatId, fingerprint)
         else window.location.assign(result.href)
       }
     } catch (error) {

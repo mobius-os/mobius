@@ -76,13 +76,17 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [progress, setProgress] = useState(null)
   const [reconnect, setReconnect] = useState(null)
   const [slow, setSlow] = useState(false)
-  const [repairChatId, followRepairChat] = useState(null)
+  const [failedUpdate, setFailedUpdate] = useState(null)
+  const [repair, setRepair] = useState(null)
   const pending = useRef(false)
   // Reads and confirmed action results share a sequence. A passive request
   // can be in flight when Check, Apply, or a replacement commits newer state.
   const platformRead = useRef(0)
   const rebuildRead = useRef(0)
   const busy = phase !== 'idle' || rebuildIsActive(rebuild) || !!reconnect
+  const clearError = useCallback(() => {
+    setError(''); setErrorCode(''); setFailedUpdate(null)
+  }, [])
 
   const refreshPlatform = useCallback(async ({ preserveCurrentOnFailure = false } = {}) => {
     const read = ++platformRead.current
@@ -120,9 +124,14 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     void refreshRebuild()
   }, [refreshPlatform, refreshRebuild])
 
-  const forgetRepairChat = useCallback(chatId => {
-    followRepairChat(previous => previous === chatId ? null : previous)
+  const followRepairChat = useCallback((chatId, fingerprint = null) => {
+    setRepair(previous => previous?.chatId === chatId && previous.fingerprint === fingerprint
+      ? previous : { chatId, fingerprint })
   }, [])
+  const forgetRepairChat = useCallback(chatId => {
+    setRepair(previous => previous?.chatId === chatId ? null : previous)
+  }, [])
+  const repairChatId = repair?.chatId
   useEffect(() => {
     if (!active || !repairChatId) return undefined
     // The repair outlives its preview. Reopening the system stream also
@@ -131,6 +140,17 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     refreshUpdateStatus()
     return unsubscribe
   }, [active, repairChatId, refreshUpdateStatus])
+
+  useEffect(() => {
+    // A chat event is a reason to read status, not proof the repair worked.
+    // Retire this error only after the actual reviewed target is current.
+    const target = failedUpdate?.preview.target_sha
+    if (!target || busy || platform?.status_unavailable || platform?.state !== 'up_to_date'
+      || platform.unfinished_update || platform.contained_upstream_sha !== target) return
+    if (rebuild?.state === 'needs_recovery' || (failedUpdate.kind === 'rebuild'
+      && (rebuild?.status_unavailable || rebuild?.state !== 'succeeded' || rebuild.expected_sha !== target))) return
+    clearError()
+  }, [busy, clearError, failedUpdate, platform, rebuild])
 
   useEffect(() => {
     if (!active) return
@@ -229,7 +249,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         ++platformRead.current
         setPlatform(body)
         cachePlatform(body)
-        setError(''); setErrorCode('')
+        clearError()
         return body
       })(),
       (async () => {
@@ -251,11 +271,16 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     return results[0].status === 'fulfilled' ? results[0].value : null
   }
 
-  async function execute(plan, kind) {
+  async function execute({ preview, ...plan }, kind) {
     if (pending.current || busy) return { ok: false }
     pending.current = true
     setPhase(kind === 'rebuild' ? 'rebuilding' : 'applying')
-    setError(''); setErrorCode(''); setProgress(null); setCheckResult('')
+    clearError()
+    // Keep the reviewed evidence across opening and closing the preview. The
+    // Settings card and review dialog must retry the same blocker, not create
+    // separate repair attempts from two different summaries.
+    if (preview) setFailedUpdate({ kind, preview })
+    setProgress(null); setCheckResult('')
     const requestedAt = Date.now()
     const previousOperationId = rebuild?.operation_id
     const before = kind === 'rebuild' ? await health() : null
@@ -326,7 +351,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   async function restart() {
     if (pending.current || busy) return
     pending.current = true
-    setPhase('restarting'); setError(''); setErrorCode(''); setSlow(false)
+    setPhase('restarting'); clearError(); setSlow(false)
     const before = await health()
     try {
       await responseBody(await api.admin.restart())
@@ -347,7 +372,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     try {
       const agent = selectedAgent?.model ? selectedAgent : await chooseAgent()
       if (!agent) return null
-      setPhase('resolving'); setError('')
+      setPhase('resolving'); clearError()
       const body = await responseBody(await api.platform.conflictResolverChat({ agent }))
       if (body?.chat_id) return body.chat_id
       setError('Möbius did not return a repair chat. Check the update status before trying again.')
@@ -364,7 +389,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       // An existing update keeps its owning chat and agent across recovery.
       const agent = platform?.conflict_chat_id ? null : await chooseAgent()
       if (!platform?.conflict_chat_id && !agent) return null
-      setPhase('resolving'); setError('')
+      setPhase('resolving'); clearError()
       const body = await responseBody(await api.platform.conflictResolverChat({ resume: true, ...(agent ? { agent } : {}) }))
       if (body?.chat_id) return body.chat_id
       setError('Möbius did not return a repair chat. Check the update status before trying again.')
@@ -378,7 +403,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   async function cancel() {
     if (pending.current || busy) return false
     pending.current = true
-    setPhase('cancelling'); setError('')
+    setPhase('cancelling'); clearError()
     try {
       await responseBody(await api.platform.cancelUnfinishedUpdate())
       await refreshPlatform()
@@ -393,7 +418,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   async function keepSettling() {
     if (pending.current || busy) return
     pending.current = true
-    setPhase('cancelling'); setError('')
+    setPhase('cancelling'); clearError()
     try {
       await responseBody(await api.platform.keepSettlingUpdate())
       await refreshPlatform()
@@ -407,7 +432,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   async function withdrawHostRequest() {
     if (pending.current) return
     pending.current = true
-    setPhase('cancelling'); setError(''); setErrorCode('')
+    setPhase('cancelling'); clearError()
     try {
       const body = await responseBody(await api.admin.withdrawRebuildRequest())
       if (body && typeof body.state === 'string') {
@@ -419,12 +444,14 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     finally { pending.current = false; setPhase('idle') }
   }
 
-  const clearError = useCallback(() => { setError(''); setErrorCode('') }, [])
+  const currentTarget = platform?.unfinished_update?.target_sha
+  const repairPreview = failedUpdate && (!currentTarget || currentTarget === failedUpdate.preview.target_sha)
+    ? failedUpdate.preview : null
 
   return {
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
     withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshUpdateStatus,
-    followRepairChat, forgetRepairChat,
+    followRepairChat, forgetRepairChat, repairPreview, repair,
   }
 }

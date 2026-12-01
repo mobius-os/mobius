@@ -3,7 +3,7 @@ import useAgentRepair from '../../hooks/useAgentRepair.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 
-export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, disabled, buttonRef, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, disabled, buttonRef, confirmedRepair, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const evidence = platformUpdateRepairEvidence({ preview, platform, rebuild, error, errorCode })
   const fingerprint = platformUpdateRepairFingerprint(evidence)
@@ -11,8 +11,10 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
     surfaceKey: 'platform-update', fingerprint,
     prompt: buildPlatformUpdateRepairPrompt(evidence),
   })
-  const canReopen = onRepairReady && attempt?.phase === 'agent-directed' && attempt.chatId
+  const confirmedChatId = confirmedRepair?.fingerprint === fingerprint ? confirmedRepair.chatId : null
+  const canReopen = onRepairReady && (confirmedChatId || attempt?.phase === 'agent-directed' && attempt.chatId)
   const start = async () => {
+    if (confirmedChatId && onRepairReady) return onRepairReady(confirmedChatId, fingerprint)
     const agent = attempt?.agent || await chooseAgent()
     if (!agent) return
     await repair({ agent, archiveOnGoalComplete: true, onRepairReady })

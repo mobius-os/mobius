@@ -6,6 +6,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { click, mount, unmountAll } from '../../components/ChatView/__tests__/mountedRender.js'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
+Object.assign(window, { setTimeout, clearTimeout })
+
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'update-preview-transcript-fixture',
   transform(_source, id) {
@@ -13,7 +15,6 @@ const vite = await createSsrRenderServer({ plugins: [{
       if (msg.id === 'unrenderable') throw new Error('Unrenderable fixture message')
       return null
     }`
-    if (id.endsWith('/SettingsView/UpdateReviewModal.jsx')) return 'export default function Review() { return null }'
     if (id.endsWith('/SettingsView/useUpdateAgentChoice.jsx')) return `export default function useChoice() {
       return { chooseAgent: async () => ({ model: 'example-model' }) }
     }`
@@ -25,9 +26,12 @@ const { notifyChatRun, notifyChatRunsReopened } = await vite.ssrLoadModule('/src
 const { default: usePlatformUpdates } = await vite.ssrLoadModule('/src/components/SettingsView/usePlatformUpdates.js')
 const { platformStatusQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const originalFetch = globalThis.fetch
+const originalSessionStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
 afterEach(() => {
   unmountAll()
   globalThis.fetch = originalFetch
+  if (originalSessionStorage) Object.defineProperty(globalThis, 'sessionStorage', originalSessionStorage)
+  else delete globalThis.sessionStorage
 })
 after(() => vite.close())
 
@@ -105,12 +109,19 @@ test('hiding Settings closes the preview and does not revive it when returning',
 })
 
 const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
+const reviewedTarget = 'b'.repeat(40)
 function controllerFixture(initialPlatform) {
   let platform = initialPlatform
   let holdStatus
   const calls = []
   const repairRequests = new Map()
   const sentRepairs = new Set()
+  const sessionValues = new Map()
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: key => sessionValues.get(key) ?? null,
+    setItem: (key, value) => sessionValues.set(key, value),
+    removeItem: key => sessionValues.delete(key),
+  } })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   globalThis.fetch = async (target, options) => {
     const path = String(target).split('/api').at(-1)
@@ -130,7 +141,14 @@ function controllerFixture(initialPlatform) {
       return reply({ chat_id: 'repair-1' })
     }
     if (path === '/platform/check') return reply({ state: 'up_to_date' })
-    if (path === '/platform/apply') return reply({ detail: 'Example apply error' }, 409)
+    if (path.startsWith('/platform/update-preview?')) return reply({
+      actionable: true, plan_id: 'reviewed-plan', target_sha: reviewedTarget,
+      current_sha: 'a'.repeat(40), activation: { level: 'live', required_actions: [] },
+    })
+    if (path === '/platform/apply') {
+      assert.equal('preview' in JSON.parse(options.body), false, 'repair evidence never changes the Apply request')
+      return reply({ detail: 'Example apply error' }, 409)
+    }
     if (path === '/platform/update-progress') return reply({})
     if (path === '/admin/rebuild') return reply({ state: 'idle' })
     if (path === '/version') return reply({})
@@ -233,6 +251,36 @@ test('a different update target asks for a new repair instead of opening the old
   await find(view, 'Update repair agent-2')
   assert.equal(repairRequests.size, 2)
   assert.equal(sentRepairs.size, 2)
+})
+
+test('a failed Apply and Settings share the reviewed repair until its target is current', async () => {
+  const { view, update, button, setPlatform, repairRequests, sentRepairs } = controllerFixture({
+    state: 'ready', available: true, contained_upstream_sha: 'a'.repeat(40),
+  })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Apply update'))
+  await act(async () => {})
+  click(button('Fix with an agent'))
+  const closePreview = () => click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  await find(view, 'Update repair agent-1')
+  closePreview()
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  closePreview()
+  assert.equal(repairRequests.size, 1)
+  assert.equal(sentRepairs.size, 1)
+
+  setPlatform({ state: 'up_to_date', contained_upstream_sha: 'c'.repeat(40) })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.equal(update().error, 'Example apply error', 'a different installed revision is not proof')
+  assert.ok(button('Check again'))
+
+  setPlatform({ state: 'up_to_date', contained_upstream_sha: reviewedTarget })
+  await act(async () => { notifyChatRun('agent-1') })
+  assert.equal(update().error, '')
+  assert.ok(button('Check for updates'), 'the reviewed target no longer offers the previous repair')
 })
 
 test('an unrenderable preview leaves Settings available with a direct repair link', async () => {
