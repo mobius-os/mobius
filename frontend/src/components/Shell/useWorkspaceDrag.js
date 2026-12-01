@@ -534,6 +534,7 @@ export default function useWorkspaceDrag({
               held,
               isTouch,
               pinned: srcEl.hasAttribute('data-pinned-key'),
+              strip: !!srcEl.closest('[data-drawer-hscroll]'),
             })
             if (intent === 'pending') return
             if (intent === 'yield' && isTouch && srcEl.hasAttribute('data-pinned-key')) {

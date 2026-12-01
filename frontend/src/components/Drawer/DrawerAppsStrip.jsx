@@ -5,7 +5,7 @@ import AppIcon from '../AppIcon.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import { drawerNameMaxLength } from './drawerRename.js'
-import { appTileLabel, reconcileStripOrder, wheelRowScrollDelta } from './drawerInformationArchitecture.js'
+import { appTileLabel, appTileMarker, reconcileStripOrder, wheelRowScrollDelta } from './drawerInformationArchitecture.js'
 import { PRESS_DRAG_HOLD_MS } from '../Shell/dragController.js'
 
 const STORAGE_KEY = 'mobius.drawer.appsExpanded'
@@ -13,6 +13,13 @@ const ORDER_KEY = 'mobius.drawer.appsOrder'
 const TILE = 48
 // Fixed spacing between icons; it never stretches with the sidebar width.
 const GAP = 10
+// Widest an edge fade grows, in px.
+const EDGE_FADE = 40
+// A wheel glide closes about 63% of its remaining distance every this many ms.
+// It eases toward a target that later notches move, so it never restarts.
+const WHEEL_EASE_MS = 60
+// Wheel deltas below this are a trackpad's continuous stream: applied at once.
+const WHEEL_STREAM_PX = 30
 
 function readOrder() {
   try {
@@ -78,6 +85,7 @@ function DrawerAppTile({
     }
   }, [drawerRowGesturesRef, gestureKey])
 
+  const marker = appTileMarker({ needsYou, fresh, building })
   return (
     <button
       ref={buttonRef}
@@ -105,9 +113,7 @@ function DrawerAppTile({
       onKeyDown={openMenuFromKey}
     >
       <AppIcon item={app} label={name} className="drawer__apps-card-icon" />
-      {needsYou && <span className="drawer__apps-card-dot drawer__apps-card-dot--needs" aria-hidden="true" />}
-      {!needsYou && fresh && <span className="drawer__apps-card-dot drawer__apps-card-dot--new" aria-hidden="true" />}
-      {building && <span className="drawer__apps-card-dot drawer__apps-card-dot--building" aria-hidden="true" />}
+      {marker && <span className={`drawer__apps-card-dot drawer__apps-card-dot--${marker}`} aria-hidden="true" />}
     </button>
   )
 }
@@ -156,17 +162,18 @@ export default function DrawerAppsStrip({
   const byId = new Map(recentApps.map(app => [String(app.id), app]))
   const apps = order.map(id => byId.get(id)).filter(Boolean)
   const [perRow, setPerRow] = useState(6)
-  const [rowWidth, setRowWidth] = useState(null)
   const rowRef = useRef(null)
-  // Which edges of the collapsed, horizontally scrolling row have more apps
-  // beyond them; those edges fade out to show the row scrolls.
-  const [edges, setEdges] = useState({ start: false, end: false })
+  // Each edge of the collapsed row fades over as far as the row can still
+  // scroll that way, up to EDGE_FADE, so the fade follows the scroll smoothly
+  // instead of switching on and off. Written straight to the element: it
+  // changes every scroll frame and nothing else renders from it.
   const updateEdges = useCallback(() => {
     const row = rowRef.current
     if (!row) return
-    const start = row.scrollLeft > 6
-    const end = row.scrollLeft + row.clientWidth < row.scrollWidth - 6
-    setEdges(current => (current.start === start && current.end === end ? current : { start, end }))
+    const start = Math.max(0, Math.min(EDGE_FADE, row.scrollLeft))
+    const end = Math.max(0, Math.min(EDGE_FADE, row.scrollWidth - row.clientWidth - row.scrollLeft))
+    row.style.setProperty('--fade-start', `${start}px`)
+    row.style.setProperty('--fade-end', `${end}px`)
   }, [])
   const hasApps = apps.length > 0
   // App name label: positioned in the section from the icon's rectangle and
@@ -198,21 +205,28 @@ export default function DrawerAppsStrip({
     el.style.top = `${tip.top - el.offsetHeight}px`
   }, [tip])
 
-  // Finger drag for the collapsed row. iOS Safari will not natively pan a
-  // sideways scroller inside the drawer (whose own touch handling reserves
-  // horizontal swipes), so the row follows the finger itself and glides on
-  // release. Where the browser does take over natively it sends
-  // pointercancel and this stands down. A press held past the shared drag
-  // stage belongs to the drag controller (lift into the workspace, or the
-  // menu), so the row only pans for a swipe that starts before it.
+  // Finger or mouse drag for the collapsed row. iOS Safari will not natively
+  // pan a sideways scroller inside the drawer (whose own touch handling
+  // reserves horizontal swipes), and a mouse never pans one, so the row
+  // follows the pointer itself and glides on release. Where the browser does
+  // take over natively it sends pointercancel and this stands down. Movement
+  // mostly up or down, or a touch held past the shared drag stage, belongs to
+  // the drag controller (lift into the workspace, or the menu), so the row
+  // only pans a sideways move (for a touch, one that starts before the hold).
   const dragRef = useRef(null)
   const glideRef = useRef(0)
+  // An in-flight wheel glide: where it is heading and where it is now.
+  const wheelGlideRef = useRef(null)
+  // The click that ends a mouse pan must not open the app under the pointer.
+  const swallowClickRef = useRef(false)
   function stopGlide() {
     cancelAnimationFrame(glideRef.current)
     glideRef.current = 0
+    wheelGlideRef.current = null
   }
   function onRowPointerDown(event) {
-    if (expanded || event.pointerType === 'mouse') return
+    swallowClickRef.current = false
+    if (expanded || (event.pointerType === 'mouse' && event.button !== 0)) return
     const row = rowRef.current
     if (!row) return
     stopGlide()
@@ -239,11 +253,14 @@ export default function DrawerAppsStrip({
         if (Math.abs(dy) > 10) dragRef.current = null
         return
       }
-      if (performance.now() - drag.downAt >= PRESS_DRAG_HOLD_MS) {
+      if (event.pointerType !== 'mouse' && performance.now() - drag.downAt >= PRESS_DRAG_HOLD_MS) {
         dragRef.current = null
         return
       }
       drag.moving = true
+      if (event.pointerType === 'mouse') {
+        try { row.setPointerCapture(event.pointerId) } catch { /* capture optional */ }
+      }
     }
     const now = performance.now()
     const dt = Math.max(1, now - drag.lastT)
@@ -259,10 +276,11 @@ export default function DrawerAppsStrip({
     dragRef.current = null
     if (!drag.moving || !row) return
     if (event.type === 'pointercancel') return
-    // The lifted finger must not also open the app under it. The drawer's
-    // one-shot suppressor swallows only that touch click; any new press or
-    // key retires it.
-    suppressReleaseClick?.()
+    // The lifted finger or released button must not also open the app under
+    // it. The drawer's one-shot suppressor swallows only a touch click; the
+    // row swallows a mouse click itself. Any new press retires either.
+    if (event.pointerType === 'mouse') swallowClickRef.current = true
+    else suppressReleaseClick?.()
     let velocity = -drag.velocity * 16 // px per frame
     const step = () => {
       velocity *= 0.94
@@ -278,17 +296,56 @@ export default function DrawerAppsStrip({
   useEffect(() => stopGlide, [])
 
   // A mouse wheel scrolls the collapsed row sideways while the row can still
-  // move that way; at either end the wheel scrolls the sidebar as usual.
-  // Registered natively because React's wheel listener is passive.
+  // move that way; at either end the wheel scrolls the sidebar as usual. A
+  // notch is a large jump, so the row eases toward it; later notches move the
+  // same glide's target rather than restarting it (a restarted smooth scroll
+  // begins slowly each time, which stutters). A trackpad's small continuous
+  // deltas apply at once. Registered natively because React's wheel listener
+  // is passive.
   useEffect(() => {
     const row = rowRef.current
     if (!row || expanded) return undefined
+    const step = (now) => {
+      const glide = wheelGlideRef.current
+      if (!glide) return
+      const dt = Math.min(64, now - glide.at)
+      glide.at = now
+      glide.position += (glide.target - glide.position) * (1 - Math.exp(-dt / WHEEL_EASE_MS))
+      if (Math.abs(glide.target - glide.position) < 1) glide.position = glide.target
+      row.scrollLeft = glide.position
+      if (glide.position === glide.target) {
+        wheelGlideRef.current = null
+        glideRef.current = 0
+        return
+      }
+      glideRef.current = requestAnimationFrame(step)
+    }
     const onWheel = (event) => {
       const delta = wheelRowScrollDelta(event, row)
       if (!delta) return
       event.preventDefault()
-      stopGlide()
-      row.scrollLeft += delta
+      const max = row.scrollWidth - row.clientWidth
+      const clamp = value => Math.max(0, Math.min(max, value))
+      let glide = wheelGlideRef.current
+      if (!glide) {
+        stopGlide()
+        glide = { target: row.scrollLeft, position: row.scrollLeft, at: performance.now() }
+      }
+      glide.target = clamp(glide.target + delta)
+      const instant = Math.abs(delta) < WHEEL_STREAM_PX
+        || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      if (instant) glide.position = clamp(glide.position + delta)
+      if (glide.position === glide.target) {
+        row.scrollLeft = glide.position
+        stopGlide()
+        return
+      }
+      if (instant) row.scrollLeft = glide.position
+      wheelGlideRef.current = glide
+      if (!glideRef.current) {
+        glide.at = performance.now()
+        glideRef.current = requestAnimationFrame(step)
+      }
     }
     row.addEventListener('wheel', onWheel, { passive: false })
     return () => row.removeEventListener('wheel', onWheel)
@@ -339,17 +396,12 @@ export default function DrawerAppsStrip({
     const host = row?.parentElement
     if (!row || !host) return undefined
     const measure = () => {
-      // Measure the section (not the row, whose width we set below); the row's
-      // 4px side padding is not room for a tile.
+      // The row's 4px side padding is not room for a tile.
       const width = host.clientWidth - 8
-      const fit = Math.max(2, Math.floor((width + GAP) / (TILE + GAP)))
-      setPerRow(fit)
-      // The collapsed row grows and shrinks in whole-icon steps, always ending
-      // half-way through the next icon, so resizing the sidebar never slides a
-      // partial icon along the faded edge.
-      const full = Math.max(1, Math.floor((width - TILE / 2) / (TILE + GAP)))
-      setRowWidth(full * (TILE + GAP) + TILE / 2 + 8)
-      setVisibleCount(full)
+      setPerRow(Math.max(2, Math.floor((width + GAP) / (TILE + GAP))))
+      // The collapsed row fills the sidebar and fades wherever its edge falls;
+      // icons clear of that fade count as visible.
+      setVisibleCount(Math.max(1, Math.floor((width - EDGE_FADE + GAP) / (TILE + GAP))))
       updateEdges()
     }
     measure()
@@ -431,19 +483,20 @@ export default function DrawerAppsStrip({
       )}
       {apps.length > 0 && <ul
         ref={rowRef}
-        className={[
-          'drawer__apps-card-grid',
-          expanded ? 'drawer__apps-card-grid--expanded' : 'drawer__apps-card-grid--row',
-          !expanded && edges.start ? 'drawer__apps-card-grid--fade-start' : '',
-          !expanded && edges.end ? 'drawer__apps-card-grid--fade-end' : '',
-        ].filter(Boolean).join(' ')}
-        style={!expanded && rowWidth ? { width: `${rowWidth}px` } : undefined}
+        className={`drawer__apps-card-grid drawer__apps-card-grid--${expanded ? 'expanded' : 'row'}`}
         onScroll={expanded ? undefined : () => { hideTip(); updateEdges() }}
         data-drawer-hscroll={expanded ? undefined : ''}
         onPointerDown={onRowPointerDown}
         onPointerMove={onRowPointerMove}
         onPointerUp={onRowPointerEnd}
         onPointerCancel={onRowPointerEnd}
+        onClickCapture={(event) => {
+          // A keyboard activation (detail 0) is never the end of a pan.
+          if (!swallowClickRef.current || event.detail === 0) return
+          swallowClickRef.current = false
+          event.stopPropagation()
+          event.preventDefault()
+        }}
       >
         {apps.map((app, index) => (
           <li key={app.id}>

@@ -51,6 +51,16 @@ test('touchTabMoveIntent reserves every pre-hold tab move for scrolling', () => 
   assert.equal(PRE_HOLD_MOVE_PX, 8)
 })
 
+test('an Apps-row icon pans its row on a sideways mouse drag and lifts when moved off it', () => {
+  const strip = { strip: true }
+  assert.equal(drawerRowMoveIntent(3, 0, strip), 'pending')
+  assert.equal(drawerRowMoveIntent(9, 2, strip), 'yield', 'sideways right pans the row')
+  assert.equal(drawerRowMoveIntent(-9, 2, strip), 'yield', 'sideways left pans the row')
+  assert.equal(drawerRowMoveIntent(2, 9, strip), 'workspace', 'moving off the row lifts the icon')
+  assert.equal(drawerRowMoveIntent(9, 2, { ...strip, isTouch: true, held: true }), 'workspace',
+    'a held touch still lifts the icon')
+})
+
 test('drawerRowMoveIntent resolves one gesture without competing owners', () => {
   const touchPin = { isTouch: true, pinned: true }
   assert.equal(drawerRowMoveIntent(2, 2, touchPin), 'pending')
