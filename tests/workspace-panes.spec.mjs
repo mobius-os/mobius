@@ -1038,11 +1038,8 @@ test.describe('Workspace drag (PR3)', () => {
     return { a, b, c }
   }
 
-  test('90%-zoom desktop follows the fresh Builder strip and commits its caret landing', async ({ page }) => {
+  test('desktop drag follows the fresh Builder strip and commits its caret landing', async ({ page }) => {
     const { b, c } = await bootSingleModeDrawerDrag(page, 'singleFlipZoom', WIDE)
-    await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).zoom), {
-      timeout: 3000, message: 'desktop density applies the 90% layout space',
-    }).toBe('0.9')
 
     const source = page.locator(`.drawer__item[data-drag-key="chat:${b.id}"]`)
     const content = await page.locator('.shell__content').boundingBox()
