@@ -1539,9 +1539,7 @@
   flex: 0 0 14px;
   width: 14px;
   height: 14px;
-  /* Activity glyphs carry the accent so the tool lane reads as one system;
-     the label next to them stays muted. */
-  color: var(--accent-text);
+  color: var(--muted); /* CONTRACT: low-contrast structural glyphs */
 }
 .chat__tool-icon--running { color: var(--accent); /* CONTRACT: vivid accent marks the active child step */ }
 
@@ -2162,7 +2160,7 @@
   flex-shrink: 0;
   width: 14px;
   height: 14px;
-  color: var(--accent-text); /* the same accent as the tool glyphs */
+  color: var(--muted); /* CONTRACT: low-contrast status glyph */
 }
 
 .chat__activity-label {
@@ -2841,6 +2839,11 @@
 .chat__input-row {
   --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
   --composer-backdrop-blur: 16px;
+}
+/* A wide desktop pane has more open space around the field, where the strong
+   phone blur reads as an opaque slab; a pointer device gets a lighter frost. */
+@media (hover: hover) and (pointer: fine) {
+  .chat__input-row { --composer-backdrop-blur: 6px; }
 }
 .chat__pill,
 .chat__plus {
