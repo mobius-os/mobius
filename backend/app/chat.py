@@ -6252,11 +6252,12 @@ async def _run_chat_impl_with_db(
   # A shared project's chats run in the same room (app.project_agent_access).
   room_app = room_role = room_project = None
   if chat_row is not None and chat_row.created_by_app_id is not None:
-    from app.agent_roles import confined_role_for_app, effective_grant, record_run_grant
+    from app.agent_roles import confined_role_for_chat, effective_grant, record_run_grant
     room_app = db.get(models.App, chat_row.created_by_app_id)
-    room_role = confined_role_for_app(room_app)
+    # The chat's own narrower access, if the app started it with one.
+    room_role = confined_role_for_chat(room_app, chat_row)
     # A change of the app's grant stops this run (stop_runs_outside_grant).
-    record_run_grant(chat_id, effective_grant(room_app))
+    record_run_grant(chat_id, effective_grant(room_app, chat_row))
   elif chat_row is not None and chat_row.project_id is not None and run_policy is None:
     from app import project_agent_access
     from app.agent_roles import record_run_grant

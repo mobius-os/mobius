@@ -7536,6 +7536,18 @@ def _add_autopilot_owner_choices(eng) -> None:
       ))
 
 
+def _add_chat_agent_access(eng) -> None:
+  """Let an app start one chat with narrower access; existing chats keep their app's."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  if "agent_access" not in {c["name"] for c in inspector.get_columns("chats")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN agent_access JSON NULL"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7673,6 +7685,7 @@ _SCHEMA_MIGRATIONS = (
   ("0113_live_copy_columns", _add_live_copy_columns),
   ("0114_autopilot_owner_choices", _add_autopilot_owner_choices),
   ("0115_owner_block_projection", _add_owner_block_projection),
+  ("0116_chat_agent_access", _add_chat_agent_access),
 )
 
 

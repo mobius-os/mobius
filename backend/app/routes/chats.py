@@ -3573,6 +3573,9 @@ class AppChatCreate(BaseModel):
   scope_label: str | None = Field(default=None, max_length=_CHAT_SCOPE_LABEL_MAX)
   owner_visible: bool = False
   archive_on_goal_complete: bool = False
+  # Narrower reach for this one chat's agents than the app's own role, fixed
+  # at creation (agent_roles.normalize_chat_access); None keeps the app's.
+  agent_access: dict | None = None
 
   @field_validator("project_id")
   @classmethod
@@ -3901,6 +3904,31 @@ def create_app_chat(
   }
 
 
+def _app_chat_access(requested: dict | None, app_id: int, db: Session) -> dict | None:
+  """Validate a requested narrower access for one app chat.
+
+  An app may only narrow: the access must be within the role the owner
+  accepted for the app, so a chat can never reach more than its app does.
+  """
+  if requested is None:
+    return None
+  from app.agent_roles import AgentRole, normalize_chat_access, role_from_contract
+  try:
+    access = normalize_chat_access(requested)
+  except ValueError as exc:
+    raise HTTPException(status_code=422, detail=str(exc)) from exc
+  app_role = role_from_contract(
+    getattr(db.get(models.App, app_id), "capability_contract", None)
+  )
+  wanted = AgentRole(access["scope"], tuple(access["allow_tools"]), "")
+  if app_role is not None and not app_role.covers(wanted):
+    raise HTTPException(
+      status_code=422,
+      detail="agent_access can only narrow this app's own agent access.",
+    )
+  return access
+
+
 def _add_app_chat(
   body: AppChatCreate, app_id: int, db: Session,
 ) -> models.Chat:
@@ -3934,10 +3962,11 @@ def _add_app_chat(
     ) or default_provider
   if provider not in providers.PROVIDERS:
     raise HTTPException(status_code=422, detail=f"unknown provider: {provider}")
-  from app.agent_roles import ROOM_PROVIDERS, confined_role_for_app
+  from app.agent_roles import ROOM_PROVIDERS, chat_access_role
+  agent_access = _app_chat_access(body.agent_access, app_id, db)
   if (
     provider not in ROOM_PROVIDERS
-    and confined_role_for_app(db.get(models.App, app_id))
+    and chat_access_role(db.get(models.App, app_id), agent_access)
   ):
     raise HTTPException(
       status_code=422,
@@ -3975,6 +4004,7 @@ def _add_app_chat(
     provider=provider,
     agent_settings_json=agent_settings,
     created_by_app_id=app_id,
+    agent_access=agent_access,
   )
   _merge_app_chat_settings(
     chat,
@@ -4054,6 +4084,21 @@ def _resolve_scoped_start(
   return "started", binding, chat
 
 
+def _require_same_access(
+  chat: models.Chat, requested: dict | None, app_id: int, db: Session,
+) -> None:
+  """A reused scope keeps the access its chat was created with, so a start
+  asking for different access is refused rather than silently answered by a
+  chat that reaches more (or less) than the app asked for."""
+  if chat.agent_access != _app_chat_access(requested, app_id, db):
+    raise HTTPException(status_code=409, detail={
+      "code": "access_mismatch",
+      "chat_id": chat.id,
+      "message": "This scope's chat was started with different agent access; "
+                 "use a new scope for the new access.",
+    })
+
+
 def _scope_cancelled(chat_id: str | None) -> HTTPException:
   return HTTPException(status_code=409, detail={
     "code": "scope_cancelled",
@@ -4107,6 +4152,8 @@ async def start_scoped_app_chat(
         outcome = state
         failure = "scope_cancelled"
         raise _scope_cancelled(chat_id)
+      if state in ("started", "pending"):
+        _require_same_access(chat, body.agent_access, app_id, db)
       if state == "started":
         outcome = "reused"
         return {"chat_id": chat_id, "outcome": outcome, "response": None}

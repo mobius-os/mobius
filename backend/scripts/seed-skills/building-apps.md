@@ -1554,6 +1554,16 @@ the app's permission popup, and Möbius enforces it outside the agent:
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.
+- **One chat with less reach.** `POST /api/app-chats/start` (and
+  `POST /api/app-chats`) take an optional
+  `agent_access: {"scope": "tools|read|edit", "allow_tools": [...]}` that
+  confines that one chat, and its helpers, to less than the app's own scope.
+  An app with several kinds of requester uses it, for example a chat bridge
+  giving a colleague web access only while the owner's threads keep Admin.
+  It may only narrow what the owner accepted (otherwise 422), it is fixed when
+  the chat is created, and a reused scope asked for different access answers
+  409 `access_mismatch`. Use a new scope for new access: a narrower agent
+  never inherits a wider chat's transcript.
 
 ---
 

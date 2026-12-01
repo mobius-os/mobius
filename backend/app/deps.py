@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from starlette.requests import HTTPConnection
 
 from app import access_signal, app_consent, auth, browser_access, connect_outbound, models
-from app.agent_roles import PROJECT_CLAIM, AgentKey, confined_role_for_app
+from app.agent_roles import PROJECT_CLAIM, AgentKey, confined_role_for_chat
 from app.app_capabilities import storage_grant
 from app.browser_access import BrowserLineage
 from app.config import get_settings
@@ -566,7 +566,9 @@ def _enforce_app_scope(payload: dict, db: Session) -> models.App | None:
   if not app_consent.session_valid(app, payload.get("consent")):
     raise HTTPException(status_code=401, detail="App has not been approved.")
   key = AgentKey.from_claims(payload)
-  if key is not None and not key.matches(confined_role_for_app(app)):
+  if key is not None and not key.matches(confined_role_for_chat(
+    app, db.get(models.Chat, key.chat) if key.chat else None,
+  )):
     # A narrower role (or none) applies from the next request of a run that
     # started under a wider one, not from its next run.
     raise HTTPException(status_code=401, detail="This app's agent access has changed.")

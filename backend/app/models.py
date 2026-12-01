@@ -293,6 +293,10 @@ class Chat(Base):
   # carries the queue, so a browser can ignore a list older than one it has
   # already seen.
   pending_revision = Column(Integer, nullable=False, default=0, server_default="0")
+  # An app chat started with less reach than its app's role
+  # ({"scope", "allow_tools"}; agent_roles.confined_role_for_chat). Set once
+  # at creation and never changed; None runs with the app's own access.
+  agent_access = Column(JSON, nullable=True, default=None)
   uploads = Column(JSON, nullable=False, default=list)
   deleted_at = Column(DateTime, nullable=True, default=None)
   session_id = Column(String(128), nullable=True, default=None)

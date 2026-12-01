@@ -1,0 +1,218 @@
+"""One app chat may run with less reach than its app.
+
+A Slack bridge with full access gives a colleague's thread only web and one
+other app's tool: the chat's access is fixed when the app starts it, every
+run (and helper) of that chat is confined to it, and an app can never use it
+to reach more than the owner accepted for the app.
+"""
+
+import uuid
+
+import pytest
+
+from app import agent_roles, app_consent, auth, chat_writer, models
+from app.agent_roles import AgentKey, AgentRole, chat_access_role
+from app.app_capabilities import contract_from_manifest
+from tests.test_app_chat_scope_identity import _accept_first_turns, _make_app, _start
+
+
+def _contract(scope, *tools):
+  declared = {"scope": scope, "reason": "Answers Slack requests."}
+  if scope != "admin":
+    declared["allow_tools"] = list(tools)
+  return contract_from_manifest({
+    "id": "bridge", "name": "Bridge", "description": "d", "version": "1.0.0",
+    "entry": "index.jsx", "agent": declared,
+  })
+
+
+class _App:
+  def __init__(self, contract):
+    self.capability_contract = contract
+
+
+LIMITED = {"scope": "tools", "allow_tools": ["review-bot.queue_review", "web"]}
+
+
+def test_a_full_access_apps_chat_runs_confined_to_its_own_access():
+  role = chat_access_role(_App(_contract("admin")), LIMITED)
+  assert role is not None and role.grant == "tools+review-bot.queue_review+web"
+
+
+def test_an_app_without_chat_access_keeps_its_own_role():
+  assert chat_access_role(_App(_contract("admin")), None) is None
+  assert chat_access_role(_App(_contract("read", "web")), None).grant == "read+web"
+
+
+def test_a_chat_never_reaches_beyond_its_apps_current_role():
+  # Stored when the app reached more; the app has since been narrowed.
+  role = chat_access_role(
+    _App(_contract("read", "web")), {"scope": "edit", "allow_tools": ["web", "notify"]}
+  )
+  assert role.grant == "read+web"
+
+
+@pytest.mark.parametrize("stored", [{"scope": "admin"}, {"scope": "x"}, "edit"])
+def test_unreadable_chat_access_never_gains_reach(stored):
+  role = chat_access_role(_App(_contract("admin")), stored)
+  assert role is not None and role.grant == "tools"
+
+
+def _chat(db, app_id):
+  db.expire_all()
+  return db.query(models.Chat).filter(models.Chat.created_by_app_id == app_id).one()
+
+
+def test_an_app_starts_a_chat_with_narrower_access(client, owner_token, db, monkeypatch):
+  app_id, token = _make_app(client, owner_token, "slack-full")
+  _accept_first_turns(monkeypatch)
+  started = _start(client, token, "slack:T1:C1:1.0", agent_access=LIMITED)
+  assert started.status_code == 200, started.text
+  assert _chat(db, app_id).agent_access == {
+    "scope": "tools", "allow_tools": ["review-bot.queue_review", "web"],
+  }
+
+
+def test_an_app_cannot_start_a_chat_reaching_more_than_it_may(
+  client, owner_token, db, monkeypatch
+):
+  app_id, token = _make_app(client, owner_token, "slack-read")
+  app = db.get(models.App, app_id)
+  app.capability_contract = {**(app.capability_contract or {}), **_contract("read", "web")}
+  db.commit()
+  _accept_first_turns(monkeypatch)
+  refused = _start(client, token, "slack:T1:C1:2.0",
+                   agent_access={"scope": "edit", "allow_tools": ["web"]})
+  assert refused.status_code == 422
+  assert "only narrow" in refused.json()["detail"]
+  assert _start(client, token, "slack:T1:C1:2.0",
+                agent_access={"scope": "admin"}).status_code == 422
+
+
+def test_a_reused_scope_never_answers_with_different_access(
+  client, owner_token, db, monkeypatch
+):
+  app_id, token = _make_app(client, owner_token, "slack-reuse")
+  _accept_first_turns(monkeypatch)
+  assert _start(client, token, "slack:T1:C1:3.0", agent_access=LIMITED).status_code == 200
+  again = _start(client, token, "slack:T1:C1:3.0", agent_access=LIMITED)
+  assert again.status_code == 200 and again.json()["outcome"] == "reused"
+  wider = _start(client, token, "slack:T1:C1:3.0")
+  assert wider.status_code == 409
+  assert wider.json()["detail"]["code"] == "access_mismatch"
+
+
+def _key_on_chat(db, app, chat, role, *tools):
+  owner = db.query(models.Owner).first()
+  run = models.ChatRun(id=str(uuid.uuid4()), root_run_id="r", chat_id=chat.id,
+                       status="running", provider="claude")
+  run.root_run_id = run.id
+  db.add(run)
+  db.commit()
+  return auth.create_app_agent_token(
+    app.id, owner.username, owner.token_epoch,
+    app_nonce=app.token_nonce, consent=app_consent.session_id(app),
+    chat_id=chat.id, run_id=run.id,
+    grant=AgentKey.claims_for(AgentRole(role, tuple(tools), "why"), "claude"),
+  )
+
+
+def test_an_agent_key_must_match_its_chats_narrower_access(client, owner_token, db):
+  app_id, _token = _make_app(client, owner_token, "slack-keys")
+  app = db.get(models.App, app_id)
+  chat = chat_writer.create_chat(
+    id=str(uuid.uuid4()), title="Thread", messages=[], created_by_app_id=app_id,
+    agent_access={"scope": "read", "allow_tools": []},
+  )
+  db.add(chat)
+  db.commit()
+  path = f"/api/storage/apps/{app_id}/notes.json"
+  read_key = _key_on_chat(db, app, chat, "read")
+  assert client.get(path, headers={"Authorization": f"Bearer {read_key}"}).status_code != 401
+  edit_key = _key_on_chat(db, app, chat, "edit")
+  wider = client.get(path, headers={"Authorization": f"Bearer {edit_key}"})
+  assert wider.status_code == 401
+  assert "access has changed" in wider.json()["detail"]
+
+
+def test_a_helper_inherits_its_parent_chats_access(client, owner_token, db):
+  from app.delegations import DelegationIntent, _parent_agent_access
+
+  app_id, _token = _make_app(client, owner_token, "slack-helpers")
+  parent = chat_writer.create_chat(
+    id=str(uuid.uuid4()), title="Thread", messages=[], created_by_app_id=app_id,
+    agent_access=LIMITED,
+  )
+  db.add(parent)
+  db.commit()
+  intent = DelegationIntent(
+    app_id=app_id, parent_chat_id=parent.id, parent_root_run_id="r",
+    task_key="look", prompt="Look.", provider="claude", model=None,
+    effort=None, cwd="/data",
+  )
+  assert _parent_agent_access(db, intent) == LIMITED
+
+
+def test_the_run_grant_names_the_chats_access(monkeypatch):
+  app = _App(_contract("admin"))
+  app.deleted_at = None
+  monkeypatch.setattr(app_consent, "dormant", lambda _app: False)
+  monkeypatch.setattr(app_consent, "session_id", lambda _app: "s")
+  chat = type("Chat", (), {"agent_access": LIMITED})()
+  assert agent_roles.effective_grant(app, chat) == "tools+review-bot.queue_review+web@s"
+  assert agent_roles.effective_grant(app) == "admin@s"
+
+
+@pytest.mark.asyncio
+async def test_a_full_access_apps_narrowed_chat_runs_in_a_room(
+  client, owner_token, db, monkeypatch
+):
+  from app import chat as chat_module, chat_queue, claude_sdk_runner, schemas
+  from app.broadcast import create_broadcast, remove_broadcast
+  from app.chat_writer import StartTurn, get_writer
+  from tests.test_retired_provider_sessions import _Provider
+
+  app_id, _token = _make_app(client, owner_token, "slack-room")
+  chat = chat_writer.create_chat(
+    id=str(uuid.uuid4()), title="Thread", messages=[], created_by_app_id=app_id,
+    provider="claude", agent_access=LIMITED,
+  )
+  db.add(chat)
+  db.commit()
+  calls = []
+
+  async def fake_runner(**kwargs):
+    calls.append(kwargs)
+    return {"session_id": "s", "cost_usd": 0.0, "error": None}
+
+  async def fake_complete(**kwargs):
+    kwargs["db"].close()
+    return chat_queue.TerminalDisposition.EMPTY_TERMINAL_CLEARED
+
+  async def fake_metrics(**kwargs):
+    return None
+
+  monkeypatch.setattr(chat_module, "registered_provider", lambda _: _Provider("Claude Code"))
+  monkeypatch.setattr(chat_module, "_complete_turn", fake_complete)
+  monkeypatch.setattr(chat_module, "_record_run_metrics", fake_metrics)
+  monkeypatch.setattr(claude_sdk_runner, "run_claude_sdk_turn", fake_runner)
+  run_id = f"run-{chat.id}"
+  get_writer().submit(StartTurn(
+    chat_id=chat.id, run_token=run_id,
+    user_msg={"role": "user", "content": "Hi.", "ts": 1, "cid": f"m-{chat.id}"},
+    title_source="Hi.", default_provider="claude",
+  )).result(timeout=5)
+  create_broadcast(chat.id)
+  try:
+    await chat_module._run_chat_impl(
+      messages=[schemas.ChatMessage(role="user", content="Hi.")],
+      chat_id=chat.id, session_id=None, provider_id="claude", run_token=run_id,
+    )
+  finally:
+    remove_broadcast(chat.id)
+  [call] = calls
+  room = call["app_room"]
+  assert room is not None and room.role.grant == "tools+review-bot.queue_review+web"
+  claims = auth.decode_access_token(call["base_env"]["AGENT_TOKEN"])
+  assert claims["scope"] == "app" and claims["agent_role"] == "tools"
+  assert set(claims["agent_tools"]) == {"review-bot.queue_review", "web"}

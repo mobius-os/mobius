@@ -134,7 +134,7 @@ async def stop_runs_outside_grant(db: Any, project_id: str) -> bool:
   from app import models
   from app.agent_roles import stop_runs_not_under
 
-  def current(state_db: Any) -> str | None:
+  def current(state_db: Any, _chat_id: str) -> str | None:
     return grant(state_db, state_db.get(models.Project, project_id))
 
   return await stop_runs_not_under(db, models.Chat.project_id == project_id, current)
