@@ -6,14 +6,15 @@ someone presses Commit, so on their own they leave a window in which an
 accepted edit exists only as the file on disk, and the next writer can
 replace it. This store closes that window: **a version is kept here before
 Möbius acknowledges it**, and every writer keeps the version it is about to
-replace, so a replaced edit is never lost (``project_mutations``).
+replace, so a replaced edit is never lost and two edits can always be
+combined from their common base (``project_mutations``).
 
 Contract for writers (callers hold the project's source lock):
 
 - ``keep_file(project_id, target)`` before replacing or deleting a file, and
   ``keep(project_id, content)`` (or ``keep_file`` after writing) for every
-  revision a record names. Every revision a ``ProjectChange`` names is
-  therefore readable with ``read``.
+  revision a record names. Every revision a ``ProjectChange``, clash or
+  live-copy base names is therefore readable with ``read``.
 - Blobs are written (fsynced, renamed, folder fsynced) before the record that
   names them commits, so a crash leaves at worst an orphan, never a record
   that points at nothing.
@@ -169,14 +170,26 @@ class SweepResult:
 
 
 def referenced_revisions(db, project_id: str) -> set[str]:
-  """Every revision a retained change row of this project names (saved and
-  replaced)."""
+  """Every revision a retained record of this project names: change rows
+  (saved, replaced and typed-on revisions), clashes (all their versions,
+  whatever their state), and a live copy's agreed bases."""
   from app import models
   found: set[str | None] = set()
   for row in db.query(
     models.ProjectChange.revision, models.ProjectChange.base_revision,
+    models.ProjectChange.opened_revision,
   ).filter(models.ProjectChange.project_id == project_id):
     found.update(row)
+  clash = models.ProjectEditClash
+  for row in db.query(clash.base_revision, clash.kept_revision, clash.replaced_revision).filter(
+    clash.project_id == project_id,
+  ):
+    found.update(row)
+  found.update(
+    revision for (revision,) in db.query(models.ProjectLiveCopyFile.revision).filter(
+      models.ProjectLiveCopyFile.project_id == project_id,
+    )
+  )
   return {revision for revision in found if revision}
 
 

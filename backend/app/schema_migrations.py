@@ -7470,6 +7470,32 @@ def _add_project_change_base_revision(eng) -> None:
       conn.execute(text("ALTER TABLE project_changes ADD COLUMN base_revision VARCHAR(64)"))
 
 
+def _add_live_copy_columns(eng) -> None:
+  """Live copies: change rows name their write-path transaction and what an
+  edit was typed on when the writer combined it with a newer save first;
+  members name the @handle they joined by; a received invitation says
+  whether it works in a live copy. Older rows: NULL or false."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  wanted = {
+    "project_changes": (("txn_id", "VARCHAR(64)"), ("opened_revision", "VARCHAR(64)")),
+    "project_members": (("handle", "VARCHAR(32)"),),
+    "received_project_invites": (("live_copy", "BOOLEAN NOT NULL DEFAULT 0"),),
+  }
+  with eng.begin() as conn:
+    for table, columns in wanted.items():
+      if table not in tables:
+        continue
+      have = {c["name"] for c in inspector.get_columns(table)}
+      for name, kind in columns:
+        if name not in have:
+          conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {kind}"))
+    if "project_changes" in tables:
+      conn.execute(text("CREATE INDEX IF NOT EXISTS ix_project_changes_txn_id ON project_changes (txn_id)"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7604,6 +7630,7 @@ _SCHEMA_MIGRATIONS = (
   ("0110_schedule_state_out_of_app_data", _move_schedule_state_out_of_app_data),
   ("0111_project_trust_and_repository", _add_project_trust_and_repository),
   ("0112_project_change_base_revision", _add_project_change_base_revision),
+  ("0113_live_copy_columns", _add_live_copy_columns),
 )
 
 

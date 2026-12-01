@@ -92,6 +92,7 @@ async def test_project_change_event_is_serializable_on_system_stream(monkeypatch
     path="index.html",
     prior_path=None,
     revision="abc123",
+    txn_id=None,
     actor_key="owner",
     display_name="Owner",
     created_at=datetime(2026, 8, 26, tzinfo=timezone.utc),

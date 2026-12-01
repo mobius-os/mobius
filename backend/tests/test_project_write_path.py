@@ -2,8 +2,10 @@
 
 What these hold the gate to: no version Möbius has acknowledged becomes
 unrecoverable because of a later write, a failed write, a folder delete or
-the store's own cleanup; and a browser save stays the strict compare-and-set
-it always was.
+the store's own cleanup; a browser save stays the strict compare-and-set it
+always was; and two edits made from the same version combine line by line
+when they touch different lines, with the newer one landing (and both kept)
+when they do not.
 """
 
 from __future__ import annotations
@@ -86,6 +88,7 @@ def test_a_save_and_the_version_it_replaced_are_kept_before_it_is_acknowledged(c
   assert project_versions.read(project_id, _rev("written directly\n")) == b"written directly\n"
   [*_, last] = _rows(db, project_id)
   assert (last.revision, last.base_revision) == (revision, _rev("written directly\n"))
+  assert last.txn_id
 
 
 def test_a_stale_save_is_refused_and_changes_nothing(client, auth, db):
@@ -165,8 +168,8 @@ def test_deleting_a_file_keeps_it_and_records_what_it_replaced(client, auth, db)
 
 
 def test_deleting_a_folder_removes_it_at_once_and_records_one_change(client, auth, db):
-  """A folder delete keeps nothing: kept versions serve rollback and
-  recovery of files that still exist, and copying a dependency tree would hold
+  """A folder delete keeps nothing: kept versions serve combining and
+  rollback of files that still exist, and copying a dependency tree would hold
   the project's lock and spend disk on a delete."""
   project_id, mo, root = _shared_file(client, auth, db)
   (root / "web" / "node_modules" / "dep").mkdir(parents=True)
@@ -180,16 +183,87 @@ def test_deleting_a_folder_removes_it_at_once_and_records_one_change(client, aut
   assert project_versions.read(project_id, _rev("module.exports = 1\n")) is None
 
 
-# -- a changeset lands whole or not at all -------------------------------------------
+# -- the gate's rule for edits made from an older version ----------------------------
+
+def test_edits_to_different_lines_combine(client, auth, db):
+  project_id, _mo, root = _shared_file(client, auth, db, "a\nb\nc\n")
+  _save(client, auth, project_id, "notes.txt", "A\nb\nc\n", _rev("a\nb\nc\n"))
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"a\nb\nC\n", base_revision=_rev("a\nb\nc\n"),
+  ), actor="member:1", name="Mo")
+  assert outcome.result == pm.MERGED
+  assert (root / "notes.txt").read_text() == "A\nb\nC\n"
+  assert outcome.content == b"A\nb\nC\n"
+
+
+def test_edits_to_the_same_lines_land_the_newer_and_keep_both(client, auth, db):
+  project_id, _mo, root = _shared_file(client, auth, db, "colour = red\n")
+  _save(client, auth, project_id, "notes.txt", "colour = green\n", _rev("colour = red\n"))
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"colour = blue\n", base_revision=_rev("colour = red\n"),
+  ), actor="member:1", name="Mo")
+  assert outcome.result == pm.CLASH
+  assert (root / "notes.txt").read_text() == "colour = blue\n"
+  for text in ("colour = red\n", "colour = green\n", "colour = blue\n"):
+    assert project_versions.read(project_id, _rev(text)) == text.encode()
+
+
+def test_removing_a_file_someone_edited_since_keeps_their_edit(client, auth, db):
+  project_id, _mo, root = _shared_file(client, auth, db, "v1\n")
+  _save(client, auth, project_id, "notes.txt", "v2\n", _rev("v1\n"))
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=None, base_revision=_rev("v1\n"),
+  ), actor="member:1", name="Mo")
+  assert outcome.result == pm.KEPT
+  assert (root / "notes.txt").read_text() == "v2\n"
+
+
+def test_an_edit_of_a_file_someone_removed_brings_it_back(client, auth, db):
+  project_id, _mo, root = _shared_file(client, auth, db, "v1\n")
+  assert client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=auth).status_code == 200
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"v1 edited\n", base_revision=_rev("v1\n"),
+  ), actor="member:1", name="Mo")
+  assert outcome.result == pm.APPLIED
+  assert (root / "notes.txt").read_text() == "v1 edited\n"
+
+
+def test_an_edit_made_before_a_rename_lands_on_the_renamed_file(client, auth, db):
+  project_id, _mo, root = _shared_file(client, auth, db, "v1\n")
+  moved = client.post(
+    f"/api/projects/{project_id}/move", headers=auth, json={"from_path": "notes.txt", "to_path": "renamed.txt"},
+  )
+  assert moved.status_code == 200, moved.text
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"v2\n", base_revision=_rev("v1\n"),
+  ), actor="member:1", name="Mo")
+  assert (outcome.path, outcome.moved_from) == ("renamed.txt", "notes.txt")
+  assert (root / "renamed.txt").read_text() == "v2\n"
+  assert not (root / "notes.txt").exists()
+
 
 def test_a_repeated_change_is_harmless(client, auth, db):
   project_id, _mo, _root_dir = _shared_file(client, auth, db, "v1\n")
   change = pm.Change(path="notes.txt", content=b"v2\n", base_revision=_rev("v1\n"))
   _apply(db, project_id, change)
   before = len(_rows(db, project_id))
-  [outcome] = _apply(db, project_id, change)
+  _txn, [outcome] = _apply(db, project_id, change)
   assert outcome.result == pm.UNCHANGED
   assert len(_rows(db, project_id)) == before
+
+
+# -- a changeset lands whole or not at all -------------------------------------------
+
+def test_the_files_of_one_changeset_share_one_transaction(client, auth, db):
+  project_id = _project(client, auth)
+  txn, outcomes = _apply(
+    db, project_id,
+    pm.Change(path="a.txt", content=b"a\n", base_revision=None),
+    pm.Change(path="b.txt", content=b"b\n", base_revision=None),
+  )
+  assert [outcome.result for outcome in outcomes] == [pm.APPLIED, pm.APPLIED]
+  rows = [row for row in _rows(db, project_id) if row.path in ("a.txt", "b.txt")]
+  assert {row.txn_id for row in rows} == {txn}
 
 
 def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, monkeypatch):
