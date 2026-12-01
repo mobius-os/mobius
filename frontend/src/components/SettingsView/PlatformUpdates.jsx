@@ -41,6 +41,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const restartNeeded = level === 'server_restart'
   const imageNeeded = reviewedUpdateUsesContainerRebuild(platform)
   const conflict = platform?.state === 'conflict'
+  const rolledBack = platform?.state === 'rolled_back'
   // A prepared or installed update must finish (restart, or container
   // replacement) before another is offered.
   const unfinished = platform?.unfinished_update?.stage === 'finish' ? platform.unfinished_update : null
@@ -65,7 +66,9 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const cardErrorCode = update.obsoleteReviewError ? '' : update.errorCode
   const repairReason = recoveryRequired
     ? 'The previous replacement still needs recovery in your deployment. Another update cannot start until it is resolved.'
-    : !conflict && !settling && !restartNeeded && !finishingWithRestart
+    // A restart can be pending for the previously installed release while a
+    // newer release is rolled back. Only a pinned finish takes priority.
+    : !conflict && !settling && !finishingWithRestart && (!restartNeeded || rolledBack)
       && platformUpdateRepairReason({ platform, rebuild, error: cardError, errorCode: cardErrorCode })
   // A review is useful for identifying its chat, not for deciding what the
   // release needs now. With no current blocker, keep that chat secondary.
@@ -192,7 +195,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
             {phase === 'checking' ? 'Checking recovery status…' : 'Check recovery status'}
           </button>
         )}
-        {!recoveryRequired && repairReason && (cardError || cardErrorCode) && (
+        {!recoveryRequired && repairReason && (rolledBack || cardError || cardErrorCode) && (
           <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
             disabled={busy} onClick={update.check}>
             {phase === 'checking' ? 'Checking…' : 'Check again'}

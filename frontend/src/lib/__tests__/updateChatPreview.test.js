@@ -244,6 +244,39 @@ test('the same error-only blocker reopens its chat and offers a visible recheck'
   assert.ok(button('Check for updates'), 'a fresh successful check retires the error-only affordance')
 })
 
+test('checking the same rollback keeps its chat, even with an older release awaiting restart', async () => {
+  const rollback = {
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+    rollback_error: 'Verification failed',
+    installed_release_sha: 'a'.repeat(40),
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+  }
+  const { view, update, button, setPlatform, repairRequests, sentRepairs } = controllerFixture(rollback)
+  await act(async () => { await update().execute({ plan_id: 'example' }, 'apply') })
+  assert.ok(button('Restart'), 'the older update still has its own restart action')
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  const closePreview = () => click(view.container.querySelector('[aria-label="Close conversation preview"]'))
+  closePreview()
+
+  setPlatform({ ...rollback, checked_target_sha: 'c'.repeat(40) })
+  click(button('Check again'))
+  await act(async () => {})
+  assert.equal(update().error, '', 'the transient request error cleared')
+  assert.equal(button('Ask Möbius'), undefined)
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  closePreview()
+  assert.equal(repairRequests.size, 1)
+  assert.equal(sentRepairs.size, 1)
+
+  setPlatform({ ...rollback, rollback_target_sha: 'c'.repeat(40) })
+  click(button('Check again'))
+  await act(async () => {})
+  assert.equal(button('Open chat'), undefined, 'a different rolled-back release cannot reopen the previous repair')
+  assert.ok(button('Ask Möbius'))
+})
+
 test('a different update target asks for a new repair instead of opening the old chat', async () => {
   const { view, update, button, setPlatform, repairRequests, sentRepairs } = controllerFixture({
     state: 'ready', unfinished_update: { target_sha: 'first-target' },

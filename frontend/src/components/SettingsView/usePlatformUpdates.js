@@ -453,8 +453,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
 
   // A parked update takes priority over a release waiting behind it. Without
   // one, match an incoming review to the selected release, or a finish
-  // review to the installed release it was completing.
+  // review to the installed release it was completing. A source rollback
+  // names the failed release, which can differ from the latest release.
   const currentTarget = platform?.unfinished_update?.target_sha
+    || (platform?.state === 'rolled_back' ? platform.rollback_target_sha : null)
     || (repairPreview?.operation === 'finish' ? platform?.installed_release_sha : platform?.checked_target_sha)
   const currentRepairPreview = repairPreview?.target_sha && currentTarget === repairPreview.target_sha ? repairPreview : null
   const obsoleteReviewError = !!(failedUpdate && currentTarget && currentTarget !== failedUpdate.preview.target_sha)
