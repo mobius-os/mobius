@@ -1056,7 +1056,10 @@ async def test_text_typed_beside_picks_is_kept_apart_from_them(
   # Typing an approval's label is a message: it stays open for its choice.
   assert inputs.request_row("publish-notes").status == "open"
   [carried] = [message for message in inputs.transcript(chat.id)[1] if message.get("owner_answers")]
-  assert carried["owner_answers"][1] == {
+  left_open = dict(carried["owner_answers"][1])
+  # It keeps the approval as its block showed it, its options unpicked.
+  assert left_open.pop("asked")["options"][0]["label"] == APPROVAL["options"][0]["label"]
+  assert left_open == {
     "key": "publish-notes", "kind": "approval", "prompt": APPROVAL["prompt"],
     "text": "Publish", "left_open": True}
   assert "Not approved: an approval is settled only by one of its options" in carried["content"]
