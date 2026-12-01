@@ -33,14 +33,15 @@ export default function useAgentRepair({
   repairTransport,
   admissionPending = false,
   legacySurfaceKey,
+  legacyFingerprint = fingerprint,
 }) {
   const readAttempt = useCallback(() => {
     if (!fingerprint) return null
     if (!legacySurfaceKey) return readErrorRecoveryAttempt({ surfaceKey, fingerprint })
     const storage = passiveRetryStorage
     return readErrorRecoveryAttempt({ storage, surfaceKey, fingerprint })
-      || readErrorRecoveryAttempt({ storage, surfaceKey: legacySurfaceKey, fingerprint })
-  }, [fingerprint, legacySurfaceKey, surfaceKey])
+      || (legacyFingerprint ? readErrorRecoveryAttempt({ storage, surfaceKey: legacySurfaceKey, fingerprint: legacyFingerprint }) : null)
+  }, [fingerprint, legacyFingerprint, legacySurfaceKey, surfaceKey])
   const stored = useMemo(() => readAttempt(), [readAttempt, admissionPending])
   // What the ledger holds for this failure since that read: the attempt a
   // running repair persisted, or the re-read after a bfcache restore.
@@ -102,8 +103,15 @@ export default function useAgentRepair({
         client = module.api
         base = module.BASE
       }
+      if (admission && !admission.isCurrent()) return
+      // Creating the chat and sending its goal are separate network steps.
+      // Status can change again before the second write is dispatched.
+      const guarded = method => (...args) => {
+        if (!admission.isCurrent()) throw new DOMException('The repair is no longer current.', 'AbortError')
+        return client.chats[method](...args)
+      }
       const result = await runAgentRepair({
-        client,
+        client: admission ? { chats: { create: guarded('create'), send: guarded('send') } } : client,
         base,
         surfaceKey,
         fingerprint,

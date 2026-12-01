@@ -12,9 +12,12 @@ Object.assign(globalThis, { requestAnimationFrame: callback => setTimeout(callba
 const vite = await createSsrRenderServer({ plugins: [{
   name: 'update-preview-transcript-fixture',
   transform(_source, id) {
-    if (id.endsWith('/SettingsView/useUpdateAgentChoice.jsx')) return `export default function useChoice() {
-      return { chooseAgent: async () => ({ model: 'example-model' }) }
-    }`
+    if (id.endsWith('/SettingsView/useUpdateAgentChoice.jsx')) return `
+      let pendingChoice
+      export function setPendingChoice(value) { pendingChoice = value }
+      export default function useChoice() {
+        return { chooseAgent: async () => pendingChoice || { model: 'example-model' } }
+      }`
   },
 }] })
 const { PlatformUpdatesView } = await vite.ssrLoadModule('/src/components/SettingsView/PlatformUpdates.jsx')
@@ -22,9 +25,13 @@ await vite.ssrLoadModule('/src/components/SettingsView/UpdateChatPreview.jsx')
 const { notifyChatRun, notifyChatRunsReopened } = await vite.ssrLoadModule('/src/lib/chatRunEvents.js')
 const { default: usePlatformUpdates } = await vite.ssrLoadModule('/src/components/SettingsView/usePlatformUpdates.js')
 const { platformStatusQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
+const { setPendingChoice } = await vite.ssrLoadModule('/src/components/SettingsView/useUpdateAgentChoice.jsx')
+const { writeErrorRecoveryAttempt } = await vite.ssrLoadModule('/src/lib/errorRecovery.js')
+const { platformUpdateRepairEvidence, platformUpdateRepairFingerprint } = await vite.ssrLoadModule('/src/lib/platformUpdateRepair.js')
 const originalFetch = globalThis.fetch
 const originalSessionStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
 afterEach(() => {
+  setPendingChoice(null)
   unmountAll()
   globalThis.fetch = originalFetch
   if (originalSessionStorage) Object.defineProperty(globalThis, 'sessionStorage', originalSessionStorage)
@@ -113,6 +120,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   let holdStatus
   let holdRebuild
   let holdSend
+  let holdCreate
   let holdResolver
   let applySent = false
   const calls = []
@@ -176,6 +184,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       assert.ok(id)
       if (!repairRequests.has(id)) repairRequests.set(id, `agent-${repairRequests.size + 1}`)
       if (missingChats.has(repairRequests.get(id))) return reply({}, 409)
+      if (holdCreate) { const held = holdCreate; holdCreate = null; return held }
       return reply({ id: repairRequests.get(id) })
     }
     if (/^\/chats\/agent-\d+\/messages$/.test(path)) {
@@ -209,6 +218,11 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       let release
       holdResolver = new Promise(resolve => { release = resolve })
       return id => release(reply({ chat_id: id }))
+    },
+    holdCreate: () => {
+      let release
+      holdCreate = new Promise(resolve => { release = resolve })
+      return id => release(reply({ id }))
     },
     holdSend: () => {
       let release
@@ -723,6 +737,71 @@ test('a resolver response cannot navigate after its Settings pane unmounts', asy
   assert.equal(view.container.querySelector('[role=dialog]'), null)
 })
 
+test('a picker for an older rollback cannot create a chat or send a goal after status changes', async () => {
+  const { update, button, setPlatform, repairRequests, sentRepairs } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  let choose
+  setPendingChoice(new Promise(resolve => { choose = resolve }))
+  click(button('Ask Möbius'))
+  await act(async () => {})
+  setPlatform({ state: 'rolled_back', available: true, rollback_target_sha: 'c'.repeat(40) })
+  await act(async () => { await update().check() })
+  await act(async () => { choose({ model: 'example-model' }) })
+  assert.equal(repairRequests.size, 0)
+  assert.equal(sentRepairs.size, 0)
+  assert.ok(button('Ask Möbius'))
+})
+
+test('a chat created for a rollback does not send its goal after the blocker changes', async () => {
+  const { update, button, setPlatform, repairRequests, sentRepairs, holdCreate } = controllerFixture({
+    state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  const acceptCreate = holdCreate()
+  click(button('Ask Möbius'))
+  await act(async () => {})
+  assert.equal(repairRequests.size, 1)
+  setPlatform({ state: 'rolled_back', available: true, rollback_target_sha: 'c'.repeat(40) })
+  await act(async () => { await update().check() })
+  await act(async () => { acceptCreate('agent-1') })
+  assert.equal(sentRepairs.size, 0)
+  assert.ok(button('Ask Möbius'))
+})
+
+test('the same rollback can reopen a legacy retry without creating another chat', async () => {
+  const platform = { state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+    unfinished_update: { stage: 'finish', action: 'replace', target_sha: reviewedTarget },
+    contained_upstream_sha: 'a'.repeat(40), rollback_error: 'Verification failed' }
+  const { view, button, calls, sentRepairs } = controllerFixture(platform)
+  writeErrorRecoveryAttempt({
+    surfaceKey: 'platform-update',
+    fingerprint: platformUpdateRepairFingerprint(platformUpdateRepairEvidence({ platform })),
+    phase: 'agent-directed', chatId: 'agent-1', repairRequestId: 'legacy', messageCid: 'legacy-cid',
+  })
+  await act(async () => {})
+  click(button('Open chat'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(calls.filter(path => path === '/chats').length, 0)
+  assert.equal(sentRepairs.size, 0)
+})
+
+test('an ambiguous legacy rollback attempt is not treated as this release’s confirmed repair', async () => {
+  const platform = { state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
+    contained_upstream_sha: 'a'.repeat(40) }
+  const { button, calls } = controllerFixture(platform)
+  writeErrorRecoveryAttempt({
+    surfaceKey: 'platform-update',
+    fingerprint: platformUpdateRepairFingerprint(platformUpdateRepairEvidence({ platform })),
+    phase: 'agent-directed', chatId: 'legacy-other-release',
+  })
+  await act(async () => {})
+  assert.equal(button('Open chat'), undefined)
+  assert.ok(button('Ask Möbius'))
+  assert.equal(calls.filter(path => path === '/chats').length, 0)
+})
+
 test('a late repair confirmation is retained but does not open over another rollback', async () => {
   const { view, update, button, holdSend, sentRepairs, setPlatform } = controllerFixture({
     state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget,
@@ -902,7 +981,11 @@ test('a pinned restart refusal offers scoped repair rather than hiding the new e
   await act(async () => {})
   assert.ok(calls.includes('/admin/restart'))
   assert.match(view.container.textContent, /The prepared source cannot start/)
-  assert.ok(button('Restart'))
+  click(button('Restart'))
+  assert.ok(button('Confirm restart'))
+  assert.ok(button('Ask Möbius'))
+  assert.match(view.container.textContent, /The prepared source cannot start/)
+  assert.equal(calls.filter(path => path === '/admin/restart').length, 1)
   click(button('Check again'))
   await act(async () => {})
   click(button('Ask Möbius'))

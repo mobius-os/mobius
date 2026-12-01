@@ -154,7 +154,6 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   // The first press arms that button as its own confirmation; the second restarts.
   // A press right after arming is the same double-click, not a confirmation.
   function pressRestart(source) {
-    update.clearError()
     if (confirmRestart !== source) {
       armedAt.current = performance.now()
       return setConfirmRestart(source)

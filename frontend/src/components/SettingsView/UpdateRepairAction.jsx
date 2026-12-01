@@ -25,11 +25,12 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
   const replacementTarget = !rollbackTarget && !installedBlocker && !restartTarget && !review
     && ['needs_recovery', 'failed', 'rolled_back'].includes(evidence.replacement?.state)
     ? evidence.replacement.expected_sha : null
+  const legacyFingerprint = platformUpdateRepairFingerprint(evidence)
   const fingerprint = rollbackTarget
     ? errorRecoveryFingerprint('platform-update', JSON.stringify({ rollbackTarget }))
     : installedBlocker ? errorRecoveryFingerprint('platform-update', JSON.stringify({
       installedBlocker, actions: [...platform.activation.required_actions].sort(),
-    })) : platformUpdateRepairFingerprint(evidence)
+    })) : legacyFingerprint
   const context = {
     preview: review, replacementRecovery, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacementTarget || restartTarget,
     operation: rollbackTarget ? 'rollback'
@@ -37,9 +38,15 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
     kind: restartTarget ? 'restart'
       : !rollbackTarget && !installedBlocker && (reviewedUpdateUsesContainerRebuild(review) || replacementTarget) ? 'rebuild' : 'apply',
   }
+  // The old fingerprint did not encode a bare rollback_target_sha. Reuse
+  // a pre-upgrade attempt only if its old evidence actually named this target.
+  const legacyTarget = evidence.reviewed_release?.target_sha || evidence.unfinished_update?.target_sha
+  const compatibleLegacy = (!rollbackTarget || legacyTarget === rollbackTarget)
+    && (!installedBlocker || (legacyTarget || evidence.installed_release) === installedBlocker)
   const admissionPending = !!pendingRepairs?.has(fingerprint)
   const { repair, repairActive, attempt } = useAgentRepair({
-    surfaceKey: `platform-update:${fingerprint}`, legacySurfaceKey: 'platform-update', fingerprint, admissionPending,
+    surfaceKey: `platform-update:${fingerprint}`, legacySurfaceKey: 'platform-update',
+    legacyFingerprint: compatibleLegacy ? legacyFingerprint : null, fingerprint, admissionPending,
     prompt: buildPlatformUpdateRepairPrompt(rollbackTarget ? { ...evidence, rollback_target: rollbackTarget }
       : installedBlocker ? { ...evidence, installed_release: installedBlocker, replacement: null } : evidence),
   })

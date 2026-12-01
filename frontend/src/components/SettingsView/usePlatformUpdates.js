@@ -216,16 +216,18 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         && (recovery.request_nonce ? latest.request_nonce === recovery.request_nonce
           : latest.operation_id === recovery.operation_id)
     }
-    if (!matchesRecoveryScope()) return null
-    // The modal and card can coexist or replace each other. Only one
-    // request for this blocker may hold its retry identity at a time.
-    if (!fingerprint || pendingRepairAdmissions.has(fingerprint)) return null
+    const operation = context?.operation
+    const currentTarget = () => observedTarget(latestPlatform.current, latestRebuild.current, operation)
+    const targetAtStart = context?.targetSha || currentTarget()
+    const isCurrent = () => !!matchesRecoveryScope() && (!targetAtStart || currentTarget() === targetAtStart)
+    // The agent picker may have been open while status selected another
+    // blocker. Validate before either creating a chat or sending its goal.
+    if (!isCurrent() || !fingerprint || pendingRepairAdmissions.has(fingerprint)) return null
     pendingRepairAdmissions.add(fingerprint)
     const sequence = ++issuedAdmission
-    const targetAtStart = context?.targetSha
-      || observedTarget(latestPlatform.current, latestRebuild.current, context?.operation)
     publishRepairAdmissions()
     return {
+      isCurrent,
       finish() {
         if (pendingRepairAdmissions.delete(fingerprint)) publishRepairAdmissions()
       },
@@ -240,8 +242,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         publishRepairAdmissions(accepted)
         // Admission remains recorded even when the owner moved to another
         // blocker. Only its automatic preview requires the current match.
-        return !!matchesRecoveryScope() && (!targetAtStart
-          || observedTarget(latestPlatform.current, latestRebuild.current, operation) === targetAtStart)
+        return isCurrent()
       },
     }
   }, [canContinueReview, latestPlatform, latestRebuild])
@@ -461,7 +462,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       const state = body?.state
       if (['restart_needed', 'activation_needed', 'up_to_date', 'conflict', 'rolled_back'].includes(state)) {
         ++platformRead.current
-        publishPlatform(current => platformStatusFromApply(current, body))
+        latestPlatform.current = platformStatusFromApply(latestPlatform.current, body)
+        setPlatform(current => platformStatusFromApply(current, body))
         await refreshPlatform({ preserveCurrentOnFailure: true })
         if (state === 'conflict' || state === 'rolled_back') {
           if (body?.error) setError(body.error)
