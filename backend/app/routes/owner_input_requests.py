@@ -75,7 +75,7 @@ def edit_input_requests(
     return requests.list_snapshot(db, chat_id)
   result = _edit(db, chat, run, principal, body, spec)
   # A shown request the agent revised, withdrew or resolved changes the
-  # owner's panel at once; a new one waits for the turn end.
+  # owner's block at once; a new one waits for the turn end.
   from app.chat import publish_owner_requests_changed
   publish_owner_requests_changed(chat_id)
   return result

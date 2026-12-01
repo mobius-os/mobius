@@ -1713,13 +1713,12 @@ export default function useScrollMode({
         })
       })
     }
-    // Working in the owner-requests panel (a press or focus on one of its
+    // Working in the owner-requests block (a press or focus on one of its
     // entries) holds the reader's place on that entry, so text streamed above
-    // the panel and entries added, reworded or settled around it never move
+    // the block and entries added, reworded or settled around it never move
     // it on screen (focusAnchorModeFromScroll). An ordinary hold is rebased in
-    // place. Following stays following: the panel is the transcript's tail,
-    // so text streamed above it does not move it either, and the reply the
-    // answers start is followed. A send pin and a question submission keep
+    // place. Following stays following, so the reply the answers start below
+    // the block is followed. A send pin and a question submission keep
     // theirs.
     const holdWorkedEntry = (event) => {
       const hold = entryHoldOnWork(scrollEl, modeRef.current, event.target)
@@ -2143,7 +2142,7 @@ export default function useScrollMode({
         gesture.touchEndChecked = false
       }
       onUserInput(event)
-      // A press inside the owner-requests panel then holds its entry.
+      // A press inside the owner-requests block then holds its entry.
       holdWorkedEntry(event)
     }
     // Pointerdown already owns an ordinary gesture. Client-coordinate math is

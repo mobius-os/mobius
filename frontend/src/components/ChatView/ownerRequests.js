@@ -1,4 +1,4 @@
-/* The owner-requests panel's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
+/* The owner-requests block's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
 
 // The chat's open requests (`owner_requests`) are the server's projection;
 // `local` is this tab's part: drafts, the files attached to them (`files`,

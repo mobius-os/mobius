@@ -1744,19 +1744,23 @@ When a root run completes with no barring card, the `ShowOwnerRequests` writer
 command stamps each open row's `shown_revision` (pushing only for a revision
 not shown before). The owner's view is a projection of the open, shown rows
 (`owner_requests` on chat detail and `/runtime`, pushed whole as
-`owner_requests_changed`), rendered as one standing panel at the transcript's
-tail, never saved. The owner settles each request on its own by id and the
+`owner_requests_changed`), drawn as one block inside the assistant message
+that ended the turn, above its footer, never saved; it steps aside into a
+folded line for the owner's chat message or a turn the owner did not start,
+and the requests still open return in a fresh block at that turn's end. The owner settles each request on its own by id and the
 revision shown (`POST /api/chats/{id}/input-requests/answers`, `.../{request
 id}/restart`, the sealed submit); one predicate, `offered`, guards every path,
 and each settlement that reaches the agent is one hidden continuation whose
-`owner_answers` the transcript shows as "You answered". Only the owner settles
+`owner_answers` (each with the request as asked and the option ids chosen)
+the transcript draws as the answered block, greyed, where it was asked. Only
+the owner settles
 an approval, restart or secret.
 
 Only `pending_question_id` bars: a key card, a card saved by an earlier
 release, a native provider question; every admission and recovery guard reads
 it alone. Open requests never bar; waiting projections
 (`questions.owner_waiting`, `owner_input_requests.waiting_chat_ids`) read the
-rows, and while a barring card is pending the panel is empty.
+rows, and while a barring card is pending no block is shown.
 
 The settled requests reach the root agent (never helpers) at the next turn
 start; the full open list goes again only where the agent's context lost it

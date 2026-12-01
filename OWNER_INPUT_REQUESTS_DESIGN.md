@@ -8,7 +8,7 @@ summarizes what ships and points here for the contract.
 **Ordinary meaning.** An agent that needs its owner records what it needs and
 keeps doing every piece of work that does not depend on the answer. When it has
 nothing left that it may do, its turn ends and the owner is shown everything
-still open, on one standing panel below the conversation. Work that restarts by
+still open, as one block in the message that ended the turn. Work that restarts by
 itself (a timer, a helper result, a scheduled run) carries on around open
 requests and may revise them.
 
@@ -47,7 +47,7 @@ projection of them, never a transcript block.
 agent ──add/update/withdraw──▶ request list (durable rows)
                                      │  turn end: stamp shown_revision, push if new
                                      ▼
-                         owner's panel = projection of the open, shown rows
+                         owner's block = projection of the open, shown rows
                          (chat detail / runtime `owner_requests`,
                           event `owner_requests_changed`)
                                      │  owner settles one or more, by id + revision
@@ -126,7 +126,7 @@ vault, so it is not a request kind.
   is added to the transcript. Nothing is shown while a barring card (a key
   card, or one saved by an earlier release) is pending; the requests reappear
   when it settles.
-- **Once shown**, a request stays on the panel at its current revision until it
+- **Once shown**, a request stays offered at its current revision until it
   closes: a reword during a later turn shows at once (stale answers are
   refused by revision); the push for it waits for that turn's end.
 - **Stop** leaves rows open and shows nothing new; a failed or parked run shows
@@ -176,14 +176,68 @@ the shell channel (`chat_wait_changed`, `chat_owner_input_changed`) from any
 thread. It is empty while a barring card is pending; the event says so
 (`hidden`), as detail and `/runtime` do with `pending_question_id`, so a view
 keeps its drafts and files for those requests and drops them only for a
-request two lists in a row no longer hold. The interface renders it as the
-transcript's virtual tail, never saved.
+request two lists in a row no longer hold. The interface draws it as one block
+in the conversation, never saved (below).
 
 Requests never bar a turn: every admission and recovery guard still reads
 `pending_question_id` alone. Projections of "waiting for the owner" (drawer,
 detail, runtime, app summaries, Goal handoff) read the rows
 (`waiting_chat_ids`, `goal_waits_on_owner_requests`): an open, shown request
 means waiting while no turn runs.
+
+**Where the block sits** (`ownerBlockPlace`, `ownerBlockAside`, `withOwnerBlock`
+in `ChatView/ownerRequests.js`). The block is part of the assistant message
+that ended the turn that showed it: drawn after that message's rows and above
+its footer (time, actions, references), as the question cards of earlier
+releases were. Only display state; the rows stay the one source of what is
+open.
+
+- **Answered on the block** (all or some entries): the answered entries grey
+  out where they are, at the same height (chosen options marked, a typed reply
+  read-only in its row, sent files as read-only chips), and the turn the
+  answer starts writes below the asking message. That answer's hidden
+  continuation is the record: the block's own components draw it read-only in
+  the same place and size (its Submit shown disabled as "Submitted"), with the
+  entries not answered there folded into one "N more asked, not answered
+  here" line in the tool-call style. An answer sent while a run was writing
+  below the block keeps its record where the block was then
+  (`answered_during_run`).
+- **A chat message instead, or a turn the owner did not start.** When the
+  owner sends a chat message (from the composer, queued or steering) while the
+  block is offered, or a turn starts that is not the owner's answer on it (a
+  Wait, a helper's result, a scheduled run), the block steps aside at its
+  place into one folded line in the tool-call style ("N asked, not answered
+  here"; opened, it lists what was asked, read-only). Nothing is settled: the
+  agent reads the message and settles what it answered. The step aside is
+  derived from the transcript and the queue, so a reload mid-turn shows the
+  same. While the owner is in the block (focus inside or a press held) it
+  stays live and does not move, so nothing vanishes under their finger.
+- **When the turn ends**, the requests still open are offered again in a fresh
+  block in the new last message, with the picks, typed text and files of
+  entries that were already drafted; the line or record stays where the
+  earlier block was. Requests the agent resolved or withdrew are simply not in
+  it. Drafts are kept per request id and revision.
+- **Draft rescue.** An entry with typed text or attached files that closes by
+  anything other than this view's own submit (another tab or participant, the
+  agent resolving or withdrawing it) moves that text, after what is already
+  there, and the files into the chat's message box once a second read of the
+  list confirms it closed; focus follows only from the entry the owner was in.
+  An answer whose response was lost is never moved.
+- **Look.** Inside one thin rounded outline, each option is a numbered row
+  between hairlines; a chosen row's label turns bold and its number fills with
+  the text colour, never the accent. An agent's trailing "(Recommended)" is
+  shown as a quiet tag after the label (display only: the stored label and the
+  answer sent keep it). The owner's own reply is the last numbered row
+  ("Something else…", or alone for a free-text question), with the paperclip
+  at its end. One neutral Submit button sits at the bottom right and says what
+  it sends ("Submit 2 of 4 answers"). An approval's kind label is neutral, a
+  restart is one option row, Restart now. A tapped choice takes focus itself,
+  so it never raises a phone keyboard the owner had put away.
+- **Scroll.** While the owner works in an entry (a press or focus on it) the
+  chat holds their place on that entry, so a reply streamed nearby, a helper
+  result, or an entry added or settled around it never moves it on screen; a
+  return to the chat restores a hold on a block sitting mid-conversation
+  rather than jumping to the newest text.
 
 ### Answering
 
@@ -212,11 +266,15 @@ card hides it.
   approval's answer: like typed text they answer a question and leave an
   approval open; a restart takes none. They stay on the continuation.
 - The continuation's text states what was chosen, what was written ("their
-  own words, not a choice") and which files came with each answer; its
-  `owner_answers` is what the transcript shows as "You answered", with each
-  answer's files under it.
-- The owner may answer some requests and come back for the rest on the same
-  panel, any number of times.
+  own words, not a choice") and which files came with each answer. Its
+  `owner_answers` keeps, per answer, the request as the block showed it
+  (`asked`: id, kind, prompt, context, options, `multiple`; never a secret's
+  fields) and the picked option ids (`chosen`); `owner_unanswered` lists the
+  block's other open requests at that moment. The transcript draws the
+  answered block from these, where it was asked. A record without `asked`
+  shows its picks and typed text as it can.
+- The owner may answer some requests and come back for the rest, any number
+  of times.
 
 ### Not acting on a blocked request
 
@@ -255,7 +313,7 @@ Goal detaches an open approval's claim, held for the answer unless in
 `activation-<request id>`, created at the turn end that first shows it and
 refreshed in place by later turn ends (that run, the boot current then, the
 paths a restart would load, whether unsaved edits would load too) until it is
-pressed. The panel draws it as one option, Restart now, beside a reply box;
+pressed. The block draws it as one option, Restart now, beside a reply box;
 the shared Submit sends a picked Restart now as a press, never as an answer.
 `POST /api/chats/{chat}/input-requests/{id}/restart {revision}`
 (owner only) approves the wait and answers the request in one commit and
@@ -286,7 +344,7 @@ one table, `owner_input_requests`; no existing column changes.
 | Guarantee | Mechanism | Test |
 | - | - | - |
 | Nothing is settled at a revision the owner was not shown | `offered` on every settlement path; the writer's own write asserts that revision (an answer, a reply left open, a press, a secret's claim or Cancel), and a platform withdrawal never overwrites an answer | `test_state_transition_table`, `test_stale_batch_refuses_whole_and_still_waits`, `test_an_answer_never_lands_on_a_reword_committed_after_its_check`, `test_a_secret_is_never_used_or_cancelled_past_an_edit_after_its_check`, `test_a_platform_withdrawal_never_overwrites_an_answer_committed_after_its_read` |
-| Answering some requests leaves the rest answerable on the same panel | answers per request id, no card to retire | `test_answering_some_requests_leaves_the_rest_answerable_now_and_again`, `test_partial_answers_leave_secret_and_restart_offered` |
+| Answering some requests leaves the rest answerable | answers per request id, no card to retire | `test_answering_some_requests_leaves_the_rest_answerable_now_and_again`, `test_partial_answers_leave_secret_and_restart_offered` |
 | Two requests are told apart even with one prompt | answers keyed by request id | `test_duplicate_prompts_from_concurrent_edits_answer_by_id` |
 | An approval is granted only by an explicit option | option ids and text apart; one id of its own options | `test_an_approved_action_completes_only_after_the_owner_chose`, `test_text_typed_beside_picks_is_kept_apart_from_them` |
 | A restart is dispatched at most once | the wait's approval commits with the answer; a repeat finds it | `test_restart_now_dispatches_once_and_settles_the_request`, `test_restart_dispatches_once`, `test_a_press_whose_commit_never_landed_can_be_pressed_again_once` |
@@ -309,9 +367,13 @@ one table, `owner_input_requests`; no existing column changes.
   reconcile signal and their next runtime read, not the chat stream. A
   secret's sealed submit and Cancel accept any participant that can read the
   chat, as legacy sealed cards did (so an agent can submit a value it holds).
-  A restart press gets no "You answered"
-  item: it starts no turn, and the activation continuation after the ready
-  boot reports it. Rolling back across this change while secret requests are
+  A restart press leaves no answered record:
+  it starts no turn, and the activation continuation after the ready boot
+  reports it. The paperclip was reported not to work on one Android phone;
+  the cause has not been found (a desktop browser and an emulated touch
+  phone open the chooser and send the file). The file input lives inside the
+  block, so a file chosen while the block steps aside or is redrawn (the
+  chooser open across a turn's start or end) can be lost. Rolling back across this change while secret requests are
   open is unsupported.
 - **Covered.** Answers while a run is active; concurrent adds of one key; a
   lost `add` response retried; a turn end's commit failing (the next turn end

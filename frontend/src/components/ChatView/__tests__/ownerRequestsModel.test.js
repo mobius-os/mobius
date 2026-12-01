@@ -5,7 +5,7 @@ import {
   isRestartPress, restartPressOutcome,
 } from '../ownerRequests.js'
 
-// The owner-requests panel's pure model: every entry has one named state, and
+// The owner-requests block's pure model: every entry has one named state, and
 // every owner action or network outcome is one reducer transition.
 
 const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal?', options: [] }

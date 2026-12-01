@@ -194,7 +194,7 @@ test('sparse low-throughput arrivals accumulate fractional credit instead of sta
 
 const asked = [{ id: 'r1', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal?', options: [] }]
 
-test('the owner-requests panel appears only after the reply above it has finished revealing', async () => {
+test('the owner-requests block appears only after the reply above it has finished revealing', async () => {
   await setup()
   const text = 'Here is where things stand before you decide. '.repeat(20)
   send({ type: 'text_final', content: text, text_item_id: 'one' })

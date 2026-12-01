@@ -291,7 +291,7 @@ export function anchorModeFromScroll(scrollEl) {
 
 
 /** The reader's place while they work in a row of entries
- * (`data-anchor-entries`, the owner-requests panel): the visible
+ * (`data-anchor-entries`, the owner-requests block): the visible
  * `data-scroll-anchor-key` element holding focus, addressed by that key. Text
  * streamed above the row, and entries added or settled around the focused one,
  * then never move it on screen: the anchor is the entry, not the topmost row
@@ -313,8 +313,8 @@ export function focusAnchorModeFromScroll(
 /** The mode a press or focus on `target` leads to while the reader holds
  * `mode`: an ordinary hold is rebased onto the owner-requests entry worked
  * in; following, a send pin and a question submission keep theirs (following
- * at the tail already keeps the panel in place while text streams above it,
- * and goes on to follow the reply). Null when nothing changes. */
+ * goes on to follow the reply the answers start). Null when nothing
+ * changes. */
 export function entryHoldOnWork(scrollEl, mode, target) {
   if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
   const hold = focusAnchorModeFromScroll(scrollEl, target)
@@ -401,7 +401,7 @@ export function modeForInlineEditorReveal({
 
 
 /** The hold for a focused editor's view at `targetScrollTop`: on its entry
- * when it is in a row of entries (the owner-requests panel), so a reply
+ * when it is in a row of entries (the owner-requests block), so a reply
  * streamed above the panel after the keyboard opened does not push it down;
  * otherwise on the topmost row in view. */
 function _editorHoldAt(scrollEl, editor, targetScrollTop) {
@@ -486,7 +486,7 @@ export function modeForInlineEditorGrowth({
 
 
 /** The last keyed row that is conversation: a row of live entries (the
- * owner-requests panel) is never a durable or tail location. */
+ * owner-requests block) is never a durable or tail location. */
 function _lastConversationRow(scrollEl) {
   const items = [...scrollEl.querySelectorAll('.chat__msg[data-key]')]
   for (let index = items.length - 1; index >= 0; index -= 1) {

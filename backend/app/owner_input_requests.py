@@ -1528,7 +1528,7 @@ def answers_message(reports: list[dict[str, Any]], *, owner: bool) -> str:
   """The continuation's provider text: what was picked and what was typed,
   apart, so typed text can never read as a choice."""
   answerer = "The owner" if owner else "A participant other than the owner (an agent or app)"
-  lines = [f"{answerer} answered on the requests panel:"]
+  lines = [f"{answerer} answered open requests:"]
   for report in reports:
     lines.append(f"- {report['key']} ({report['kind']}): {report['prompt']}")
     if report.get("selected"):

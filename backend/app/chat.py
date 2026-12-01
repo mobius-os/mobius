@@ -3137,7 +3137,7 @@ async def _show_open_owner_requests(chat_id: str, sink, run_gen: int | None = No
   Asking never ends a turn; a turn that ends by itself is what shows the
   owner its open requests (`owner_input_requests.stage_shown`, through the
   writer so a Stop is ordered against it). Nothing is added to the
-  transcript: the owner's panel reads the rows. A restart request that can no
+  transcript: the owner's block reads the rows. A restart request that can no
   longer be shown (no restart-loadable boot) is withdrawn with its reason
   first; one that can is bound to this run and the boot current now. Only a
   revision the owner has not been shown pushes a notification. Nothing is

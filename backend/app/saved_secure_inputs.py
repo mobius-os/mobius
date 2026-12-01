@@ -120,7 +120,7 @@ async def _publish_and_start(chat_id: str, request_id: str, result: dict, db) ->
   if result.get("queued"):
     from app.chat_event_sink import get_active_sink
     if result.get("request"):
-      # A secret request: the owner's panel drops it; the others stay open.
+      # A secret request: the owner's block drops it; the others stay open.
       from app.chat import publish_owner_requests_changed
       publish_owner_requests_changed(chat_id)
     else:
@@ -220,7 +220,7 @@ async def submit(
           _tasks.pop(request_id, None)
       task.add_done_callback(completed)
       if revision is not None:
-        # A secret request: the owner's panel shows it in progress.
+        # A secret request: the owner's block shows it in progress.
         from app.chat import publish_owner_requests_changed
         publish_owner_requests_changed(chat_id)
       else:

@@ -1028,7 +1028,7 @@ def _chat_detail_response(
     "active_goal_objective": active_goal_objective,
     "goal": goal,
     "pending_question_id": _open_question_id_for(chat),
-    # The open requests the owner has been shown, as the panel renders them.
+    # The open requests the owner has been shown, as the block draws them.
     # They never lock the composer or park a turn, unlike a barring card.
     "owner_requests": owner_requests(db, chat),
     "session_id": chat.session_id if expose_session else None,
@@ -2213,7 +2213,7 @@ def get_chat_runtime(
     "pending_messages": list(chat.pending_messages or []),
     "pending_revision": chat.pending_revision,
     "pending_question_id": _open_question_id_for(chat),
-    # The open requests the owner has been shown, as the panel renders them.
+    # The open requests the owner has been shown, as the block draws them.
     # They never lock the composer or park a turn, unlike a barring card.
     "owner_requests": owner_requests(db, chat),
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,

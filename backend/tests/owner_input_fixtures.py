@@ -243,7 +243,7 @@ def restart_wait(key: str = "restart"):
 
 
 def item(key: str, *, selected=None, text=None, revision=None) -> dict:
-  """One answer as the owner's panel sends it, at the request's current
+  """One answer as the owner's block sends it, at the request's current
   revision unless ``revision`` names the one shown."""
   row = request_row(key)
   return {"request_id": row.id, "revision": row.revision if revision is None else revision,
@@ -258,7 +258,7 @@ def answer(client, headers: dict, chat_id: str, *items: dict, **body):
 
 def press_restart(client, headers: dict, chat_id: str, key: str = "restart", *,
                   revision=None):
-  """Restart now, as the owner's panel presses it."""
+  """Restart now, as the owner's block presses it."""
   row = request_row(key)
   return client.post(f"/api/chats/{chat_id}/input-requests/{row.id}/restart", headers=headers,
                      json={"revision": row.revision if revision is None else revision})
@@ -275,7 +275,7 @@ def press_restart_in_writer(chat_id: str, key: str = "restart", revision=None):
 
 def submit_secret(client, headers: dict, chat_id: str, request_id: str,
                   value: str = SECRET_VALUE, *, revision=None):
-  """Submit a secret as the panel showing it does, naming the revision shown
+  """Submit a secret as the block showing it does, naming the revision shown
   (by default the request's current one)."""
   if revision is None:
     with SessionLocal() as session:

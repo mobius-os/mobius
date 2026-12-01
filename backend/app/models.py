@@ -1899,7 +1899,7 @@ class OwnerInputRequest(Base):
   """One thing an agent needs from the owner, independent of any card.
 
   The row is the authority for what is being asked and for what the owner is
-  shown (`shown_revision`); the owner's panel is a projection of the open
+  shown (`shown_revision`); the owner's block is a projection of the open
   rows. See OWNER_INPUT_REQUESTS_DESIGN.md. Never holds secret values.
   """
 
@@ -1933,7 +1933,7 @@ class OwnerInputRequest(Base):
   # "by", the agent or the platform.
   outcome_json = Column(JSON, nullable=True)
   # The revision a turn end last showed the owner (NULL: never shown). An
-  # open request is on the owner's panel from then on; a push goes out only
+  # open request is on the owner's block from then on; a push goes out only
   # for a revision not yet shown.
   shown_revision = Column(Integer, nullable=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)

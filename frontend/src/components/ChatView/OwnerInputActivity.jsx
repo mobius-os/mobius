@@ -11,7 +11,7 @@ import { effectiveToolName, toolActivityIcon, toolCallLabel } from './toolActivi
 /**
  * Rendered by ToolBlock for an `owner_input` call, in the generic tool row's
  * own classes. `asked` is ownerInputAsked(t). Its detail is read-only: the
- * request itself is answered on the owner-requests panel.
+ * request itself is answered on the owner-requests block.
  */
 export default function OwnerInputActivity({ t, asked, chatId, compact = false, disclosureKey, onInternalNav }) {
   const [open, setOpen] = useDisclosureState(chatId, disclosureKey)
