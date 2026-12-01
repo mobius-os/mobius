@@ -962,6 +962,21 @@ def test_a_folder_the_copy_cannot_list_is_not_published_as_removed(client, auth,
   assert "sub" in report.note()
 
 
+def test_an_unlistable_folder_named_like_a_credential_file_still_holds_the_copy(client, auth, db):
+  # The folder is judged as a folder, not by the file-name rule: it may hold
+  # the agent's never-published work, so it is named and keeps the copy.
+  root, ws = _six_files(client, auth, db, "agent-secrets-folder")
+  (ws.folder / "secrets").mkdir()
+  (ws.folder / "secrets/notes.txt").write_text("the agent's new work\n")
+  (ws.folder / "secrets").chmod(0o300)
+  try:
+    report = _step(ws)
+    assert "secrets" in report.note()
+    assert agent_workspaces._holds_unpublished(ws)
+  finally:
+    (ws.folder / "secrets").chmod(0o755)
+
+
 def test_a_missing_copy_folder_is_not_published_as_every_file_removed(client, auth, db):
   import shutil
   project, _mo = _project(client, auth, files={f"f{i}.txt": f"file {i}\n" for i in range(3)})

@@ -614,10 +614,14 @@ def _scan_published(folder: Path, rules: project_scan.IgnoreRules, cache) -> pro
   return dataclasses.replace(scan, files={path: rev for path, rev in scan.files.items() if _publishes(path, rules)})
 
 
-def _unread(seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> list[str]:
+def _unread(seen: project_scan.Scan, rules: project_scan.IgnoreRules, folder: Path) -> list[str]:
   """What the scan could not read that would publish ("" for the whole
-  folder): never the server's own half-written files."""
-  return sorted(path for path in seen.unread if path == "" or _publishes(path, rules))
+  folder). A folder counts whatever its name: the scan only lists folders
+  that can hold project files, and one named like a credential file
+  (``secrets/``) may still hold the agent's work. A file counts by its name,
+  so never the server's own half-written files."""
+  return sorted(path for path in seen.unread
+                if path == "" or os.path.isdir(folder / path) or _publishes(path, rules))
 
 
 async def publish(ws: Workspace) -> list:
@@ -632,7 +636,7 @@ async def publish(ws: Workspace) -> list:
   seen = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
   local = seen.files
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
-  ws.unread = _unread(seen, rules)
+  ws.unread = _unread(seen, rules, ws.folder)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
   # A base absent from the scan because a new ignore rule now excludes it
@@ -1035,7 +1039,7 @@ def _holds_unpublished(ws: Workspace) -> bool:
   and those are the large ones once the agent installs dependencies in them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   seen = _scan_published(ws.folder, rules, ws.workspace_cache)
-  if not seen.complete or seen.oversized or _unread(seen, rules) or held_deletions(ws):
+  if not seen.complete or seen.oversized or _unread(seen, rules, ws.folder) or held_deletions(ws):
     return True
   bases = _read_bases(ws)
   return any(seen.files.get(path) != bases.get(path) for path in set(seen.files) | set(bases))
