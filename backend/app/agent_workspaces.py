@@ -88,6 +88,9 @@ class Workspace:
   folder: Path        # the agent's files
   meta: Path
   agent_name: str
+  # Whose edits these are when the chat is a project member's own
+  # (``project_guest_chats.author_of``); otherwise the agent's.
+  author_key: str | None = None
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
   project_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
   workspace_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
@@ -99,7 +102,7 @@ class Workspace:
 
   @property
   def actor_key(self) -> str:
-    return f"agent:{self.chat_id}"
+    return self.author_key or f"agent:{self.chat_id}"
 
 
 @dataclass(frozen=True)
@@ -184,10 +187,12 @@ def active(chat_id: str) -> Workspace | None:
   return _active.get(chat_id)
 
 
-def _shared_project(chat_id: str) -> tuple[str, Path, str] | None:
-  """(project id, project folder, agent name) when this chat's agent works in
-  a project's edit room (``project_agent_access.role_for``), else None."""
-  from app import models, project_agent_access
+def _shared_project(chat_id: str) -> tuple[str, Path, str, str | None] | None:
+  """(project id, project folder, name and actor its edits are credited to)
+  when this chat's agent works in a project's edit room
+  (``project_agent_access.role_for``), else None. A member's own chat's edits
+  are theirs (``project_guest_chats``)."""
+  from app import models, project_agent_access, project_guest_chats
   from app.database import SessionLocal
   from app.routes.projects import _project_root
   with SessionLocal() as db:
@@ -198,7 +203,10 @@ def _shared_project(chat_id: str) -> tuple[str, Path, str] | None:
     role = project_agent_access.role_for(db, project)
     if role is None or role.spec.data != "write":
       return None
-    return str(project.id), _project_root(project), chat.title or "Project agent"
+    member = project_guest_chats.member_of(db, chat.id)
+    if member is not None:
+      return str(project.id), _project_root(project), str(member.display_name), f"member:{member.id}"
+    return str(project.id), _project_root(project), chat.title or "Project agent", None
 
 
 # The server's own half-written files in a workspace (``write_file``); one a
@@ -568,9 +576,12 @@ async def prepare(chat_id: str) -> Workspace | None:
   found = await asyncio.to_thread(_shared_project, chat_id)
   if found is None:
     return None
-  project_id, root, name = found
+  project_id, root, name, author_key = found
   base = workspaces_root() / chat_id
-  ws = Workspace(chat_id, project_id, root.resolve(), folder_for(chat_id), base / "meta", name)
+  ws = Workspace(
+    chat_id, project_id, root.resolve(), folder_for(chat_id), base / "meta", name,
+    author_key=author_key,
+  )
   if not ws.folder.exists() or _recorded_project(ws) != project_id:
     # New, or left from something else under this id: start it afresh.
     await asyncio.to_thread(_reset, ws)

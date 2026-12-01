@@ -560,11 +560,7 @@ def issue_media_token(
   require_chat_embed_operation(principal, "chat:media")
   require_active_chat_access(db, chat_id, principal)
   if principal.scope == "chat_embed":
-    if (
-      principal.app_id is None
-      or principal.app_instance_id is None
-      or principal.embed_session_id is None
-    ):
+    if principal.embed_session_id is None:
       raise HTTPException(status_code=401, detail="Malformed chat embed session.")
     token = auth.create_chat_embed_media_token(
       owner_username=principal.owner.username,
@@ -1154,6 +1150,8 @@ def list_chats(
     & models.Project.deleted_at.is_(None),
   ).filter(
     models.Chat.deleted_at.is_(None),
+    # A project member's own chats are theirs alone (project_guest_chats).
+    ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
   )
   if ids is not None:
     q = q.filter(models.Chat.id.in_(ids))
@@ -1808,7 +1806,7 @@ async def patch_chat(
       # attached to an update resolver or an auto-filed Goal chat.
       existing = _coerce_agent_settings(chat.agent_settings_json)
       lifecycle = {key: existing[key] for key in (
-        "_app_update_resolver_batch", "archive_on_goal_complete",
+        "_app_update_resolver_batch", "archive_on_goal_complete", "drawer_hidden",
       ) if key in existing}
       snapshot = providers.snapshot_chat_agent_settings(
         data_dir,
@@ -2890,18 +2888,21 @@ async def delete_chat(
           from app.goal_dependencies import stage_retire_chat_dependencies
           stage_retire_chat_dependencies(db, chat_id)
           chat.deleted_at = now_naive_utc()
-          recovery_notification_id = stage_recovery_notification(
-            db,
-            owner_id=owner.id,
-            resource_type="chat",
-            resource_id=str(chat_id),
-            resource_generation=recovery_resource_generation(
-              "chat", chat.created_at,
-            ),
-            deleted_at=chat.deleted_at,
-            expires_at=chat.deleted_at + SOFT_DELETE_TTL,
-            resource_name=chat.title or "Untitled chat",
-          )
+          # A project member's own chat was never the owner's to read or
+          # recover (project_guest_chats): no recovery notice for it.
+          if db.get(models.ProjectGuestChat, chat_id) is None:
+            recovery_notification_id = stage_recovery_notification(
+              db,
+              owner_id=owner.id,
+              resource_type="chat",
+              resource_id=str(chat_id),
+              resource_generation=recovery_resource_generation(
+                "chat", chat.created_at,
+              ),
+              deleted_at=chat.deleted_at,
+              expires_at=chat.deleted_at + SOFT_DELETE_TTL,
+              resource_name=chat.title or "Untitled chat",
+            )
           db.commit()
         # Publish the committed tombstone before best-effort run cleanup. If that
         # cleanup fails after the commit, every live shell must still project the

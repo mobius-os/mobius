@@ -1,0 +1,129 @@
+import { useEffect, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
+import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
+import { api, BASE, getToken, jsonOrThrow } from '../../api/client.js'
+import { makeChat } from '../../runtime/chat.js'
+
+// A project member's own assistant chats, and those others shared, on the
+// shared project page. A chat opens in the ordinary embedded chat; its grant
+// comes from the project (routes/project_guest_chats) instead of an app.
+
+function initials(name) {
+  return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
+}
+
+function guestChatsKey(projectId) {
+  return ['projects', 'guest-chats', projectId]
+}
+
+export function GuestChatList({ projectId, canStart, onOpen, onError }) {
+  const queryClient = useQueryClient()
+  const [starting, setStarting] = useState(false)
+  const chats = useQuery({
+    queryKey: guestChatsKey(projectId),
+    queryFn: async () => jsonOrThrow(await api.projects.guestChats(projectId), 'Chats failed:'),
+  })
+
+  async function start() {
+    setStarting(true)
+    try {
+      const chat = await jsonOrThrow(await api.projects.startGuestChat(projectId), 'New chat failed:')
+      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
+      onOpen(chat)
+    } catch (cause) {
+      onError(cause?.message || 'Could not start a chat.')
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const rows = chats.data || []
+  return (
+    <section>
+      <div className="project-share__section-head">
+        <h2>Chats</h2>
+        {canStart && <button type="button" onClick={start} disabled={starting}><Plus size={14} /><span>New chat</span></button>}
+      </div>
+      {rows.length === 0
+        ? <p className="project-source-notice">{canStart ? 'Ask your assistant about this project. Your chats are yours unless you share them.' : 'Chats others share with the project appear here.'}</p>
+        : <div className="project-share__people">{rows.map(chat => (
+          <button type="button" key={chat.id} onClick={() => onOpen(chat)}>
+            <span>{initials(chat.author)}</span>
+            <strong>{chat.title}</strong>
+            <small>{chat.mine ? (chat.shared ? 'You · shared with the project' : 'You · only you see it') : `${chat.author} · shared with the project`}</small>
+          </button>
+        ))}</div>}
+    </section>
+  )
+}
+
+export function GuestChatPane({ projectId, chat, canWrite, onBack, onError }) {
+  const queryClient = useQueryClient()
+  const mountRef = useRef(null)
+  const onErrorRef = useRef(onError)
+  onErrorRef.current = onError
+  const [shared, setShared] = useState(chat.shared)
+
+  useEffect(() => {
+    const mount = mountRef.current
+    if (!mount) return undefined
+    const embed = makeChat({
+      appId: 'project-guest',
+      getToken: async () => getToken(),
+      storage: null,
+      embedUrls: {
+        capability: chatId => `${BASE}/api/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}/embed-capability`,
+        sessions: (chatId, instanceId) => `${BASE}/api/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`,
+      },
+    })
+    let handle = null
+    let gone = false
+    embed({ mount, chatId: chat.id, picker: chat.mine && canWrite })
+      .then(opened => { if (gone) opened.destroy(); else handle = opened })
+      .catch(cause => onErrorRef.current(cause?.message || 'Could not open the chat.'))
+    return () => {
+      gone = true
+      handle?.destroy()
+    }
+  }, [projectId, chat.id, chat.mine, canWrite])
+
+  async function change(patch) {
+    try {
+      await jsonOrThrow(await api.projects.updateGuestChat(projectId, chat.id, patch), 'Chat change failed:')
+      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
+      return true
+    } catch (cause) {
+      onError(cause?.message || 'Could not change the chat.')
+      return false
+    }
+  }
+
+  async function remove() {
+    if (!window.confirm(`Delete “${chat.title}”? It can’t be brought back.`)) return
+    try {
+      const response = await api.projects.deleteGuestChat(projectId, chat.id)
+      if (!response.ok) throw new Error('Could not delete the chat.')
+      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
+      onBack()
+    } catch (cause) {
+      onError(cause?.message || 'Could not delete the chat.')
+    }
+  }
+
+  return (
+    <section className="project-share__chat">
+      <div className="project-share__chat-head">
+        <button type="button" className="project-share__chat-back" onClick={onBack} aria-label="Back to the project"><ArrowLeft size={17} /></button>
+        <h2>{chat.title}</h2>
+        {chat.mine && <>
+          <button type="button" onClick={async () => { if (await change({ shared: !shared })) setShared(!shared) }}>
+            {shared ? 'Stop sharing' : 'Share with the project'}
+          </button>
+          <button type="button" onClick={remove}>Delete</button>
+        </>}
+      </div>
+      <div className="project-share__chat-frame" ref={mountRef} />
+    </section>
+  )
+}

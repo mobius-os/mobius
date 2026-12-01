@@ -1910,6 +1910,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0111_project_trust_and_repository",
     "0112_project_change_base_revision",
     "0113_live_copy_columns",
+    "0114_chat_embed_member_grants",
   ]
   assert second == first
 

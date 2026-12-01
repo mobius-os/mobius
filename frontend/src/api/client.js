@@ -1365,6 +1365,19 @@ export const api = {
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),
+    // A member's own assistant chats (routes/project_guest_chats).
+    guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
+    startGuestChat: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+      method: 'POST',
+    }),
+    updateGuestChat: (projectId, chatId, patch) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    ),
+    deleteGuestChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
+      { method: 'DELETE' },
+    ),
     trust: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/trust`, { method: 'POST' },
     ),

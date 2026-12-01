@@ -141,6 +141,7 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
     models.ChatActivityPosition,
     models.ChatLiveAssistant,
     models.ChatEmbedGrant,
+    models.ProjectGuestChat,
     models.AgentLifecycleEvent,
     models.ChatRunUpdate,
     models.ChatRun,

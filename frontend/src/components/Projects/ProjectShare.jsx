@@ -12,6 +12,7 @@ import ProjectThemeResource from './ProjectThemeResource.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import ProjectArtifacts from './ProjectArtifacts.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
+import { GuestChatList, GuestChatPane } from './GuestChats.jsx'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import './Projects.css'
 import './ProjectShare.css'
@@ -67,6 +68,7 @@ export default function ProjectShare() {
   const [error, setError] = useState('')
   const [joining, setJoining] = useState(false)
   const [artifactId, setArtifactId] = useState('')
+  const [openChat, setOpenChat] = useState(null)
 
   useEffect(() => {
     if (initialProjectId) {
@@ -271,7 +273,7 @@ export default function ProjectShare() {
         <button type="button" onClick={leave}><LogOut size={16} /><span>Leave</span></button>
       </header>
       <div className="project-share__workspace">
-        {artifactId ? <ArtifactWorkspace projectId={projectId} artifactId={artifactId} projectName={project.name} readOnly={!canEdit} canShareApp={false} onOpenProject={() => setArtifactId('')} /> : <ProjectFinder
+        {openChat ? <GuestChatPane projectId={projectId} chat={openChat} canWrite={canEdit} onBack={() => setOpenChat(null)} onError={setError} /> : artifactId ? <ArtifactWorkspace projectId={projectId} artifactId={artifactId} projectName={project.name} readOnly={!canEdit} canShareApp={false} onOpenProject={() => setArtifactId('')} /> : <ProjectFinder
           projectId={projectId}
           projectName={project.name}
           artifactTypes={project.template?.artifact_types}
@@ -285,6 +287,7 @@ export default function ProjectShare() {
               ? <p className="project-source-notice">You’re editing the app’s shared source. The owner builds and updates the running app. Private app data is not shared here.</p>
               : <section><div className="project-share__section-head"><h2>Results</h2></div><ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} /></section>}
             {linkedProjectAppId(project) && project.artifacts?.length > 0 && <ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} />}
+            <GuestChatList projectId={projectId} canStart={canEdit} onOpen={setOpenChat} onError={setError} />
             <ProjectThemeResource projectId={projectId} linkedApp={!!linkedProjectAppId(project)} />
             <section><div className="project-share__section-head"><h2>People</h2><span>{online} online</span></div><div className="project-share__people">{members.map(member => { const claim = claimsByActor.get(member.id === 'owner' ? 'owner' : `member:${member.id}`); return <div key={member.id}><span>{initials(member.display_name)}</span><strong>{member.you ? `${member.display_name} · You` : member.display_name}</strong><small>{claim?.summary || `${member.role}${member.online ? ' · online' : ''}`}</small></div> })}{claims.filter(claim => claim.actor_kind === 'agent').map(claim => <div key={claim.id}><span>AI</span><strong>{claim.display_name}</strong><small>{claim.summary}</small></div>)}</div></section>
           </div>}

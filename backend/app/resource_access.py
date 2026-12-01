@@ -53,7 +53,10 @@ def get_active_chat_for_principal(
     if load_fields is not None
     else None
   )
-  chat = get_active_chat_or_404(db, chat_id, load_fields=required_fields)
+  chat = get_active_chat_or_404(
+    db, chat_id, load_fields=required_fields,
+    member_session=principal.scope == "chat_embed",
+  )
   if principal.scope == "chat_embed" and principal.chat_id != chat_id:
     raise HTTPException(
       status_code=403,
@@ -90,8 +93,13 @@ def get_active_chat_or_404(
   chat_id: str,
   *,
   load_fields: tuple | None = None,
+  member_session: bool = False,
 ) -> models.Chat:
   """Fetches a non-soft-deleted Chat by id, raising 404 otherwise.
+
+  A project member's own chat (``project_guest_chats``) is reached only
+  through that member's embedded session (``member_session``): to everyone
+  else, the owner and her agents included, it does not exist.
 
   Sync (not async) because the underlying SQLAlchemy `Session` is
   sync — there is no I/O await to surface here, and a sync helper
@@ -122,7 +130,9 @@ def get_active_chat_or_404(
     models.Chat.id == chat_id,
     models.Chat.deleted_at.is_(None),
   ).first()
-  if chat is None:
+  if chat is None or (
+    not member_session and db.get(models.ProjectGuestChat, chat_id) is not None
+  ):
     raise HTTPException(status_code=404, detail="Chat not found.")
   return chat
 

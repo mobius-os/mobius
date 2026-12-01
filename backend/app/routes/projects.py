@@ -461,10 +461,12 @@ def _project_agent_response(db: Session, chat: models.Chat) -> dict[str, Any]:
 
 
 def _live_project_chat_rows(db: Session, project_id: str) -> list[models.Chat]:
-  return db.query(models.Chat).filter(
+  """The owner's own chats of the project; members' chats are theirs."""
+  from app import project_guest_chats
+  return project_guest_chats.exclude(db.query(models.Chat).filter(
     models.Chat.project_id == project_id,
     models.Chat.deleted_at.is_(None),
-  ).order_by(
+  )).order_by(
     models.Chat.activity_at.desc(),
     models.Chat.updated_at.desc(),
     models.Chat.created_at.desc(),
@@ -1919,7 +1921,34 @@ def update_project_member(
     raise HTTPException(404, "Project member not found.")
   member.role = body.role
   db.commit()
+  if body.role == "viewer":
+    # A viewer's chats stop and turn read-only (project_guest_chats).
+    _retire_member_chats(member_id, removed=False)
   return {"id": member.id, "display_name": member.display_name, "role": member.role}
+
+
+def _retire_member_chats(member_id: str, *, removed: bool) -> None:
+  """From a synchronous route: stop a member's running chats, whose agents
+  edit the project. A removed member's private chats are deleted (nobody
+  can reach them any more); the ones they shared stay readable."""
+  from anyio import from_thread
+  from app import project_guest_chats
+  from app.database import SessionLocal
+  from app.routes.chats import delete_chat
+
+  async def retire() -> None:
+    with SessionLocal() as db:
+      owner = db.query(models.Owner).first()
+      for row in project_guest_chats.chats_of(db, member_id):
+        if removed and row.shared_at is None:
+          await delete_chat(row.chat_id, owner, db)
+        elif is_chat_running(row.chat_id):
+          await stop_chat_for(row.chat_id)
+
+  try:
+    from_thread.run(retire)
+  except Exception:
+    log.exception("retiring member %s's chats failed", member_id)
 
 
 @router.delete(
@@ -1943,6 +1972,8 @@ def revoke_project_member(
   member.revoked_at = now_naive_utc()
   member.token_epoch += 1
   db.commit()
+  # Their open chats end with their membership (deps.chat_embed_embedder_live).
+  _retire_member_chats(member_id, removed=True)
   # The project may have just become private. It stays confined until the
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
