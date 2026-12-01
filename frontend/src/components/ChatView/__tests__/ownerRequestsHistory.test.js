@@ -59,7 +59,10 @@ test('an answer leaves the block where it was asked, read-only: picks marked, th
   // The rest of the block: one folded line, its prompts a tap away.
   assert.match(html, /aria-expanded="false"[^>]*>[\s\S]*2 more asked, not answered here/)
   assert.doesNotMatch(html, /What is it called\?/)
-  assert.doesNotMatch(html, /qcard__submit/, 'nothing to submit')
+  // The block's own foot as sent: the same Submitted button, disabled, so
+  // the record is the block greyed at its size, with nothing to submit.
+  assert.match(html, /<div class="owner-requests__foot"><button type="button" class="qcard__submit" disabled="">Submitted<\/button><\/div>/)
+  assert.equal((html.match(/qcard__submit/g) || []).length, 1)
 })
 
 test('a record saved before answers kept their request shows its picks and text in the block layout', () => {

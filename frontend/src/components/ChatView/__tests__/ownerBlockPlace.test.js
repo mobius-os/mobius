@@ -5,8 +5,8 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   answeredBlockView, askedItem, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord, isOwnerPendingMessage,
-  ownerBlockAside, ownerBlockPlace, ownerRequestsReducer, rescuedDrafts, withAsked, withLingering, withOwnerBlock,
-  withRecordsInPlace, withTraces,
+  ownerBlockAside, ownerBlockPlace, ownerRequestsReducer, recordPlaces, replyHostAt, rescuedDrafts, withAsked, withLingering,
+  withOwnerBlock, withRecordsInPlace, withTraces,
 } from '../ownerRequests.js'
 
 const matches = (msg, i, key) => msg.id === key || msg.cid === key
@@ -79,9 +79,12 @@ test('the block is placed into the rows as one keyed item', () => {
   assert.deepEqual(withOwnerBlock(rows, -1, 'B'), ['B', 'p0', 'r0', 'p2', 'r2'])
   assert.deepEqual(withOwnerBlock(rows, null, 'B'), ['p0', 'r0', 'p2', 'r2'], 'the caller adds it at the end')
   const source = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
-  assert.match(source, /\.\.\.withOwnerBlock\(withTraces\(withRecordsInPlace\(displayedMessages, displayedMessages\.map\([\s\S]*?\}\), assistantReplyRoot\), ownerTraceRows\), ownerBlockAfter, ownerBlock\),/)
+  assert.match(source, /\.\.\.withOwnerBlock\(withTraces\(withRecordsInPlace\(displayedMessages, displayedMessages\.map\([\s\S]*?\}\), assistantReplyRoot\), ownerTraceRows\), ownerBlockAt, ownerBlock, ownerFooterRows\),/)
   assert.doesNotMatch(source, /\[peerRows[,\]]/, 'peer rows join the keyed list, so a moving block remounts nothing after it')
-  assert.match(source, /ownerBlockAfter == null && ownerAsideTrace,\n\s*ownerBlockAfter == null && ownerBlock,\n\s*\]\}\n\s*<\/ul>/, 'at rest it is the last item of the same list')
+  assert.match(source, /ownerBlockAt == null && ownerAsideTrace,\n\s*ownerBlockAt == null && ownerBlock,\n\s*\]\}\n\s*<\/ul>/, 'with no row to follow it is the last item of the same list')
+  // At rest it follows the last row, in the same keyed list, so a press that
+  // holds it there (ownerBlockAfter) moves nothing.
+  assert.match(source, /const ownerBlockAt = ownerBlockAfter \?\? \(ownerBlockMoves && !turnStarting && !hasUnloadedNewer && displayedMessages\.length\n\s*\? displayedMessages\.length - 1 : null\)/)
   assert.doesNotMatch(source, /OwnerAnswersItem|You answered/)
 })
 
@@ -176,7 +179,10 @@ const isOwnerMessage = msg => msg.role === 'user' && !msg.hidden && msg.kind !==
 const aside = (messages, more) => {
   const placing = { messages, matches, rootOf, isTurnStart, rest: undefined, turnStarting: true, engaged: false, ...more }
   const natural = ownerBlockPlace(placing)
-  const stepped = ownerBlockAside({ messages, after: natural.after, turnStarting: placing.turnStarting, ownerQueued: more?.ownerQueued, isOwnerMessage })
+  const stepped = ownerBlockAside({
+    messages, after: natural.after, turnStarting: placing.turnStarting, ownerQueued: more?.ownerQueued, isOwnerMessage,
+    answering: more?.answering, engaged: placing.engaged,
+  })
   return { stepped, place: stepped ? ownerBlockPlace({ ...placing, aside: true }) : natural }
 }
 
@@ -196,13 +202,31 @@ test('a reload mid-turn steps the block aside the same way', () => {
   assert.deepEqual(aside([owner('u1'), reply('a1'), owner('u2')]), { stepped: true, place: { moves: false, after: 1 } })
 })
 
-test('a turn not started by the owner leaves the block live in place', () => {
+test('a turn the agent started steps the block aside too, as the old card closed once work went on below it', () => {
   // A wait finishing, a helper's result, a scheduled run: a continuation.
   assert.deepEqual(aside([owner('u1'), reply('a1'), wait('w'), reply('r2:assistant:1')], { rest: 'a1', runningRoot: 'r2' }),
+    { stepped: true, place: { moves: false, after: 1 } })
+  // At once, before its run has a row; and the same after a reload.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), wait('w')], { rest: 'a1' }), { stepped: true, place: { moves: false, after: 1 } })
+  assert.deepEqual(aside([owner('u1'), reply('a1'), wait('w'), reply('r2:assistant:1')], { runningRoot: 'r2' }),
+    { stepped: true, place: { moves: false, after: 1 } })
+  // Over: offered live at the new end.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), wait('w'), reply('r2:assistant:1')], { rest: 'a1', turnStarting: false }),
+    { stepped: false, place: { moves: true, after: null } })
+})
+
+test('the owner in the block, or answering on it, keeps it live in place', () => {
+  // A press held or focus inside when the agent's turn begins: nothing
+  // vanishes under the finger.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), wait('w'), reply('r2:assistant:1')], { rest: 'a1', runningRoot: 'r2', engaged: true }),
     { stepped: false, place: { moves: false, after: 1 } })
-  // An answer on the block itself.
+  // This view's answer is on its way: its record is not here yet.
+  assert.deepEqual(aside([owner('u1'), reply('a1')], { rest: 'a1', answering: true }), { stepped: false, place: { moves: false, after: 1 } })
+  // An answer on the block itself started the turn.
   assert.deepEqual(aside([owner('u1'), reply('a1'), record('ans'), reply('r2:assistant:1')], { rest: 'a1', runningRoot: 'r2' }),
     { stepped: false, place: { moves: false, after: 2 } })
+  // The owner wrote anyway: their message wins over being in the block.
+  assert.deepEqual(aside([owner('u1'), reply('a1'), owner('u2')], { rest: 'a1', engaged: true }), { stepped: true, place: { moves: false, after: 1 } })
   // At rest nothing steps aside, even with the owner's messages below the
   // place an owner still in the block kept.
   assert.deepEqual(aside([owner('u1'), reply('a1'), owner('u2'), reply('a2')], { rest: 'a1', turnStarting: false, engaged: true }),
@@ -266,4 +290,47 @@ test('the chat steps the block aside from its transcript and queue, and leaves t
   assert.match(source, /isOwnerMessage: isOwnerUserMessage/)
   assert.match(source, /ownerBlockPlace\(\{ \.\.\.ownerBlockPlacing, aside: true \}\)/)
   assert.match(source, /collapsed=\{ownerAside\}/)
+})
+
+// The old request card was part of the message that asked: below it, that
+// message's footer (time, Copy, Branch, References).
+test('what is placed after a reply belongs to it, and its footer goes after the hidden rows that follow it', () => {
+  const groups = new Map([[1, { start: 1, end: 1 }], [4, { start: 4, end: 5 }], [5, { start: 4, end: 5 }]])
+  const messages = [owner('u1'), reply('a1'), record('ans'), wait('w', true), owner('u2'), reply('a2'), owner('u3')]
+  messages[3] = { ...messages[3], hidden: true }
+  assert.deepEqual(replyHostAt(messages, 1, groups), { group: groups.get(1), tail: 3 }, 'right after the reply')
+  assert.deepEqual(replyHostAt(messages, 2, groups), { group: groups.get(1), tail: 3 }, 'after a hidden record that follows it')
+  assert.deepEqual(replyHostAt(messages, 5, groups), { group: groups.get(4), tail: 5 }, 'after a reply of several rows')
+  assert.equal(replyHostAt(messages, 4, groups), null, 'inside a reply: not after it')
+  assert.equal(replyHostAt(messages, 0, groups), null, 'after the owner’s message')
+  assert.equal(replyHostAt(messages, 6, groups), null)
+  assert.equal(replyHostAt(messages, null, groups), null)
+  assert.equal(replyHostAt(messages, -1, groups), null)
+})
+
+test('a reply’s footer apart follows everything placed after its row, the block included', () => {
+  const rows = [['u'], ['a1'], ['rec'], ['u2']]
+  const footers = new Map([[2, 'F']])
+  assert.deepEqual(withOwnerBlock(withTraces(rows, [{ after: 1, node: 'T' }]), 2, 'B', footers), ['u', 'a1', 'T', 'rec', 'B', 'F', 'u2'])
+  assert.deepEqual(withOwnerBlock(rows, 1, 'B', footers), ['u', 'a1', 'B', 'rec', 'F', 'u2'])
+  assert.deepEqual(withOwnerBlock(rows, null, 'B', footers), ['u', 'a1', 'rec', 'F', 'u2'], 'the caller adds it at the end')
+  assert.deepEqual(withOwnerBlock(rows, 1, 'B', new Map()), ['u', 'a1', 'B', 'rec', 'u2'])
+})
+
+test('an answer sent while a run wrote is placed before that run’s first row', () => {
+  const during = { ...record('late'), answered_during_run: 'r2' }
+  const messages = [owner('u1'), reply('a1'), reply('r2:assistant:1'), during]
+  assert.deepEqual([...recordPlaces(messages, rootOf)], [[3, 1]])
+  assert.deepEqual(recordPlaces([owner('u1'), reply('a1'), record('ans')], rootOf).size, 0)
+})
+
+test('the chat draws a reply’s footer after what it placed in that reply', () => {
+  const source = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
+  assert.match(source, /const host = replyHostAt\(displayedMessages, at, replyGroups\)\n\s*if \(host && footers\.byGroup\.get\(host\.group\)\?\.state != null\) ownerFooterApart\.set\(host\.group, host\.tail\)/)
+  assert.match(source, /\[tail, renderAssistantReply\(group, 'only'\)\]/)
+  assert.match(source, /footerPart = ownerFooterApart\.has\(group\) \? 'apart' : 'inside'/)
+  assert.match(source, /answering: ownerBlockHeldCids\.length > 0,\n\s*engaged: ownerBlockEngaged,/)
+  // A block back live while a turn still runs leaves no line behind.
+  assert.match(source, /was\.key !== undefined && !turnStarting\) \{/)
+  assert.match(source, /const ownerAsideEnding = !ownerAside && !hasUnloadedNewer && !turnStarting && /)
 })

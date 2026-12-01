@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, editor, elements, fakeForm, option, renderHook,
@@ -407,6 +408,33 @@ test('a Restart now picked beside answers is pressed only once those answers are
   } finally { view.panel.unmount() }
 })
 
+test('a tap on the paperclip opens the chooser for that entry, and the chosen file is sent with its answer', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone, publish])
+  try {
+    const clip = () => byClass(entryNode(view, 'r-publish'), 'qcard__attach')[0]
+    // The tap opens the one file input, for this entry; the chosen file is
+    // attached to it and sent with its answer.
+    const input = byClass(view.tree(), 'qcard__file-input')[0]
+    const ref = input.ref || input.props.ref
+    let opened = 0
+    ref.current = { click: () => { opened += 1 } }
+    click(clip())
+    assert.equal(opened, 1, 'the chooser opens')
+    byClass(view.tree(), 'qcard__file-input')[0].props.onChange({ target: { files: [new File(['png'], 'shot.png', { type: 'image/png' })], value: 'x' } })
+    await tick(); await tick()
+    assert.deepEqual(filesOf(view, 'r-publish').props.files.map(file => file.name), ['shot.png'])
+    assert.deepEqual(filesOf(view, 'r-tone').props.files, [])
+    click(option(view.tree(), 'Publish'))
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.sent[0].attachments, [{ name: 'shot.png', size: 3, mime_type: 'image/png', request_id: 'r-publish' }])
+  } finally {
+    view.panel.unmount(); server.restore()
+  }
+})
+
 // The panel is the transcript's last row, so new rows are inserted above it.
 // Keyed as a row of entries, the scroll controller holds the reader's place on
 // an entry (the one worked in first) rather than on a row above the panel,
@@ -453,7 +481,36 @@ test('an answered entry looks the same sent in the block and in the record it le
       assert.equal(inRecord('r-publish'), undefined)
       const folded = elements(record.result.current).find(node => Array.isArray(node.props?.asked))
       assert.deepEqual(folded.props.asked.map(item => item.prompt), ['Publish the notes?'])
-      assert.doesNotMatch(text(record.result.current), /You answered|qcard__submit/)
+      assert.doesNotMatch(text(record.result.current), /You answered/)
+    } finally { record.unmount() }
+  } finally { view.panel.unmount() }
+})
+
+// "I answer, it grays out but stays the same as is": once every entry is
+// sent the block and the record it leaves at the turn's end are the same
+// block, its foot included, so nothing changes size where it was asked.
+test('a block answered in full and the record it leaves are the same, foot included', async () => {
+  const view = mount([tone, regions])
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(option(view.tree(), 'US'))
+    click(submit(view.tree()))
+    await tick()
+    view.show({ requests: [], turnActive: true })
+    const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
+      { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Casual', asked: asked(tone) },
+      { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], asked: asked(regions) },
+    ] })
+    try {
+      const section = tree => elements(tree).find(node => String(node.props?.className || '').split(' ').includes('owner-requests'))
+      // Drawn boxes only: the block's hidden file input takes no room.
+      const shape = node => elements(node.props.children).filter(child => typeof child?.type === 'string' && child.props.type !== 'file')
+        .map(child => `${child.type}.${String(child.props.className || '').split(' ')[0]}:${child.props['data-state'] || ''}`)
+      assert.deepEqual(shape(section(record.result.current)), shape(section(view.tree())))
+      const foot = tree => byClass(tree, 'owner-requests__foot')[0]
+      assert.equal(text(foot(record.result.current)), text(foot(view.tree())))
+      assert.equal(submit(record.result.current).props.children, 'Submitted')
+      assert.equal(submit(record.result.current).props.disabled, true)
     } finally { record.unmount() }
   } finally { view.panel.unmount() }
 })
@@ -575,14 +632,30 @@ test('the owner’s own reply is the last row of an entry, numbered after the op
   } finally { view.panel.unmount() }
 })
 
-test('Submit is followed by a count of what is answered', () => {
+// "submit to be a button like other buttons, and to be at the bottom right":
+// the card's primary button alone at the end of the block's foot.
+test('Submit is a primary button alone at the bottom right of the block', () => {
   const view = mount([tone, regions])
   try {
-    const count = () => text(byClass(view.tree(), 'owner-requests__count')[0]?.props.children)
-    assert.equal(count(), JSON.stringify([0, ' of ', 2, ' answered']))
+    const foot = byClass(view.tree(), 'owner-requests__foot')[0]
+    const parts = elements(foot.props.children).filter(child => child !== foot && typeof child?.type === 'string')
+    assert.deepEqual(parts.map(child => child.props.className), ['qcard__submit'], 'no count beside it')
+    assert.equal(byClass(view.tree(), 'owner-requests__count').length, 0)
+    assert.equal(submit(view.tree()).props.disabled, true, 'nothing answered: clearly disabled')
     type(view, 'How formal?', 'Casual')
-    assert.equal(count(), JSON.stringify([1, ' of ', 2, ' answered']))
     assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers', 'the label keeps its wording')
+    assert.equal(submit(view.tree()).props.disabled, false)
+    const css = readFileSync(new URL('../OwnerRequestsPanel.css', import.meta.url), 'utf8')
+    const rule = selector => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] || ''
+    assert.match(rule('.owner-requests__foot'), /justify-content: flex-end;/, 'at the right')
+    const button = rule('.qcard.owner-requests .qcard__submit')
+    assert.match(button, /min-height: 44px;/)
+    // The shared primary look (QuestionCard.css): no text-button override.
+    assert.doesNotMatch(button, /background|text-decoration|color:/)
+    assert.doesNotMatch(css, /\.qcard\.owner-requests \.qcard__submit:(disabled|hover)/)
+    const shared = readFileSync(new URL('../QuestionCard.css', import.meta.url), 'utf8')
+    assert.match(shared, /\.qcard__submit \{[^}]*background: var\(--accent-fill, var\(--accent\)\);/)
+    assert.match(shared, /\.qcard__submit:disabled \{[^}]*opacity: \.4;/)
   } finally { view.panel.unmount() }
 })
 
