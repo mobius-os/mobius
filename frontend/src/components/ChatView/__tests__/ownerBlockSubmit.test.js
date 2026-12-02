@@ -117,3 +117,72 @@ for (const [device, viewport, mobile] of SIZES) {
     })
   }
 }
+
+// The block as drawn: raised above the page, round chips for one choice and
+// square ones (a tick once chosen) for several with a quiet hint, a compact
+// Submit whose touch target reaches 44px on a phone, and, once sent, the
+// record's Submitted as a quiet word in the same box.
+for (const [device, viewport, mobile] of SIZES) {
+  test(`the block's chips, lift and compact Submit, and the record's quiet Submitted (${device})`, { skip }, async () => {
+    const context = await browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
+    try {
+      const page = await context.newPage()
+      page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
+      await page.goto(`${origin}/shell/?chat=asks&delay=150&several=1`)
+      await page.waitForSelector('.owner-requests-row .qcard__submit', { timeout: 60000 })
+      await page.waitForTimeout(1000)
+      const drawn = await page.evaluate(() => {
+        const block = document.querySelector('.owner-requests-row .qcard.owner-requests')
+        const style = getComputedStyle(block)
+        const marks = id => [...document.querySelectorAll(`.owner-requests-row [data-request-id="${id}"] .qcard__mark--num`)]
+          .map(mark => getComputedStyle(mark).borderRadius)
+        const submit = document.querySelector('.owner-requests-row .qcard__submit')
+        const reach = getComputedStyle(submit, '::after')
+        return {
+          edge: style.borderTopColor, page: getComputedStyle(document.body).backgroundColor, shadow: style.boxShadow,
+          one: marks('r-tone'), approval: marks('r-publish'), several: marks('r-areas'),
+          hint: document.querySelector('.owner-requests-row [data-request-id="r-areas"] .owner-requests__hint')?.textContent,
+          minHeight: getComputedStyle(submit).minHeight, afterTop: reach.content === 'none' ? null : reach.top,
+        }
+      })
+      assert.notEqual(drawn.edge, drawn.page, 'an edge apart from the page')
+      assert.notEqual(drawn.shadow, 'none', 'a soft shadow below')
+      assert.ok(drawn.one.length === 3 && drawn.one.every(radius => radius === '50%'), `round chips for one choice: ${drawn.one}`)
+      assert.ok(drawn.approval.every(radius => radius === '50%'), 'an approval is one choice')
+      assert.ok(drawn.several.length === 4 && drawn.several.every(radius => radius === '5px'), `square chips for several: ${drawn.several}`)
+      assert.equal(drawn.hint, 'Select all that apply')
+      assert.equal(drawn.minHeight, '36px', 'Submit is drawn 36px tall')
+      assert.equal(drawn.afterTop, mobile ? '-4px' : null, mobile ? 'a 44px touch target on a phone' : 'no touch band for a mouse')
+
+      await page.evaluate(() => [...document.querySelectorAll('.owner-requests-row [data-request-id="r-areas"] [role="checkbox"]')]
+        .find(option => option.textContent.includes('Sync')).click())
+      await page.waitForTimeout(200)
+      assert.equal(await page.locator('.owner-requests-row [data-request-id="r-areas"] .qcard__mark-tick').count(), 1,
+        'a chosen square chip shows a tick')
+
+      const box = await page.evaluate(() => document.querySelector('.owner-requests-row .qcard__submit').getBoundingClientRect().height)
+      await page.evaluate(() => document.querySelector('.owner-requests-row .qcard__submit').click())
+      await page.waitForSelector('.chat__msg--pending-reply', { timeout: 10000 })
+      await page.waitForTimeout(300)
+      await page.evaluate(() => window.endTurn())
+      await page.waitForSelector('.qcard.owner-requests--record .qcard__submit', { timeout: 10000 })
+      const record = await page.evaluate(() => {
+        const button = document.querySelector('.qcard.owner-requests--record .qcard__submit')
+        const style = getComputedStyle(button)
+        const areas = document.querySelector('.qcard.owner-requests--record [data-request-id="r-areas"]')
+        return { text: button.textContent, background: style.backgroundColor, border: style.borderTopColor,
+          height: button.getBoundingClientRect().height,
+          marks: [...areas.querySelectorAll('.qcard__mark--num')].map(mark => getComputedStyle(mark).borderRadius),
+          hint: areas.querySelector('.owner-requests__hint')?.textContent }
+      })
+      assert.ok(record.marks.length === 4 && record.marks.every(radius => radius === '5px'), `the record keeps square chips: ${record.marks}`)
+      assert.equal(record.hint, 'Select all that apply', 'and the hint, so the entry keeps its height')
+      assert.equal(record.text, 'Submitted')
+      assert.equal(record.background, 'rgba(0, 0, 0, 0)', 'no button fill')
+      assert.equal(record.border, 'rgba(0, 0, 0, 0)', 'no button edge')
+      assert.equal(record.height, box, 'the same box, so the record keeps the block’s size')
+    } finally {
+      await context.close()
+    }
+  })
+}

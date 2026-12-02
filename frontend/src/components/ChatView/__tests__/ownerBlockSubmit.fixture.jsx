@@ -40,7 +40,10 @@ const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt:
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
 const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, prompt: 'What should the announcement be called?', options: [] }
-let open = [publish, tone, title]
+// `?several=1` adds a question that takes several answers.
+const areas = { id: 'r-areas', key: 'areas', kind: 'question', revision: 1, multiple: true, prompt: 'Which areas should the notes cover?', options: [
+  { id: '0', label: 'Editor' }, { id: '1', label: 'Sync' }, { id: '2', label: 'Sharing' }] }
+let open = params.get('several') ? [publish, tone, areas, title] : [publish, tone, title]
 let running = false
 
 const detail = () => ({
@@ -58,10 +61,24 @@ const nativeFetch = window.fetch.bind(window)
 const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
 // The started turn's stream as the server opens it: an empty snapshot of the
 // new reply, the end of catch-up, then nothing (the agent is still starting).
+let live = null
 const quietStream = () => new Response(new ReadableStream({ start(controller) {
+  live = controller
   controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: 'a-answer' }))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
 } }), { headers: { 'Content-Type': 'text/event-stream' } })
+// The started turn ends: its reply is saved, then the stream says done.
+window.endTurn = () => {
+  const content = 'Thanks, the notes go out as you chose.'
+  messages.push({ role: 'assistant', id: 'a-answer', ts: Date.now(), run_ended_ts: Date.now(), blocks: [{ type: 'text', content }] })
+  running = false
+  const send = event => live?.enqueue(encode({ assistant_message_id: 'a-answer', ...event }))
+  send({ type: 'text', content, text_item_id: 't1' })
+  send({ type: 'text_final', content, text_item_id: 't1' })
+  send({ type: 'done', run_ended_ts: Date.now() })
+  live?.close()
+  live = null
+}
 
 window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
@@ -78,11 +95,11 @@ window.fetch = async (input, options = {}) => {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, ...(request.multiple ? { multiple: true } : {}) },
       }
     })
     const unanswered = open.filter(entry => !ids.has(entry.id))
-      .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context, options: entry.options }))
+      .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context, options: entry.options, ...(entry.multiple ? { multiple: true } : {}) }))
     const row = {
       role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
       ts: Date.now(), cid: body.cid, owner_answers: answers, ...(unanswered.length ? { owner_unanswered: unanswered } : {}),
