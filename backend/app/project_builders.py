@@ -498,7 +498,7 @@ async def _drain_to_log(stream: asyncio.StreamReader, log_file) -> None:
 
 
 async def _run_provider_script(
-  *, script: Path, app_source: Path, root: Path, source: str,
+  *, script: Path, app_source: Path, project_id: str, root: Path, source: str,
   output_dir: Path, artifact_id: str, log_path: Path,
 ) -> None:
   """Run one manifest-reviewed on-demand app job for a Project artifact."""
@@ -514,24 +514,24 @@ async def _run_provider_script(
   output_dir.mkdir(parents=True, exist_ok=True)
   from app.config import get_settings
 
-  home_cache = env.get("XDG_CACHE_HOME") or f"{env.get('HOME', '~')}/.cache"
-  caches = [
-    Path(get_settings().data_dir) / ".cache" / "tectonic",
-    Path(home_cache).expanduser(),
-  ]
-  for cache in caches:
-    try:
-      cache.mkdir(parents=True, exist_ok=True)
-    except OSError:
-      pass
+  # The build's own cache, one per project: never the server user's cache, and
+  # never shared, so one project's build cannot change what another one reads.
+  cache = Path(get_settings().data_dir) / "run" / "project-build-cache" / project_id
+  cache.mkdir(parents=True, exist_ok=True)
   build_tmp = Path(tempfile.mkdtemp(prefix="mobius-build-"))
-  env.update({"TMPDIR": str(build_tmp), "TMP": str(build_tmp), "TEMP": str(build_tmp)})
+  env.update({
+    "TMPDIR": str(build_tmp), "TMP": str(build_tmp), "TEMP": str(build_tmp),
+    "XDG_CACHE_HOME": str(cache), "TECTONIC_CACHE_DIR": str(cache / "tectonic"),
+  })
   cmd = build_confinement.confined_command(
     ["bash", str(script)],
     # The server's own Python environment (a virtualenv outside /usr in CI or
     # development) stays readable so builders can run python3 from PATH.
     read_only=[root, app_source, *{Path(sys.prefix), Path(sys.base_prefix)}],
-    read_write=[output_dir.parent, *caches, build_tmp],
+    # The staging directory's private wrapper, not ``artifacts/<id>``: the
+    # unconfined server later reads and writes there, so a link the build
+    # could plant beside ``output`` or ``build.log`` would redirect it.
+    read_write=[output_dir.parent, cache, build_tmp],
   )
   try:
     await _run_confined(cmd, script=script, root=root, env=env, log_path=log_path)
@@ -740,6 +740,14 @@ async def run_build(project_id: str, artifact_id: str) -> None:
       artifact_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
       log.warning("Could not create artifact dir %s", artifact_dir)
+    try:
+      # Each build writes a new log, so a link left under the name is removed
+      # rather than followed.
+      log_path.unlink()
+    except FileNotFoundError:
+      pass
+    except OSError:
+      log.warning("Could not clear build log at %s", log_path)
 
     started = time.monotonic()
     # Taken before the builder reads the tree, so an edit made during the
@@ -749,7 +757,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     _publish_build_event(project_id, artifact_id, "building")
 
     status = "error"
-    staged = None
+    build_dir = None
     try:
       source_path = (root / source).resolve() if source else None
       if (
@@ -761,7 +769,10 @@ async def run_build(project_id: str, artifact_id: str) -> None:
       ):
         _write_log(log_path, f"Source file is missing: {source or '(none)'}\n")
       else:
-        staged = Path(tempfile.mkdtemp(prefix=".build-", dir=artifact_dir))
+        # A private wrapper, so a build may replace its whole output directory.
+        build_dir = Path(tempfile.mkdtemp(prefix=".build-", dir=artifact_dir))
+        staged = build_dir / "output"
+        staged.mkdir()
         script_rel = artifact_type.get("script")
         if script_rel:
           script = (app_source / script_rel).resolve() if app_source else None
@@ -776,6 +787,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
           await _run_provider_script(
             script=script,
             app_source=app_source,
+            project_id=project_id,
             root=root,
             source=source,
             output_dir=staged,
@@ -789,6 +801,8 @@ async def run_build(project_id: str, artifact_id: str) -> None:
           await builder(
             root=root, source=source, output_dir=staged, log_path=log_path,
           )
+        if staged.is_symlink() or not staged.is_dir():
+          raise RuntimeError("builder output is not a directory")
         entry = output_entry(artifact_type, source)
         if entry is None or not (staged / entry).is_file():
           raise RuntimeError("builder finished without its declared output")
@@ -803,8 +817,8 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     except Exception as exc:
       _append_log(log_path, f"\nBuild failed: {exc}\n")
     finally:
-      if staged is not None and staged.exists():
-        shutil.rmtree(staged)
+      if build_dir is not None:
+        shutil.rmtree(build_dir)
 
     duration_ms = int((time.monotonic() - started) * 1000)
     _write_status(
