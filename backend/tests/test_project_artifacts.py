@@ -8,6 +8,7 @@ network in CI.
 """
 
 import asyncio
+import mimetypes
 import os
 import unicodedata
 from pathlib import Path
@@ -581,7 +582,7 @@ def test_interrupted_rebuild_keeps_last_good_output_and_allows_retry(
     assert retry is not task
     await retry
     assert output.read_text() == "<h1>New source</h1>"
-    assert not list(output.parent.parent.glob(".build-*"))
+    assert not list((Path(os.environ["DATA_DIR"]) / "run" / "project-builds").iterdir())
     assert events[-2:] == ["building", "ok"]
 
   asyncio.run(scenario())
@@ -737,3 +738,126 @@ def test_build_never_replaces_outside_a_symlinked_artifact_dir(
   assert (outside / "output" / "keep.txt").read_text() == "owner data"
   assert not (outside / "build.log").exists()
   assert _artifact(client, auth, project["id"], "site")["status"] == "error"
+
+
+def _create_site(client, auth, project):
+  _write_file(client, auth, project, "index.html", "<h1>Hi</h1>")
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"id": "site", "name": "Site", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+
+
+def test_build_log_swapped_for_a_link_mid_build_never_writes_outside(
+  client, auth, tmp_path, monkeypatch,
+):
+  outside = tmp_path / "owner.txt"
+  outside.write_text("owner data\n")
+
+  async def swapping_builder(*, root, source, output_dir, log_path):
+    log_file = root / "artifacts" / "site" / "build.log"
+    log_file.unlink(missing_ok=True)
+    os.symlink(outside, log_file)
+    raise RuntimeError("boom")
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", swapping_builder)
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+
+  assert outside.read_text() == "owner data\n"
+  assert _artifact(client, auth, project["id"], "site")["status"] == "error"
+  logged = client.get(f"/api/projects/{project['id']}/artifacts/site/log", headers=auth)
+  assert logged.status_code == 403
+  assert "owner data" not in logged.text
+
+
+def test_artifact_dir_swapped_for_a_link_mid_build_publishes_inside_the_project(
+  client, auth, db, tmp_path, monkeypatch,
+):
+  outside = tmp_path / "victim"
+  outside.mkdir()
+
+  async def swapping_builder(*, root, source, output_dir, log_path):
+    # The output is staged where project members cannot plant links.
+    assert not output_dir.resolve().is_relative_to(root)
+    artifacts = root / "artifacts"
+    (artifacts / "site").rename(artifacts / "moved")
+    os.symlink(outside, artifacts / "site")
+    (output_dir / source).write_text("<h1>Built</h1>")
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", swapping_builder)
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+  root = _project_root(db, project["id"])
+
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+
+  assert list(outside.iterdir()) == []
+  moved = root / "artifacts" / "moved"
+  assert (moved / "output" / "index.html").read_text() == "<h1>Built</h1>"
+
+
+def test_viewer_read_never_follows_output_swapped_after_the_check(
+  client, auth, db, tmp_path, monkeypatch,
+):
+  async def copy_builder(*, root, source, output_dir, log_path):
+    (output_dir / source).write_text((root / source).read_text())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", copy_builder)
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+  root = _project_root(db, project["id"])
+  artifact_dir = root / "artifacts" / "site"
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (outside / "index.html").write_text("outside the project")
+  viewer = _guest_headers(client, auth, project["id"], "viewer")
+  guess_type = mimetypes.guess_type
+
+  def swap_then_guess(name, *args, **kwargs):
+    # A member's agent swaps ``output`` for a link once the route has looked.
+    if not (artifact_dir / "real").exists():
+      (artifact_dir / "output").rename(artifact_dir / "real")
+      os.symlink(outside, artifact_dir / "output")
+    return guess_type(name, *args, **kwargs)
+
+  monkeypatch.setattr("app.routes.projects.mimetypes.guess_type", swap_then_guess)
+  served = client.get(
+    f"/api/projects/{project['id']}/artifacts/site/output/index.html",
+    headers=viewer,
+  )
+
+  assert served.status_code == 200
+  assert served.text == "<h1>Hi</h1>"
+
+
+@pytest.mark.parametrize("linked", ["artifact", "output"])
+def test_editor_delete_removes_a_linked_artifact_without_following_it(
+  client, auth, db, tmp_path, linked,
+):
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+  root = _project_root(db, project["id"])
+  outside = tmp_path / "apps"
+  outside.mkdir()
+  (outside / "keep.txt").write_text("owner data")
+  link = root / "artifacts" / "site"
+  if linked == "output":
+    link.mkdir(parents=True, exist_ok=True)
+    link = link / "output"
+  else:
+    link.parent.mkdir(exist_ok=True)
+  os.symlink(outside, link)
+  editor = _guest_headers(client, auth, project["id"], "editor")
+
+  deleted = client.delete(
+    f"/api/projects/{project['id']}/artifacts/site", headers=editor,
+  )
+
+  assert deleted.status_code == 204, deleted.text
+  assert (outside / "keep.txt").read_text() == "owner data"
+  assert not os.path.lexists(root / "artifacts" / "site")

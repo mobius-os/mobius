@@ -25,6 +25,7 @@ Concurrency model (single uvicorn worker, single event loop):
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import logging
 import json
@@ -225,6 +226,74 @@ def artifact_path_has_symlink(root: Path, artifact_id: str, *parts: str) -> bool
     if cursor.is_symlink():
       return True
   return False
+
+
+# Every member's agent can rename anything inside the project tree, so a
+# checked path can become a link before it is used. These helpers walk from
+# the project root without following links and hand back a descriptor; the
+# caller then works through that descriptor and never reopens the path.
+_NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def open_project_dir(root: Path, *names: str, create: bool = False) -> int:
+  """Open the directory ``root/<names...>`` without following any link.
+
+  Raises ``OSError`` (``ELOOP`` for a link) when a component is not a plain
+  directory; ``create`` makes missing components first.
+  """
+  fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+  try:
+    for name in names:
+      if create:
+        try:
+          os.mkdir(name, dir_fd=fd)
+        except FileExistsError:
+          pass
+      try:
+        child = os.open(name, _NOFOLLOW_DIR, dir_fd=fd)
+      except NotADirectoryError:
+        # Linux reports a link opened with O_DIRECTORY as not a directory.
+        if stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+          raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), name) from None
+        raise
+      os.close(fd)
+      fd = child
+  except BaseException:
+    os.close(fd)
+    raise
+  return fd
+
+
+def open_project_file(root: Path, *names: str) -> int:
+  """Open the regular file ``root/<names...>`` for reading without following any link.
+
+  ``FileNotFoundError`` also covers a directory or special file at that name.
+  """
+  parent = open_project_dir(root, *names[:-1])
+  try:
+    # Non-blocking, so a FIFO planted under the name cannot hang the caller.
+    fd = os.open(
+      names[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+      dir_fd=parent,
+    )
+  finally:
+    os.close(parent)
+  if not stat.S_ISREG(os.fstat(fd).st_mode):
+    os.close(fd)
+    raise FileNotFoundError(f"not a regular file: {names[-1]}")
+  return fd
+
+
+def remove_entry(dir_fd: int, name: str) -> None:
+  """Remove ``name`` from a held directory; a link is removed, never followed."""
+  try:
+    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+  except FileNotFoundError:
+    return
+  if stat.S_ISDIR(info.st_mode):
+    shutil.rmtree(name, dir_fd=dir_fd)
+  else:
+    os.unlink(name, dir_fd=dir_fd)
 
 
 def new_artifact_entry(
@@ -676,28 +745,72 @@ def _publish_build_event(project_id: str, artifact_id: str, status: str) -> None
     log.warning("Could not publish build event for %s/%s", project_id, artifact_id)
 
 
-def _publish_build_output(staged: Path, output: Path) -> None:
-  """Replace a complete Creation, restoring its previous files if publication fails."""
-  previous = output.with_name("output-previous")
-  if any(path.is_symlink() for path in (
-    staged.parent, output.parent, output.parent.parent, output, previous,
-  )):
-    raise RuntimeError("symbolic links are not available in the artifacts area")
-  # A prior process may have stopped between these two directory renames.
-  if previous.exists() and not output.exists():
-    previous.rename(output)
-  elif previous.exists():
-    shutil.rmtree(previous)
-  if output.exists():
-    output.rename(previous)
+def _open_build_target(root: Path, artifact_id: str) -> tuple[int, int]:
+  """Hold ``artifacts/<id>`` and a new ``build.log`` inside it for one build.
+
+  Whatever holds the log name is removed and the file is created exclusively,
+  so a link or hard link left there is never written through.
+  """
+  artifact_fd = open_project_dir(root, "artifacts", artifact_id, create=True)
   try:
-    staged.rename(output)
-  except OSError:
-    if previous.exists() and not output.exists():
-      previous.rename(output)
+    try:
+      os.unlink("build.log", dir_fd=artifact_fd)
+    except FileNotFoundError:
+      pass
+    log_fd = os.open(
+      "build.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o666,
+      dir_fd=artifact_fd,
+    )
+  except BaseException:
+    os.close(artifact_fd)
     raise
-  if previous.exists():
-    shutil.rmtree(previous)
+  return artifact_fd, log_fd
+
+
+def _new_build_dir() -> Path:
+  """A private directory to stage one build in, outside every project tree.
+
+  Builders write their output by path, so staging where project members can
+  plant links would let a link redirect those writes. It lives in the data
+  volume's runtime area so publication is a rename into the artifact directory.
+  """
+  from app.config import get_settings
+
+  parent = Path(get_settings().data_dir) / "run" / "project-builds"
+  parent.mkdir(parents=True, exist_ok=True)
+  return Path(tempfile.mkdtemp(prefix="build-", dir=parent))
+
+
+def _publish_build_output(staged: Path, artifact_fd: int) -> None:
+  """Replace a complete Creation, restoring its previous files if publication fails.
+
+  Names are resolved in the held ``artifacts/<id>`` directory and renames
+  move a link itself, so a link swapped in here is replaced, never followed.
+  """
+  def exists(name: str) -> bool:
+    try:
+      os.stat(name, dir_fd=artifact_fd, follow_symlinks=False)
+    except FileNotFoundError:
+      return False
+    return True
+
+  def move(source: str, target: str) -> None:
+    os.rename(source, target, src_dir_fd=artifact_fd, dst_dir_fd=artifact_fd)
+
+  # A prior process may have stopped between these two directory renames.
+  if exists("output-previous") and not exists("output"):
+    move("output-previous", "output")
+  else:
+    remove_entry(artifact_fd, "output-previous")
+  if exists("output"):
+    move("output", "output-previous")
+  try:
+    os.rename(staged, "output", dst_dir_fd=artifact_fd)
+  except OSError:
+    if exists("output-previous") and not exists("output"):
+      move("output-previous", "output")
+    raise
+  remove_entry(artifact_fd, "output-previous")
 
 
 async def run_build(project_id: str, artifact_id: str) -> None:
@@ -717,22 +830,6 @@ async def run_build(project_id: str, artifact_id: str) -> None:
       # The project or artifact vanished between scheduling and running.
       return
     root, builder_name, source, artifact_type, app_source = context
-    artifact_dir = root / "artifacts" / artifact_id
-    output_dir = artifact_dir / "output"
-    log_path = artifact_dir / "build.log"
-    if any(
-      artifact_path_has_symlink(root, artifact_id, part)
-      for part in ("output", "output-previous", "build.log")
-    ):
-      # Never write a log, stage or publish through a link out of the project.
-      log.warning("Refusing to build %s/%s through a symlink", project_id, artifact_id)
-      _write_status(project_id, artifact_id, status="error", duration_ms=None)
-      _publish_build_event(project_id, artifact_id, "error")
-      return
-    try:
-      artifact_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-      log.warning("Could not create artifact dir %s", artifact_dir)
 
     started = time.monotonic()
     # Taken before the builder reads the tree, so an edit made during the
@@ -741,8 +838,21 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     _write_status(project_id, artifact_id, status="building", duration_ms=None)
     _publish_build_event(project_id, artifact_id, "building")
 
+    try:
+      artifact_fd, log_fd = _open_build_target(root, artifact_id)
+    except OSError:
+      # Never write a log or publish through a link out of the project.
+      log.warning(
+        "Refusing to build %s/%s: its folder is not a plain directory",
+        project_id, artifact_id,
+      )
+      _write_status(project_id, artifact_id, status="error", duration_ms=None)
+      _publish_build_event(project_id, artifact_id, "error")
+      return
+    # Every log write reopens the held inode, whatever the name now points to.
+    log_path = Path(f"/proc/self/fd/{log_fd}")
     status = "error"
-    staged = None
+    build_dir = None
     try:
       source_path = (root / source).resolve() if source else None
       if (
@@ -754,7 +864,9 @@ async def run_build(project_id: str, artifact_id: str) -> None:
       ):
         _write_log(log_path, f"Source file is missing: {source or '(none)'}\n")
       else:
-        staged = Path(tempfile.mkdtemp(prefix=".build-", dir=artifact_dir))
+        build_dir = _new_build_dir()
+        staged = build_dir / "output"
+        staged.mkdir()
         script_rel = artifact_type.get("script")
         if script_rel:
           script = (app_source / script_rel).resolve() if app_source else None
@@ -784,7 +896,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
         entry = output_entry(artifact_type, source)
         if entry is None or not (staged / entry).is_file():
           raise RuntimeError("builder finished without its declared output")
-        _publish_build_output(staged, output_dir)
+        _publish_build_output(staged, artifact_fd)
         status = "ok"
     except asyncio.CancelledError:
       _append_log(log_path, "\nBuild cancelled.\n")
@@ -795,8 +907,10 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     except Exception as exc:
       _append_log(log_path, f"\nBuild failed: {exc}\n")
     finally:
-      if staged is not None and staged.exists():
-        shutil.rmtree(staged)
+      os.close(log_fd)
+      os.close(artifact_fd)
+      if build_dir is not None:
+        shutil.rmtree(build_dir)
 
     duration_ms = int((time.monotonic() - started) * 1000)
     _write_status(
