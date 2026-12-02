@@ -677,11 +677,13 @@ def _live_apps_for_drawer(db: Session) -> list[models.App]:
     # every source file and icon blob here creates tens of MiB of avoidable
     # allocation on each cold shell load. Keep ORM rows for the existing
     # activity/preview annotators while deferring the two heavyweight fields.
+    # The small ``project_templates_json`` stays loaded: AppOut's frame key
+    # reads it (through consent status), and deferring it cost one lazy
+    # SELECT per app while the response was built.
     .options(
       defer(models.App.jsx_source),
       defer(models.App.icon_png),
       defer(models.App.icon_override_png),
-      defer(models.App.project_templates_json),
     )
     .filter(models.App.deleted_at.is_(None))
     .order_by(
