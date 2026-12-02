@@ -63,7 +63,8 @@ a.md-app-block__item-title:focus-visible { outline:2px solid var(--accent); outl
 .md-app-block--value-facts .md-app-block__items > li:not(.is-confirmation) .md-app-block__facts > div,
 .md-app-block--confirm-values .md-app-block__items > li.is-confirmation .md-app-block__facts > div { gap:0; }
 .md-app-block--value-facts .md-app-block__items > li:not(.is-confirmation) .md-app-block__facts > div + div::before,
-.md-app-block--confirm-values .md-app-block__items > li.is-confirmation .md-app-block__facts > div + div::before { margin:0 6px; }
+.md-app-block--confirm-values .md-app-block__items > li.is-confirmation .md-app-block__facts > div + div::before,
+.md-app-block__item-meta-divider { margin:0 6px; }
 .md-app-block--value-facts .md-app-block__items > li:not(.is-confirmation) .md-app-block__facts dt,
 .md-app-block--confirm-values .md-app-block__items > li.is-confirmation .md-app-block__facts dt {
   position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0, 0, 0, 0); white-space:nowrap; }

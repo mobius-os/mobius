@@ -122,7 +122,8 @@ export function BlockItems({ items, onInternalNav, actionFor, listEdgeRefs = nul
       <Badges badges={item.badges} />
       <Facts facts={item.facts} />
       {item.appRow && (item.meta || item.lines) ? <p className="md-app-block__item-meta">
-        {item.meta}{item.meta && item.lines ? ' · ' : null}{item.lines ? <LineCounts lines={item.lines} /> : null}</p> : null}
+        {item.meta}{item.meta && item.lines ? <span className="md-app-block__item-meta-divider" aria-hidden="true">·</span> : null}
+        {item.lines ? <LineCounts lines={item.lines} /> : null}</p> : null}
       {item.live?.note ? <p className="md-app-block__item-note">{item.live.note}</p> : null}
     </div>
     <ItemState live={item.live} title={item.title} linksInFooter={linksInFooter} />
