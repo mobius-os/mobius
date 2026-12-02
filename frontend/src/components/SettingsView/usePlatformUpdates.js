@@ -290,9 +290,16 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     const replacement = latestRebuild.current
     // Source and deployment reads stay independent, but a deployment
     // outage cannot prove that source repair is safe to start.
-    if (!sourceVerified() || !deploymentVerified()) return 'unverified'
+    if (!deploymentVerified()) return 'unverified'
     if (rebuildIsActive(replacement)) return 'changed'
     if ((!canContinueReview()) !== Boolean(context?.replacementRecovery)) return 'changed'
+    if (context?.replacementRecovery) {
+      // Recovery owns an exact deployment operation, not a source release
+      // lookup. Losing source status cannot revoke that verified blocker.
+      return context.operation === 'replacement' && context.replacement?.key
+        && sameReplacement(replacement, context.replacement) ? null : 'changed'
+    }
+    if (!sourceVerified()) return 'unverified'
     if (context?.operation === 'replacement') return sameReplacement(replacement, context.replacement) ? null : 'changed'
     if (context?.reviewOnly && source?.state === 'up_to_date' && !source.unfinished_update
       && !source.activation?.required_actions?.length

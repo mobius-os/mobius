@@ -748,6 +748,28 @@ test('verified source status cannot authorize a repair while deployment status i
   assert.equal(sentRepairs.size, 0)
 })
 
+test('exact replacement recovery stays available when only source status fails', async () => {
+  const { update, view, button, setRebuild, holdStatus, sentRepairs, prompts } = controllerFixture({
+    state: 'available', available: true, checked_target_sha: reviewedTarget,
+  })
+  const recoveryTarget = 'a'.repeat(40)
+  setRebuild({ state: 'needs_recovery', expected_sha: recoveryTarget, operation_id: 'recovery-job' })
+  const failRead = holdStatus()
+  await act(async () => {
+    const read = update().refreshUpdateStatus()
+    failRead({}, 503)
+    await read
+  })
+  assert.equal(update().platform.status_unavailable, true)
+  assert.ok(button('Ask Möbius'))
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(sentRepairs.size, 1)
+  assert.ok(prompts[0].includes('recovery-job'))
+  assert.ok(prompts[0].includes(recoveryTarget))
+  assert.ok(!prompts[0].includes(reviewedTarget))
+})
+
 test('cached replacement recovery cannot become a generic repair during a status outage', async () => {
   const { update, button, setRebuild, holdRebuild, repairRequests, sentRepairs } = controllerFixture({
     state: 'available', available: true, checked_target_sha: reviewedTarget,

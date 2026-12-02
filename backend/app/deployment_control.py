@@ -689,7 +689,7 @@ def _claim_unclaimed_request() -> dict | None:
   return value if isinstance(value, dict) else {}
 
 
-async def read_rebuild_status() -> RebuildStatus:
+async def read_rebuild_status(*, project_abandoned_handoff: bool = True) -> RebuildStatus:
   deployment = platform_activation.deployment_kind()
   if deployment == "railway":
     if not managed_cutover_ready():
@@ -704,7 +704,8 @@ async def read_rebuild_status() -> RebuildStatus:
       )
     raw = await asyncio.to_thread(_managed_request, "GET", "status")
     if (
-      raw.get("state") == "awaiting_handoff"
+      project_abandoned_handoff
+      and raw.get("state") == "awaiting_handoff"
       and raw.get("operation_id") != _managed_handoff
     ):
       # Retrying prepares a fresh handoff over this one.
@@ -812,11 +813,16 @@ async def _binding_ended(operation: dict) -> bool:
         return stable and _host_request_ended(operation["id"])
 
     return await asyncio.to_thread(host_dispatch_ended)
+  if operation["id"] == _managed_handoff:
+    return False
   try:
-    status = await read_rebuild_status()
+    # "Idle" projected from a handoff that another caller cannot see is
+    # retry guidance, not evidence that the bound operation ended.
+    status = await read_rebuild_status(project_abandoned_handoff=False)
   except DeploymentControlError:
     return False
-  if not status.get("supported") or status.get("state") in (_ACTIVE_STATES | _UNRESOLVED_STATES):
+  if (operation["id"] == _managed_handoff or not status.get("supported")
+      or status.get("state") in (_ACTIVE_STATES | _UNRESOLVED_STATES)):
     return False
   return True
 
@@ -1250,13 +1256,21 @@ async def _request_managed_rebuild(
   # The account service runs one replacement at a time, so after this fresh
   # prepare a binding left on the record belongs to an attempt that ended.
   operation = {"controller": "railway", "id": operation_id}
-  replacing = await asyncio.to_thread(_bound_operation)
-  await _bind_operation(expected_sha, operation, replacing)
+  # Claim local handoff ownership before publishing the binding. Keep this
+  # reservation until start settles or the exact binding is released.
+  if _managed_handoff is not None:
+    raise DeploymentControlError(
+      "already_running", "A managed container handoff is already under way.", status_code=409,
+    )
   _managed_handoff = operation_id
+  bound = False
   drained = False
   provider_start_attempted = False
   reconciling = False
   try:
+    replacing = await asyncio.to_thread(_bound_operation)
+    await _bind_operation(expected_sha, operation, replacing)
+    bound = True
     restart_ledger.request_managed_cutover(
       boot_id=boot_id, cutover_id=operation_id,
     )
@@ -1290,7 +1304,7 @@ async def _request_managed_rebuild(
     )
   except Exception as exc:
     code = exc.code if isinstance(exc, DeploymentControlError) else None
-    if not (drained and provider_start_attempted and code != "controller_rejected"):
+    if bound and not (drained and provider_start_attempted and code != "controller_rejected"):
       # The replacement definitively never started; only an ambiguous start
       # keeps its binding, for the account service's outcome to settle.
       await _release_binding(operation)

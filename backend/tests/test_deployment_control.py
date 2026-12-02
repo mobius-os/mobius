@@ -2077,6 +2077,71 @@ async def test_cancel_cannot_get_end_proof_between_host_binding_and_queue_public
 
 
 @pytest.mark.asyncio
+async def test_railway_cancel_cannot_end_a_bound_handoff_before_start(tmp_path, monkeypatch):
+  from app import restart_ledger, restart_util
+
+  target = "a" * 40
+  operation_id = "replace_12345678"
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  _install_managed_cutover_marker(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  monkeypatch.setattr(dc, "get_settings", lambda: SimpleNamespace(data_dir=str(tmp_path)))
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  waiting = {
+    "operation_id": operation_id, "handoff_nonce": "test-nonce",
+    "state": "awaiting_handoff", "expected_sha": target, "image_digest": _TEST_DIGEST,
+  }
+  starts = []
+
+  def managed_request(method, suffix, payload=None):
+    if suffix == "start":
+      starts.append(payload["operation_id"])
+      return {**waiting, "state": "queued"}
+    return waiting
+
+  async def drain(_operation_id):
+    return None
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  monkeypatch.setattr(restart_ledger, "current_boot_id", lambda: "boot-test")
+  monkeypatch.setattr(restart_ledger, "request_managed_cutover", lambda **_kw: None)
+  monkeypatch.setattr(restart_ledger, "authorized_cutover_challenge", lambda _id: True)
+  monkeypatch.setattr(restart_ledger, "accepted_cutover_receipt", lambda _id: True)
+  monkeypatch.setattr(restart_util, "prepare_managed_container_cutover", drain)
+  bind = dc._bind_operation
+  binding_published = asyncio.Event()
+  allow_start = asyncio.Event()
+
+  async def pause_after_binding(*args, **kwargs):
+    await bind(*args, **kwargs)
+    binding_published.set()
+    await allow_start.wait()
+
+  monkeypatch.setattr(dc, "_bind_operation", pause_after_binding)
+  dispatch = asyncio.create_task(dc._request_managed_rebuild(target, _TEST_DIGEST))
+  try:
+    await asyncio.wait_for(binding_published.wait(), timeout=3)
+    assert updater.read_prepared_update()["operation"]["id"] == operation_id
+    assert (await dc.read_rebuild_status())["state"] == "preparing"
+    with pytest.raises(dc.DeploymentControlError) as exc:
+      await dc.ended_operation_for_cancel()
+    assert exc.value.code == "already_running"
+    assert starts == []
+  finally:
+    allow_start.set()
+    result = await dispatch
+
+  assert result["state"] == "queued"
+  assert starts == [operation_id]
+  assert updater.read_prepared_update()["operation"]["id"] == operation_id
+  # The fixture's delayed status still reports the old handoff snapshot.
+  # Even after local ownership is released, it cannot prove the binding ended.
+  assert dc._managed_handoff is None
+  assert (await dc.read_rebuild_status())["state"] == "idle"
+  assert await dc.ended_operation_for_cancel() is None
+
+
+@pytest.mark.asyncio
 async def test_cancel_refuses_a_known_active_legacy_replacement_without_a_binding(monkeypatch):
   async def active():
     return {"supported": True, "state": "replacing"}
@@ -2269,7 +2334,7 @@ async def test_cancel_proves_a_binding_ended_only_when_no_replacement_runs(
   assert exc.value.code == "already_running"
   assert bound_operations == []
 
-  async def idle():
+  async def idle(**_options):
     return {"supported": True, "state": "failed"}
 
   monkeypatch.setattr(dc, "read_rebuild_status", idle)
