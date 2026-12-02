@@ -56,7 +56,6 @@ import useOutboxDrain from '../../hooks/useOutboxDrain.js'
 import { useLocationBoot } from '../../hooks/useLocationTracking.js'
 import { ReachabilityPhase, requireDeliveryReady, setRestartPending, verifyConnectivity } from '../../lib/connectivityStore.js'
 import {
-  authQueries,
   notificationQueries,
   appQueries,
   appSourceQueries,
@@ -3349,11 +3348,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       // down running apps for a CSS swap and lose their state.
       loadTheme()
     } else if (ev.type === 'model_providers_changed') {
-      void modelQueries.registry.invalidate(queryClient)
-      void authQueries.provider.statuses.invalidate(queryClient)
-      // A reconnect may select a different account. Never paint its predecessor's
-      // allowance while the new reading is in flight, including in open chats.
-      void settingsQueries.providerUsage.reset(queryClient, ev.provider)
+      void modelQueries.providersChanged(queryClient, ev.provider)
     } else if (ev.type === 'provider_usage_changed') {
       // Allowance changes leave sign-in and available models unchanged.
       void settingsQueries.providerUsage.reset(queryClient, ev.provider)

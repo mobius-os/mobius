@@ -135,18 +135,23 @@ def _background_agents_payload(update) -> dict:
   return {"providers": rows}
 
 
-def _keep_unselectable_background_rows(data_dir: str, stored, update: dict) -> dict:
-  """`update` with each stored row of a provider that is not selectable now
-  (a turned-off or not-installed connection) kept in its saved position.
+def _keep_unselectable_background_rows(
+  data_dir: str, stored, update: dict, existing: set[str],
+) -> dict:
+  """`update` with each stored row of an `existing` provider that is not
+  selectable now (a turned-off connection, or an app's while it is in the
+  trash or awaiting approval) kept in its saved position.
 
   Settings never sees those rows (`background_agent_settings` hides them), so
   a save cannot have edited them; whatever it sent for that provider is a
   placeholder that must not replace the owner's priority, model and effort.
+  A provider that no longer exists drops out: app ids are reused after a hard
+  delete, and a later app must not inherit the row.
   """
   rows = stored.get("providers") if isinstance(stored, dict) else None
   kept = {
     index: row for index, row in enumerate(rows if isinstance(rows, list) else [])
-    if isinstance(row, dict) and isinstance(row.get("provider"), str)
+    if isinstance(row, dict) and row.get("provider") in existing
     and not providers.provider_selectable(data_dir, row["provider"])
   }
   hidden = {row["provider"] for row in kept.values()}
@@ -428,6 +433,9 @@ def update_settings(
     data_dir = get_app_settings().data_dir
     if body.background_agents is not None:
       providers.sync_app_model_providers(data_dir)
+      existing_providers = set(providers.PROVIDERS) | {
+        f"app-{app_id}" for (app_id,) in db.query(models.App.id)
+      }
 
     def merge_settings(current: dict) -> dict:
       if body.skills_enabled is not None:
@@ -443,6 +451,7 @@ def update_settings(
           data_dir,
           current.get("background_agents"),
           _background_agents_payload(body.background_agents),
+          existing_providers,
         )
       return current
 

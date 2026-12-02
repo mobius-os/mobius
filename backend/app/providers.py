@@ -453,6 +453,32 @@ def update_agent_settings(data_dir: str, updater) -> bool:
     return write_agent_settings(data_dir, updated)
 
 
+def forget_app_model_connection_settings(data_dir: str, app_id: int) -> bool:
+  """Drop the owner's background-agent row and on/off switch for an app's
+  model connection.
+
+  App ids are reused after a hard delete; a later app that declares a model
+  provider must not inherit this one's priority, model or switch.
+  """
+  provider_id = f"app-{app_id}"
+
+  def forget(current: dict) -> dict:
+    background = current.get("background_agents")
+    if isinstance(background, dict) and isinstance(background.get("providers"), list):
+      current["background_agents"] = {**background, "providers": [
+        row for row in background["providers"]
+        if not (isinstance(row, dict) and row.get("provider") == provider_id)
+      ]}
+    enabled = current.get("model_providers_enabled")
+    if isinstance(enabled, dict):
+      current["model_providers_enabled"] = {
+        key: value for key, value in enabled.items() if key != provider_id
+      }
+    return current
+
+  return update_agent_settings(data_dir, forget)
+
+
 def effective_agent_settings(
   data_dir: str,
   chat_overrides: _SettingsOverride | dict[str, Any] | None = None,

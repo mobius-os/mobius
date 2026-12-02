@@ -356,6 +356,40 @@ def test_trash_then_recover_keeps_the_installation_its_key_grants_name(
   assert borrows(_app_token(client, auth, app_id))
 
 
+def test_trashed_apps_model_settings_survive_saves_until_permanent_delete(
+  client, auth, db, bypass_url_validation, monkeypatch,
+):
+  """A trashed app's background row and switch wait for its recovery, but a
+  permanent delete frees the id, so a later app must not inherit them."""
+  from app import key_vault, providers
+
+  async def forget(app_id):
+    return None
+  monkeypatch.setattr(key_vault, "forget_app", forget)
+  app_id = _install(client, auth)["id"]
+  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
+  data_dir = get_settings().data_dir
+  app_row = {"provider": f"app-{app_id}", "model": "old-model", "effort": "high", "enabled": True}
+  claude = {"provider": "claude", "model": "claude-opus-4-8", "effort": "low", "enabled": True}
+  providers.write_agent_settings(data_dir, {
+    "background_agents": {"providers": [app_row, claude]},
+    "model_providers_enabled": {f"app-{app_id}": False, "mobius": False},
+  })
+  saved = client.post(
+    "/api/settings", json={"background_agents": {"providers": [claude]}}, headers=auth,
+  )
+  assert saved.status_code == 200, saved.text
+  assert providers._load_agent_settings(data_dir)["background_agents"] == {
+    "providers": [app_row, claude],
+  }
+
+  assert client.delete(f"/api/apps/{app_id}/permanent", headers=auth).status_code == 204
+
+  stored = providers._load_agent_settings(data_dir)
+  assert stored["background_agents"] == {"providers": [claude]}
+  assert stored["model_providers_enabled"] == {"mobius": False}
+
+
 def test_permanent_delete_keeps_the_apps_data_while_the_vault_is_down(
   client, auth, db, bypass_url_validation, monkeypatch,
 ):
