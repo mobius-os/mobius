@@ -298,7 +298,8 @@ async def apply_platform_update(
     )
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
-      status_code=exc.status_code, detail={"code": exc.code, "message": exc.message},
+      status_code=exc.status_code,
+      detail={"code": exc.code, "message": exc.message, "apply_not_started": True},
     ) from exc
   except PlatformUpdateError as exc:
     # A known, recoverable precondition failure (offline fetch, not a clone) —

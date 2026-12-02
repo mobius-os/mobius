@@ -432,9 +432,20 @@ async def applied_release_digest(target_sha: str) -> str:
 
 
 def _read_host_status() -> dict[str, Any]:
+  # The helper publishes its nonce in status before renaming the inbox
+  # request away. Read them in that order of observation (inbox, then
+  # status): a request we did not see must already be reflected in status.
+  pending = None
+  queued_at = None
+  try:
+    with (_inbox_dir() / "request.json").open(encoding="utf-8") as handle:
+      queued_at = datetime.fromtimestamp(os.fstat(handle.fileno()).st_mtime, tz=timezone.utc)
+      pending = json.load(handle)
+  except (OSError, UnicodeError, json.JSONDecodeError):
+    pass
   try:
     value = json.loads(_status_path().read_text(encoding="utf-8"))
-  except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError) as exc:
+  except (OSError, UnicodeError, json.JSONDecodeError) as exc:
     raise DeploymentControlError(
       "controller_unavailable",
       "The host replacement status is unavailable.",
@@ -444,21 +455,9 @@ def _read_host_status() -> dict[str, Any]:
       "controller_invalid_response",
       "The host controller returned unreadable replacement status.",
     )
-  request = _inbox_dir() / "request.json"
-  if str(value.get("state") or "idle") not in (_ACTIVE_STATES | _UNRESOLVED_STATES) and request.is_file():
-    try:
-      pending = json.loads(request.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-      pending = {}
+  if str(value.get("state") or "idle") not in (_ACTIVE_STATES | _UNRESOLVED_STATES):
     expected = str(pending.get("expected_sha") or "") if isinstance(pending, dict) else ""
-    if _SHA_RE.fullmatch(expected):
-      # The host worker atomically renames request.json out of the inbox before
-      # it acts, so a request still present here was never claimed. Its mtime is
-      # when it was queued; a long-idle request means the path unit is not firing.
-      try:
-        queued_at = datetime.fromtimestamp(request.stat().st_mtime, tz=timezone.utc)
-      except OSError:
-        queued_at = datetime.now(timezone.utc)
+    if queued_at is not None and _SHA_RE.fullmatch(expected):
       synthesized = {
         "expected_sha": expected,
         "updated_at": queued_at.isoformat(),

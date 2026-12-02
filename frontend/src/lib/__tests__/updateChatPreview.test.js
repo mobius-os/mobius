@@ -119,7 +119,7 @@ function resolverFixtureStatus(status) {
   const unfinished = status.unfinished_update || { stage: 'resolve', action: 'restart', target_sha: status.checked_target_sha || reviewedTarget }
   return { ...status, unfinished_update: { resolver_episode: 'd'.repeat(64), resolver_target_sha: unfinished.target_sha, ...unfinished } }
 }
-function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, lostApplyPlan = 'lost', chooseResolverAgent = async () => ({ model: 'example-model' }), missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false } = {}) {
+function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, lostApplyPlan = 'lost', applyAdmissionRefusal = false, chooseResolverAgent = async () => ({ model: 'example-model' }), missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false } = {}) {
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let rebuild = { state: 'idle' }
   let holdStatus
@@ -198,6 +198,9 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     if (path === '/platform/apply') {
       assert.equal('preview' in JSON.parse(options.body), false, 'repair evidence never changes the Apply request')
       applySent = true
+      if (applyAdmissionRefusal) return reply({ detail: {
+        code: 'controller_unavailable', message: 'Deployment status is unavailable.', apply_not_started: true,
+      } }, 503)
       if (conflictApply) {
         platform = { ...platform, state: 'conflict' }
         return reply({ state: 'conflict', upstream_commit: reviewedTarget, conflict_paths: ['overlap.js'],
@@ -1642,6 +1645,16 @@ test('a completed rebuild reconciles a settling snapshot taken before retirement
   assert.equal(statusReads(), before + 2)
   assert.ok(button('Check for updates'))
   assert.doesNotMatch(view.container.textContent, /Confirming the new container/)
+})
+
+test('a definite Apply admission refusal preserves its explanation without polling', async () => {
+  const { update, calls } = controllerFixture({ state: 'available', available: true }, { applyAdmissionRefusal: true })
+  await act(async () => {})
+  await act(async () => { await update().execute({ plan_id: 'reviewed-plan', target_sha: reviewedTarget }, 'apply') })
+  assert.equal(update().error, 'Deployment status is unavailable.')
+  assert.equal(update().errorCode, 'controller_unavailable')
+  assert.equal(calls.filter(path => path === '/platform/update-progress').length, 1)
+  assert.equal(calls.filter(path => path === '/platform/apply').length, 1)
 })
 
 test('a lost Apply dialog without a conflict episode returns to Updates without a write', async () => {

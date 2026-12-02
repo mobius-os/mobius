@@ -17,6 +17,7 @@ async function responseBody(response) {
     const error = new Error(body?.error || detail?.message || (typeof detail === 'string' && detail)
       || body?.message || 'Möbius could not complete this request. Try again.')
     error.code = detail?.code || ''
+    error.applyNotStarted = detail?.apply_not_started === true
     error.definitive = response.status >= 400 && response.status < 500
     throw error
   }
@@ -597,10 +598,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     } catch (cause) {
       setError(cause.message || 'The update could not be confirmed.')
       setErrorCode(cause.code || '')
-      if (!cause.definitive && kind === 'apply') {
+      const refused = cause.definitive || (kind === 'apply' && cause.applyNotStarted)
+      if (!refused && kind === 'apply') {
         return await settleObservedApply(plan, progressBefore?.updated_at ?? null)
       }
-      if (!cause.definitive) {
+      if (!refused) {
         setReconnect({ kind, plan, bootId: before?.bootId || '', requestedAt, previousOperationId })
         setError('The connection was interrupted. Checking whether your update started; no second request will be sent.')
       } else await refreshUpdateStatus({ preserveCurrentOnFailure: true })

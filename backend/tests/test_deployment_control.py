@@ -2142,6 +2142,40 @@ async def test_railway_cancel_cannot_end_a_bound_handoff_before_start(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_apply_refuses_a_legacy_request_claimed_during_status_read(tmp_path, monkeypatch):
+  from pathlib import Path
+
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  status_path = control / "status.json"
+  request_path = inbox / "request.json"
+  request_path.write_text(json.dumps({
+    "version": 1, "expected_sha": "a" * 40, "nonce": "e" * 32,
+  }), encoding="utf-8")
+  read_text = Path.read_text
+  claimed = False
+
+  def read_and_claim(path, *args, **kwargs):
+    nonlocal claimed
+    old = read_text(path, *args, **kwargs)
+    if path == status_path and not claimed:
+      claimed = True
+      # Match the real helper: publish queued status before taking the request.
+      status_path.write_text(json.dumps({
+        **json.loads(old), "state": "queued", "request_nonce": "e" * 32,
+      }), encoding="utf-8")
+      request_path.unlink()
+    return old
+
+  monkeypatch.setattr(Path, "read_text", read_and_claim)
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await dc.ensure_source_apply_allowed()
+  assert exc.value.code == "already_running"
+  assert claimed
+
+
+@pytest.mark.asyncio
 async def test_cancel_refuses_a_known_active_legacy_replacement_without_a_binding(monkeypatch):
   async def active():
     return {"supported": True, "state": "replacing"}

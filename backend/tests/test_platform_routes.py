@@ -129,6 +129,24 @@ def test_apply_refuses_to_mutate_while_replacement_owns_the_update(
   assert executions == []
 
 
+def test_apply_reports_controller_outage_as_not_admitted(client, auth, monkeypatch):
+  async def status():
+    raise deployment_control.DeploymentControlError("controller_unavailable", "Try after recovery.")
+
+  monkeypatch.setattr(deployment_control, "read_rebuild_status", status)
+  executions = []
+  monkeypatch.setattr(platform_update, "_apply_platform_update_sync", lambda **kw: executions.append(kw))
+  response = client.post("/api/platform/apply", headers=auth, json={
+    "plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40,
+  })
+
+  assert response.status_code == 503
+  assert response.json()["detail"] == {
+    "code": "controller_unavailable", "message": "Try after recovery.", "apply_not_started": True,
+  }
+  assert executions == []
+
+
 def test_unpinned_cancel_never_consults_or_mutates_the_pending_update(
   client, auth, monkeypatch,
 ):
