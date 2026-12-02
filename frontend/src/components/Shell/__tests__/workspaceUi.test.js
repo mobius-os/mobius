@@ -1529,7 +1529,7 @@ test('round4-3: the null-slot landing is passive and interactive New Chat uses C
   // Big uploads may first pass the shared-folder prompt, which still hands
   // every file to the same canonical owner.
   assert.match(chatView,
-    /useSharedFolderUploadGate\(\{\s*chatId, addFiles: handleComposerAddFiles,/,
+    /useSharedFolderUploadGate\(\{\s*chatId, addFiles: addChatFiles,/,
     'the upload gate delegates to the canonical draft/file owner')
   assert.match(chatView,
     /pendingFiles=\{pendingFiles\}[\s\S]*onAddFiles=\{uploadGate\.addFiles\}[\s\S]*onAttachClick=\{\(\) => attachTriggerRef\.current\?\.\(\)\}/,
