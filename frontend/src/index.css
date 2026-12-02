@@ -341,6 +341,20 @@ textarea:focus-visible {
   --ease-out-soft: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+/* A card's action button, sized like the question block's Submit: drawn
+   36px tall with a 14px label, a 9px corner and 16px sides, at the card's
+   trailing edge. On a touch screen its tap area reaches 4px above and below
+   (an absolutely placed ::after, or a transparent border where the button
+   clips), so a thumb still gets 44px without a taller drawn button. */
+:root {
+  --card-action-height: 36px;
+  --card-action-touch-reach: 4px;
+  --card-action-min-width: 104px;
+  --card-action-pad: 16px;
+  --card-action-radius: 9px;
+  --card-action-font: 14px;
+}
+
 /* Restored chat history must not replay entrance motion. New rows already have
    strong semantic changes (streaming cursor, tool status, queued tray), so the
    transcript stays visually still while the scroll state machine works. */

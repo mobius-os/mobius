@@ -422,29 +422,42 @@
   margin: 0 16px 8px;
 }
 
+/* The card action size (index.css --card-action-*) at the card's trailing
+   edge, in the neutral button fill: the question block's Submit, which
+   restates these in OwnerRequestsPanel.css. */
 .qcard__submit {
+  position: relative;
   display: block;
-  width: 100%;
-  margin-top: 12px;
-  padding: 10px;
-  border-radius: 8px;
-  border: none;
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg, #fff);
-  font-size: 14px;
+  width: fit-content;
+  min-width: var(--card-action-min-width);
+  min-height: var(--card-action-height);
+  margin: 12px 0 0 auto;
+  padding: 0 var(--card-action-pad);
+  border-radius: var(--card-action-radius);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--card-action-font);
   font-weight: 600;
   cursor: pointer;
   transition: background .15s, opacity .15s;
 }
+@media (any-pointer: coarse) {
+  .qcard__submit::after {
+    content: "";
+    position: absolute;
+    inset: calc(-1 * var(--card-action-touch-reach)) 0;
+  }
+}
 .qcard--grouped .qcard__submit {
-  width: calc(100% - 32px);
-  margin: 0 16px 16px;
+  width: fit-content;
+  margin: 0 16px 16px auto;
 }
 .qcard--grouped .qcard__submit-error + .qcard__submit {
   margin-top: 0;
 }
 .qcard__submit:hover:not(:disabled):not(.qcard__submit--incomplete) {
-  background: var(--accent-fill-hover, var(--accent-hover));
+  background: color-mix(in srgb, var(--text) 12%, var(--surface-2));
 }
 .qcard__submit:focus-visible {
   outline: 2px solid var(--accent);
@@ -460,8 +473,8 @@
    unanswered question. Because it is operable, its label stays readable as a
    quiet outlined button rather than a dimmed primary. */
 .qcard__submit--incomplete {
+  border-color: var(--border);
   background: transparent;
-  box-shadow: inset 0 0 0 1px var(--border);
   color: var(--muted);
 }
 .qcard__submit-hint {
@@ -504,8 +517,7 @@
   }
 
   .qcard--grouped .qcard__submit {
-    width: calc(100% - 28px);
-    margin-inline: 14px;
+    margin-inline: auto 14px;
   }
 
   .qcard--grouped .qcard__submit-error,
