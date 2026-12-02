@@ -13,7 +13,7 @@
    (ChatView/markdown/math.js), so import the SDK's layers without that copy.
    The package exports only that bundled entry, hence the file paths; keep this
    list in step with the SDK's dist/es/styles/index.css on an SDK bump
-   (src/lib/__tests__/sdkStylesheet.test.js checks it). */
+   (scripts/check-bundle-budget.mjs fails a build that bundles KaTeX). */
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/base.css";
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-primitive.css";
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-semantic.css";
