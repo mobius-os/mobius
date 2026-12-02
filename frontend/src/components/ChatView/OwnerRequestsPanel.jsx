@@ -247,12 +247,15 @@ export default function OwnerRequestsPanel({
   const view = ownerRequestsView(withLingering(requests, lingering), local)
   const { submit } = view
 
-  function attach(list, request) {
-    // The server bounds one submission's files: count those of open entries,
-    // not of a request no longer shown (closed elsewhere, or hidden while a
-    // barring card is pending, when they must survive its return).
+  // The server bounds one submission's files: count those of open entries,
+  // not of a request no longer shown (closed elsewhere, or hidden while a
+  // barring card is pending, when they must survive its return).
+  function fileRoom() {
     const open = new Set(view.entries.filter(entry => isEditable(entry.state)).map(entry => entry.id))
-    const room = Math.max(0, MAX_ANSWER_FILES - filesRef.current.filter(file => open.has(file.group)).length)
+    return Math.max(0, MAX_ANSWER_FILES - filesRef.current.filter(file => open.has(file.group)).length)
+  }
+  function attach(list, request) {
+    const room = fileRoom()
     const left = list.length - room
     setFileNote(left > 0 ? fileLimitNote(left) : '')
     if (!room) return
@@ -261,13 +264,16 @@ export default function OwnerRequestsPanel({
     void addFiles(list.slice(0, room), request.id)
   }
   // A chosen file reaches its entry wherever the block now is, stepped aside
-  // included; one the entry can no longer take (closed, sent, in a
-  // submission) is refused, and the chat moves it to the message box.
+  // included; one the entry can no longer take (closed, sent, reworded since
+  // the chooser opened, in a submission, or, stepped aside where no note can
+  // say so, beyond what one submission takes) is refused, and the chat moves
+  // it to the message box.
   useLayoutEffect(() => {
     if (!attachRef) return undefined
-    const deliver = ({ requestId }, list) => {
+    const deliver = ({ requestId, revision }, list) => {
       const entry = view.entries.find(item => item.id === requestId)
-      if (!entry || !isEditable(entry.state) || !takesFiles(entry.request) || local.submitting) return false
+      if (!entry || entry.request.revision !== revision || !isEditable(entry.state) || !takesFiles(entry.request)
+        || local.submitting || (collapsed && list.length > fileRoom())) return false
       attach(list, entry.request)
       // Focus the chooser took comes back to the paperclip that opened it, so
       // the owner is still in the block and it does not fold away under them.
@@ -418,7 +424,7 @@ const ASIDE_NOTE = 'Not sent: an option is picked. Type here to send this reply 
 // What a pressed restart came to, as its record shows it once Möbius restarted.
 const RESTARTED_NOTES = {
   activated: 'Möbius restarted',
-  activation_uncertain: 'Möbius restarted; the agent is checking the outcome',
+  activation_uncertain: 'Restart not confirmed; the agent is checking the outcome',
 }
 
 function answerEntry({

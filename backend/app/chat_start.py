@@ -321,11 +321,10 @@ async def start_programmatic_chat_continuation(
             )))
             if not isinstance(attached, StartContinuationAttached):
               return False
-            await _hand_activation_to_running_turn(
+            return await _hand_activation_to_running_turn(
               chat_id, content=content, cid=continuation_id,
               message_kind=message_kind, source_work_id=source_work_id,
             )
-            return True
           if not mark_starting(chat_id):
             return False
           claimed = True
@@ -549,7 +548,7 @@ async def start_programmatic_activity_continuation(
 async def _hand_activation_to_running_turn(
   chat_id: str, *, content: str, cid: str, message_kind: str,
   source_work_id: str | None,
-) -> None:
+) -> bool:
   """Give the running recovery of a restarted chat its activation result.
 
   The recovery that resumed the interrupted work after the restart started
@@ -558,7 +557,8 @@ async def _hand_activation_to_running_turn(
   queued first, then steered into the live turn naming that queued row. A
   turn that ends before the steer lands runs the carrier as its own turn.
   The caller holds the chat's queue lock; the queued carrier's cid makes a
-  retry a no-op.
+  retry a no-op. False when the carrier was not queued, so the wait stays
+  owed and a later sweep attaches (a no-op) and queues it again.
   """
   from app.chat import is_draining
   from app.chat_steering import has_live_steerable_turn, steer_into_active_turn
@@ -577,13 +577,14 @@ async def _hand_activation_to_running_turn(
     )))
   except Exception:
     log.warning("activation result carrier was not queued chat=%s", chat_id, exc_info=True)
-    return
+    return False
   carrier = stored.get("stored") or carrier
   with SessionLocal() as db:
     provider = db.query(models.Chat.provider).filter(models.Chat.id == chat_id).scalar() or "claude"
   if is_draining() or not has_live_steerable_turn(chat_id, provider):
-    return
+    return True
   try:
     await steer_into_active_turn(provider, chat_id, content, [carrier], [cid])
   except Exception:
     log.warning("activation result steer failed chat=%s", chat_id, exc_info=True)
+  return True

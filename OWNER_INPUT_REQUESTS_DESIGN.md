@@ -398,8 +398,8 @@ one table, `owner_input_requests`; no existing column changes.
 | Two requests are told apart even with one prompt | answers keyed by request id | `test_duplicate_prompts_from_concurrent_edits_answer_by_id` |
 | An approval is granted only by an explicit option | option ids and text apart; one id of its own options | `test_an_approved_action_completes_only_after_the_owner_chose`, `test_text_typed_beside_picks_is_kept_apart_from_them` |
 | A restart is dispatched at most once | the wait's approval commits with the answer; a repeat finds it | `test_restart_now_dispatches_once_and_settles_the_request`, `test_restart_dispatches_once`, `test_a_press_whose_commit_never_landed_can_be_pressed_again_once` |
-| A reply never grants an approval | on an approval and a one-choice question a pick is the whole answer; a pick with text or files is `answer_invalid` | `test_a_pick_sent_with_a_reply_is_refused_where_one_excludes_the_other`, `test_a_restart_reply_never_carries_a_pick` |
-| A pressed restart reads as restarted once it happened | the activation check settles the press in the wait's commit | `test_the_ready_boot_a_press_caused_reads_it_as_restarted`, `test_a_press_after_answers_from_its_block_is_shown_in_their_record`, `test_attached_activation_is_steered_into_the_running_recovery` |
+| A reply never grants an approval | on an approval and a one-choice question a pick is the whole answer; a pick with text or files is `answer_invalid` | `test_a_pick_sent_with_a_reply_is_refused_where_one_excludes_the_other` |
+| A pressed restart reads as restarted once it happened | the activation check settles the press in the wait's commit | `test_the_ready_boot_a_press_caused_reads_it_as_restarted`, `test_a_press_after_answers_from_its_block_is_shown_in_their_record`, `test_attached_activation_is_steered_into_the_running_recovery`, `test_an_activation_carrier_that_was_not_queued_leaves_the_wait_owed` |
 | One activation wait per restart request | wait id is the request id | `test_a_restart_request_binds_its_one_wait_to_the_boot_current_when_shown` |
 | Sealed values delivered once, never recorded | one receipt per request, claimed once | `test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_runs_once`, `test_secret_value_stays_only_in_consumer`, `test_a_secret_is_never_answered_in_plain_text` |
 | The owner is pushed once per new revision | `shown_revision` compared at turn end | `test_turn_end_notifies_only_new_revisions`, `test_an_unchanged_republish_does_not_push_again_but_a_revision_does` |
@@ -422,7 +422,13 @@ one table, `owner_input_requests`; no existing column changes.
   A restart press starts no turn: it is drawn in the record of the
   answers sent with it or on the activation continuation, so a tab opened
   between a lone press and its restart shows nothing about the press until
-  that continuation. A file dropped onto a question entry is not taken by it
+  that continuation. A press made after a Stop cancelled its wait (or after
+  the wait settled and its delivery was cancelled) restarts once, but nothing
+  checks that wait again, so the press keeps reading as requested. A press's
+  place in a record is drawn from chat detail, so a record that arrives on
+  the live stream shows it among the requests not answered there until the
+  next detail read (the restart's reconnect normally brings one). A file
+  dropped onto a question entry is not taken by it
   (a drop on the chat goes to the message box); the paperclip and paste are
   the ways to attach. Rolling back across this change while secret requests
   are open is unsupported.

@@ -963,6 +963,37 @@ test('a file for an entry closed, sent or gone while the chooser was open moves 
   } finally { view.panel.unmount(); server.restore() }
 })
 
+test('a file chosen before its request was reworded goes to the message box, not the new wording', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone])
+  const unplaced = []
+  const toBox = files => unplaced.push(...files.map(file => file.name))
+  try {
+    type(view, 'How formal?', 'Formal, but warm')
+    view.show({ requests: [{ ...tone, revision: 2, prompt: 'How formal, for the newsletter?' }] })
+    assert.equal(deliverAnswerFiles({ requestId: 'r-tone', revision: 1 }, [pdf('old.pdf')], view.attachRef.current, toBox), 'composer')
+    await tick(); await tick()
+    assert.deepEqual(unplaced, ['old.pdf'])
+    assert.deepEqual(filesOf(view, 'r-tone').props.files, [], 'the reworded entry takes no file chosen for the old wording')
+    assert.equal(submit(view.tree()).props.disabled, true, 'and its draft is still held back until edited')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('stepped aside, files beyond what one submission takes go to the message box whole', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([tone])
+  const unplaced = []
+  const toBox = files => unplaced.push(...files.map(file => file.name))
+  try {
+    view.show({ collapsed: true })
+    const many = Array.from({ length: 22 }, (_, i) => pdf(`f${i}.pdf`))
+    assert.equal(deliverAnswerFiles({ requestId: 'r-tone', revision: 1 }, many, view.attachRef.current, toBox), 'composer')
+    assert.equal(unplaced.length, 22, 'nothing dropped where no note could say so')
+  } finally { view.panel.unmount(); server.restore() }
+})
+
 test('files beyond what one submission takes are not dropped silently', async () => {
   const server = uploadServer()
   server.release()
