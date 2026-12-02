@@ -1258,6 +1258,34 @@ def test_broker_falls_back_to_a_capability_when_the_gateway_refuses_direct(
   assert len(fake.capability_requests) == 3
 
 
+def test_broker_never_resends_a_request_the_gateway_already_forwarded(broker):
+  """A model-service 401 relayed after reservation is returned, not retried."""
+  fake = _direct_broker(broker, advertise=True)
+  _read_models(broker)
+  original = fake.__call__
+
+  def relayed_upstream_refusal(request: httpx.Request) -> httpx.Response:
+    if request.headers["authorization"].startswith("Bearer mxa1."):
+      fake.gateway_tokens.append(request.headers["authorization"])
+      return httpx.Response(
+        401,
+        headers={
+          "x-mobius-gateway-direct": "v1",
+          "x-mobius-reservation-id": "reservation-0001",
+        },
+        json={"error": {"code": "upstream_rejected_request"}},
+      )
+    return original(request)
+
+  broker.client.close()
+  broker.client = httpx.Client(transport=httpx.MockTransport(relayed_upstream_refusal))
+  assert _read_models(broker).status_code == 401
+  assert len(fake.capability_requests) == 1
+  assert len(fake.gateway_tokens) == 2
+  # Not a direct refusal, so direct requests carry on.
+  assert broker._use_gateway_direct()
+
+
 def test_broker_stops_direct_requests_when_the_gateway_stops_advertising(broker):
   fake = _direct_broker(broker, advertise=True)
   _read_models(broker)

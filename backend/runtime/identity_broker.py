@@ -1454,9 +1454,19 @@ class Broker:
   def _use_gateway_direct(self) -> bool:
     return self.gateway_direct and time.monotonic() >= self.gateway_direct_paused_until
 
+  @staticmethod
+  def _gateway_refused_direct(response: httpx.Response) -> bool:
+    # The gateway's own refusal comes before it reserves or forwards anything.
+    # A 401 relayed from the model service carries the reservation the gateway
+    # already settled, so that request must not be sent a second time.
+    return (
+      response.status_code == 401
+      and "x-mobius-reservation-id" not in response.headers
+    )
+
   def _note_gateway_response(self, response: httpx.Response, *, direct: bool) -> None:
     self.gateway_direct = response.headers.get(GATEWAY_DIRECT_HEADER) == "v1"
-    if direct and response.status_code == 401:
+    if direct and self._gateway_refused_direct(response):
       self.gateway_direct_paused_until = (
         time.monotonic() + GATEWAY_DIRECT_PAUSE_SECONDS
       )
@@ -1591,8 +1601,8 @@ class Broker:
       self._direct_gateway_token(**binding) if direct else self._capability(**binding)
     )
     self._note_gateway_response(response, direct=direct)
-    if direct and response.status_code == 401:
-      # The gateway refuses before it admits or forwards anything, so sending
+    if direct and self._gateway_refused_direct(response):
+      # The gateway refused before it admitted or forwarded anything, so sending
       # the same request once more with a launcher capability cannot run it
       # twice; that path stays authoritative for every refusal.
       response.close()
