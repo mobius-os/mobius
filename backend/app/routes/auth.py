@@ -12,6 +12,7 @@ refuses it, so an agent cannot turn its bearer into a clean app credential there
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -1130,7 +1131,10 @@ async def mobius_login_callback(
   # two apart before the state is consumed.
   bound = request.cookies.get("mobius_login_state", "")
   is_login = bool(
-    bound and state and secrets.compare_digest(bound, state)
+    # Bytes, not str: compare_digest raises on non-ASCII text, and both values
+    # arrive from the browser.
+    bound and state
+    and hmac.compare_digest(bound.encode("utf-8"), state.encode("utf-8"))
   )
   complete = (
     _complete_mobius_web_login
@@ -1585,7 +1589,11 @@ def consume_mobius_web_login_session(
     owner is None
     or owner.auth_mode != "mobius"
     or owner.token_epoch != grant.owner_epoch
-    or not secrets.compare_digest(owner.username, str(payload.get("sub") or ""))
+    # Bytes, not str: compare_digest raises on a non-ASCII username.
+    or not hmac.compare_digest(
+      owner.username.encode("utf-8"),
+      str(payload.get("sub") or "").encode("utf-8"),
+    )
   ):
     raise HTTPException(status_code=401, detail="mobius.you sign-in expired.")
   # The conditional UPDATE is the one-use boundary. Two workers may both read
