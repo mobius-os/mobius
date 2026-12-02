@@ -331,8 +331,7 @@ export function BlockToken({ token, onInternalNav, mediaDimensions, allowAppBloc
       />
     )
     case 'hr': return <HorizontalRule />
-    // Display math nested in a blockquote or list item; top-level math is
-    // rendered by StandardMarkdown with the same component.
+    // Display math, at the top level and nested in a quote or list item.
     case 'blockKatex': return <MathBlock tex={token.text} />
     case 'html': return null
     case 'space': return null
