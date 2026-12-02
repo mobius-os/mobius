@@ -1973,7 +1973,8 @@ test.describe('Desktop sidebar navigation', () => {
     ))).toBe('false')
     await expect.poll(() => page.locator('.shell__content').evaluate(
       element => element.getBoundingClientRect().left,
-    )).toBeCloseTo(58 * paintScale, 1)
+    // The collapsed rail: 58px written, 52px at the shell's desktop density.
+    )).toBeCloseTo(52 * paintScale, 1)
 
     await page.reload({ waitUntil: 'domcontentloaded' })
     await expect(toggle).toHaveAttribute('aria-expanded', 'false')
