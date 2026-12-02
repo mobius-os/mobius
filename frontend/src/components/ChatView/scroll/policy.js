@@ -10,7 +10,7 @@ import {
   isQuestionSubmissionMode,
   physicalBottomAnchorModeFromScroll,
 } from './geometry.js'
-import { dpx } from '../../../lib/desktopDensity.js'
+import { dpx, dpxTolerance } from '../../../lib/desktopDensity.js'
 
 const PHYSICAL_BOTTOM_EPSILON_PX = 4
 const NESTED_SCROLL_EPSILON_PX = 0.5
@@ -21,7 +21,7 @@ export const FOLLOW_STICK_BAND_PX = 70
 // Scroll distances were tuned against scroll positions in the old zoomed
 // layout space, where they measured 0.9 on screen; read them through dpx() so
 // the dense desktop shell keeps the same feel.
-export const followStickBand = () => dpx(FOLLOW_STICK_BAND_PX)
+export const followStickBand = () => dpxTolerance(FOLLOW_STICK_BAND_PX)
 export const HISTORY_PREFETCH_MIN_PX = 240
 export const HISTORY_PREFETCH_VIEWPORTS = 4
 
@@ -112,7 +112,7 @@ export function delayedSendWillPin({
  * autoscroll, not a second kind of bottom. */
 export function isNearPhysicalBottom(
   scrollEl,
-  threshold = dpx(PHYSICAL_BOTTOM_EPSILON_PX),
+  threshold = dpxTolerance(PHYSICAL_BOTTOM_EPSILON_PX),
 ) {
   if (!scrollEl) return false
   const gap = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight
@@ -201,7 +201,7 @@ export function readerInputClaimsPhysicalTail(
 ) {
   return escapeDirection === 'down'
     && Number.isFinite(distanceToBottom)
-    && distanceToBottom < dpx(PHYSICAL_BOTTOM_EPSILON_PX)
+    && distanceToBottom < dpxTolerance(PHYSICAL_BOTTOM_EPSILON_PX)
 }
 
 

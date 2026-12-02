@@ -41,3 +41,15 @@ export function densityRound(px, factor = DESKTOP_DENSITY, { even = false } = {}
   if (scaled < 1) scaled = 1
   return px < 0 ? -scaled : scaled
 }
+
+/**
+ * A pixel tolerance (how close counts as "at" an edge) at the current
+ * density. Tolerances scale like the lengths they compare against but round
+ * down, never up: a rounded-up margin could swallow a whole-pixel movement
+ * the old zoomed layout still registered (a reader's 3px scroll before Submit
+ * must still leave the tail).
+ */
+export function dpxTolerance(px) {
+  const scale = desktopDensityScale()
+  return scale === 1 ? px : Math.floor(px * scale)
+}
