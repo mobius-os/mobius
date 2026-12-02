@@ -84,6 +84,8 @@ APPLY_APP_TOOL = "apply_app"
 SCREENSHOT_TOOL = "screenshot"
 OPEN_PAGE_TOOL = "open_page"
 APP_SCREENSHOT_TOOL = "app_screenshot"
+REQUEST_DELETION_CONFIRMATION_TOOL = "request_deletion_confirmation"
+SETTLE_DELETIONS_TOOL = "settle_deletions"
 # What one opened page may return to the model, after its markup is removed.
 OPEN_PAGE_MAX_CHARS = 60_000
 SPAWN_AGENT_TOOL = "spawn_agent"
@@ -753,6 +755,26 @@ def _call_request_key(arguments: dict[str, Any]) -> dict:
     return _APPROVALS.request_key(**arguments)
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
+
+
+def _call_request_deletion_confirmation(arguments: dict[str, Any]) -> dict:
+  if arguments:
+    raise ValueError("request_deletion_confirmation takes no arguments")
+  try:
+    return _APPROVALS.request_deletion_confirmation()
+  except SystemExit as exc:
+    raise RuntimeError(str(exc)) from exc
+
+
+def _call_settle_deletions(arguments: dict[str, Any]) -> dict:
+  question_id = arguments.get("question_id")
+  if set(arguments) != {"question_id"} or not isinstance(question_id, str) or not question_id:
+    raise ValueError("settle_deletions needs the question_id from request_deletion_confirmation")
+  return _agent_api_call(
+    "POST",
+    f"/api/chats/{quote(_this_chat(), safe='')}/deletion-confirmation/{quote(question_id, safe='')}/settle",
+    {},
+  )
 
 
 def _call_request_restart(arguments: dict[str, Any]) -> dict:
@@ -1962,6 +1984,31 @@ _TOOL_DEFINITIONS = {
       "additionalProperties": False,
     },
   },
+  REQUEST_DELETION_CONFIRMATION_TOOL: {
+    "name": REQUEST_DELETION_CONFIRMATION_TOOL,
+    "description": (
+      "Ask the owner about removing many files at once from the shared "
+      "project you work in. Use it when a change note says removals were held "
+      "back; the card lists them. It returns a receipt, NOT approval. "
+      f"{SAVED_CARD_TERMINAL_INSTRUCTION} "
+      "After they answer, call settle_deletions with this card's question_id."
+    ),
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+  },
+  SETTLE_DELETIONS_TOOL: {
+    "name": SETTLE_DELETIONS_TOOL,
+    "description": (
+      "Carry out the owner's answer to your removal card "
+      "(request_deletion_confirmation): Remove them lets the removals through "
+      "with your next change; Keep them puts the files back in your copy. "
+      "Each card is carried out once."
+    ),
+    "inputSchema": {
+      "type": "object", "additionalProperties": False,
+      "required": ["question_id"],
+      "properties": {"question_id": {"type": "string", "minLength": 1}},
+    },
+  },
   REQUEST_QUESTION_TOOL: {
     "name": REQUEST_QUESTION_TOOL,
     "description": (
@@ -2550,6 +2597,8 @@ _TOOL_HANDLERS = {
   NOTIFY_OWNER_TOOL: _call_notify_owner,
   OPEN_PAGE_TOOL: _call_open_page,
   APP_SCREENSHOT_TOOL: _call_app_screenshot,
+  REQUEST_DELETION_CONFIRMATION_TOOL: _call_request_deletion_confirmation,
+  SETTLE_DELETIONS_TOOL: _call_settle_deletions,
   OPEN_ITEM_TOOL: _call_open_item,
   REQUEST_SECRET_TOOL: _call_request_secret,
   LIST_APPS_TOOL: _call_list_apps,

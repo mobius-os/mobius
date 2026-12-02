@@ -30,6 +30,9 @@ def _purge_chat_storage(chat_id: str) -> None:
     data_dir / "shared" / "memory" / "chats" / chat_id,
     ignore_errors=True,
   )
+  # Its own copy of a shared project (agent_workspaces).
+  from app.agent_workspaces import WORKSPACES_DIRNAME
+  shutil.rmtree(data_dir / WORKSPACES_DIRNAME / chat_id, ignore_errors=True)
 
 
 def purge_expired_chat_tombstones(db: Session) -> list[str]:
