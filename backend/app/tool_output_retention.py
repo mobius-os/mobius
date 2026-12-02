@@ -32,10 +32,12 @@ this sweep never runs.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Callable
 
 from sqlalchemy import and_, delete, or_, select
@@ -178,12 +180,30 @@ def release_idle_chat_tool_outputs(
   return {"status": "backlog", "released": released, "batches": batches}
 
 
+def _owner_retention_days(data_dir: str) -> int | None:
+  """The owner's window, or None (keep everything) when it cannot be read.
+
+  The shared settings loader treats an unreadable file as empty, which here
+  would mean the default window: a syntax slip in a file whose owner chose
+  "forever" must keep everything instead.
+  """
+  path = Path(data_dir) / "shared" / "agent-settings.json"
+  try:
+    settings = json.loads(path.read_text(encoding="utf-8"))
+  except FileNotFoundError:
+    settings = {}
+  except (OSError, ValueError):
+    settings = None
+  if not isinstance(settings, dict):
+    log.warning("cannot read %s; keeping every tool output", path)
+    return None
+  return configured_retention_days(settings)
+
+
 def sweep_tool_output_retention(data_dir: str) -> dict:
   """One periodic pass under the owner's configured retention window."""
   from app.database import SessionLocal
-  from app.providers import _load_agent_settings
 
   return release_idle_chat_tool_outputs(
-    SessionLocal,
-    retention_days=configured_retention_days(_load_agent_settings(data_dir)),
+    SessionLocal, retention_days=_owner_retention_days(data_dir),
   )
