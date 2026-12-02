@@ -272,18 +272,23 @@ def _remove_legacy_app_engine_homes(context: StartupContext) -> None:
     context.logger.info("removed legacy app engine homes: %s", ", ".join(removed))
 
 
-def _migrate_theme_surface_token(context: StartupContext) -> None:
-  """Rewrite a saved theme.css's legacy --surface2 token to --surface-2.
+def _migrate_saved_theme(context: StartupContext) -> None:
+  """Bring a saved theme.css forward before the theme is served.
 
-  Fix-forward for the secondary-surface token rename (no alias). This is the
-  only code that knows the legacy name, so it must run before the theme is
-  served or an owner's saved value is lost. Idempotent and missing-file-safe;
-  runs before the database phase because it only touches shared/theme.css.
+  Two fix-forward steps, each idempotent and missing-file-safe, and each the
+  only code that knows its old values: the legacy --surface2 token becomes
+  --surface-2 (no alias, so the owner's value would otherwise be lost), and a
+  retired default page palette saved by a light/dark switch moves to the
+  current one (owner-chosen colours are left alone). Runs before the database
+  phase because it only touches shared/theme.css.
   """
-  from app.theme import migrate_theme_surface2_token
+  from app.theme import migrate_retired_default_palette, migrate_theme_surface2_token
 
-  if migrate_theme_surface2_token(context.settings.data_dir):
+  data_dir = context.settings.data_dir
+  if migrate_theme_surface2_token(data_dir):
     context.logger.info("migrated saved theme.css --surface2 -> --surface-2")
+  if migrate_retired_default_palette(data_dir):
+    context.logger.info("moved saved theme.css from a retired default page palette")
 
 
 _SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
@@ -771,7 +776,7 @@ PROCESS_STARTUP_TASKS = (
     _configure_claude_settings_defaults,
   ),
   StartupTask("reconcile platform skills", _reconcile_platform_skills),
-  StartupTask("migrate theme surface token", _migrate_theme_surface_token),
+  StartupTask("migrate saved theme", _migrate_saved_theme),
   StartupTask(
     "initialize database",
     _initialize_database,

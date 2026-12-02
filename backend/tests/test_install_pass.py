@@ -282,6 +282,21 @@ def test_shell_install_logout_revokes_a_cookie_already_copied_to_an_app(
   assert client.post("/api/auth/shell-install-pass/redeem").status_code == 401
 
 
+def test_logout_revokes_an_app_install_pass_already_in_an_installed_app(
+  client, auth, db,
+):
+  slug = _create_app(client, auth)["slug"]
+  secret = _mint(client, auth, slug).json()["install_pass"]
+
+  revoked = client.post("/api/auth/shell-install-pass/revoke", headers=auth)
+  assert revoked.status_code == 204
+  db.expire_all()
+  assert _grant_for(db, secret).consumed_at is not None
+
+  # The installed icon's start URL still carries the pass after sign-out.
+  assert _redeem(client, secret, slug).status_code == 401
+
+
 def test_shell_install_logout_requires_auth_and_same_site_request(
   client, auth, db,
 ):

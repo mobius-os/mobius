@@ -10,8 +10,9 @@ proxies, and cap the response before buffering it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json as json_module
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Any, Literal
 
 import httpx
@@ -116,3 +117,42 @@ async def federation_request(
   if 200 <= response.status_code < 300 and response_format == "json":
     _json_object(response.content, response.headers.get("content-type", ""))
   return response
+
+
+@contextlib.asynccontextmanager
+async def federation_websocket(
+  url: str, *, max_message_bytes: int = DEFAULT_MAX_RESPONSE_BYTES, open_timeout: float = 20.0,
+) -> AsyncIterator[Any]:
+  """Open a WebSocket to a validated, DNS-pinned public ``https`` URL.
+
+  The same boundary as ``federation_request``: the host is resolved and
+  checked with the platform's policy, the connection goes to that exact
+  address with the original Host and TLS server name, ambient proxies are
+  ignored, every message is size-capped, and redirects are refused (the
+  client cannot follow one over a socket it was handed).
+  """
+  import socket
+  import ssl
+  from urllib.parse import urlsplit
+
+  from websockets.asyncio.client import connect
+
+  parts = urlsplit(url)
+  if parts.scheme != "https" or not parts.hostname:
+    raise FederationTransportError("A federation stream needs an https URL.")
+  pinned_url, _host_header, sni_host = await asyncio.to_thread(validate_url_safe, url)
+  pinned = urlsplit(pinned_url)
+  address = (pinned.hostname or "").strip("[]")
+  port = pinned.port or 443
+  raw = await asyncio.to_thread(socket.create_connection, (address, port), open_timeout)
+  raw.setblocking(False)
+  stream_url = f"wss://{parts.netloc}{parts.path}" + (f"?{parts.query}" if parts.query else "")
+  try:
+    async with connect(
+      stream_url, sock=raw, ssl=ssl.create_default_context(), server_hostname=sni_host,
+      proxy=None, max_size=max_message_bytes, open_timeout=open_timeout,
+      user_agent_header="Mobius-federation",
+    ) as websocket:
+      yield websocket
+  finally:
+    raw.close()

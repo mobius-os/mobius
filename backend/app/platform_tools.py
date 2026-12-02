@@ -27,6 +27,11 @@ QUESTION_TOOL_NAME = "request_question"
 RESTART_TOOL_NAME = "request_restart"
 # An agent asks to use a key; saves a key card when the owner must answer.
 KEY_TOOL_NAME = "request_key"
+# A shared project's room asks the owner before its agent's copy removes many
+# files at once (deletion_cards); project_agent_access offers these two.
+DELETION_CONFIRMATION_TOOL_NAME = "request_deletion_confirmation"
+SETTLE_DELETIONS_TOOL_NAME = "settle_deletions"
+DELETION_TOOL_NAMES = (DELETION_CONFIRMATION_TOOL_NAME, SETTLE_DELETIONS_TOOL_NAME)
 CHECKPOINT_CHAT_TOOL_NAME = "checkpoint_chat"
 NOTIFY_OWNER_TOOL_NAME = "notify_owner"
 OPEN_ITEM_TOOL_NAME = "open_item"
