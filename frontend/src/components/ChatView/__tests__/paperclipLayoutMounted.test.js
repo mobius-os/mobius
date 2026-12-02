@@ -12,6 +12,7 @@ import { createServer as createViteServer } from 'vite'
 import { mkdtemp, rm, access, constants } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { DESKTOP_DENSITY, densityRound } from '../../../lib/desktopDensity.js'
 
 const root = resolve(import.meta.dirname, '../../../..')
 const FIXTURE = '/src/components/ChatView/__tests__/paperclipLayout.fixture.jsx'
@@ -128,13 +129,18 @@ for (const [label, layout] of LAYOUTS) {
   })
 }
 
-// In the shell's own pane units (its inline size), before any desktop zoom:
-// the 7px pane gap (paneModel PANE_GAP) plus 4px into each pane.
+// In the shell's pane units (its inline size): the pane gap (paneModel
+// PANE_GAP, 7px, in the whole-pixel desktop density on a desktop) plus 4px
+// into each pane.
 test('a mouse divider reaches 4px into each pane; a finger keeps its 44px grab', { skip }, async () => {
-  for (const [touch, width] of [[false, 15], [true, 44]]) {
+  for (const touch of [false, true]) {
     const { context, page } = await open({ width: 1024, panes: 2, touch })
     try {
-      const divider = await page.evaluate(() => parseFloat(document.querySelector('.workspace__divider--v')?.style.width))
+      const { divider, dense } = await page.evaluate(() => ({
+        divider: parseFloat(document.querySelector('.workspace__divider--v')?.style.width),
+        dense: document.documentElement.classList.contains('mobius-desktop-density') && matchMedia('(min-width: 1024px)').matches,
+      }))
+      const width = touch ? 44 : (dense ? densityRound(7, DESKTOP_DENSITY) : 7) + 2 * 4
       assert.equal(divider, width, touch ? 'touch' : 'mouse')
     } finally { await context.close() }
   }

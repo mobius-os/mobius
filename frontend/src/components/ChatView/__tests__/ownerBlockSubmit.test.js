@@ -13,6 +13,7 @@ import { createServer as createViteServer } from 'vite'
 import { mkdtemp, rm, access, constants } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { DESKTOP_DENSITY, densityRound } from '../../../lib/desktopDensity.js'
 
 const root = resolve(import.meta.dirname, '../../../..')
 const FIXTURE = '/src/components/ChatView/__tests__/ownerBlockSubmit.fixture.jsx'
@@ -143,6 +144,7 @@ for (const [device, viewport, mobile] of SIZES) {
           one: marks('r-tone'), approval: marks('r-publish'), several: marks('r-areas'),
           hint: document.querySelector('.owner-requests-row [data-request-id="r-areas"] .owner-requests__hint')?.textContent,
           minHeight: getComputedStyle(submit).minHeight, afterTop: reach.content === 'none' ? null : reach.top,
+          dense: document.documentElement.classList.contains('mobius-desktop-density') && matchMedia('(min-width: 1024px)').matches,
         }
       })
       assert.notEqual(drawn.edge, drawn.page, 'an edge apart from the page')
@@ -151,7 +153,8 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.ok(drawn.approval.every(radius => radius === '50%'), 'an approval is one choice')
       assert.ok(drawn.several.length === 4 && drawn.several.every(radius => radius === '5px'), `square chips for several: ${drawn.several}`)
       assert.equal(drawn.hint, 'Select all that apply')
-      assert.equal(drawn.minHeight, '36px', 'Submit is drawn 36px tall')
+      // 36px, in the shell's whole-pixel desktop density on a desktop.
+      assert.equal(drawn.minHeight, `${drawn.dense ? densityRound(36, DESKTOP_DENSITY, { even: true }) : 36}px`, 'Submit is drawn 36px tall')
       assert.equal(drawn.afterTop, mobile ? '-4px' : null, mobile ? 'a 44px touch target on a phone' : 'no touch band for a mouse')
 
       await page.evaluate(() => [...document.querySelectorAll('.owner-requests-row [data-request-id="r-areas"] [role="checkbox"]')]
