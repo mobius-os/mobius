@@ -174,6 +174,26 @@ export default defineConfig({
       devOptions: { enabled: false },
     }),
   ],
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            // The composer's editor library changes only with a dependency
+            // bump. Its own chunk keeps that cache entry (and the installed
+            // PWA's precache revision) stable across ordinary chat-code
+            // deploys. It is reached only through the composer's lazy import
+            // (ComposerEditor.jsx); scripts/check-bundle-budget.mjs fails the
+            // build if the shell's first download ever pulls it in again.
+            {
+              name: 'codemirror',
+              test: /[\\/]node_modules[\\/](?:@codemirror|@lezer|codemirror|style-mod|w3c-keyname|crelt)[\\/]/,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     cors: true,
     proxy: {
