@@ -2899,16 +2899,24 @@ async def set_app_badge(
       )
     expected_nonce = principal.app_instance_id
   else:
-    expected_nonce = live_app_or_404(db, app_id).token_nonce
+    expected_nonce = await settled.run_settled(
+      lambda: live_app_or_404(db, app_id).token_nonce,
+    )
   # The per-app storage lock is held across the write and commit: keep the
   # work inside it to this tiny read-decide-write. It also means a report waits
-  # behind any long operation holding the lock (a wipe, an uninstall).
-  async with fs_locks.app_storage_lock(app_id):
+  # behind any long operation holding the lock (a wipe, an uninstall). The
+  # write runs off the event loop, where a commit waiting out SQLite's busy
+  # timeout would stall every request.
+  def apply_report() -> app_badge.BadgeReport:
     recheck_app_identity(db, app_id, expected_nonce)
     if live_app(db, app_id, populate=True) is None:
       raise HTTPException(status_code=404, detail="App not found.")
     report = app_badge.apply_report(db, app_id, body.count, body.revision)
     db.commit()
+    return report
+
+  async with fs_locks.app_storage_lock(app_id):
+    report = await settled.run_settled(apply_report)
   if report.changed:
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "app_activity", "appId": str(app_id)})
@@ -2939,7 +2947,7 @@ async def update_app(
     # Prove the row exists and is local before spending a network fetch. Close
     # the request session before that I/O so a slow publisher cannot occupy a
     # database connection or either lifecycle lock.
-    existing = live_app_or_404(db, app_id)
+    existing = await settled.run_settled(live_app_or_404, db, app_id)
     if existing.manifest_url is not None:
       raise HTTPException(
         409,
@@ -2957,131 +2965,147 @@ async def update_app(
     fs_locks.install_uninstall_lock(),
     fs_locks.app_storage_lock(app_id),
   ):
-    app = live_app_or_404(db, app_id, populate=True)
-    if body.name is not None:
-      app.name = body.name
-    if body.description is not None:
-      app.description = body.description
-    if body.chat_id is not None:
-      app.chat_id = body.chat_id
-    if body.share_with_apps is not None:
-      app.share_with_apps = body.share_with_apps
-    if body.cross_app_access is not None:
-      app.cross_app_access = body.cross_app_access
-    if body.chat_log_access is not None:
-      app.chat_log_access = body.chat_log_access
-    if body.published_manifest_url is not None:
-      if distribution_candidate is not None:
-        if app.manifest_url is not None:
-          raise HTTPException(
-            409,
-            {
-              "code": "distribution_requires_local_app",
-              "message": "Only a local app can attach a separate distribution manifest.",
-            },
-          )
-        accepted_id, accepted_digest = await settled.run_settled(
-          _accepted_local_distribution_package, app,
-        )
-        if distribution_candidate.manifest["id"] != accepted_id:
-          raise HTTPException(
-            409,
-            {
-              "code": "distribution_identity_mismatch",
-              "message": (
-                "The published manifest belongs to a different app. Publish "
-                "this app's accepted package before attaching its distribution "
-                "manifest."
-              ),
-            },
-          )
-        if distribution_candidate.source_review_digest != accepted_digest:
-          raise HTTPException(
-            409,
-            {
-              "code": "distribution_package_mismatch",
-              "message": (
-                "The published package does not match the app's accepted "
-                "revision. Publish the current package before attaching its "
-                "distribution manifest."
-              ),
-            },
-          )
-      app.published_manifest_url = (
-        requested_manifest_source(body.published_manifest_url)[0]
-        if body.published_manifest_url else None
-      )
-    if body.manage_skills is not None:
-      # Downgrade-only: the owner can revoke skills authority here (effective
-      # on the app's next request — the gate reads the live row), but a grant
-      # must come from a reviewed manifest install, never a bare PATCH.
-      if body.manage_skills and not app.manage_skills:
+    # Off the event loop: the row read and the commit can each wait on the
+    # database, and every other request would wait with them. Settled, so a
+    # cancelled request holds both locks (and its session) until it finishes.
+    return await settled.run_settled(
+      _apply_app_update, db, app_id, body, distribution_candidate,
+    )
+
+
+def _apply_app_update(
+  db: Session,
+  app_id: int,
+  body: schemas.AppUpdate,
+  distribution_candidate,
+) -> models.App:
+  """Apply one ``PATCH /api/apps/{id}`` under the install and app-storage locks.
+
+  The returned row is fully loaded, so building its AppOut reads no database.
+  """
+  app = live_app_or_404(db, app_id, populate=True)
+  if body.name is not None:
+    app.name = body.name
+  if body.description is not None:
+    app.description = body.description
+  if body.chat_id is not None:
+    app.chat_id = body.chat_id
+  if body.share_with_apps is not None:
+    app.share_with_apps = body.share_with_apps
+  if body.cross_app_access is not None:
+    app.cross_app_access = body.cross_app_access
+  if body.chat_log_access is not None:
+    app.chat_log_access = body.chat_log_access
+  if body.published_manifest_url is not None:
+    if distribution_candidate is not None:
+      if app.manifest_url is not None:
         raise HTTPException(
-          status_code=400,
-          detail=(
-            "manage_skills can only be granted through a reviewed manifest "
-            "install; PATCH may only revoke it."
-          ),
+          409,
+          {
+            "code": "distribution_requires_local_app",
+            "message": "Only a local app can attach a separate distribution manifest.",
+          },
         )
-      app.manage_skills = body.manage_skills
-    # Keep the owner-readable server-permission projection current. Runtime
-    # capabilities and offline declarations still come only from reviewed
-    # manifest/application flows. Store contracts must retain every other
-    # reviewed package fact when the owner changes this one live grant.
-    if app.manifest_url is None:
-      from app.app_capabilities import contract_from_app_state
-      app.capability_contract = contract_from_app_state(app)
-    elif body.chat_log_access is not None:
-      from app.app_capabilities import (
-        contract_from_app_state,
-        contract_with_chat_log_access,
-      )
-      app.capability_contract = (
-        contract_with_chat_log_access(
-          app.capability_contract, body.chat_log_access,
+      accepted_id, accepted_digest = _accepted_local_distribution_package(app)
+      if distribution_candidate.manifest["id"] != accepted_id:
+        raise HTTPException(
+          409,
+          {
+            "code": "distribution_identity_mismatch",
+            "message": (
+              "The published manifest belongs to a different app. Publish "
+              "this app's accepted package before attaching its distribution "
+              "manifest."
+            ),
+          },
         )
-        # A legacy Store row may predate contracts entirely. There are no
-        # package facts to preserve in that case, so construct the smallest
-        # honest live-state projection instead of leaving review data absent.
-        or contract_from_app_state(app)
+      if distribution_candidate.source_review_digest != accepted_digest:
+        raise HTTPException(
+          409,
+          {
+            "code": "distribution_package_mismatch",
+            "message": (
+              "The published package does not match the app's accepted "
+              "revision. Publish the current package before attaching its "
+              "distribution manifest."
+            ),
+          },
+        )
+    app.published_manifest_url = (
+      requested_manifest_source(body.published_manifest_url)[0]
+      if body.published_manifest_url else None
+    )
+  if body.manage_skills is not None:
+    # Downgrade-only: the owner can revoke skills authority here (effective
+    # on the app's next request — the gate reads the live row), but a grant
+    # must come from a reviewed manifest install, never a bare PATCH.
+    if body.manage_skills and not app.manage_skills:
+      raise HTTPException(
+        status_code=400,
+        detail=(
+          "manage_skills can only be granted through a reviewed manifest "
+          "install; PATCH may only revoke it."
+        ),
       )
-    if body.pinned is not None:
-      # This timestamp participates in the drawer's combined chat/app/project
-      # order, so no reorder may validate between this assignment and commit.
-      with drawer_pins.serialized_write():
-        superseded = drawer_pins.intent_is_superseded(
+    app.manage_skills = body.manage_skills
+  # Keep the owner-readable server-permission projection current. Runtime
+  # capabilities and offline declarations still come only from reviewed
+  # manifest/application flows. Store contracts must retain every other
+  # reviewed package fact when the owner changes this one live grant.
+  if app.manifest_url is None:
+    from app.app_capabilities import contract_from_app_state
+    app.capability_contract = contract_from_app_state(app)
+  elif body.chat_log_access is not None:
+    from app.app_capabilities import (
+      contract_from_app_state,
+      contract_with_chat_log_access,
+    )
+    app.capability_contract = (
+      contract_with_chat_log_access(
+        app.capability_contract, body.chat_log_access,
+      )
+      # A legacy Store row may predate contracts entirely. There are no
+      # package facts to preserve in that case, so construct the smallest
+      # honest live-state projection instead of leaving review data absent.
+      or contract_from_app_state(app)
+    )
+  if body.pinned is not None:
+    # This timestamp participates in the drawer's combined chat/app/project
+    # order, so no reorder may validate between this assignment and commit.
+    with drawer_pins.serialized_write():
+      superseded = drawer_pins.intent_is_superseded(
+        body.pin_intent_client, body.pin_intent_version,
+      )
+      if not superseded:
+        app.pinned_at = now_naive_utc() if body.pinned else None
+      db.commit()
+      if not superseded:
+        drawer_pins.record_committed_intent(
           body.pin_intent_client, body.pin_intent_version,
         )
-        if not superseded:
-          app.pinned_at = now_naive_utc() if body.pinned else None
-        db.commit()
-        if not superseded:
-          drawer_pins.record_committed_intent(
-            body.pin_intent_client, body.pin_intent_version,
-          )
-    else:
-      db.commit()
-    db.refresh(app)
-    # A pin toggle is drawer-local ORDERING, not a change to the app itself, so
-    # it must not ride the app_updated wire. Drag-reorder re-stamps every pinned
-    # app in sequence; one list-invalidating event per step would refetch the
-    # drawer repeatedly and visibly re-shuffle it mid-drop. Broadcast only when a
-    # meaningful app field actually changed (this also drops the stray "Preview
-    # updated ✓" flash a bare pin/unpin used to cause).
-    pin_only = body.pinned is not None and all(
-      field is None
-      for field in (
-        body.name, body.description, body.chat_id, body.share_with_apps,
-        body.cross_app_access, body.chat_log_access, body.published_manifest_url,
-        body.manage_skills,
-      )
+  else:
+    db.commit()
+  db.refresh(app)
+  # A pin toggle is drawer-local ORDERING, not a change to the app itself, so
+  # it must not ride the app_updated wire. Drag-reorder re-stamps every pinned
+  # app in sequence; one list-invalidating event per step would refetch the
+  # drawer repeatedly and visibly re-shuffle it mid-drop. Broadcast only when a
+  # meaningful app field actually changed (this also drops the stray "Preview
+  # updated ✓" flash a bare pin/unpin used to cause).
+  pin_only = body.pinned is not None and all(
+    field is None
+    for field in (
+      body.name, body.description, body.chat_id, body.share_with_apps,
+      body.cross_app_access, body.chat_log_access, body.published_manifest_url,
+      body.manage_skills,
     )
-    if not pin_only:
-      get_system_broadcast().publish(
-        {"type": "app_updated", "appId": str(app.id)}
-      )
-    # Metadata-only PATCHes do not advance chat artifacts. That relationship is
-    # owned by a successful source apply carrying an explicit requesting chat.
+  )
+  if not pin_only:
+    get_system_broadcast().publish(
+      {"type": "app_updated", "appId": str(app.id)}
+    )
+  # Metadata-only PATCHes do not advance chat artifacts. That relationship is
+  # owned by a successful source apply carrying an explicit requesting chat.
   return app
 
 
@@ -3228,26 +3252,36 @@ async def update_icon(
   # Capture the app's identity at authorization; recheck the nonce under the
   # per-app lock so a slow icon upload can't alter a DIFFERENT app that reused
   # this id between authorization and commit — the same id-reuse race fixed for
-  # storage PUT/DELETE.
-  app0 = db.query(models.App).filter(models.App.id == app_id).first()
-  if not app0:
-    raise HTTPException(404, "App not found.")
-  expected_nonce = app0.token_nonce
+  # storage PUT/DELETE. The read, the image decode and the commit all run off
+  # the event loop, which none of them may stall.
+  def app_token_nonce():
+    nonce = db.query(models.App.token_nonce).filter(models.App.id == app_id).first()
+    if nonce is None:
+      raise HTTPException(404, "App not found.")
+    return nonce[0]
+
+  expected_nonce = await settled.run_settled(app_token_nonce)
   # Decode/normalize via the shared icon boundary, which inspects the
   # image header dimensions BEFORE img.load() so a decompression bomb is
   # rejected before it can allocate. Done outside the lock — only the DB
   # mutation needs serializing.
   from app import icon_assets
   try:
-    processed = icon_assets.normalize_icon(body) if body else None
+    processed = (
+      await settled.run_settled(icon_assets.normalize_icon, body) if body else None
+    )
   except icon_assets.InvalidIcon as exc:
     raise HTTPException(415, str(exc)) from exc
-  async with fs_locks.app_storage_lock(app_id):
+
+  def store_icon_override():
     app = live_app(db, app_id, populate=True)
     if app is None or app.token_nonce != expected_nonce:
       raise HTTPException(404, "App not found.")
     app.icon_override_png = processed
     db.commit()
+
+  async with fs_locks.app_storage_lock(app_id):
+    await settled.run_settled(store_icon_override)
   return Response(status_code=204)
 
 
