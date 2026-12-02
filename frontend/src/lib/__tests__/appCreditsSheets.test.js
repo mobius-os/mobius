@@ -14,7 +14,7 @@ after(() => vite.close())
 const PAYMENT = {
   id: 'p1', app_name: 'Market', seller: 'ana', app: 'prompts', action: 'run',
   description: 'Run: Meeting notes',
-  price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50',
+  price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
 }
 
 function render(element) {
@@ -40,11 +40,11 @@ test('Pay is off when the payment sheet first appears', () => {
     onCancel: noop, onPay: noop, onClose: noop,
   }))
   // Off without `disabled`, so presses on it still restart the arming wait.
-  assert.match(button(html, 'Pay 0.40 credits'), /aria-disabled="true"/)
-  assert.doesNotMatch(button(html, 'Pay 0.40 credits'), / disabled=""/)
+  assert.match(button(html, 'Pay £0.40 in credits'), /aria-disabled="true"/)
+  assert.doesNotMatch(button(html, 'Pay £0.40 in credits'), / disabled=""/)
   assert.doesNotMatch(button(html, 'Cancel'), /disabled/)
   assert.match(html, /By @ana · in Market/)
-  assert.match(html, /pays at most 0.50 credits/)
+  assert.match(html, /pays at most £0.50 in credits/)
 })
 
 test('a payment no longer waiting keeps its sheet with the reason and only a Close', () => {

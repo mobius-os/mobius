@@ -3,6 +3,8 @@
  * waits for the owner's Pay. Kept here so they are tested rather than eyeballed.
  */
 
+import { creditsMoney } from './creditsWallet.js'
+
 /**
  * How long the sheet must stay quiet before Pay arms. An app's service
  * chooses when to raise a charge, so the sheet can land under a tap meant for
@@ -61,8 +63,8 @@ export function paymentAmount(payment) {
   const maxMicro = Number(payment?.max_price_micro) || 0
   const priceMicro = payment?.price_micro == null ? maxMicro : Number(payment.price_micro)
   return {
-    figure: payment?.price || payment?.max_price,
-    ceiling: maxMicro > priceMicro ? payment?.max_price : null,
+    figure: creditsMoney(payment?.price || payment?.max_price, payment?.currency),
+    ceiling: maxMicro > priceMicro ? creditsMoney(payment?.max_price, payment?.currency) : null,
   }
 }
 

@@ -28,7 +28,7 @@ class FakeService:
     key = (headers or {}).get("Authorization", "").removeprefix("Bearer ")
     if key in self.refused_keys:
       return httpx.Response(401, json=self.refused_keys[key], request=httpx.Request(method, url))
-    status, body = self.answers.get(path, (200, {"balance": "0.00"}))
+    status, body = self.answers.get(path, (200, {"balance": "0.00", "currency": "usd"}))
     return httpx.Response(status, json=body, request=httpx.Request(method, url))
 
 
@@ -44,7 +44,7 @@ def owner_pays(request, monkeypatch):
     return
   confirmed = credits_confirmations.Payment(
     id="test", app_id=0, app_name="", key="", seller="", priced_app="", action="",
-    max_price_micro=0, description="", state=credits_confirmations.CONFIRMED)
+    max_price_micro=0, description="", currency="usd", state=credits_confirmations.CONFIRMED)
   monkeypatch.setattr(credits_confirmations, "require", lambda **_kw: confirmed)
 
 
@@ -546,7 +546,7 @@ def test_a_charge_only_key_reads_its_balance_without_an_error(client, auth, pair
   paired.answers["payouts"] = (403, {"detail": {
     "code": "key_scope", "message": "this key may only read and pay for calls"}})
   body = client.get("/api/identity/credits", headers=auth).json()
-  assert body["balance"] == {"balance": "0.00"}
+  assert body["balance"] == {"balance": "0.00", "currency": "usd"}
   assert body["earnings"] is None and body["error"] is None
 
 
@@ -755,10 +755,11 @@ def test_an_app_that_spends_credits_can_read_the_price_it_pays(client, auth, db,
   granted, ungranted = _app(db, "granted"), _app(db, "ungranted", spend_credits=())
   path = "/api/identity/credits/prices/ana?app_slug=prompts"
   paired.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [{"price_micro": 250_000}]})
+  paired.answers["balance"] = (200, {"balance": "4.00", "currency": "gbp"})
   for headers in (_as(db, granted, "private"), _as(db, granted, None)):
     answer = client.get(path, headers=headers)
     assert answer.status_code == 200
-    assert answer.json() == {"prices": [{"price_micro": 250_000}]}
+    assert answer.json() == {"prices": [{"price_micro": 250_000}], "currency": "gbp"}
   calls = len(paired.calls)
   refused = client.get(path, headers=_as(db, ungranted, "private"))
   assert refused.status_code == 403 and "spend_credits" in refused.json()["detail"]
@@ -1052,7 +1053,8 @@ def test_local_manifest_credits_manage_never_grants_credits_access(
       continue
     assert answer.status_code == 403, (path, answer.text)
     assert "installed Store app with accepted consent" in answer.json()["detail"]
-  assert [c["url"].rsplit("/", 2)[-2:] for c in paired.calls[calls:]] == [["prices", "ana"]]
+  assert [c["url"].rsplit("/", 2)[-2:] for c in paired.calls[calls:]] == [
+    ["billing", "balance"], ["prices", "ana"]]
   assert credits_client.load_credentials()["key"] == "mbc_example_key"
 
 
@@ -1092,9 +1094,9 @@ def test_an_app_approved_to_manage_credits_reaches_them(
 ):
   app = _app(db, "credits-manager", spend_credits=(), credits_manage=True)
   headers = _as(db, app, service_scope)
-  paired.answers["balance"] = (200, {"balance": "2.25"})
+  paired.answers["balance"] = (200, {"balance": "2.25", "currency": "gbp"})
   read = client.get("/api/identity/credits", headers=headers)
-  assert read.status_code == 200 and read.json()["balance"] == {"balance": "2.25"}
+  assert read.status_code == 200 and read.json()["balance"] == {"balance": "2.25", "currency": "gbp"}
   for method, path, body in OWNER_CREDIT_ROUTES:
     if path.endswith(("/pair", "/pair/account", "/unpair", "/topup", "/connect")):
       continue  # Their answers depend on the service's page; covered above.
@@ -1544,7 +1546,8 @@ def test_the_question_shows_the_creators_price_and_the_apps_ceiling(
   assert client.post("/api/identity/credits/charges", json=CHARGE,
                      headers=_as(db, app, "private")).status_code == 409
   [shown] = client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"]
-  assert (shown["price"], shown["price_micro"], shown["max_price"]) == ("0.40", 400_000, "0.50")
+  assert (shown["price"], shown["price_micro"], shown["max_price"], shown["currency"]) == \
+    ("0.40", 400_000, "0.50", "usd")
 
 
 def test_a_price_above_the_apps_ceiling_refuses_without_asking(client, auth, db, paired, real_payments):
