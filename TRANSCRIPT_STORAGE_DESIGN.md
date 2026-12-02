@@ -213,7 +213,8 @@ migration, is resumable at each step:
 background conversion command, task, status and capacity-monitor re-arm, the
 create-time placeholder, the `legacy_messages` mapping and its gap-check
 skip, the `ChatTranscriptState` model, the search marker filter and the
-`X-Search-Unindexed-Chats` header (always zero now) are gone. The commit hook
+`X-Search-Unindexed-Chats` header (always zero now) with the shell's note
+that read it are gone. The commit hook
 updates only `has_messages` and `updated_at`. `TRANSCRIPT_TRIGGERS` no longer
 names `chats_messages_written`; boot checks the permanent triggers always and
 repairs a missing one by rerunning 0087's DDL and then the idempotent 0115.

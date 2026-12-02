@@ -403,3 +403,26 @@ def test_retiring_the_column_never_writes_the_freed_transcript_through_the_wal(t
   with wal_engine.connect() as conn:
     assert conn.exec_driver_sql("PRAGMA secure_delete").scalar() in (0, 1)  # Restored.
   wal_engine.dispose()
+
+
+def test_a_retirement_that_cannot_start_restores_secure_delete(tmp_path, monkeypatch):
+  """The pooled connection must not keep FAST when the final transaction is refused."""
+  eng = previous_release_database(tmp_path, monkeypatch, "fresh")
+  converted_chat(eng, "converted", TYPED)
+  path = eng.url.database
+  eng.dispose()
+  quick = create_engine(f"sqlite:///{path}", connect_args={"timeout": 0.05})
+  with quick.connect() as conn:
+    original = conn.exec_driver_sql("PRAGMA secure_delete").scalar()
+  blocker = sqlite3.connect(path)
+  blocker.execute("BEGIN IMMEDIATE")
+  try:
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+      migrations._retire_transcript_mirror(quick)
+  finally:
+    blocker.rollback()
+    blocker.close()
+  with quick.connect() as conn:
+    assert conn.exec_driver_sql("PRAGMA secure_delete").scalar() == original
+  assert "messages" in chat_columns(quick)
+  quick.dispose()

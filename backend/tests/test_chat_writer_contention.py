@@ -403,13 +403,11 @@ def test_hot_terminal_write_updates_only_owned_message(actor, command, provider)
     "role": "assistant", "id": "owned-run", "ts": 500,
     "blocks": [{"type": "text", "content": "partial"}],
   }])
-  statements, mirrors = [], []
+  statements = []
 
   def record(_conn, _cursor, statement, _parameters, _context, _many):
     if "chat_messages" in statement.lower():
       statements.append(statement.lower())
-    if statement.lower().lstrip().startswith("update chats set messages"):
-      mirrors.append(statement)
 
   event.listen(engine, "before_cursor_execute", record)
   try:
@@ -439,7 +437,6 @@ def test_hot_terminal_write_updates_only_owned_message(actor, command, provider)
   # (has_messages, updated_at); no whole-transcript value is rebuilt.
   assert [sql.split()[1] for sql in writes] == ["chat_messages", "chats"], statements
   assert "set has_messages" in writes[1], writes
-  assert mirrors == []
   assert all("message_key" in sql or "seq =" in sql or "ts" in sql or "max(" in sql
              for sql in statements if sql.lstrip().startswith("select")), statements
   assert len(_load_chat()["messages"]) == 201

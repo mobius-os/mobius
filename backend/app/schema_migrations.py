@@ -7689,8 +7689,8 @@ def _retire_transcript_mirror(eng) -> None:
     # transcript byte also lives on in the chat's rows.
     secure_delete = cursor.execute("PRAGMA secure_delete").fetchone()[0]
     cursor.execute("PRAGMA secure_delete = FAST")
-    cursor.execute("BEGIN IMMEDIATE")
     try:
+      cursor.execute("BEGIN IMMEDIATE")
       if legacy:
         if cursor.execute(unconverted + " LIMIT 1").fetchone() is not None:
           raise RuntimeError(
