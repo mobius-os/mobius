@@ -782,7 +782,7 @@ def test_seeding_takes_each_base_from_the_copied_bytes(client, auth, db):
   # the project. The base must follow the copied bytes — otherwise the first
   # step reads the copy as an edit and republishes it over the member's version.
   (root / "README.md").write_text("v2 by member\n")
-  bases = agent_workspaces._agree_bases(ws)
+  bases, _executable = agent_workspaces._agree_bases(ws)
   assert bases["README.md"] == _rev("v1\n")
 
 
@@ -794,7 +794,7 @@ def test_a_file_only_in_the_project_after_the_copy_gets_no_base(client, auth, db
   # copied, so it must not acquire a base (which would read as a deletion on
   # the first step); it is taken in later instead.
   (root / "late.txt").write_text("added during seeding\n")
-  bases = agent_workspaces._agree_bases(ws)
+  bases, _executable = agent_workspaces._agree_bases(ws)
   assert "late.txt" not in bases
 
 
@@ -887,6 +887,186 @@ def test_a_copy_edit_over_the_hash_cap_is_not_published_as_a_removal(client, aut
   assert (root / "f0.txt").exists()
 
 
+# -- only a file the scan saw is missing is gone; one it could not read is unknown ----
+
+def test_file_revision_raises_for_a_file_that_is_there_but_cannot_be_read(tmp_path, monkeypatch):
+  # "Absent" (None) is only a missing name or something other than a plain
+  # file; no permission or too many open files says nothing about existence.
+  import errno
+  from app import workspace_files
+  locked = tmp_path / "locked.txt"
+  locked.write_text("hi\n")
+  locked.chmod(0o200)
+  with pytest.raises(PermissionError):
+    workspace_files.file_revision(locked)
+  real_open = os.open
+
+  def crowded(path, *args, **kwargs):
+    if str(path).endswith("busy.txt"):
+      raise OSError(errno.EMFILE, "Too many open files")
+    return real_open(path, *args, **kwargs)
+
+  (tmp_path / "busy.txt").write_text("hi\n")
+  monkeypatch.setattr(workspace_files.os, "open", crowded)
+  with pytest.raises(OSError):
+    workspace_files.file_revision(tmp_path / "busy.txt")
+
+
+def _six_files(client, auth, db, chat):
+  # Five top-level files and one in a folder: removing one is below the
+  # mass-removal card, so a wrong removal would land straight away.
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(5)} | {"sub/a.txt": "in a folder\n"}
+  project, _mo = _project(client, auth, files=files)
+  return _root(db, project), _ws(db, project, chat)
+
+
+def test_an_edit_the_agent_left_unreadable_is_not_published_as_a_removal(client, auth, db):
+  root, ws = _six_files(client, auth, db, "agent-unreadable")
+  (ws.folder / "f0.txt").write_text("edited, then locked\n")
+  (ws.folder / "f0.txt").chmod(0o200)
+  report = _step(ws)
+  assert (root / "f0.txt").read_text() == "file 0\n"
+  assert "f0.txt" in report.note() and agent_workspaces._holds_unpublished(ws)
+  # Readable again, the edit publishes as an edit.
+  (ws.folder / "f0.txt").chmod(0o644)
+  _step(ws)
+  assert (root / "f0.txt").read_text() == "edited, then locked\n"
+
+
+def test_a_failed_open_is_not_published_as_a_removal(client, auth, db, monkeypatch):
+  import errno
+  from app import workspace_files
+  root, ws = _six_files(client, auth, db, "agent-emfile")
+  (ws.folder / "f1.txt").write_text("edited\n")
+  edited = str(ws.folder / "f1.txt")
+  real_open = os.open
+
+  def crowded(path, *args, **kwargs):
+    if str(path) == edited:
+      raise OSError(errno.EMFILE, "Too many open files")
+    return real_open(path, *args, **kwargs)
+
+  monkeypatch.setattr(workspace_files.os, "open", crowded)
+  _step(ws)
+  assert (root / "f1.txt").read_text() == "file 1\n"
+
+
+def test_a_folder_the_copy_cannot_list_is_not_published_as_removed(client, auth, db):
+  root, ws = _six_files(client, auth, db, "agent-unlistable")
+  (ws.folder / "sub").chmod(0o300)  # searchable, not listable
+  try:
+    report = _step(ws)
+  finally:
+    (ws.folder / "sub").chmod(0o755)
+  assert (root / "sub/a.txt").read_text() == "in a folder\n"
+  assert "sub" in report.note()
+
+
+def test_an_unlistable_folder_named_like_a_credential_file_still_holds_the_copy(client, auth, db):
+  # The folder is judged as a folder, not by the file-name rule: it may hold
+  # the agent's never-published work, so it is named and keeps the copy.
+  root, ws = _six_files(client, auth, db, "agent-secrets-folder")
+  (ws.folder / "secrets").mkdir()
+  (ws.folder / "secrets/notes.txt").write_text("the agent's new work\n")
+  (ws.folder / "secrets").chmod(0o300)
+  try:
+    report = _step(ws)
+    assert "secrets" in report.note()
+    assert agent_workspaces._holds_unpublished(ws)
+  finally:
+    (ws.folder / "secrets").chmod(0o755)
+
+
+def test_a_nested_folder_under_one_that_cannot_be_entered_still_holds_the_copy(client, auth, db):
+  # a/ is listable but not enterable: the walk sees a/secrets as a folder and
+  # cannot list it; that is what counts, not a later look at the folder.
+  root, ws = _six_files(client, auth, db, "agent-nested-secrets")
+  (ws.folder / "a/secrets").mkdir(parents=True)
+  (ws.folder / "a/secrets/notes.txt").write_text("the agent's new work\n")
+  (ws.folder / "a").chmod(0o400)
+  try:
+    report = _step(ws)
+    assert "a/secrets" in report.note()
+    assert agent_workspaces._holds_unpublished(ws)
+  finally:
+    (ws.folder / "a").chmod(0o755)
+
+
+def test_moving_an_unreadable_file_records_the_move(client, auth, db):
+  project, _mo = _project(client, auth, shared=False, files={"a.txt": "a\n"})
+  root = _root(db, project)
+  (root / "a.txt").chmod(0o200)
+  try:
+    moved = client.post(f"/api/projects/{project}/move", headers=auth,
+                        json={"from_path": "a.txt", "to_path": "b.txt"})
+  finally:
+    for name in ("a.txt", "b.txt"):
+      if (root / name).exists():
+        (root / name).chmod(0o644)
+  assert moved.status_code == 200, moved.text
+  assert any(row.kind == "path_moved" and row.path == "b.txt" for row in _rows(db, project))
+
+
+def test_a_missing_copy_folder_is_not_published_as_every_file_removed(client, auth, db):
+  import shutil
+  project, _mo = _project(client, auth, files={f"f{i}.txt": f"file {i}\n" for i in range(3)})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-no-folder")
+  shutil.rmtree(ws.folder)
+  _step(ws, take_in=False)
+  assert all((root / f"f{i}.txt").exists() for i in range(3))
+
+
+def test_an_unreadable_gitignore_never_publishes_what_it_ignores(client, auth, db):
+  # No rules would make every ignored file a project file for that step,
+  # published and then kept once the rules read again.
+  project, _mo = _project(client, auth, files={"app.py": "x\n", ".gitignore": "*.log\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-ignore")
+  (ws.folder / "debug.log").write_text("noise\n")
+  (root / ".gitignore").chmod(0o200)
+  try:
+    with pytest.raises(OSError):
+      _step(ws)
+  finally:
+    (root / ".gitignore").chmod(0o644)
+  assert not (root / "debug.log").exists()
+  _step(ws)
+  assert not (root / "debug.log").exists()
+
+
+def test_keeping_held_removals_never_overwrites_a_file_the_agent_put_back(client, auth, db):
+  files = {f"f{i}.txt": f"file {i}\n" for i in range(6)}
+  project, _mo = _project(client, auth, files=files)
+  ws = _ws(db, project, "agent-keep-new")
+  for i in range(5):
+    (ws.folder / f"f{i}.txt").unlink()
+  held = _step(ws).held_deletions
+  assert len(held) == 5
+  (ws.folder / "f0.txt").write_text("the agent's new f0\n")
+  restored = agent_workspaces.restore_held_deletions(ws, held)
+  assert "f0.txt" not in restored and (ws.folder / "f0.txt").read_text() == "the agent's new f0\n"
+  assert (ws.folder / "f1.txt").read_text() == "file 1\n"
+
+
+def test_moving_a_folder_that_cannot_be_opened_records_the_move(client, auth, db):
+  # file_revision of a folder is "no plain file here", even when the folder
+  # itself cannot be opened.
+  project, _mo = _project(client, auth, shared=False, files={"docs/a.txt": "a\n"})
+  root = _root(db, project)
+  (root / "docs").chmod(0o300)
+  try:
+    moved = client.post(f"/api/projects/{project}/move", headers=auth,
+                        json={"from_path": "docs", "to_path": "notes"})
+  finally:
+    for folder in (root / "docs", root / "notes"):
+      if folder.exists():
+        folder.chmod(0o755)
+  assert moved.status_code == 200, moved.text
+  assert (root / "notes/a.txt").exists()
+  assert any(row.kind == "path_moved" and row.path == "notes" for row in _rows(db, project))
+
+
 # -- a copy with only already-published removals can be reclaimed ---------------------
 
 def test_a_published_removal_does_not_keep_a_copy_from_being_reclaimed(client, auth, db):
@@ -901,3 +1081,61 @@ def test_a_published_removal_does_not_keep_a_copy_from_being_reclaimed(client, a
   assert "f0.txt" in agent_workspaces._removed_before(ws)
   # It is already in the project, so it leaves nothing unpublished: the copy is reclaimable.
   assert not agent_workspaces._holds_unpublished(ws)
+
+
+# -- a file's mode is part of what the copy and the project agree on ---------------
+
+def _mode(path: Path) -> bool:
+  return bool(path.stat().st_mode & 0o111)
+
+
+def test_a_chmod_alone_in_the_copy_is_published(client, auth, db):
+  project, _mo = _project(client, auth, files={"run.sh": "echo hi\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-chmod-out")
+  assert not _mode(root / "run.sh")
+  (ws.folder / "run.sh").chmod(0o755)
+  # Unpublished, the mode change keeps the copy from being reclaimed.
+  assert agent_workspaces._holds_unpublished(ws)
+  report = _step(ws)
+  assert [(o.path, o.result) for o in report.published] == [("run.sh", pm.APPLIED)]
+  assert _mode(root / "run.sh") and (root / "run.sh").read_text() == "echo hi\n"
+  assert not agent_workspaces._holds_unpublished(ws)
+  # And back: removing the bit publishes too.
+  (ws.folder / "run.sh").chmod(0o644)
+  _step(ws)
+  assert not _mode(root / "run.sh")
+
+
+def test_a_chmod_alone_in_the_project_is_taken_in(client, auth, db):
+  project, _mo = _project(client, auth, files={"run.sh": "echo hi\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-chmod-in")
+  (root / "run.sh").chmod(0o755)
+  report = _step(ws)
+  assert "run.sh" in report.incoming and _mode(ws.folder / "run.sh")
+  assert not agent_workspaces._holds_unpublished(ws)
+  _step(ws)
+  assert _mode(root / "run.sh")  # nothing published back
+
+
+def test_the_gateway_honors_a_requested_mode_on_identical_content(client, auth, db):
+  project, _mo = _project(client, auth, files={"run.sh": "echo hi\n"})
+  root = _root(db, project)
+  _txn, outcomes = pm.apply_changes(
+    project_id=project, root=root, actor_key="owner", display_name="test",
+    changes=[pm.Change("run.sh", b"echo hi\n", _rev("echo hi\n"), executable=True)],
+  )
+  assert outcomes[0].result == pm.APPLIED and _mode(root / "run.sh")
+  # A change that names no mode keeps the file's own, even with new content.
+  _txn, outcomes = pm.apply_changes(
+    project_id=project, root=root, actor_key="owner", display_name="test",
+    changes=[pm.Change("run.sh", b"echo bye\n", _rev("echo hi\n"))],
+  )
+  assert outcomes[0].result == pm.APPLIED and _mode(root / "run.sh")
+  # And the same content with no mode named is still unchanged.
+  _txn, outcomes = pm.apply_changes(
+    project_id=project, root=root, actor_key="owner", display_name="test",
+    changes=[pm.Change("run.sh", b"echo bye\n", _rev("echo bye\n"))],
+  )
+  assert outcomes[0].result == pm.UNCHANGED and _mode(root / "run.sh")

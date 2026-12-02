@@ -20,6 +20,7 @@ const STUBS = {
 export const api = { keys: {
   approve: (...args) => globalThis.__keyCard.vaultCall('approve', ...args),
   deny: (...args) => globalThis.__keyCard.vaultCall('deny', ...args),
+  unlock: (...args) => globalThis.__keyCard.vaultCall('unlock', ...args),
 } }
 export const jsonOrThrow = async response => response`,
   'key-card-queries': `export const KEYS_QUERY = ['settings', 'keys']
@@ -31,9 +32,9 @@ const vite = await createSsrRenderServer({
   plugins: [{
     name: 'key-card-hooks', enforce: 'pre',
     transform(source, id) {
-      if (!/\/(QuestionCard\.jsx|useFileUpload\.js|useKeyRequestCard\.js|KeyRequest\.jsx|useKeyAnswerGuard\.js)$/.test(id)) return undefined
+      if (!/\/(QuestionCard\.jsx|useFileUpload\.js|useKeyRequestCard\.js|useKeyUnlockCard\.js|KeyRequest\.jsx|useKeyAnswerGuard\.js)$/.test(id)) return undefined
       let out = source.replaceAll("from 'react'", "from 'question-card-hooks'")
-      if (/\/(useKeyRequestCard\.js|KeyRequest\.jsx)$/.test(id)) {
+      if (/\/(useKeyRequestCard\.js|useKeyUnlockCard\.js|KeyRequest\.jsx)$/.test(id)) {
         out = out.replace(/from '[./]+\/api\/client\.js'/, "from 'key-card-client'")
           .replace(/from '[./]+\/SettingsView\/keysQueries\.js'/, "from 'key-card-queries'")
           .replace("from '@tanstack/react-query'", "from 'key-card-react-query'")
@@ -55,6 +56,7 @@ const { default: KeyQuestionCard } = await vite.ssrLoadModule('/src/components/C
 const { default: QuestionCard } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
 const { default: KeyRequestDetails } = await vite.ssrLoadModule('/src/components/ChatView/KeyRequestDetails.jsx')
 const { KeyAnyway, KeyPasteField } = await vite.ssrLoadModule('/src/components/SettingsView/KeyRequest.jsx')
+const { KeyUnlockField } = await vite.ssrLoadModule('/src/components/ChatView/KeyUnlockDetails.jsx')
 after(() => vite.close())
 
 // The page the card is on, and its clock: the answer guard reads both.
@@ -107,11 +109,11 @@ beforeEach(() => {
 })
 
 /** The card as the chat shows it: the key wrapper and the QuestionCard inside it. */
-function renderCard() {
+function renderCard({ cardQuestions = questions, request = keyRequest } = {}) {
   questionCount += 1
   const props = {
-    chatId: 'chat-1', questionId: `key-card-${questionCount}`, questions,
-    keyRequest,
+    chatId: 'chat-1', questionId: `key-card-${questionCount}`, questions: cardQuestions,
+    keyRequest: request,
     onAnswer: (...args) => { calls.push(['answer', ...args]); return true },
   }
   return renderHook(() => {
@@ -258,5 +260,82 @@ test('Allow sends exactly this request\'s parts, and only once every one has a v
     assert.equal(kind, 'approve')
     assert.deepEqual(body.parts, { account: 'AC-made-up', token: 'made-up-token-0123', pem: '-----BEGIN KEY-----' })
     assert.equal(body.value, undefined)
+  } finally { view.unmount() }
+})
+
+
+// -- the Unlock card: a locked key the agent may already use --------------------
+
+const UNLOCK_QUESTIONS = [{
+  id: 'key', header: 'Unlock', question: 'Unlock **WEATHER_API** for your agent?', options: [
+    { id: 'allow', label: 'Unlock', description: 'Enter your vault password.' },
+    { id: 'deny', label: 'Not now', description: 'WEATHER_API stays locked.' },
+  ],
+}]
+const UNLOCK_REQUEST = { unlock: true, id: 'unlock:WEATHER_API', key: 'WEATHER_API', reason: 'Show the forecast', sites: [SITE] }
+const lockedKey = (extra = {}) => ({ name: 'WEATHER_API', locked: true, unlocked_until: null, grants: { agents: true, sites: [SITE], apps: [] }, ...extra })
+
+test('the Unlock card sends the password to the vault first and never into the answer', async () => {
+  globalThis.__keyCard.vault = { available: true, keys: [lockedKey()], requests: [], lock: { unlock_minutes: 60 } }
+  now += 100_000
+  const shown = now
+  const view = renderCard({ cardQuestions: UNLOCK_QUESTIONS, request: UNLOCK_REQUEST })
+  try {
+    assert.equal(view.result.current.keyCard.state, 'pending')
+    choose(view, 'Unlock')
+    assert.equal(submit(view.result.current.card).props.disabled, true, 'Unlock waits for the password')
+    const field = find(view.result.current.card, node => node.type === KeyUnlockField)
+    field.props.card.setPassword('correct horse battery')
+    tapSubmit(view, shown + 2_000)
+    for (let i = 0; i < 5; i += 1) await tick()
+    assert.deepEqual(calls.map(([kind]) => kind), ['unlock', 'answer'])
+    assert.deepEqual(calls[0].slice(1), ['WEATHER_API', 'correct horse battery'])
+    assert.doesNotMatch(JSON.stringify(calls[1]), /correct horse battery/)
+    assert.match(calls[1][1], /Unlock/)
+  } finally { view.unmount() }
+})
+
+test('Not now on the Unlock card leaves the key locked without a vault call', async () => {
+  globalThis.__keyCard.vault = { available: true, keys: [lockedKey()], requests: [], lock: { unlock_minutes: 60 } }
+  now += 100_000
+  const shown = now
+  const view = renderCard({ cardQuestions: UNLOCK_QUESTIONS, request: UNLOCK_REQUEST })
+  try {
+    choose(view, 'Not now')
+    tapSubmit(view, shown + 2_000)
+    for (let i = 0; i < 5; i += 1) await tick()
+    assert.deepEqual(calls.map(([kind]) => kind), ['answer'])
+  } finally { view.unmount() }
+})
+
+test('a key unlocked meanwhile takes Unlock without asking for the password', () => {
+  globalThis.__keyCard.vault = {
+    available: true, keys: [lockedKey({ unlocked_until: '2026-11-30T22:00:00Z' })], requests: [], lock: { unlock_minutes: 60 },
+  }
+  const view = renderCard({ cardQuestions: UNLOCK_QUESTIONS, request: UNLOCK_REQUEST })
+  try {
+    assert.equal(view.result.current.keyCard.state, 'allowed')
+    choose(view, 'Unlock')
+    assert.equal(elements(view.result.current.card).some(node => node.type === KeyUnlockField), false)
+  } finally { view.unmount() }
+})
+
+test('with a vault password set, a new key pasted on the card is confirmed with it', async () => {
+  globalThis.__keyCard.vault = { available: true, keys: [], requests: [pending({ key_exists: false })], lock: { password_set: true } }
+  now += 100_000
+  const shown = now
+  const view = renderCard()
+  try {
+    choose(view, 'Allow')
+    const field = find(view.result.current.card, node => node.type === KeyPasteField)
+    assert.equal(field.props.answer.needsPassword, true)
+    field.props.answer.setValue('sk-made-up-secret')
+    assert.equal(view.result.current.keyCard.ready('allow'), false, 'the key alone is not enough')
+    find(view.result.current.card, node => node.type === KeyPasteField).props.answer.setPassword('correct horse battery')
+    tapSubmit(view, shown + 2_000)
+    for (let i = 0; i < 5; i += 1) await tick()
+    assert.deepEqual(calls.map(([kind]) => kind), ['approve', 'answer'])
+    assert.equal(calls[0][2].password, 'correct horse battery')
+    assert.doesNotMatch(JSON.stringify(calls[1]), /correct horse battery|sk-made-up-secret/)
   } finally { view.unmount() }
 })

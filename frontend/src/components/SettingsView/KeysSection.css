@@ -179,3 +179,14 @@
   .settings-keys-value .settings-item__icon { display: none; }
   .settings-keys-value .settings-item__sub { white-space: normal; }
 }
+
+/* The Keys pages' password gate (KeysGate): the shield sits beside its line. */
+.settings-keys-gate__lede {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.settings-keys-gate__lede svg {
+  flex: none;
+  margin-top: 3px;
+}

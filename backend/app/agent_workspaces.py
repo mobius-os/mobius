@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import time
 import logging
@@ -97,6 +98,7 @@ class Workspace:
   kept_newer: list = field(default_factory=list)  # set by the last publish
   held_deletions: list = field(default_factory=list)  # set by the last publish (mass removal)
   too_large: list = field(default_factory=list)  # published files grown past the size limit (last publish)
+  unread: list = field(default_factory=list)  # files or folders the last publish's scan could not read
   partial: bool = False  # the last publish's scan stopped at the file cap
   told_partial: bool = False
 
@@ -121,6 +123,8 @@ class StepReport:
   partial: bool = False  # the copy has more files than a scan follows (said once per run)
   # Not taken in: a link stands where the file or one of its folders should be.
   blocked: list[str] = field(default_factory=list)
+  # Files or folders the scan could not read: neither published nor removed.
+  unread: list[str] = field(default_factory=list)
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -156,6 +160,12 @@ class StepReport:
       parts.append(
         f"Over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, so neither published nor removed: "
         f"{_names(self.too_large)}. The project keeps its last published version."
+      )
+    if self.unread:
+      what = "your copy's folder" if "" in self.unread else _names(self.unread)
+      parts.append(
+        f"Could not be read, so neither published nor removed: {what}. "
+        "The project keeps its last published version; make them readable again to publish your changes."
       )
     if self.partial:
       parts.append(
@@ -449,25 +459,28 @@ def _seed(ws: Workspace) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(FileNotFoundError):  # removed meanwhile
       shutil.copy2(ws.root / path, target, follow_symlinks=False)  # a real copy: never a hard link
-  _write_bases(ws, _agree_bases(ws))
+  bases, executable = _agree_bases(ws)
+  _write_bases(ws, bases)
+  _write_executable(ws, executable, bases)
   storage_io.atomic_write(_identity_path(ws), json.dumps({"project_id": ws.project_id}), mode=0o600)
 
 
-def _agree_bases(ws: Workspace) -> dict[str, str]:
+def _agree_bases(ws: Workspace) -> tuple[dict[str, str], set[str]]:
   """Bases for a freshly seeded workspace, taken from the bytes actually
   copied (``ws.folder``) rather than a second scan of the shared project.
   A member's edit between the copy and here is then taken in on the first
   step instead of being published back as the agent's own change, and a file
   added to the project after the copy is taken in rather than read as a
   deletion. Oversized and excluded files are out of the scan, so they get no
-  base, exactly as a later publish treats them."""
+  base, exactly as a later publish treats them. Returns the bases and the
+  based files copied as executable."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   seen = _scan_published(ws.folder, rules, ws.workspace_cache)
   bases = {}
   for path, revision in seen.files.items():
     if project_versions.keep_file(ws.project_id, ws.folder / path) == revision:
       bases[path] = revision
-  return bases
+  return bases, {path for path in bases if path in seen.executable}
 
 
 def _bases_path(ws: Workspace) -> Path:
@@ -484,6 +497,17 @@ def _read_bases(ws: Workspace) -> dict[str, str]:
 
 def _write_bases(ws: Workspace, bases: dict[str, str]) -> None:
   storage_io.atomic_write(_bases_path(ws), json.dumps(bases, sort_keys=True), mode=0o600)
+
+
+def _read_executable(ws: Workspace, bases: dict[str, str]) -> set[str]:
+  """The based files agreed to be executable (their mode is part of what
+  this workspace and the project agree on, like their content)."""
+  paths = _meta_json(ws, "executable.json").get("paths") or []
+  return {path for path in paths if path in bases}
+
+
+def _write_executable(ws: Workspace, paths: set[str], bases: dict[str, str]) -> None:
+  _write_meta_json(ws, "executable.json", {"paths": sorted(path for path in paths if path in bases)})
 
 
 def _meta_json(ws: Workspace, name: str) -> dict:
@@ -606,37 +630,38 @@ def _reset(ws: Workspace) -> None:
 
 # -- one step: publish, then take in ------------------------------------------------
 
-@dataclass(frozen=True)
-class _Seen:
-  """What one scan saw of a folder's published files. A file it could not
-  include (over the size limit, or past the file cap of a partial scan) is
-  unknown, never gone (``project_scan``)."""
-  files: dict[str, str]
-  oversized: frozenset[str]
-  complete: bool
-
-  def gone(self, path: str) -> bool:
-    return path not in self.files and self.complete and path not in self.oversized
-
-
-def _scan_published(folder: Path, rules: project_scan.IgnoreRules, cache) -> _Seen:
+def _scan_published(folder: Path, rules: project_scan.IgnoreRules, cache) -> project_scan.Scan:
+  """What one scan sees of a folder's published files. A file it could not
+  look at (over the size limit, unreadable, in a folder it could not list,
+  or past the file cap of a partial scan) is unknown, never gone
+  (``project_scan.Scan.gone``)."""
   scan = project_scan.scan(folder, rules, cache)
-  return _Seen({path: rev for path, rev in scan.files.items() if _publishes(path, rules)},
-               scan.oversized, scan.complete)
+  return dataclasses.replace(scan, files={path: rev for path, rev in scan.files.items() if _publishes(path, rules)})
+
+
+def _unread(seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> list[str]:
+  """What the scan could not read that would publish ("" for the whole
+  folder). A folder counts whatever its name (``Scan.unread_folders``, as the
+  walk saw it): the scan only lists folders that can hold project files, and
+  one named like a credential file (``secrets/``) may still hold the agent's
+  work. A file counts by its name, so never the server's own half-written
+  files."""
+  return sorted(path for path in seen.unread if path in seen.unread_folders or _publishes(path, rules))
 
 
 async def publish(ws: Workspace) -> list:
   """Publish the workspace's changes since their bases as one changeset:
   edits, new files, removals and renames (a file gone from one path with
   the same or a similar text at a new one moves, with its edits) all land together or not at all.
-  Only a file the scan saw is gone (``_Seen.gone``): one over the size limit,
-  or past the file cap, is unknown and never published as removed."""
+  Only a file the scan saw is missing is gone (``Scan.gone``): one it could
+  not look at is unknown and never published as removed."""
   from app import project_mutations as pm
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = await asyncio.to_thread(_read_bases, ws)
   seen = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
   local = seen.files
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
+  ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
   # A base absent from the scan because a new ignore rule now excludes it
@@ -650,20 +675,27 @@ async def publish(ws: Workspace) -> list:
   gone = {path: base for path, base in bases.items() if seen.gone(path)}
   new = {path: revision for path, revision in local.items() if path not in bases}
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
+  modes = (await asyncio.to_thread(_read_executable, ws, bases), seen.executable)
   try:
-    return await _publish_changes(ws, pm, bases, local, gone, stale, renames)
+    return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes)
   except pm.MoveBlocked:
     # The new name is taken in the project meanwhile: the old file goes and
     # the new one comes as separate changes (combined with the one there).
-    return await _publish_changes(ws, pm, bases, local, gone, stale, {})
+    return await _publish_changes(ws, pm, bases, local, gone, stale, {}, modes)
 
 
-async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str]) -> list:
+async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str], modes) -> list:
+  """``modes``: (the based files agreed executable, the files executable
+  here). A file whose content or mode changed is published; the mode goes
+  with it (``Change.executable``), so a chmod alone is a change too."""
+  agreed_executable, executable_here = modes
+  agreed_executable = set(agreed_executable)
   moved_to = set(renames.values())
-  changes, sent = [], {}
+  changes, sent, sent_executable = [], {}, {}
   for path in sorted(set(local) | set(gone)):
     mine, base = local.get(path), bases.get(path)
-    if mine == base or path in moved_to:
+    same_mode = (path in executable_here) == (path in agreed_executable)
+    if (mine == base and same_mode) or path in moved_to:
       continue
     dest = renames.get(path)
     source, path = (path, dest) if dest else (None, path)
@@ -681,7 +713,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     made_on = source or path
     changes.append(pm.Change(path=path, content=content, base_revision=stale.get(made_on, base),
                              executable=executable, from_path=source))
-    sent[path] = mine
+    sent[path], sent_executable[path] = mine, executable
   changes, ws.held_deletions, approved = _hold_mass_deletions(ws, changes, len(bases))
   removals = {change.path for change in changes if change.content is None and not change.from_path}
   if not changes:
@@ -704,19 +736,25 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
       except (OSError, AgentChanged):
         moved = False
       sent_revision = sent.pop(outcome.moved_from)
+      sent_mode = sent_executable.pop(outcome.moved_from)
       if moved:
-        sent[outcome.path] = sent_revision
+        sent[outcome.path], sent_executable[outcome.path] = sent_revision, sent_mode
       bases.pop(outcome.moved_from, None)
     if outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):
       # What this workspace sent is now part of the project; a combined
       # result reaches the workspace when it next takes in.
       if outcome.path in sent:
         bases[outcome.path] = sent[outcome.path]
+        if sent_executable[outcome.path]:
+          agreed_executable.add(outcome.path)
+        else:
+          agreed_executable.discard(outcome.path)
       else:
         bases.pop(outcome.path, None)
     elif outcome.result == pm.KEPT:
       bases.pop(outcome.path, None)  # their edit stands; taking in brings it back
   await asyncio.to_thread(_write_bases, ws, bases)
+  await asyncio.to_thread(_write_executable, ws, agreed_executable, bases)
   _record_removals(
     ws, [o.path for o in outcomes if o.path in removals and o.result in (pm.APPLIED, pm.UNCHANGED)],
     approved, list(sent),
@@ -810,10 +848,14 @@ def confirm_deletions(ws: Workspace, paths: list[str]) -> None:
 def restore_held_deletions(ws: Workspace, paths: list[str]) -> list[str]:
   """The owner said keep them: put each back in the workspace as the version
   it was based on. Returns the paths restored. A path the agent has since
-  turned into a link (or put under one) is left alone."""
+  put a file or folder at again (readable or not) is left alone, so keeping a
+  removal never overwrites; a link left in its place is replaced, never
+  written through (``write_file``), and one on the way leaves it alone."""
   bases = _read_bases(ws)
   restored = []
   for path in paths:
+    if os.path.lexists(ws.folder / path) and not os.path.islink(ws.folder / path):
+      continue
     revision = bases.get(path)
     content = project_versions.read(ws.project_id, revision) if revision else None
     if content is None:
@@ -872,34 +914,36 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
   by a link the agent put where the file or a folder of it should be)."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = _read_bases(ws)
+  agreed = _read_executable(ws, bases)
 
-  def read_project() -> tuple[_Seen, dict[str, tuple[bytes, bool]]]:
-    """The project's files and every changed one's content, never part of
-    a changeset (``project_writes.consistent``)."""
+  def read_project() -> tuple[project_scan.Scan, dict[str, bytes]]:
+    """The project's files and the content of every one whose content or
+    mode changed, never part of a changeset (``project_writes.consistent``)."""
     found = _scan_published(ws.root, rules, ws.project_cache)
     contents = {}
     for path, revision in found.files.items():
-      if revision != bases.get(path):
+      if revision != bases.get(path) or (path in found.executable) != (path in agreed):
         try:
-          contents[path] = ((ws.root / path).read_bytes(), os.access(ws.root / path, os.X_OK))
+          contents[path] = (ws.root / path).read_bytes()
         except OSError:
           continue
     return found, contents
 
   project_seen, contents = project_writes.consistent(ws.project_id, read_project)
   local_seen = _scan_published(ws.folder, rules, ws.workspace_cache)
-  project, local = project_seen.files, local_seen.files
   incoming, waiting, blocked = [], [], []
-  for path in sorted(set(project) | set(bases)):
-    theirs, base, mine = project.get(path), bases.get(path), local.get(path)
+  # Each side's state of a file: (revision, executable), or None when absent.
+  # A mode change is a change like an edit, in both directions.
+  for path in sorted(set(project_seen.files) | set(bases)):
+    theirs = _file_state(project_seen.files, project_seen.executable, path)
+    base = _file_state(bases, agreed, path)
+    mine = _file_state(local_seen.files, local_seen.executable, path)
     if (theirs is None and not project_seen.gone(path)) or (mine is None and not local_seen.gone(path)):
-      continue  # unknown on one side (too large, or past a partial scan): never a removal
+      continue  # unknown on one side (too large, unreadable, or past a partial scan): never a removal
     if theirs == base:
       continue
     if mine == theirs:
-      bases[path] = theirs
-      if theirs is None:
-        bases.pop(path, None)
+      _agree(bases, agreed, path, theirs)
       continue
     if mine != base:
       waiting.append(path)
@@ -907,20 +951,20 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
     try:
       if theirs is None:
         remove_file(ws.folder, path)
-        bases.pop(path, None)
       else:
-        content, executable = contents.get(path, (b"", False))
-        if project_versions.revision_of(content) != theirs:
+        revision, executable = theirs
+        content = contents.get(path)
+        if content is None or project_versions.revision_of(content) != revision:
           continue  # changing right now; the next step takes it in
         project_versions.keep(ws.project_id, content)
         write_file(ws.folder, path, content, mode=0o755 if executable else 0o644)
-        if base is not None:
+        if base is not None and base[0] != revision:
           # What the agent may still be working from: the version before this one.
           taken = _meta_json(ws, "taken.json")
           previous = taken.get(path) if isinstance(taken.get(path), dict) else None
-          taken[path] = {"prior": (previous or {}).get("prior", base), "at": time.time()}
+          taken[path] = {"prior": (previous or {}).get("prior", base[0]), "at": time.time()}
           _write_meta_json(ws, "taken.json", taken)
-        bases[path] = theirs
+      _agree(bases, agreed, path, theirs)
     except AgentChanged:
       blocked.append(path)
       continue
@@ -929,7 +973,26 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
       continue
     incoming.append(path)
   _write_bases(ws, bases)
+  _write_executable(ws, agreed, bases)
   return incoming, waiting, blocked
+
+
+def _file_state(files: dict[str, str], executable, path: str) -> tuple[str, bool] | None:
+  revision = files.get(path)
+  return None if revision is None else (revision, path in executable)
+
+
+def _agree(bases: dict[str, str], agreed: set[str], path: str, state: tuple[str, bool] | None) -> None:
+  """Record ``state`` as what the workspace and the project agree on."""
+  if state is None:
+    bases.pop(path, None)
+    agreed.discard(path)
+    return
+  bases[path] = state[0]
+  if state[1]:
+    agreed.add(path)
+  else:
+    agreed.discard(path)
 
 
 async def step(ws: Workspace, *, take_in: bool = True) -> StepReport:
@@ -942,7 +1005,7 @@ async def step(ws: Workspace, *, take_in: bool = True) -> StepReport:
     ws.told_partial = ws.told_partial or ws.partial
     incoming, waiting, blocked = (await settled.run_settled(_take_in, ws)) if take_in else ([], [], [])
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
-                    list(ws.too_large), partial, blocked)
+                    list(ws.too_large), partial, blocked, unread=list(ws.unread))
 
 
 async def step_note(chat_id: str) -> str | None:
@@ -1028,17 +1091,22 @@ def _clean_marker(ws: Workspace) -> Path:
 
 def _holds_unpublished(ws: Workspace) -> bool:
   """Whether the workspace holds something the project does not: a change not
-  yet published, a file too large or past the file cap to publish, or removals
-  still held for the owner's OK. Removals already published (``removed.json``,
-  the running count toward the card) are in the project, so they do not keep a
-  copy from being reclaimed — otherwise one ordinary deletion would pin a copy,
-  and those are the large ones once the agent installs dependencies in them."""
+  yet published (a mode change counts like an edit), a file too large or past
+  the file cap to publish, or removals still held for the owner's OK. Removals
+  already published (``removed.json``, the running count toward the card) are
+  in the project, so they do not keep a copy from being reclaimed — otherwise
+  one ordinary deletion would pin a copy, and those are the large ones once the
+  agent installs dependencies in them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   seen = _scan_published(ws.folder, rules, ws.workspace_cache)
-  if not seen.complete or seen.oversized or held_deletions(ws):
+  if not seen.complete or seen.oversized or _unread(seen, rules) or held_deletions(ws):
     return True
   bases = _read_bases(ws)
-  return any(seen.files.get(path) != bases.get(path) for path in set(seen.files) | set(bases))
+  agreed = _read_executable(ws, bases)
+  return any(
+    _file_state(seen.files, seen.executable, path) != _file_state(bases, agreed, path)
+    for path in set(seen.files) | set(bases)
+  )
 
 
 async def reclaim_idle(idle_seconds: float) -> int:

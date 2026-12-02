@@ -127,6 +127,7 @@ from app.routes import (
   project_clashes_router,
   project_agent_router,
   live_copy_source_router,
+  project_change_stream_router,
   project_guest_chats_router,
   live_copies_router,
   shared_apps_router,
@@ -1168,6 +1169,7 @@ app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
 app.include_router(project_agent_router)
 app.include_router(live_copy_source_router)
+app.include_router(project_change_stream_router)
 app.include_router(project_guest_chats_router)
 app.include_router(live_copies_router)
 app.include_router(shared_apps_router)

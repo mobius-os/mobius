@@ -74,6 +74,7 @@
  */
 
 
+import { dpx } from '../../lib/desktopDensity.js'
 import { useState, useRef, useLayoutEffect, useCallback } from 'react'
 import { BEFORE_SHELL_RELOAD_EVENT } from '../../lib/shellReloadEvents.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
@@ -98,7 +99,7 @@ import {
   topRevealAnchorMode,
 } from './scroll/geometry.js'
 import {
-  FOLLOW_STICK_BAND_PX,
+  followStickBand,
   composerTailIntentRequestsFollow,
   delayedSendWillPin,
   gestureLayoutRetryDelay,
@@ -1069,7 +1070,7 @@ export default function useScrollMode({
   const revealPendingQuestion = useCallback((cardEl) => {
     const scrollEl = scrollRef.current
     if (!scrollEl) return
-    const nextMode = topRevealAnchorMode(scrollEl, cardEl, QUESTION_REVEAL_TOP_GAP)
+    const nextMode = topRevealAnchorMode(scrollEl, cardEl, dpx(QUESTION_REVEAL_TOP_GAP))
     if (!nextMode) {
       revealConversationTail()
       return
@@ -1404,7 +1405,7 @@ export default function useScrollMode({
         editorBottomBefore,
         visibleTop,
         visibleBottom,
-        bottomBand: FOLLOW_STICK_BAND_PX,
+        bottomBand: followStickBand(),
       })
       const revealAnchor = growthHold || modeForInlineEditorReveal({
         scrollEl,
@@ -2327,7 +2328,7 @@ export default function useScrollMode({
         // Follow-stick band, not the pixel-exact clamp: reaching within 70px of
         // the tail during the gesture counts as "reached the bottom" so a fast
         // stream can't shake the reader out of engaging follow.
-        atBottom: distanceToBottom <= FOLLOW_STICK_BAND_PX,
+        atBottom: distanceToBottom <= followStickBand(),
       })
       gesture.claimedSequence = intent.claimedSequence
       gesture.reachedBottom = intent.reachedBottom

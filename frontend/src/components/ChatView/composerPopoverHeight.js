@@ -1,4 +1,5 @@
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
+import { dpx } from '../../lib/desktopDensity.js'
 
 /**
  * How tall the composer popover is allowed to be.
@@ -141,7 +142,7 @@ export function popoverMaxHeight({
   // clipping pane's top is NEGATIVE (it starts above the visible area), and the
   // real boundary is the top of the screen, not that negative number.
   const boundary = Math.max(0, visibleTop, clipTop)
-  const space = triggerTop - boundary - POPOVER_GAP - POPOVER_TOP_MARGIN
+  const space = triggerTop - boundary - dpx(POPOVER_GAP) - dpx(POPOVER_TOP_MARGIN)
   // Never more than the measured space: the panel must stay inside the clipping
   // ancestor even when that leaves it very short. See the no-minimum note above.
   return Math.min(cap, Math.floor(Math.max(0, space)))

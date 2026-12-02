@@ -7496,6 +7496,21 @@ def _add_live_copy_columns(eng) -> None:
       conn.execute(text("CREATE INDEX IF NOT EXISTS ix_project_changes_txn_id ON project_changes (txn_id)"))
 
 
+def _add_autopilot_owner_choices(eng) -> None:
+  """Room for the owner's answers to a hand-back; every existing grant has none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "contribution_autopilot" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("contribution_autopilot")}
+  if "owner_choices_json" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE contribution_autopilot ADD COLUMN owner_choices_json JSON"
+      ))
+
+
 def _let_project_members_embed_chats(eng) -> None:
   """Chat embed grants may name a project member instead of an app: the
   app columns become optional and the member columns appear. Its rows are
@@ -7678,7 +7693,8 @@ _SCHEMA_MIGRATIONS = (
   ("0111_project_trust_and_repository", _add_project_trust_and_repository),
   ("0112_project_change_base_revision", _add_project_change_base_revision),
   ("0113_live_copy_columns", _add_live_copy_columns),
-  ("0114_chat_embed_member_grants", _let_project_members_embed_chats),
+  ("0114_autopilot_owner_choices", _add_autopilot_owner_choices),
+  ("0115_chat_embed_member_grants", _let_project_members_embed_chats),
 )
 
 
