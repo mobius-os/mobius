@@ -1572,7 +1572,13 @@ class AppModelProvider(BaseProvider):
       if key_vault.model_provider_key_sync(self.app_id, secret, base_url, **destination):
         return RelayKeyRead(None, None)
     else:
-      key = key_vault.reveal_model_provider_key(self.app_id, secret, base_url, **destination)
+      try:
+        key = key_vault.reveal_model_provider_key(self.app_id, secret, base_url, **destination)
+      except key_vault.KeyIsLocked as locked:
+        key_vault.tell_owner_an_app_needs_an_unlock_sync(locked.key)
+        return RelayKeyRead(None, (
+          f"{self.name}'s key “{locked.key}” is locked. Unlock it in Settings › Keys to use these models."
+        ))
       if key:
         return RelayKeyRead(key, None)
     return RelayKeyRead(None, (

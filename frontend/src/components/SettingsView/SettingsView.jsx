@@ -28,7 +28,7 @@ import PlatformUpdates from './PlatformUpdates.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
 import ProviderPage from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
-import KeysSummary, { KeyPage, KeyPageSubtitle, KeysPage } from './KeysSection.jsx'
+import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
@@ -1000,20 +1000,24 @@ export default function SettingsView({
   } else if (keysOpen) {
     subhead = <SettingsSubhead title="Keys" mark={<Key width={20} height={20} />} onBack={closeDetailPage} />
     detailBody = (
-      <KeysPage
-        onOpenKey={(name) => openDetailPage(`key:${name}`)}
-        onAddKey={() => openDetailPage('key:')}
-        onOpenChat={onOpenChat}
-      />
+      <KeysGate>
+        <KeysPage
+          onOpenKey={(name) => openDetailPage(`key:${name}`)}
+          onAddKey={() => openDetailPage('key:')}
+          onOpenChat={onOpenChat}
+        />
+      </KeysGate>
     )
   } else if (keyPage !== null) {
     subhead = <SettingsSubhead title={keyPage || 'New key'} mark={<Key width={20} height={20} />} subtitle={<KeyPageSubtitle name={keyPage} />} backLabel="Back to Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
     detailBody = (
-      <KeyPage
-        name={keyPage}
-        onOpenKey={(name) => openDetailPage(`key:${name}`)}
-        onClose={() => openDetailPage(KEYS_PAGE)}
-      />
+      <KeysGate>
+        <KeyPage
+          name={keyPage}
+          onOpenKey={(name) => openDetailPage(`key:${name}`)}
+          onClose={() => openDetailPage(KEYS_PAGE)}
+        />
+      </KeysGate>
     )
   } else if (sharedFoldersOpen) {
     subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
