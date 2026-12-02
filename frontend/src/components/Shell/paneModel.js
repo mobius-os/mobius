@@ -13,7 +13,7 @@
 // NEW normalized workspace, or the SAME reference when it changes nothing (the
 // workspacePlacement convention, so React can bail on an unchanged tree).
 
-import { desktopDensityScale } from '../../lib/desktopDensity.js'
+import { desktopDensityScale, dpx } from '../../lib/desktopDensity.js'
 import * as tabModel from './tabModel.js'
 // The render-time px clamp is shared with the divider drag state machine
 // (splitHelper.makeSplit uses the same function). projectLayout below clamps
@@ -51,8 +51,8 @@ export const PANE_GAP = 7
 // and positioned renderers cannot drift.
 export const STRIP_H = 34
 // On-screen sizes at the current desktop density (whole pixels).
-export const stripH = () => Math.round(STRIP_H * desktopDensityScale())
-export const paneGap = () => Math.round(PANE_GAP * desktopDensityScale())
+export const stripH = () => dpx(STRIP_H, { even: true })
+export const paneGap = () => dpx(PANE_GAP)
 
 // The smallest a pane may be. canSplit refuses a split whose either resulting
 // child would fall below this within the pane's current projected rect — the

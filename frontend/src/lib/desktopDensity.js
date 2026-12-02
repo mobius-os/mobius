@@ -26,8 +26,17 @@ export function desktopDensityScale(win = typeof window === 'undefined' ? null :
  */
 export function dpx(px, { even = false } = {}) {
   const scale = desktopDensityScale()
-  if (scale === 1 || Math.abs(px) < 1) return px
-  const exact = Math.abs(px) * scale
+  return scale === 1 ? px : densityRound(px, scale, { even })
+}
+
+/**
+ * The one rounding rule, shared with the build step: whole pixels, box sizes
+ * that were even stay even (a glyph centred in its button stays centred),
+ * anything of at least 1px stays at least 1px, sub-pixel lengths unchanged.
+ */
+export function densityRound(px, factor = DESKTOP_DENSITY, { even = false } = {}) {
+  if (!Number.isFinite(px) || px === 0 || Math.abs(px) < 1) return px
+  const exact = Math.abs(px) * factor
   let scaled = even && Math.abs(px) % 2 === 0 ? 2 * Math.round(exact / 2) : Math.round(exact)
   if (scaled < 1) scaled = 1
   return px < 0 ? -scaled : scaled

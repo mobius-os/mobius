@@ -1753,7 +1753,7 @@ test('desktop density: tiers, minimum pane sizes and strip height follow the she
   try {
     // 864 on screen is the old 960 layout px under the 0.9 zoom.
     assert.equal(paneModel.modeForRect({ w: 864, h: 540 }), 'wide')
-    assert.equal(paneModel.stripH(), 31)
+    assert.equal(paneModel.stripH(), 30)
     assert.equal(paneModel.paneGap(), 6)
     // Code that mirrors CSS lengths reads them as the desktop copy renders them.
     assert.equal(dpx(40, { even: true }), 36)

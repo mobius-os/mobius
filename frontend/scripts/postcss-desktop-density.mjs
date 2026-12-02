@@ -24,6 +24,7 @@
  *   a landscape iPad is 1024px wide and the old zoom covered it whole.
  */
 import {
+  densityRound,
   DESKTOP_DENSITY,
   DESKTOP_DENSITY_CLASS,
   DESKTOP_DENSITY_MEDIA,
@@ -67,10 +68,7 @@ function scaleLengths(value, factor, { even = false, custom = false } = {}) {
       return `round(${trim(n * factor)}rem, ${step})`
     }
     if (Math.abs(n) < 1) return whole
-    const exact = Math.abs(n) * factor
-    let scaled = even && Math.abs(n) % 2 === 0 ? 2 * Math.round(exact / 2) : Math.round(exact)
-    if (scaled < 1) scaled = 1
-    return `${n < 0 ? -scaled : scaled}px`
+    return `${densityRound(n, factor, { even })}px`
   })
 }
 
