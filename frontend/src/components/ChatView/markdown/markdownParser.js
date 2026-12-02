@@ -38,10 +38,108 @@ const mdLiteralTags = configuredMarked({ tokenizer: literalTagTokenizer })
 // or a price, never TeX, so they lex without math tokens.
 const plainMd = new Marked()
 
-export function tokenize(text, { writtenByOwner = false, literalTags = false, math = true } = {}) {
-  if (!math) return plainMd.lexer(text || '')
-  if (writtenByOwner) return mdOwnerText.lexer(text || '')
-  return (literalTags ? mdLiteralTags : md).lexer(text || '')
+function parserFor({ writtenByOwner = false, literalTags = false, math = true } = {}) {
+  if (!math) return plainMd
+  if (writtenByOwner) return mdOwnerText
+  return literalTags ? mdLiteralTags : md
+}
+
+export function tokenize(text, options) {
+  return parserFor(options).lexer(text || '')
+}
+
+/* Streaming re-lexing. A streamed answer's text only grows, and re-lexing all
+   of it on every revealed frame makes a long answer's total work quadratic.
+   createAppendTokenizer() remembers the blocks that later text can no longer
+   change and re-lexes only from the first block that still can, returning
+   exactly what tokenize() returns for the whole text (earlier tokens keep
+   their object identity).
+
+   A block is final once a blank line follows it and another block has begun
+   after that blank line, provided the block is one a blank line closes:
+   a paragraph, heading, rule, table, block quote, fenced code or display math.
+   A list or indented code can continue past a blank line, and an HTML block
+   or a display-math opener (`$$` alone on its line) can run on to its end
+   marker, so the re-lexed tail starts at or before them.
+   Three things reach back across that boundary, and each falls back to a
+   whole-text lex: a link reference definition (it changes every earlier
+   reference link, and marked lets its label span blank lines, so a later
+   `]:` can complete a definition that began in an earlier block), an
+   `<a ` tag outside code (its link state carries into later inline text), and a
+   carriage return (the lexer normalises it, so raw text no longer maps back
+   to source offsets). */
+const BLANK_LINE_CLOSED = new Set(['paragraph', 'heading', 'hr', 'table', 'blockquote', 'blockKatex'])
+const BLOCK_START_BRACKET = /^ {0,3}\[/
+const ANCHOR_TAG = /<a /i
+// An unclosed display-math opener lexes as a paragraph until its closing
+// delimiter arrives, which may be several blank lines later.
+const OPEN_MATH = /^\$\$?(?:\n|$)/
+
+function closedByBlankLine(token) {
+  if (token.type === 'code') return token.codeBlockStyle !== 'indented'
+  return BLANK_LINE_CLOSED.has(token.type)
+}
+
+function definesLinks(tokens) {
+  for (const _ in tokens.links) return true
+  return false
+}
+
+// How many leading tokens are final: the last cut that ends in a blank line
+// after a block that blank line closed, with another token after it.
+function finalTokenCount(tokens) {
+  for (let count = tokens.length - 1; count >= 1; count -= 1) {
+    const last = tokens[count - 1]
+    if (last.type === 'blockKatex') return count
+    if (last.type === 'space' && count >= 2 && closedByBlankLine(tokens[count - 2])) return count
+  }
+  return 0
+}
+
+export function createAppendTokenizer() {
+  // { parser, text, stable, stableLength, bracketFrom }: the final tokens of
+  // the last text and how much of it they cover.
+  let state = null
+
+  return function tokenizeAppended(text, options) {
+    const source = text || ''
+    const parser = parserFor(options)
+    let stable = []
+    let stableLength = 0
+    let bracketFrom = -1
+    let tail = null
+    if (state && state.parser === parser && source.startsWith(state.text)
+      && !(state.bracketFrom >= 0 && source.includes(']:', state.stableLength))) {
+      ({ stable, stableLength, bracketFrom } = state)
+      tail = parser.lexer(source.slice(stableLength))
+      if (definesLinks(tail)) {
+        tail = null
+        stable = []
+        stableLength = 0
+        bracketFrom = -1
+      }
+    }
+    tail ||= parser.lexer(source)
+
+    const tailStart = stableLength
+    const promotable = definesLinks(tail) || source.includes('\r', tailStart)
+      ? 0 : finalTokenCount(tail)
+    let promoted = 0
+    for (; promoted < promotable; promoted += 1) {
+      const { raw, type } = tail[promoted]
+      if (OPEN_MATH.test(raw) || (type !== 'code' && ANCHOR_TAG.test(raw))
+        || !source.startsWith(raw, stableLength)) break
+      if (bracketFrom < 0 && BLOCK_START_BRACKET.test(raw)) bracketFrom = stableLength
+      stableLength += raw.length
+    }
+    if (promoted) stable = stable.concat(tail.slice(0, promoted))
+
+    state = { parser, text: source, stable, stableLength, bracketFrom }
+    if (!tailStart) return tail
+    const tokens = stable.slice(0, stable.length - promoted).concat(tail)
+    tokens.links = tail.links
+    return tokens
+  }
 }
 
 /** One-line agent text such as a choice label: emphasis, code and math only.
