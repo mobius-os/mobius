@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import secrets
+import stat
 import subprocess
 import time
 from collections.abc import Awaitable, Callable
@@ -91,6 +92,7 @@ _UNRESOLVED_STATES = {"needs_recovery"}
 _UNCLAIMED_REQUEST_BOUND_S = 120
 _HANDOFF_VERSION = "external-cutover-v1"
 _HOST_REQUEST_VERSION = 2
+_HOST_REQUEST_MAX_BYTES = 4096
 _managed_recovery_tasks: set[asyncio.Task[None]] = set()
 _managed_dispatch_lock = asyncio.Lock()
 # The Railway handoff this process can still start or cancel. Its nonce lives
@@ -432,6 +434,22 @@ async def applied_release_digest(target_sha: str) -> str:
   )
 
 
+def _read_host_queue_record(path: Path) -> tuple[dict, datetime]:
+  """Read only the bounded regular-file request format the host accepts."""
+  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+  with os.fdopen(fd, "rb") as handle:
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _HOST_REQUEST_MAX_BYTES:
+      raise ValueError("invalid host replacement request file")
+    raw = handle.read(_HOST_REQUEST_MAX_BYTES + 1)
+  if len(raw) > _HOST_REQUEST_MAX_BYTES:
+    raise ValueError("oversized host replacement request")
+  value = json.loads(raw)
+  if not isinstance(value, dict):
+    raise ValueError("invalid host replacement request payload")
+  return value, datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)
+
+
 def _read_host_status() -> dict[str, Any]:
   # The helper publishes its nonce in status before renaming the inbox
   # request away. Read them in that order of observation (inbox, then
@@ -439,10 +457,8 @@ def _read_host_status() -> dict[str, Any]:
   pending = None
   queued_at = None
   try:
-    with (_inbox_dir() / "request.json").open(encoding="utf-8") as handle:
-      queued_at = datetime.fromtimestamp(os.fstat(handle.fileno()).st_mtime, tz=timezone.utc)
-      pending = json.load(handle)
-  except (OSError, UnicodeError, json.JSONDecodeError):
+    pending, queued_at = _read_host_queue_record(_inbox_dir() / "request.json")
+  except (OSError, ValueError):
     pass
   try:
     value = json.loads(_status_path().read_text(encoding="utf-8"))
@@ -681,8 +697,8 @@ def _claim_unclaimed_request() -> dict | None:
   except FileNotFoundError:
     return None
   try:
-    value = json.loads(claimed.read_text(encoding="utf-8"))
-  except (OSError, UnicodeError, json.JSONDecodeError):
+    value, _ = _read_host_queue_record(claimed)
+  except (OSError, ValueError):
     value = None
   finally:
     claimed.unlink(missing_ok=True)
@@ -785,10 +801,10 @@ def _host_request_ended(nonce: str) -> bool:
   Read the inbox first: a request gone from it is already in the status.
   """
   try:
-    pending = json.loads((_inbox_dir() / "request.json").read_text(encoding="utf-8"))
+    pending, _ = _read_host_queue_record(_inbox_dir() / "request.json")
   except FileNotFoundError:
     pending = None
-  except (OSError, UnicodeError, json.JSONDecodeError):
+  except (OSError, ValueError):
     return False
   if isinstance(pending, dict) and pending.get("nonce") == nonce:
     return False

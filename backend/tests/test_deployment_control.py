@@ -2424,6 +2424,33 @@ async def test_apply_rechecks_the_host_inbox_after_acquiring_the_source_lock(tmp
   assert (inbox / "request.json").exists()
 
 
+@pytest.mark.parametrize("kind", ["pipe", "link", "oversized"])
+def test_host_status_ignores_invalid_inbox_entries_without_blocking(tmp_path, monkeypatch, kind):
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  path = inbox / "request.json"
+  record = json.dumps({"version": 1, "expected_sha": "a" * 40, "nonce": "e" * 32})
+  guard_fd = None
+  if kind == "pipe":
+    os.mkfifo(path)
+    guard_fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+  elif kind == "link":
+    backing = tmp_path / "not-the-inbox.json"
+    backing.write_text(record, encoding="utf-8")
+    path.symlink_to(backing)
+  else:
+    path.write_text(record + " " * 4096, encoding="utf-8")
+  try:
+    # Active host evidence remains authoritative even beside an invalid entry.
+    _write_host_status(control, state="preparing")
+    assert dc._read_host_status()["state"] == "preparing"
+    _write_host_status(control, state="idle")
+    assert dc._read_host_status()["state"] == "idle"
+    assert not dc._host_request_ended("e" * 32)
+  finally:
+    if guard_fd is not None:
+      os.close(guard_fd)
+
+
 @pytest.mark.asyncio
 async def test_apply_refuses_a_legacy_request_claimed_during_status_read(tmp_path, monkeypatch):
   from pathlib import Path
