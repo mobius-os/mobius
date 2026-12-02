@@ -424,7 +424,7 @@ function GenericToolBlock({
   } else if (loadingPreview) {
     lazyStatusText = 'Loading output preview…'
   } else if (missingOutput) {
-    lazyStatusText = 'Full output unavailable; showing excerpt.'
+    lazyStatusText = 'Full output no longer kept; showing excerpt.'
   } else if (loadError) {
     lazyStatusText = 'Couldn’t load output preview.'
   } else if (previewOutput !== null && !previewComplete) {
