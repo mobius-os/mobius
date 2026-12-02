@@ -409,6 +409,7 @@ function answerEntry({
   }
   const options = request.kind === 'restart' ? [restartOption] : (request.options || [])
   const role = request.kind === 'question' && request.multiple ? 'checkbox' : 'radio'
+  const spent = state === SENT && !(files?.length)
   return (
     <>
       {entryHead(entry)}
@@ -463,13 +464,17 @@ function answerEntry({
             value={answer?.text || ''}
           />
         </div>
-        {/* The paperclip stays once sent, inert, so the row never moves. It
-            is the label of the chat's file input, so a click opens the
-            chooser natively; the control's props say how (ownerAnswerFiles). */}
+        {/* The paperclip keeps its place once sent, so the row never moves;
+            sent with no file it is not drawn and hidden from assistive tech
+            (inert, it is already out of the tab order), so it never reads as
+            one still to press. It is the label of the chat's file input, so
+            a click opens the chooser natively; the control's props say how
+            (ownerAnswerFiles). */}
         {withFiles && (
-          <label className="qcard__attach" aria-label="Attach a photo or file to your answer to:"
+          <label className={`qcard__attach${spent ? ' qcard__attach--spent' : ''}`}
+            aria-label="Attach a photo or file to your answer to:"
             aria-labelledby={`${textId}-attach ${textId}`} id={`${textId}-attach`}
-            title="Attach a photo or file"
+            title="Attach a photo or file" aria-hidden={spent || undefined}
             {...(attachControl?.({ requestId: entry.id, revision: request.revision }, { disabled: !editable || locked })
               || { 'aria-disabled': 'true' })}>
             <Paperclip width={18} height={18} aria-hidden="true" />

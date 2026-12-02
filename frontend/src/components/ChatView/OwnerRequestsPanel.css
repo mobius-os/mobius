@@ -8,11 +8,29 @@
   /* A quiet tone derived from the theme, for what is shown but not active. */
   --owner-faint: color-mix(in srgb, var(--muted) 62%, var(--bg));
   margin: 10px 0;
-  padding: 16px 16px 12px;
+  padding: 16px 16px 16px;
   border: 1px solid var(--border);
   border-radius: 18px;
   background: none;
   overflow: visible;
+}
+/* The open block sits a little above the page. A plain dark shadow is
+   invisible on a black page, so the lift is three quiet parts with one light
+   from above: an opaque edge clearly brighter than the page (crisp whatever
+   scrolls behind), a faint light wash on the fill in dark mode, and a soft
+   shadow below. Derived from the theme colours, so any saved theme follows.
+   Only paint changes, so its height is the record's. The record an answer
+   leaves stays flat: it is history, not something to act on. */
+.qcard.owner-requests:not(.owner-requests--record) {
+  border-color: color-mix(in srgb, var(--text) 24%, var(--bg));
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  box-shadow: 0 2px 6px rgb(0 0 0 / 0.5), 0 10px 28px -10px rgb(0 0 0 / 0.8);
+}
+/* A white page already is the lightest surface: the lift is the shadow. */
+[data-theme="light"] .qcard.owner-requests:not(.owner-requests--record) {
+  border-color: color-mix(in srgb, var(--text) 18%, var(--bg));
+  background: none;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 6px 20px -6px rgb(0 0 0 / 0.16);
 }
 .qcard.owner-requests .qcard__questions {
   padding: 0;
@@ -252,6 +270,11 @@
 .qcard.owner-requests .qcard__attach:hover:not(:disabled) {
   color: var(--text);
 }
+/* Sent with no file, the paperclip keeps its place (the row never moves)
+   but is not drawn: an inert clip read as one still to press. */
+.qcard.owner-requests .qcard__attach--spent {
+  visibility: hidden;
+}
 .qcard.owner-requests .qcard__action-status {
   margin: 0;
   padding: 8px 0 0 32px;
@@ -262,26 +285,37 @@
   padding-left: 0;
 }
 
-/* Submit: the card's button shape (QuestionCard.css .qcard__submit) in a
-   neutral fill instead of the accent, at the bottom right
-   where a thumb reaches it, a full touch target tall. */
+/* Submit: a compact neutral button at the bottom right, sized to the rows
+   above rather than to the block: 36px tall with a 14px label, one width
+   for every label it takes ("Submit", "Submitting…", "Submitted") so nothing
+   jumps, and the block's own inset (16px) to its right and below. On touch
+   screens an invisible band above and below makes the target 44px tall. */
 .owner-requests__foot {
   display: flex;
   justify-content: flex-end;
-  margin-top: 14px;
+  margin-top: 12px;
 }
 .qcard.owner-requests .qcard__submit {
+  position: relative;
   width: auto;
-  min-width: 112px;
-  min-height: 44px;
+  min-width: 104px;
+  min-height: 36px;
   margin: 0;
-  padding: 0 18px;
-  border-radius: 10px;
-  font-size: 15px;
+  padding: 0 16px;
+  border-radius: 9px;
+  font-size: 14px;
+  line-height: 1;
   /* Neutral, like a chosen row: the accent is kept for small details. */
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
+}
+@media (any-pointer: coarse) {
+  .qcard.owner-requests .qcard__submit::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
 }
 .qcard.owner-requests .qcard__submit:hover:not(:disabled) {
   background: color-mix(in srgb, var(--text) 12%, var(--surface-2));

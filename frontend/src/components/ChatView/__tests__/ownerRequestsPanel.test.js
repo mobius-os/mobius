@@ -279,10 +279,12 @@ test('a file attached to one answer travels with it, tagged by its request, and 
     const shown = filesOf(view, 'r-tone')
     assert.deepEqual(shown.props.files.map(file => file.name), ['brief.pdf'])
     assert.equal(shown.props.readOnly, true, 'the same card it was attached as, without its remove, so nothing moves')
-    const inert = byClass(entryNode(view, 'r-tone'), 'qcard__attach')[0].props
+    const sentClip = byClass(entryNode(view, 'r-tone'), 'qcard__attach')[0]
+    const inert = sentClip.props
     assert.equal(inert['aria-disabled'], 'true', 'the paperclip stays, inert')
     assert.equal(inert.htmlFor, undefined, 'a label for nothing: it opens no chooser')
     assert.equal(inert.tabIndex, undefined, 'and is not a stop for the keyboard, as a disabled button')
+    assert.ok(!inert.className.includes('qcard__attach--spent'), 'beside a sent file it is still drawn')
     assert.deepEqual(filesOf(view, 'r-publish').props.files, [], 'no other answer holds it')
   } finally { view.panel.unmount(); server.restore() }
 })
@@ -526,6 +528,17 @@ test('a block answered in full and the record it leaves are the same, foot inclu
       assert.equal(text(foot(record.result.current)), text(foot(view.tree())))
       assert.equal(submit(record.result.current).props.children, 'Submitted')
       assert.equal(submit(record.result.current).props.disabled, true)
+      // Sent with no file, the paperclip keeps its place but is not drawn,
+      // focused or announced, in the block and in its record alike.
+      for (const tree of [view.tree(), record.result.current]) {
+        const clips = byClass(tree, 'qcard__attach')
+        assert.equal(clips.length, 2, 'each row keeps its paperclip box')
+        for (const clip of clips) {
+          assert.ok(clip.props.className.split(' ').includes('qcard__attach--spent'))
+          assert.equal(clip.props.tabIndex, undefined, 'not a keyboard stop')
+          assert.equal(clip.props['aria-hidden'], true)
+        }
+      }
     } finally { record.unmount() }
   } finally { view.panel.unmount() }
 })
