@@ -27,7 +27,17 @@ import {
 // a ratio override and writes their rects directly, pointerup commits SET_RATIO.
 // No reducer dispatch happens per move.
 
-const HIT = 44 // divider hit target (the visible hairline is 1px inside it)
+// The divider's grab: the gap between two panes plus a reach into each. It
+// sits above the panes, so whatever it reaches over can no longer be clicked.
+// A finger (a coarse primary pointer) keeps a 44px target. A mouse reaches
+// only DIVIDER_MOUSE_REACH px into each pane, within the margin content keeps
+// at a pane's edge, so a control there (the question block's paperclip sits
+// 4px in) takes its whole box rather than losing its outer part to a resize.
+export const DIVIDER_TOUCH_HIT = 44
+export const DIVIDER_MOUSE_REACH = 4
+function coarsePointer() {
+  try { return !!globalThis.matchMedia?.('(pointer: coarse)')?.matches } catch { return false }
+}
 
 function cssEsc(v) {
   return (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(String(v)) : String(v)
@@ -51,12 +61,14 @@ function contentRectOfPane(paneRect) {
   }
 }
 
-// The 44px hit rectangle around a divider's thin visible gap.
-function dividerHitRect(d) {
+// The hit rectangle around a divider's thin visible gap.
+export function dividerHitRect(d, coarse = coarsePointer()) {
+  const gap = d.dir === 'row' ? d.w : d.h
+  const hit = coarse ? Math.max(DIVIDER_TOUCH_HIT, gap) : gap + 2 * DIVIDER_MOUSE_REACH
   if (d.dir === 'row') {
-    return { x: Math.round(d.x + d.w / 2 - HIT / 2), y: d.y, w: HIT, h: d.h }
+    return { x: Math.round(d.x + d.w / 2 - hit / 2), y: d.y, w: hit, h: d.h }
   }
-  return { x: d.x, y: Math.round(d.y + d.h / 2 - HIT / 2), w: d.w, h: HIT }
+  return { x: d.x, y: Math.round(d.y + d.h / 2 - hit / 2), w: d.w, h: hit }
 }
 
 function Divider({ divider, onPointerDown, onKeyDown, onDoubleClick }) {
