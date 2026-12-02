@@ -8,6 +8,7 @@ saving changes.
 
 from __future__ import annotations
 
+from calendar import monthrange
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -34,8 +35,9 @@ class AutoUpdateSchedule(BaseModel):
   frequency: Literal["daily", "weekly", "monthly"] = "weekly"
   # Monday is 0, as in ``date.weekday()``.
   weekdays: list[int] = Field(default_factory=lambda: [6], min_length=1, max_length=7)
-  # Capped at 28 so every month has the chosen day.
-  day_of_month: int = Field(default=1, ge=1, le=28)
+  # A month without this day (the 31st in April, the 30th in February) runs
+  # on its last day, so the update still happens once that month.
+  day_of_month: int = Field(default=1, ge=1, le=31)
   time: str = Field(default="03:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
   timezone: str = Field(default="UTC", min_length=1, max_length=64)
   on_conflict: Literal["agent", "stop"] = "agent"
@@ -68,7 +70,7 @@ def _runs_on(schedule: AutoUpdateSchedule, day: date) -> bool:
     case "weekly":
       return day.weekday() in schedule.weekdays
     case _:
-      return day.day == schedule.day_of_month
+      return day.day == min(schedule.day_of_month, monthrange(day.year, day.month)[1])
 
 
 def _slot_on(schedule: AutoUpdateSchedule, day: date) -> datetime:

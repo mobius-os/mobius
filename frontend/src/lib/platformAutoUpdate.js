@@ -1,4 +1,5 @@
 /** Plain-words labels for the automatic update row in Settings › Updates. */
+import { ordinal } from './dateTimeFormat.js'
 
 export const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 
@@ -7,12 +8,12 @@ function joinNames(names) {
   return `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
 }
 
-/** "Every Sunday at 03:00", "Every day at 03:00", "On day 1 of each month at 03:00". */
+/** "Every Sunday at 03:00", "Every day at 03:00", "On the 1st of each month at 03:00". */
 export function scheduleRule(schedule) {
   if (!schedule?.enabled) return 'Off. Möbius updates only when you press Update.'
   const at = `at ${schedule.time}`
   if (schedule.frequency === 'daily' || schedule.weekdays?.length === 7) return `Every day ${at}`
-  if (schedule.frequency === 'monthly') return `On day ${schedule.day_of_month} of each month ${at}`
+  if (schedule.frequency === 'monthly') return `On the ${ordinal(schedule.day_of_month)} of each month ${at}`
   return `Every ${joinNames(schedule.weekdays.map(day => DAY_NAMES[day]))} ${at}`
 }
 

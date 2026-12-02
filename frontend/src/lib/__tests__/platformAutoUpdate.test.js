@@ -8,7 +8,7 @@ test('schedule rule reads as one plain sentence', () => {
   assert.equal(scheduleRule(weekly), 'Every Sunday at 03:00')
   assert.equal(scheduleRule({ ...weekly, weekdays: [0, 2, 6] }), 'Every Monday, Wednesday and Sunday at 03:00')
   assert.equal(scheduleRule({ ...weekly, frequency: 'daily' }), 'Every day at 03:00')
-  assert.equal(scheduleRule({ ...weekly, frequency: 'monthly', day_of_month: 15 }), 'On day 15 of each month at 03:00')
+  assert.equal(scheduleRule({ ...weekly, frequency: 'monthly', day_of_month: 15 }), 'On the 15th of each month at 03:00')
   assert.equal(scheduleRule({ ...weekly, enabled: false }), 'Off. Möbius updates only when you press Update.')
 })
 

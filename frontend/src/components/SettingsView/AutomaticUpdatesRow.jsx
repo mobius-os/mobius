@@ -38,7 +38,7 @@ export default function AutomaticUpdatesRow({ active, chooseAgent }) {
           <span className="settings-item__title">Automatic updates</span>
           <Summary view={view} error={error} />
         </span>
-        <ChevronDown className="settings-item__chevron" width={18} height={18} aria-hidden="true" />
+        <span className="auto-update__chevron" aria-hidden="true"><ChevronDown className="settings-item__chevron" width={18} height={18} /></span>
       </button>
       {open && view && <section className="settings-item-panel auto-update__panel" id="auto-update-panel" aria-label="Automatic updates">
         <AutomaticUpdatesForm view={view} save={save} chooseAgent={chooseAgent} />

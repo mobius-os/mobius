@@ -56,6 +56,15 @@ def test_monthly_and_several_weekdays():
   assert next_slot(midweek, moment) == datetime(2026, 12, 2, 2, 0, tzinfo=UTC)
 
 
+def test_a_day_a_month_lacks_runs_on_its_last_day():
+  monthly = AutoUpdateSchedule(enabled=True, frequency="monthly", day_of_month=31,
+                               time="03:00", timezone="UTC")
+
+  assert next_slot(monthly, datetime(2027, 2, 1, tzinfo=UTC)) == datetime(2027, 2, 28, 3, 0, tzinfo=UTC)
+  assert next_slot(monthly, datetime(2028, 2, 1, tzinfo=UTC)) == datetime(2028, 2, 29, 3, 0, tzinfo=UTC)
+  assert next_slot(monthly, datetime(2027, 3, 1, tzinfo=UTC)) == datetime(2027, 3, 31, 3, 0, tzinfo=UTC)
+
+
 def test_missed_run_is_caught_up_only_shortly_after_its_time():
   slot = datetime(2026, 12, 6, 2, 0, tzinfo=UTC)
 
@@ -78,4 +87,4 @@ def test_invalid_choices_are_refused():
   with pytest.raises(ValidationError):
     AutoUpdateSchedule(time="25:00")
   with pytest.raises(ValidationError):
-    AutoUpdateSchedule(day_of_month=31)
+    AutoUpdateSchedule(day_of_month=32)

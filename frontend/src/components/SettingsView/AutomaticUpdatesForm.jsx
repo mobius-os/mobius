@@ -4,6 +4,7 @@ import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { modelQueries } from '../../hooks/queries.js'
 import { catalogProviders } from '../../lib/modelCatalog.js'
+import { ordinal } from '../../lib/dateTimeFormat.js'
 import { DAY_NAMES, deviceTimeZone, moreSummary, quietestHour } from '../../lib/platformAutoUpdate.js'
 
 const FREQUENCIES = [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]
@@ -54,56 +55,65 @@ function Days({ schedule, save }) {
   )
 }
 
-// How often and its days sit side by side; a narrow panel stacks them.
+// How often spans the panel; weekly adds its days underneath.
+function Frequency({ schedule, save }) {
+  return <>
+    <div className="auto-update__field">
+      <span className="settings-field__label">How often</span>
+      <Segmented label="How often" name="auto-update-frequency" value={schedule.frequency} options={FREQUENCIES}
+        onChange={frequency => save({ frequency })} />
+    </div>
+    {schedule.frequency === 'weekly' && <div className="auto-update__field">
+      <span className="settings-field__label">On these days</span>
+      <Days schedule={schedule} save={save} />
+    </div>}
+  </>
+}
+
+// One centred line reads as a sentence: "Every day at 03:00", "at 03:00", "1st of each month at 03:00".
 function When({ schedule, save }) {
-  const days = {
-    daily: <p className="auto-update__every">Every day</p>,
-    weekly: <Days schedule={schedule} save={save} />,
-    monthly: <select className="settings-input auto-update__narrow" aria-label="Day of the month" value={schedule.day_of_month}
+  const word = text => <span className="auto-update__word">{text}</span>
+  const day = (
+    <select className="settings-input auto-update__day" aria-label="Day of the month" value={schedule.day_of_month}
       onChange={event => save({ day_of_month: Number(event.target.value) })}>
-      {Array.from({ length: 28 }, (_, index) => <option key={index + 1}>{index + 1}</option>)}
-    </select>,
+      {Array.from({ length: 31 }, (_, index) => <option key={index + 1} value={index + 1}>{ordinal(index + 1)}</option>)}
+    </select>
+  )
+  const lead = {
+    daily: word('Every day at'),
+    weekly: word('at'),
+    monthly: <>{day}{word('of each month at')}</>,
   }[schedule.frequency]
   return (
     <div className="auto-update__when">
-      <div className="auto-update__field">
-        <span className="settings-field__label">How often</span>
-        <Segmented label="How often" name="auto-update-frequency" value={schedule.frequency} options={FREQUENCIES}
-          onChange={frequency => save({ frequency })} />
-      </div>
-      <div className="auto-update__field">
-        <span className="settings-field__label">{schedule.frequency === 'monthly' ? 'Day of the month' : 'On these days'}</span>
-        {days}
-      </div>
+      {lead}
+      <input type="time" className="settings-input auto-update__time" aria-label="Time" value={schedule.time}
+        onChange={event => event.target.value && save({ time: event.target.value })} />
+      <small>{deviceTimeZone()}</small>
     </div>
   )
 }
 
 // The bars are a pointer shortcut; the time field stays the keyboard and
 // screen-reader control, so the bars are hidden from assistive technology.
-function Time({ view, save }) {
+function QuietHours({ view, save }) {
   const { schedule, activity_by_hour: activity } = view
+  if (activity?.length !== 24) return null
   const hour = Number(schedule.time.slice(0, 2))
   const pick = each => save({ time: `${pad(each)}:00` })
-  const max = Math.max(1, ...(activity || []))
-  const quiet = Math.min(...(activity || [0]))
+  const max = Math.max(1, ...activity)
+  const quiet = Math.min(...activity)
   return (
     <div className="auto-update__field">
-      <div className="auto-update__time">
-        <label className="settings-field__label" htmlFor="auto-update-time">Time</label>
-        <input id="auto-update-time" type="time" className="settings-input auto-update__narrow" value={schedule.time}
-          onChange={event => event.target.value && save({ time: event.target.value })} />
-        <small>{deviceTimeZone()}</small>
-        {activity?.length === 24 && <button type="button" className="settings-link auto-update__link" onClick={() => pick(quietestHour(activity))}>Use my quietest hour</button>}
-      </div>
-      {activity?.length === 24 && <div className="auto-update__bars" aria-hidden="true">
+      <button type="button" className="settings-link auto-update__link" onClick={() => pick(quietestHour(activity))}>Use my quietest hour</button>
+      <div className="auto-update__bars" aria-hidden="true">
         {activity.map((count, each) => (
           <button key={each} type="button" tabIndex={-1} onClick={() => pick(each)}
             className={each === hour ? 'is-selected' : count === quiet ? 'is-quiet' : ''}>
             <i style={{ height: `${Math.max(6, Math.round(count / max * 100))}%` }} />
           </button>
         ))}
-      </div>}
+      </div>
     </div>
   )
 }
@@ -129,7 +139,7 @@ function MoreSettings({ schedule, save, chooseAgent }) {
     <div className="auto-update__more">
       <button type="button" className="auto-update__more-toggle" aria-expanded={open} aria-controls="auto-update-more" onClick={() => setOpen(value => !value)}>
         <span><span className="settings-field__label">More settings</span><small>{moreSummary(schedule)}</small></span>
-        <ChevronDown className="settings-item__chevron" width={18} height={18} aria-hidden="true" />
+        <span className="auto-update__chevron" aria-hidden="true"><ChevronDown className="settings-item__chevron" width={18} height={18} /></span>
       </button>
       {open && <div className="auto-update__switches" id="auto-update-more">
         {SWITCHES.map(({ key, on, off, title, when }) => (
@@ -155,17 +165,15 @@ export default function AutomaticUpdatesForm({ view, save, chooseAgent }) {
   return (
     <div className="auto-update__form">
       <div className="settings-switch-row">
-        <label htmlFor="auto-update-on">
-          <span className="settings-switch-row__title">Update Möbius automatically</span>
-          <span className="settings-switch-row__sub">Your local changes are always kept.</span>
-        </label>
+        <label htmlFor="auto-update-on" className="settings-switch-row__title">Update Möbius automatically</label>
         <Switch className="settings-switch" id="auto-update-on" checked={schedule.enabled}
           onCheckedChange={enabled => save({ enabled })} />
       </div>
       <fieldset className="auto-update__fields" disabled={!schedule.enabled}>
         <legend className="auto-update__hidden">Schedule</legend>
+        <Frequency schedule={schedule} save={save} />
         <When schedule={schedule} save={save} />
-        <Time view={view} save={save} />
+        <QuietHours view={view} save={save} />
         <MoreSettings schedule={schedule} save={save} chooseAgent={chooseAgent} />
       </fieldset>
     </div>
