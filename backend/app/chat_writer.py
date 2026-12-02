@@ -83,8 +83,7 @@ def create_chat(**fields) -> models.Chat:
   """Construct one chat with its initial transcript attached.
 
   The only way to create a chat. The caller adds it to its Session; flushing
-  inserts its rows, and committing writes its legacy mirror (transcript_rows),
-  so chat, rows and mirror commit together.
+  inserts its rows (transcript_rows), so chat and rows commit together.
   """
   messages = fields.pop("messages", [])
   chat = models.Chat(**fields)
@@ -1301,23 +1300,6 @@ class ReplaceTranscript(_Command):
 
 
 @dataclass
-class ConvertNextTranscript(_Command):
-  """One background conversion step, in chat-id order after `after`.
-
-  Resolves to the converted chat id, or None when no chat remains. Raises
-  `TranscriptConversionBlocked` when the data disk is critically low (the
-  platform's existing admission floor); the chats stay unconverted and are
-  converted on demand or at the next boot.
-  """
-
-  after: str | None = None
-
-
-class TranscriptConversionBlocked(RuntimeError):
-  """Background conversion stopped at the platform's constrained-disk tier."""
-
-
-@dataclass
 class FinishRun(_Command):
   """Close one durable run once its turn has ended."""
 
@@ -2410,8 +2392,6 @@ class ChatWriterActor:
       return self._release_held(db, cmd)
     if isinstance(cmd, ReplaceTranscript):
       return self._replace_transcript(db, cmd)
-    if isinstance(cmd, ConvertNextTranscript):
-      return self._convert_next_transcript(db, cmd.after)
     if isinstance(cmd, FinishRun):
       return self._finish_run(db, cmd)
     if isinstance(cmd, RecoverWedgedRun):
@@ -6127,55 +6107,6 @@ class ChatWriterActor:
         raise _PersistFailed("ReleaseHeld did not persist")
     return {"released": released}
 
-  def _convert_transcript(self, db, chat_id: str) -> bool:
-    """Convert one chat for the background run; a failure leaves the legacy
-    value authoritative and is recorded per chat for diagnostics."""
-    try:
-      transcript_rows.convert(db, chat_id)
-      if not _commit_or_rollback(db):
-        raise _PersistFailed("Transcript conversion did not persist")
-    except Exception as exc:
-      db.rollback()
-      transcript_conversion_status["failed"][chat_id] = f"{type(exc).__name__}: {exc}"
-      raise
-    transcript_conversion_status["failed"].pop(chat_id, None)
-    return True
-
-  def _convert_next_transcript(self, db, after: str | None) -> str | None:
-    """One background step: convert the next chat after ``after``.
-
-    Background conversion is deferrable bulk work that grows the database by
-    about the legacy transcript size. It must never itself push the volume
-    into the critical tier, where agent admission defers every turn, so it
-    stops one tier earlier, at the existing "constrained" verdict. (A
-    per-chat byte bound against the critical floor is not provable: an FTS5
-    insert can trigger an incremental merge that rewrites segments in
-    proportion to the whole search index, not to this chat, and those pages
-    sit in the WAL until a checkpoint.) A disk-pressure recovery re-arms the
-    run (``rearm_transcript_conversion``). A chat whose conversion fails is
-    recorded and skipped, so it never gates the chats after it. Returns the
-    chat id either way.
-    """
-    from app.config import get_settings
-    from app.resource_pressure import resource_status
-
-    chat_id = transcript_rows.next_unconverted(db, after)
-    if chat_id is None:
-      db.rollback()
-      return None
-    disk = resource_status(get_settings().data_dir)["pressure"]["disk"]
-    if disk.get("state") in ("constrained", "critical"):
-      db.rollback()
-      raise TranscriptConversionBlocked(
-        "background transcript conversion paused: the data disk is low "
-        f"({disk.get('state')}); it resumes when disk pressure recovers",
-      )
-    try:
-      self._convert_transcript(db, chat_id)
-    except Exception:
-      log.exception("transcript conversion failed for chat %s", chat_id)
-    return chat_id
-
   def _replace_transcript(self, db, cmd: ReplaceTranscript) -> bool:
     """Replace the whole `messages` blob (and optional title); commit.
 
@@ -8154,83 +8085,6 @@ _writer: ChatWriterActor | None = None
 # "already started" check and each construct + start a writer, orphaning one
 # daemon thread that keeps consuming a stranded queue.
 _writer_lock = threading.Lock()
-
-
-# The background conversion's outcome, for diagnostics. Durable progress is
-# the chat_transcript_state table itself; this explains a stop and names each
-# chat that failed to convert (its legacy value stays authoritative).
-transcript_conversion_status: dict = {"state": "idle", "error": None, "failed": {}}
-
-
-_transcript_conversion_task: "asyncio.Task | None" = None
-
-
-def start_transcript_conversion() -> None:
-  """Start background conversion on the running loop when any chat needs it."""
-  global _transcript_conversion_task
-  from app.database import SessionLocal
-
-  with SessionLocal() as db:
-    if not transcript_rows.unconverted_count(db):
-      transcript_rows.mark_all_converted(db)
-      return
-  _transcript_conversion_task = asyncio.get_running_loop().create_task(
-    convert_remaining_transcripts(),
-  )
-
-
-def rearm_transcript_conversion(disk_state: str) -> bool:
-  """Restart a disk-blocked background conversion once pressure has recovered.
-
-  Called from the existing capacity-monitor tick, so recovery is driven by
-  that supervisor's observation, never by a timer of its own. Only a run
-  that stopped for disk restarts; failed chats stay recorded.
-  """
-  task = _transcript_conversion_task
-  if (
-    transcript_conversion_status.get("state") != "blocked"
-    or disk_state != "normal"
-    or (task is not None and not task.done())
-  ):
-    return False
-  start_transcript_conversion()
-  return True
-
-
-async def convert_remaining_transcripts() -> None:
-  """Convert every chat whose rows are not yet authoritative.
-
-  Started at boot without delaying readiness. Each step is one ordinary FIFO
-  writer command converting one chat in one transaction, so live commands
-  interleave at chat granularity and an interruption resumes from the state
-  table on the next boot. A chat that fails is recorded and skipped, never
-  retried in this run (a re-armed run retries it; the record stays until it
-  converts). The constrained-disk tier stops the run; the capacity monitor
-  re-arms it when disk pressure is normal again. Meanwhile readers read each
-  unconverted chat's legacy value, and its first write converts it.
-  """
-  status = transcript_conversion_status
-  status.update(state="running", error=None)
-  after = None
-  try:
-    while True:
-      after = await asyncio.wrap_future(
-        get_writer().submit(ConvertNextTranscript(after=after)),
-      )
-      if after is None:
-        break
-  except TranscriptConversionBlocked as exc:
-    status.update(state="blocked", error=str(exc))
-    log.warning("%s", exc)
-    return
-  except Exception as exc:  # The writer is stopping.
-    status.update(state="stopped", error=f"{type(exc).__name__}: {exc}")
-    log.exception("background transcript conversion stopped")
-    return
-  status.update(state="done")
-  from app.database import SessionLocal
-  with SessionLocal() as db:
-    transcript_rows.mark_all_converted(db)
 
 
 def start_writer(session_factory=None) -> None:
