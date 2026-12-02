@@ -2271,7 +2271,8 @@ async def update_pending_message(
   """Edits one queued (not-yet-started) user message in place, identified by
   its stable `cid`. Only the visible text changes; the actor's UpdatePending
   preserves the row's identity, ordering, attachments, and queue position.
-  Rewrites by an agent keep those facts but drop direct-owner authority.
+  Rewrites by an agent keep those facts but drop direct-owner authority; only
+  the owner may rewrite a row a Stop held or a browser guest's row (403).
 
   The request carries just the owner's text. The hidden session-file manifest
   is re-derived here through the same `_content_with_uploads` the send path
@@ -2309,9 +2310,15 @@ async def update_pending_message(
       owner_input=(
         is_owner_input_principal(principal) and principal.browser is None
       ),
+      browser_grant_id=principal.browser_grant_id,
     )
   )
   result = await await_ack(ack)
+  if result.get("refused"):
+    raise HTTPException(
+      status_code=403,
+      detail="Only the owner can edit a held queued message or another sender's.",
+    )
   return {
     "updated": result["updated"],
     "pending_messages": result["pending"],

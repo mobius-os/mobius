@@ -733,6 +733,8 @@ def test_update_pending_preserves_non_text_fields(actor):
     chat_id="c1", run_token="", cid="c-edit", content="after", owner_input=True,
   )))
   assert result["updated"] is True
+  # The owner's edit is fresh owner input; everything else stays as it was.
+  assert result["pending"][0].pop("_owner_input_at")
   assert result["pending"] == [
     {
       "role": "user", "content": "after", "ts": 10, "cid": "c-edit",
