@@ -42,6 +42,7 @@ import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 import KeyRequestDetails from './KeyRequestDetails.jsx'
 import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
+import { dpx } from '../../lib/desktopDensity.js'
 
 
 const CUSTOM_ANSWER_MAX_HEIGHT = 180
@@ -51,7 +52,8 @@ const MAX_ANSWER_FILES = 20
 
 
 function resizeCustomAnswer(textarea) {
-  autoGrowTextarea(textarea, CUSTOM_ANSWER_MAX_HEIGHT)
+  // Mirrors the CSS max-height, so read it as rendered.
+  autoGrowTextarea(textarea, dpx(CUSTOM_ANSWER_MAX_HEIGHT))
 }
 
 
