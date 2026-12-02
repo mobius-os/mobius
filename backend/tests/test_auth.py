@@ -53,12 +53,12 @@ def configure_runtime_identity(monkeypatch, identity):
   )
 
 
-def _mobius_login_handoff(db, *, epoch=0):
+def _mobius_login_handoff(db, *, epoch=0, username="mobius-owner"):
   from app import auth as auth_service, models
   from app.timeutil import now_naive_utc
 
   owner = models.Owner(
-    username="mobius-owner",
+    username=username,
     hashed_password="unused",
     auth_mode="mobius",
     sso_subject="mobius-subject",
@@ -525,6 +525,46 @@ def test_mobius_login_handoff_is_durably_one_use(client, db):
   assert grant.consumed_at is not None
 
 
+def test_mobius_login_handoff_accepts_a_non_ascii_username(client, db):
+  _owner, handoff = _mobius_login_handoff(db, username="José")
+  client.cookies.set(
+    "mobius_login_handoff",
+    handoff,
+    path="/api/auth/mobius/login/session",
+  )
+
+  response = client.post("/api/auth/mobius/login/session")
+
+  assert response.status_code == 200
+  assert "access_token" in response.json()
+
+
+def test_mobius_callback_fails_closed_on_a_non_ascii_state(client, monkeypatch):
+  from app.routes import auth as auth_routes
+
+  async def broker_request(method, route, payload=None):
+    assert route == "/identity/oauth/consume"
+    return {"pending": None}
+
+  monkeypatch.setattr(auth_routes, "_mobius_broker_request", broker_request)
+  client.cookies.set(
+    "mobius_login_state",
+    "browser-binding",
+    path="/api/auth/provider/mobius/callback",
+  )
+
+  response = client.get(
+    "/api/auth/provider/mobius/callback",
+    params={"code": "code", "state": "é"},
+    follow_redirects=False,
+  )
+
+  assert response.status_code == 303
+  assert response.headers["location"] == (
+    "/settings?section=ai-providers&mobius_enroll_error=1"
+  )
+
+
 def test_mobius_login_handoff_honors_owner_epoch_revocation(client, db):
   owner, handoff = _mobius_login_handoff(db)
   owner.token_epoch += 1
@@ -954,8 +994,8 @@ def test_providers_models_returns_known_models_on_missing_creds(
   r = client.get("/api/auth/providers/models", headers=auth)
   assert r.status_code == 200
   body = r.json()
-  # The platform-owned Möbius catalogue is listed with no app installed.
-  assert set(body) == {"claude", "codex", "mobius"}
+  # The platform-owned Möbius and Gemini catalogues are listed with no app installed.
+  assert set(body) == {"claude", "codex", "mobius", "gemini"}
   from app.providers import known_model_ids
   assert [m["id"] for m in body["mobius"]] == known_model_ids("mobius")
   claude_ids = [m["id"] for m in body["claude"]]

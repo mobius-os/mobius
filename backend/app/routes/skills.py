@@ -1428,12 +1428,32 @@ async def uninstall_skill(
         "the install record was kept.",
       )
 
-    if target_kind == "dir" and (data_dir / ".git").is_dir():
+    removes_flat = target_kind == "absent" and flat_kind == "file"
+    recorded_sha = record.get("skill_sha256")
+    if removes_flat and isinstance(recorded_sha, str):
+      # A flat file under an installed name may be the agent's own later skill
+      # (the installed dir removed by hand). Delete only the recorded bytes;
+      # a record without a digest still gets the snapshot below.
+      try:
+        current_sha = hashlib.sha256(flat.read_bytes()).hexdigest()
+      except OSError as exc:
+        raise HTTPException(
+          500, f"Could not read {name!r} ({exc}); nothing was deleted.",
+        )
+      if current_sha != recorded_sha:
+        raise HTTPException(
+          409,
+          f"Refusing to remove {name!r}: shared/skills/{name}.md is not the "
+          "installed file. Inspect and remove it manually; the install record "
+          "was kept.",
+        )
+
+    if (target_kind == "dir" or removes_flat) and (data_dir / ".git").is_dir():
       try:
         ok, detail = await run_settled(
           data_git.snapshot_path,
           data_dir,
-          f"shared/skills/{name}",
+          f"shared/skills/{name}" + (".md" if removes_flat else ""),
           f"pre-uninstall snapshot of skill {name}",
         )
       except Exception as exc:  # pragma: no cover - defensive
