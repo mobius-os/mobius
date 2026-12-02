@@ -24,6 +24,8 @@ import {
   awaitCacheFlushBeforeReload,
   compactPersistedChatDetails,
   flushPersistedQueryCache,
+  PERSISTED_CHAT_DETAIL_LIMIT,
+  waitForQuietIdle,
   persistOptions,
   restorePersistedClient,
   shouldPersistQueryKey,
@@ -264,4 +266,49 @@ test('reload handoff cannot be stranded by a blocked cache write', async () => {
   await handoff
   assert.equal(completed, true)
   assert.equal(clearedTimer, 17)
+})
+
+test('background persistence keeps history only for the most recently updated chats', () => {
+  const chats = Array.from({ length: PERSISTED_CHAT_DETAIL_LIMIT + 6 }, (_, index) => ({
+    queryKey: ['chat-messages', `chat-${index}`],
+    // Shuffled update times: chat-N was updated at N.
+    state: { dataUpdatedAt: (index * 7) % 30, data: { offset: 0, messages: [{ content: 'x' }] } },
+  }))
+  const persisted = compactPersistedChatDetails({
+    clientState: { queries: [{ queryKey: ['chats'], state: { data: [] } }, ...chats] },
+  })
+  const kept = persisted.clientState.queries
+  assert.deepEqual(kept[0].queryKey, ['chats'], 'other domains are untouched')
+  const keptChats = kept.slice(1)
+  assert.equal(keptChats.length, PERSISTED_CHAT_DETAIL_LIMIT)
+  const oldestKept = Math.min(...keptChats.map(query => query.state.dataUpdatedAt))
+  const dropped = chats.filter(query => !keptChats.some(kept => kept.queryKey[1] === query.queryKey[1]))
+  assert.equal(dropped.length, 6)
+  for (const query of dropped) assert.ok(query.state.dataUpdatedAt <= oldestKept)
+})
+
+test('a background save waits for the cache to go quiet, but never longer than its bound', async () => {
+  let clock = 0
+  let lastChange = 0
+  const sleep = async ms => { clock += ms; if (clock < 1_000) lastChange = clock }
+  // A turn streaming until t=1000: the save waits for 400 ms of quiet after it.
+  await waitForQuietIdle({ quietMs: 400, maxDeferMs: 5_000, now: () => clock, lastChangeAt: () => lastChange, sleep, requestIdle: null })
+  assert.ok(lastChange >= 600, 'the turn was still changing the cache')
+  assert.ok(clock - lastChange >= 400, `saved ${clock - lastChange} ms after the last change`)
+  assert.ok(clock < 5_000, 'a turn that ends is saved without waiting for the bound')
+
+  // A cache that never goes quiet is still saved at the bound.
+  clock = 0
+  const busy = async ms => { clock += ms; lastChange = clock }
+  await waitForQuietIdle({ quietMs: 400, maxDeferMs: 5_000, now: () => clock, lastChangeAt: () => lastChange, sleep: busy, requestIdle: null })
+  assert.equal(clock, 5_000)
+})
+
+test('a background save runs in an idle period when the browser offers one', async () => {
+  let idleRequested = null
+  const waiting = waitForQuietIdle({
+    now: () => 10_000, lastChangeAt: () => 0, requestIdle: (callback, options) => { idleRequested = options; callback() },
+  })
+  await waiting
+  assert.deepEqual(idleRequested, { timeout: 1_000 })
 })
