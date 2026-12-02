@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, resolve as pathResolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  buildStamp, stampDocumentRevisions, UNPRECACHED_WORKERS,
+  buildStamp, stampDocumentRevisions, PRECACHE_EXCLUDED, UNPRECACHED_WORKERS,
 } from './scripts/precache-policy.mjs'
 
 const DOCUMENT_STAMP = buildStamp()
@@ -118,6 +118,7 @@ export default defineConfig({
         globIgnores: [
           'vendor/**', 'app-frame.html', 'manifest.webmanifest',
           ...UNPRECACHED_WORKERS,
+          ...PRECACHE_EXCLUDED,
         ],
         manifestTransforms: [
           (entries) => ({ manifest: stampDocumentRevisions(entries, DOCUMENT_STAMP) }),
