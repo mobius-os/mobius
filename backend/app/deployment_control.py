@@ -607,7 +607,11 @@ def _write_request(expected_sha: str, nonce: str) -> None:
       "The host replacement request could not be queued.",
     ) from exc
   finally:
-    temp.unlink(missing_ok=True)
+    try:
+      temp.unlink(missing_ok=True)
+    except OSError:
+      # An atomic link that succeeded already admitted the request.
+      log.warning("could not clean up the host request temporary file", exc_info=True)
 
 
 def replacement_ready_path(operation_id: str) -> Path:
@@ -737,11 +741,12 @@ def _bound_operation() -> dict | None:
 
 async def _bind_operation(
   expected_sha: str, operation: dict, replacing: dict | None,
+  *, publish: Callable[[], None] | None = None,
 ) -> None:
   try:
     await asyncio.to_thread(
       lambda: platform_update.bind_update_operation(
-        expected_sha, operation, replacing=replacing,
+        expected_sha, operation, replacing=replacing, publish=publish,
       ),
     )
   except platform_update.PlatformUpdateError as exc:
@@ -802,7 +807,11 @@ async def _binding_ended(operation: dict) -> bool:
   or (host) the request provably never claimed. Merely seeing nothing
   running is not proof: a host request may be claimed but not yet reported."""
   if operation["controller"] == "host":
-    return await asyncio.to_thread(_host_request_ended, operation["id"])
+    def host_dispatch_ended() -> bool:
+      with platform_update.observe_reconcile_state() as stable:
+        return stable and _host_request_ended(operation["id"])
+
+    return await asyncio.to_thread(host_dispatch_ended)
   try:
     status = await read_rebuild_status()
   except DeploymentControlError:
@@ -814,20 +823,23 @@ async def _binding_ended(operation: dict) -> bool:
 
 async def bound_replacement_may_run() -> bool:
   """Whether the prepared update's bound replacement may still start or
-  succeed. Cancelling refuses exactly then: ``release_ended_binding`` frees
-  only a binding whose replacement provably ended."""
+  succeed. Cancel requires proof that any bound replacement has ended."""
   operation = await asyncio.to_thread(_bound_operation)
   return operation is not None and not await _binding_ended(operation)
 
 
-async def ensure_source_apply_allowed() -> None:
-  """Check deployment state at Apply admission, not when the review opens."""
+async def _replacement_state_for_source_write() -> str:
   status = await read_rebuild_status()
   if not status["supported"] and _configured() and status.get("deployment") == "self_hosted":
     # An obsolete host helper may still own a recovery transaction even
     # though it cannot accept a new replacement from this version.
     status = await asyncio.to_thread(_read_host_status)
-  state = status.get("state", "idle")
+  return status.get("state", "idle")
+
+
+async def ensure_source_apply_allowed() -> None:
+  """Check deployment state at Apply admission, not when the review opens."""
+  state = await _replacement_state_for_source_write()
   if state in (_ACTIVE_STATES | _UNRESOLVED_STATES):
     raise DeploymentControlError(
       "recovery_required" if state in _UNRESOLVED_STATES else "already_running",
@@ -841,16 +853,15 @@ async def ensure_source_apply_allowed() -> None:
 async def ended_operation_for_cancel() -> dict | None:
   """Prove a binding ended without mutating it. Cancel compares this proof
   and the selected candidate under the source lock before discarding either."""
-  # Do not discard an unresolved transaction even if its old prepared record
-  # did not yet record an operation binding.
-  try:
-    status = await read_rebuild_status()
-  except DeploymentControlError:
-    status = None
-  if status is not None and status.get("state") in _UNRESOLVED_STATES:
+  # Do not discard an active or unresolved transaction even if its old
+  # prepared record did not yet record an operation binding.
+  state = await _replacement_state_for_source_write()
+  if state in (_ACTIVE_STATES | _UNRESOLVED_STATES):
     raise DeploymentControlError(
-      "recovery_required",
-      "The unresolved container replacement must be recovered before cancelling this update.",
+      "recovery_required" if state in _UNRESOLVED_STATES else "already_running",
+      "The unresolved container replacement must be recovered before cancelling this update."
+      if state in _UNRESOLVED_STATES else
+      "Wait for the container replacement to finish before cancelling this update.",
       status_code=409,
     )
   operation = await asyncio.to_thread(_bound_operation)
@@ -984,16 +995,11 @@ async def _request_self_hosted_rebuild(
   await asyncio.to_thread(final_check)
   nonce = secrets.token_hex(16)
   operation = {"controller": "host", "id": nonce}
-  # Bind before the helper can see the request: only this replacement's
-  # success may retire the prepared update.
-  await _bind_operation(expected_sha, operation, replacing)
-  try:
-    await asyncio.to_thread(_write_request, expected_sha, nonce)
-  except BaseException:
-    await asyncio.to_thread(
-      platform_update.unbind_update_operation, expected_sha, operation,
-    )
-    raise
+  # Bind and publish together, so no status read can mistake a request
+  # between these two steps for a replacement that can no longer run.
+  await _bind_operation(
+    expected_sha, operation, replacing, publish=lambda: _write_request(expected_sha, nonce),
+  )
   return _normalize_status({
     "state": "queued",
     "expected_sha": expected_sha,

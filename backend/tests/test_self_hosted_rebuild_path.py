@@ -343,7 +343,8 @@ async def test_real_host_recovery_journal_remains_owned_when_restore_cannot_star
   )
   assert dc.platform_update.read_prepared_update()["operation"] == operation
   for action in (
-    dc.release_ended_binding,
+    dc.ensure_source_apply_allowed,
+    dc.ended_operation_for_cancel,
     lambda: dc._request_self_hosted_rebuild(expected_sha=TARGET, final_check=lambda: None),
     dc.withdraw_unclaimed_host_request,
   ):

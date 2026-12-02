@@ -16,6 +16,7 @@ import pytest
 from app import deployment_control as dc
 
 
+_BIND_UPDATE_OPERATION = dc.platform_update.bind_update_operation
 _TEST_DIGEST = "sha256:" + "d" * 64
 _REQUIRED_HELPER_PROTOCOL = dc._required_helper_protocol
 _ENSURE_HOST_HELPER = dc._ensure_host_helper_meets_release
@@ -40,10 +41,13 @@ def bound_operations(monkeypatch):
   """Replacement requests bind their exact operation to the prepared update;
   record those bindings instead of requiring a prepared checkout."""
   calls = []
-  monkeypatch.setattr(
-    dc.platform_update, "bind_update_operation",
-    lambda target, operation, **_kw: calls.append(("bind", target, operation)),
-  )
+
+  def bind(target, operation, *, publish=None, **_kw):
+    calls.append(("bind", target, operation))
+    if publish is not None:
+      publish()
+
+  monkeypatch.setattr(dc.platform_update, "bind_update_operation", bind)
   monkeypatch.setattr(
     dc.platform_update, "unbind_update_operation",
     lambda target, operation, **_kw: calls.append(("unbind", target, operation)),
@@ -2004,24 +2008,84 @@ async def test_package_updates_wait_for_an_image_that_runs_the_boot_transaction(
   assert prepared
 
 
+def _install_real_prepared_binding(tmp_path, monkeypatch, target):
+  updater = dc.platform_update
+  monkeypatch.setattr(updater, "bind_update_operation", _BIND_UPDATE_OPERATION)
+  monkeypatch.setattr(updater, "RECONCILE_LOCK", tmp_path / "reconcile.lock")
+  monkeypatch.setattr(updater, "UPDATE_PROGRESS_PATH", tmp_path / "progress.json")
+  monkeypatch.setattr(updater, "CONFLICT_FLAG", tmp_path / "conflict")
+  monkeypatch.setattr(updater, "PREPARED_UPDATE_PATH", tmp_path / "prepared.json")
+  updater.PREPARED_UPDATE_PATH.write_text(json.dumps(_prepared_record(target)), encoding="utf-8")
+  return updater
+
+
 @pytest.mark.asyncio
-async def test_a_request_that_is_never_published_releases_its_binding(
-  tmp_path, monkeypatch, bound_operations,
-):
-  control, inbox = _install_control(tmp_path, monkeypatch)
+async def test_a_request_that_is_never_published_releases_its_binding(tmp_path, monkeypatch):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  target = "c" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
   monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
   (inbox / "request.json").write_text("{}", encoding="utf-8")  # another request won
-  monkeypatch.setattr(dc, "read_rebuild_status", lambda: _idle_host_status())
+  monkeypatch.setattr(dc, "read_rebuild_status", _idle_host_status)
+  before = updater.read_prepared_update()
 
-  with pytest.raises(dc.DeploymentControlError):
-    await dc._request_self_hosted_rebuild(
-      expected_sha="c" * 40, final_check=lambda: None,
-    )
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await dc._request_self_hosted_rebuild(expected_sha=target, final_check=lambda: None)
 
-  bound = bound_operations[0][2]
-  assert bound_operations == [
-    ("bind", "c" * 40, bound), ("unbind", "c" * 40, bound),
-  ]
+  assert exc.value.code == "already_running"
+  assert updater.read_prepared_update() == before
+  assert (inbox / "request.json").read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.asyncio
+async def test_cancel_cannot_get_end_proof_between_host_binding_and_queue_publication(
+  tmp_path, monkeypatch,
+):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  target = "c" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  real_write = dc._write_request
+  about_to_publish = threading.Event()
+  allow_publish = threading.Event()
+
+  def pause_before_inbox(expected_sha, nonce):
+    about_to_publish.set()
+    if not allow_publish.wait(5):
+      raise AssertionError("test did not release host publication")
+    real_write(expected_sha, nonce)
+
+  monkeypatch.setattr(dc, "_write_request", pause_before_inbox)
+  dispatch = asyncio.create_task(dc._request_self_hosted_rebuild(
+    expected_sha=target, final_check=lambda: None,
+  ))
+  try:
+    assert await asyncio.to_thread(about_to_publish.wait, 3)
+    assert not (inbox / "request.json").exists()
+    operation = updater.read_prepared_update()["operation"]
+    episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+    ended = await dc.ended_operation_for_cancel()
+    assert ended is None
+  finally:
+    allow_publish.set()
+    await dispatch
+
+  with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+    updater.cancel_unfinished_update(tmp_path, cancel_episode=episode, ended_operation=ended)
+  assert updater.read_prepared_update()["operation"] == operation
+  assert json.loads((inbox / "request.json").read_text(encoding="utf-8"))["nonce"] == operation["id"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_refuses_a_known_active_legacy_replacement_without_a_binding(monkeypatch):
+  async def active():
+    return {"supported": True, "state": "replacing"}
+
+  monkeypatch.setattr(dc, "read_rebuild_status", active)
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await dc.ended_operation_for_cancel()
+  assert exc.value.code == "already_running"
 
 
 async def _idle_host_status():
@@ -2200,7 +2264,9 @@ async def test_cancel_proves_a_binding_ended_only_when_no_replacement_runs(
     return {"supported": True, "state": "replacing"}
 
   monkeypatch.setattr(dc, "read_rebuild_status", active)
-  assert await dc.ended_operation_for_cancel() is None
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await dc.ended_operation_for_cancel()
+  assert exc.value.code == "already_running"
   assert bound_operations == []
 
   async def idle():
@@ -2269,6 +2335,8 @@ async def test_seeing_nothing_running_does_not_release_a_host_binding(
   (control / "status.json").write_text(
     json.dumps({"state": "preparing", "request_nonce": nonce}), encoding="utf-8",
   )
+
+  monkeypatch.setattr(dc, "read_rebuild_status", _idle_host_status)
 
   assert await dc.ended_operation_for_cancel() is None
   assert bound_operations == []

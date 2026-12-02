@@ -128,6 +128,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   let holdCreate
   let holdResolver
   let holdProgress
+  let holdPreview
   let holdPark
   let applySent = false
   const calls = []
@@ -181,10 +182,13 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       return reply({ chat_id: id })
     }
     if (path === '/platform/check') return reply(platform.available || platform.unfinished_update ? platform : { state: 'up_to_date' })
-    if (path.startsWith('/platform/update-preview?')) return reply({
-      actionable: true, plan_id: 'reviewed-plan', target_sha: previewTarget || platform.checked_target_sha || reviewedTarget,
-      current_sha: 'a'.repeat(40), activation, conflict_paths: overlaps ? ['overlap.js'] : [],
-    })
+    if (path.startsWith('/platform/update-preview?')) {
+      if (holdPreview) { const held = holdPreview; holdPreview = null; return held }
+      return reply({
+        actionable: true, plan_id: 'reviewed-plan', target_sha: previewTarget || platform.checked_target_sha || reviewedTarget,
+        current_sha: 'a'.repeat(40), activation, conflict_paths: overlaps ? ['overlap.js'] : [],
+      })
+    }
     if (path === '/platform/park-for-agent') {
       platform = { ...platform, state: 'conflict', available: false,
         unfinished_update: { stage: 'resolve', action: 'restart', target_sha: reviewedTarget } }
@@ -249,6 +253,11 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   return { view, settings, client, update: () => update, calls, opened, repairRequests, sentRepairs, prompts, missingChats,
     setPlatform: value => { platform = { checked_target_sha: reviewedTarget, ...value } },
     setRebuild: value => { rebuild = value },
+    holdPreview: () => {
+      let release
+      holdPreview = new Promise(resolve => { release = resolve })
+      return (body, status) => release(reply(body, status))
+    },
     holdProgress: () => {
       let release
       holdProgress = new Promise(resolve => { release = resolve })
@@ -681,6 +690,24 @@ test('an older host-maintenance review cannot start a repair after the release c
   assert.equal(repairRequests.size, 0)
   assert.equal(sentRepairs.size, 0)
   assert.equal(button('Fix with an agent'), undefined)
+})
+
+test('a rollback arriving while the preview loads cannot show a repair action without a review', async () => {
+  const { update, view, button, setPlatform, holdPreview, sentRepairs } = controllerFixture({
+    state: 'available', available: true,
+  })
+  await act(async () => {})
+  const finishPreview = holdPreview()
+  click(button('Review update'))
+  await act(async () => {})
+  setPlatform({ state: 'rolled_back', available: true, rollback_target_sha: reviewedTarget })
+  await act(async () => { await update().refreshUpdateStatus() })
+  assert.ok(view.container.querySelector('[role="dialog"]'))
+  assert.equal(button('Fix with an agent'), undefined)
+  await act(async () => { finishPreview({ detail: 'Preview unavailable' }, 503) })
+  assert.equal(button('Fix with an agent'), undefined)
+  assert.ok(button('Try again'))
+  assert.equal(sentRepairs.size, 0)
 })
 
 test('a review for a different release offers reconciliation, not a dead repair button', async () => {

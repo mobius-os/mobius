@@ -4076,7 +4076,7 @@ def cancel_unfinished_update(
 
 def bind_update_operation(
   target_sha: str, operation: dict, repo: Path = PLATFORM_REPO,
-  *, replacing: dict | None = None,
+  *, replacing: dict | None = None, publish: Callable[[], None] | None = None,
 ) -> None:
   """Bind the container replacement that is to confirm a prepared update.
 
@@ -4086,6 +4086,10 @@ def bind_update_operation(
   operation, or bound to ``replacing``, a binding the caller observed after
   the controller proved no replacement was running. A concurrent Finish that
   bound first therefore wins, and the other is refused before it publishes.
+
+  A host dispatch publishes its atomic inbox request under this same lock.
+  A reader proving the operation ended must see either the old binding or
+  the new binding after publication, not the gap between them.
   """
   bound = _valid_operation(operation)
   if bound is None:
@@ -4100,6 +4104,12 @@ def bind_update_operation(
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
     _write_prepared_update(PreparedUpdate(**{**record, "operation": bound}))
+    if publish is not None:
+      try:
+        publish()
+      except Exception:
+        _write_prepared_update(record)
+        raise
 
 
 def late_edits_pending() -> bool:
@@ -7029,25 +7039,33 @@ async def finish_platform_overlay_update(
   return await asyncio.shield(admitted)
 
 
-def _reconcile_lock_held() -> bool:
-  """Whether a live process holds RECONCILE_LOCK, without taking ownership.
+@contextlib.contextmanager
+def observe_reconcile_state():
+  """Read without retiring progress or waiting for the writer's lock.
 
-  A shared probe never retires a record (``_reconcile_flock`` does), so a
-  read-only check can tell a running operation from a dead one.
+  False means the evidence is not stable and cannot authorize a write.
+  A known binding implies the lock file already exists: creating a binding
+  and publishing its host request both require the writer's lock.
   """
   try:
     fd = os.open(str(RECONCILE_LOCK), os.O_RDONLY)
   except FileNotFoundError:
-    return False
+    yield True
+    return
   try:
     try:
       fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
-      return True
-    fcntl.flock(fd, fcntl.LOCK_UN)
-    return False
+      yield False
+    else:
+      yield True
   finally:
     os.close(fd)
+
+
+def _reconcile_lock_held() -> bool:
+  with observe_reconcile_state() as stable:
+    return not stable
 
 
 def overlay_finish_check(operation_id: str) -> int:

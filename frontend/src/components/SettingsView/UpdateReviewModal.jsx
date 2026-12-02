@@ -166,9 +166,12 @@ export default function UpdateReviewModal({
   const progressLabel = observing ? 'Confirming the request. No second update will be sent…' : rebuilding ? 'Starting the reviewed system update…'
     : `${phaseLabel} ${elapsedLabel(applyElapsed)}`
   const needsRestart = activation?.level === 'server_restart'
-  const repairReason = (resultState === 'conflict' || nothingToApply) ? null : platformUpdateRepairReason({
-    preview, platform: { ...platform, state: resultState || platform?.state }, error: applyError, errorCode: applyErrorCode,
-  })
+  const hasVerifiedReview = !!preview && !loading && !loadError
+  const repairReason = hasVerifiedReview && (
+    (resultState === 'conflict' || nothingToApply) ? null : platformUpdateRepairReason({
+      preview, platform: { ...platform, state: resultState || platform?.state }, error: applyError, errorCode: applyErrorCode,
+    })
+  )
   useEffect(() => {
     // Result and repair actions can be rendered while the request owner is
     // still settling its phase. Wait for the action to become enabled before
