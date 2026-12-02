@@ -14,7 +14,7 @@ const { default: ProjectWorkspace } = await vite.ssrLoadModule(
 
 after(() => vite.close())
 
-function renderWorkspace(props = {}, status) {
+function renderWorkspace(props = {}, status, projectFields = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -24,6 +24,7 @@ function renderWorkspace(props = {}, status) {
     name: 'Research notes',
     project_type: 'blank',
     chats: [],
+    ...projectFields,
   }
   return renderToStaticMarkup(
     React.createElement(
@@ -181,6 +182,14 @@ test('theme belongs beside Files, and collaboration and activity remain distinct
   assert.match(markup, /aria-label="(?:Collaborate|Share project)"/)
   assert.match(markup, /aria-label="Project activity"/)
   assert.doesNotMatch(markup, /No uncommitted changes|Checking local changes/)
+})
+
+
+test('a live copy shows its sync with the sharer instead of Share', () => {
+  const markup = renderWorkspace({}, undefined, { template: { live_copy: { from_handle: 'ana' } } })
+  assert.match(markup, /Syncing with @ana/)
+  assert.doesNotMatch(markup, /aria-label="Share project"/)
+  assert.match(markup, /aria-label="Project activity"/)
 })
 
 

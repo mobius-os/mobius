@@ -78,7 +78,10 @@ from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
 # 2: each app grant carries its own sites ({"id", "sites", "paused"}); version 1
@@ -189,6 +192,18 @@ MAX_REQUESTS = 200
 MAX_REQUESTS_PER_APP = 10
 # Where an agent refused a key, or a site for it, asks the owner instead.
 AGENT_ASK = "the request_key tool"
+# What a locked key tells an agent. The owner types the vault password only
+# in Settings › Keys, so no card an agent writes can collect it.
+AGENT_UNLOCK = ("ask the owner to unlock it with the request_key tool (key, reason, sites): it shows "
+                "them an Unlock card. Never ask for the vault password yourself")
+# How long one unlock lets a locked key be used before it locks itself again.
+UNLOCK_SECS = 3600
+# Anyone who can read the vault's files can try passwords against lock.json
+# offline, so the password is long and every guess costs Argon2id's memory.
+MIN_LOCK_PASSWORD = 10
+MAX_LOCK_PASSWORD = 1024
+LOCK_KDF = {"name": "argon2id", "iterations": 8, "lanes": 4, "memory_kib": 128 * 1024}
+LOCK_INFO = b"mobius-vault-lock-v1"
 MAX_REASON = 300
 # The sites one ask may list, as stored: ten asks from one app stay small.
 MAX_ASK_SITES_BYTES = 8 * 1024
@@ -1559,6 +1574,106 @@ def _atomic_write(path: Path, data: bytes) -> None:
     raise
 
 
+class KeyLocked(VaultError):
+  """A locked key that is not unlocked right now (HTTP 423)."""
+
+  def __init__(self, name: str) -> None:
+    super().__init__(423, f"{name} is locked. The owner unlocks it in Settings › Keys.")
+
+
+class KeyLock:
+  """The owner's vault password, and the lock it opens.
+
+  The lock is an X25519 key pair. Its public half is stored plainly, so any
+  trusted caller can lock a key or replace a locked key's value without the
+  password. Its private half is stored only wrapped under a key derived from
+  the password (Argon2id), so nothing on disk, and no one with the vault's
+  files or its master key, can open a locked key. The vault holds the
+  private half only while it opens what one unlock asks for, then drops it.
+
+  Changing the password rewraps the same private half, so no locked key is
+  resealed. ``lock.json`` is absent until the owner sets a password.
+  """
+
+  def __init__(self, path: Path) -> None:
+    self.path = path
+    self._stored = json.loads(path.read_bytes()) if path.exists() else None
+    # One guess at a time: each one holds Argon2id's memory, and guesses in
+    # parallel would only speed up guessing.
+    self._deriving = threading.Lock()
+
+  @property
+  def is_set(self) -> bool:
+    return self._stored is not None
+
+  def _public(self) -> X25519PublicKey:
+    if self._stored is None:
+      raise VaultError(409, "Set a vault password in Settings › Keys before locking a key.")
+    return X25519PublicKey.from_public_bytes(base64.b64decode(self._stored["public"]))
+
+  @staticmethod
+  def _box(shared: bytes, ephemeral: bytes, public: bytes) -> AESGCM:
+    return AESGCM(HKDF(hashes.SHA256(), 32, salt=None, info=LOCK_INFO + ephemeral + public).derive(shared))
+
+  def seal(self, value: bytes, bound_to: bytes) -> dict:
+    """``value`` sealed so only the password opens it."""
+    public = self._public()
+    ephemeral = X25519PrivateKey.generate()
+    ephemeral_bytes = ephemeral.public_key().public_bytes_raw()
+    nonce = secrets.token_bytes(12)
+    sealed = self._box(ephemeral.exchange(public), ephemeral_bytes, public.public_bytes_raw()).encrypt(
+      nonce, value, bound_to)
+    return {"locked": base64.b64encode(ephemeral_bytes).decode(),
+            "nonce": base64.b64encode(nonce).decode(), "sealed": base64.b64encode(sealed).decode()}
+
+  @classmethod
+  def open(cls, private: X25519PrivateKey, part: dict, bound_to: bytes) -> bytes:
+    try:
+      ephemeral = base64.b64decode(part["locked"])
+      box = cls._box(private.exchange(X25519PublicKey.from_public_bytes(ephemeral)), ephemeral,
+                     private.public_key().public_bytes_raw())
+      return box.decrypt(base64.b64decode(part["nonce"]), base64.b64decode(part["sealed"]), bound_to)
+    except (InvalidTag, binascii.Error, KeyError, TypeError, ValueError):
+      raise VaultError(500, "This key can't be decrypted.")
+
+  @staticmethod
+  def _kek(password: str, kdf: dict) -> AESGCM:
+    derived = Argon2id(salt=base64.b64decode(kdf["salt"]), length=32, iterations=kdf["iterations"],
+                       lanes=kdf["lanes"], memory_cost=kdf["memory_kib"]).derive(password.encode())
+    return AESGCM(derived)
+
+  def private_for(self, password) -> X25519PrivateKey:
+    """The lock's private half, or a refusal when ``password`` is not the vault password."""
+    if self._stored is None:
+      raise VaultError(409, "No vault password is set.")
+    if not isinstance(password, str) or not password:
+      raise VaultError(400, "Give the vault password.")
+    stored = self._stored
+    with self._deriving:
+      try:
+        raw = self._kek(password[:MAX_LOCK_PASSWORD], stored["kdf"]).decrypt(
+          base64.b64decode(stored["nonce"]), base64.b64decode(stored["wrapped"]), LOCK_INFO)
+      except InvalidTag:
+        raise VaultError(403, "That isn't the vault password.")
+    return X25519PrivateKey.from_private_bytes(raw)
+
+  def set_password(self, password, private: X25519PrivateKey | None) -> None:
+    """Wrap ``private`` (a new lock when None) under ``password`` and save it."""
+    if not isinstance(password, str) or len(password) < MIN_LOCK_PASSWORD:
+      raise VaultError(400, f"Use a vault password of at least {MIN_LOCK_PASSWORD} characters.")
+    if len(password) > MAX_LOCK_PASSWORD:
+      raise VaultError(400, f"Use a vault password of at most {MAX_LOCK_PASSWORD} characters.")
+    private = private or X25519PrivateKey.generate()
+    kdf = {**LOCK_KDF, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
+    nonce = secrets.token_bytes(12)
+    with self._deriving:
+      wrapped = self._kek(password, kdf).encrypt(nonce, private.private_bytes_raw(), LOCK_INFO)
+    stored = {"version": 1, "kdf": kdf, "public": base64.b64encode(private.public_key().public_bytes_raw()).decode(),
+              "nonce": base64.b64encode(nonce).decode(), "wrapped": base64.b64encode(wrapped).decode()}
+    _atomic_write(self.path, json.dumps(stored, indent=1, sort_keys=True).encode())
+    self._stored = stored
+
+
 class Vault:
   """The encrypted key store, its grants, its counters and its logs.
 
@@ -1587,6 +1702,15 @@ class Vault:
     self._last_stamp_ms = 0
     self._prepare_folder()
     self._aead = AESGCM(self._load_master_key())
+    self.lock = KeyLock(data_dir / "lock.json")
+    # What unlocks opened, in memory only: per key, when it locks again and
+    # each locked part's value by the nonce it was sealed with, so a value
+    # replaced or a key deleted and made again never matches a stale entry.
+    self._unlocked: dict[str, dict] = {}
+    # Locked values sealed by the running ``put_key`` (nonce -> value), so a
+    # value saved while its key is unlocked stays usable for the rest of the
+    # unlock: an app refreshing its token must not lock itself out.
+    self._fresh_seals: dict[str, str] | None = None
     records, migrated = self._load_records()
     if migrated:
       self._write_store(records)
@@ -1759,12 +1883,18 @@ class Vault:
     rewrites nothing). ``#`` is in no name, so no two parts share one."""
     return (name if part == VALUE_PART else f"{name}#{part}").encode()
 
-  def _seal_part(self, name: str, meta: dict, value: str) -> dict:
-    """A stored part: a secret one sealed, a plain one as text."""
+  def _seal_part(self, name: str, meta: dict, value: str, *, locked: bool = False) -> dict:
+    """A stored part: a secret one sealed (to the vault password's lock when
+    the key is ``locked``), a plain one as text."""
     if not meta["secret"]:
       if "\n" in value or "\r" in value:
         raise VaultError(400, f"Part {meta['name']} isn't secret, so it is one line.")
       return {**meta, "text": value}
+    if locked:
+      sealed = self.lock.seal(value.encode(), self._sealed_for(name, meta["name"]))
+      if self._fresh_seals is not None:
+        self._fresh_seals[sealed["nonce"]] = value
+      return {**meta, **sealed, "multiline": "\n" in value or "\r" in value}
     nonce = secrets.token_bytes(12)
     sealed = self._aead.encrypt(nonce, value.encode(), self._sealed_for(name, meta["name"]))
     return {**meta, "nonce": base64.b64encode(nonce).decode(), "sealed": base64.b64encode(sealed).decode(),
@@ -1774,6 +1904,13 @@ class Vault:
   def _open_part(self, name: str, part: dict) -> str:
     if not part.get("secret"):
       return part["text"]
+    if part.get("locked"):
+      held = self._unlocked.get(name)
+      value = (held["values"].get(part.get("nonce"))
+               if held is not None and held["until"] > time.monotonic() else None)
+      if value is None:
+        raise KeyLocked(name)
+      return value
     try:
       nonce = base64.b64decode(part["nonce"])
       sealed = base64.b64decode(part["sealed"])
@@ -1788,9 +1925,10 @@ class Vault:
     return self._open_part(name, stored)
 
   def _opens(self, name: str, record: dict) -> bool:
+    """Whether the master key opens what it sealed (a locked part needs the password)."""
     try:
       for part in record["parts"]:
-        if part.get("secret"):
+        if part.get("secret") and not part.get("locked"):
           self._open_part(name, part)
     except VaultError:
       return False
@@ -1802,6 +1940,8 @@ class Vault:
     with self._lock:
       records = {name: dict(record) for name, record in self._records.items()}
       stats = {name: dict(item) for name, item in self._stats.items()}
+      unlocked = {name: self._unlocked_until(name, record) for name, record in records.items()
+                  if record.get("locked")}
     return [
       {
         "name": name,
@@ -1814,12 +1954,14 @@ class Vault:
         "multiline": bool((_part(record, VALUE_PART) or {}).get("multiline")),
         # Plain parts (an id, a region) show their text; secret ones never do.
         "parts": [_listed_part(part) for part in record["parts"]],
+        "locked": bool(record.get("locked")),
+        "unlocked_until": unlocked.get(name),
         **stats.get(name, _empty_stats()),
       }
       for name, record in sorted(records.items())
     ]
 
-  def put_key(self, name: str, body: dict, *, actor: str = "owner") -> dict:
+  def put_key(self, name: str, body: dict, *, actor: str = "owner", open_unlock: bool = False) -> dict:
     """Create or update a key.
 
     An update changes only what it names: an omitted ``inject`` or ``grants``
@@ -1848,6 +1990,11 @@ class Vault:
     itself by creating the key: once the owner or an agent supplies the value,
     the key is the owner's, and the app uses it only if the owner grants it.
 
+    Once a vault password is set, every new key starts locked; ``password``,
+    when given, must be that password (the owner confirming a new key), and
+    the key then starts its hour unlocked (``open_unlock``), so the owner
+    who just typed the password is not asked for it again at once.
+
     ``actor`` is who made the change, as the server attested it, for the audit
     log. An agent may set keys up and take access away, but switching agent
     use back on and letting an app use a key, or reach more sites, are the
@@ -1855,6 +2002,45 @@ class Vault:
     """
     validate_name(name)
     origin = validate_origin(body["origin"]) if body.get("origin") is not None else None
+    if body.get("password") is not None:
+      # The owner confirms a new key with the vault password (Settings); a
+      # wrong one saves nothing. Checked before the store is held: it is slow.
+      self.lock.private_for(body["password"])
+      open_unlock = True
+    with self._lock:
+      outer = self._fresh_seals is None
+      if outer:
+        self._fresh_seals = {}
+      try:
+        result = self._put_key(name, body, origin, actor=actor)
+        if outer:
+          self._carry_unlock(name, created=result["created"], open_unlock=open_unlock, actor=actor)
+        return result
+      finally:
+        if outer:
+          self._fresh_seals = None
+
+  def _carry_unlock(self, name: str, *, created: bool, open_unlock: bool, actor: str) -> None:
+    """After a saved change (with ``_lock`` held): start the hour's unlock
+    when the owner confirmed the save with the password (``open_unlock``),
+    or keep an unlocked existing key unlocked across a value saved
+    meanwhile. A key just created never inherits an earlier unlock."""
+    if not self._fresh_seals:
+      return
+    held = self._unlocked.get(name)
+    live = held is not None and held["until"] > time.monotonic() and not created
+    if open_unlock:
+      until = time.time() + UNLOCK_SECS
+      self._unlocked[name] = {
+        "until": time.monotonic() + UNLOCK_SECS,
+        "until_text": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until)),
+        "values": {**(held["values"] if live else {}), **self._fresh_seals},
+      }
+      self.log_event(name, actor, "unlocked", reason=f"saved with the vault password, for {UNLOCK_SECS // 60} minutes")
+    elif live:
+      held["values"].update(self._fresh_seals)
+
+  def _put_key(self, name: str, body: dict, origin: dict | None, *, actor: str) -> dict:
     with self._change():
       existing = self._records.get(name)
       if existing is not None and body.get("create_only"):
@@ -1865,7 +2051,23 @@ class Vault:
         raise VaultError(409, f"{name} changed since it was loaded; review it again.")
       if existing is None and len(self._records) >= MAX_KEYS:
         raise VaultError(400, f"The vault holds at most {MAX_KEYS} keys.")
-      parts, new_values, short_secrets = self._parts_after(name, existing, body)
+      locked = bool(existing and existing.get("locked"))
+      locking = False
+      if body.get("locked") is not None:
+        if not isinstance(body["locked"], bool):
+          raise VaultError(400, "A key is locked or not: true or false.")
+        if locked and not body["locked"]:
+          raise VaultError(403, f"Unlocking {name} for good needs the vault password.")
+        locking = body["locked"] and not locked
+      if existing is None and self.lock.is_set:
+        # Once a vault password is set, every new key starts locked, whoever
+        # saves it: only the password takes the lock off.
+        locking = True
+      parts, new_values, short_secrets = self._parts_after(name, existing, body, locked=locked)
+      if locking:
+        # Sealed to the lock: from now on only the vault password opens it.
+        parts = [self._seal_part(name, _part_meta(part, part), self._open_part(name, part), locked=True)
+                 if part["secret"] else part for part in parts]
       if body.get("inject") is not None:
         inject = validate_inject(body["inject"])
       elif existing is not None:
@@ -1902,6 +2104,8 @@ class Vault:
         "updated_at": now,
         "revision": existing.get("revision", 0) + 1 if existing else 1,
       }
+      if locked or locking:
+        self._records[name]["locked"] = True
       if kept_origin:
         self._records[name]["origin"] = kept_origin
         self._drop_orphaned_origin(self._records[name])
@@ -1910,9 +2114,12 @@ class Vault:
                   if item["key"] == name and _sites_covered(asker_grant(grants, item), item["sites"])]:
         del self._requests[rid]
       self._audit_change(name, actor, "added" if existing is None else "updated")
+      if locking:
+        self._audit_change(name, actor, "locked")
     return {"name": name, "created": existing is None}
 
-  def _parts_after(self, name: str, existing: dict | None, body: dict) -> tuple[list[dict], bool, list[str]]:
+  def _parts_after(self, name: str, existing: dict | None, body: dict,
+                   *, locked: bool) -> tuple[list[dict], bool, list[str]]:
     """The key's parts once ``body`` is applied, whether it changed a value,
     and which new secret values are shorter than ``MIN_SENT_SECRET``. An item
     without a value changes only an existing part's label, or makes it
@@ -1944,12 +2151,12 @@ class Vault:
           # being secret only when the same change gives its value again.
           raise VaultError(400, f"Part {meta['name']} becomes plain only with its value given again.")
         relabelled.append(meta["name"])
-        current[meta["name"]] = (self._seal_part(name, meta, self._open_part(name, before))
+        current[meta["name"]] = (self._seal_part(name, meta, self._open_part(name, before), locked=locked)
                                  if meta["secret"] != before["secret"] else {**before, "label": meta["label"]})
         continue
       value = validate_value(item.get("value"))
       named.append(meta["name"])
-      current[meta["name"]] = self._seal_part(name, meta, value)
+      current[meta["name"]] = self._seal_part(name, meta, value, locked=locked)
       if meta["secret"] and len(value) < MIN_SENT_SECRET:
         short_secrets.append(meta["name"])
     removed = body.get("remove_parts") or []
@@ -2066,6 +2273,7 @@ class Vault:
     else:
       del self._records[name]
       self._stats.pop(name, None)
+      self._unlocked.pop(name, None)
     return not others
 
   def erase_owned(self, app_id: int) -> list[str]:
@@ -2094,6 +2302,7 @@ class Vault:
       if self._records.pop(name, None) is None:
         return False
       self._stats.pop(name, None)
+      self._unlocked.pop(name, None)
       self._audit_change(name, actor, "revoked")
     return True
 
@@ -2103,7 +2312,8 @@ class Vault:
 
     Apps are refused here as well as by the server: lending a key to an app
     means using it on the app's behalf, never handing it over. A key whose
-    Agents switch is off is kept from agents for reading as well as use.
+    Agents switch is off is kept from agents for reading as well as use. A
+    locked key is read only while it is unlocked, and never by an agent.
     """
     validate_name(name)
     _part_name(part, "A read")
@@ -2115,14 +2325,125 @@ class Vault:
       record = self._records.get(name)
       if record is None:
         raise VaultError(404, f"No key named {name}")
-      refused = caller[0] == "agent" and not record["grants"].get("agents")
+      if caller[0] == "agent" and record.get("locked"):
+        refused = "locked keys are never read by agents"
+      elif caller[0] == "agent" and not record["grants"].get("agents"):
+        refused = "agents are switched off for this key"
+      else:
+        refused = None
       value = None if refused else self._open(name, record, part)
     if refused:
-      self.log_event(name, caller_text(caller), "denied", status=403,
-                     reason="agents are switched off for this key")
-      raise VaultError(403, "Agents are switched off for this key in Settings › Keys.")
+      self.log_event(name, caller_text(caller), "denied", status=403, reason=refused)
+      raise VaultError(403, f"{name} is locked: agents may use it while it is unlocked, never read it."
+                       if record.get("locked") else "Agents are switched off for this key in Settings › Keys.")
     self.log_event(name, caller_text(caller), "revealed", reason=None if part == VALUE_PART else f"part {part}")
     return value
+
+  # -- the vault password and locked keys ------------------------------------
+
+  def lock_status(self) -> dict:
+    return {"password_set": self.lock.is_set, "unlock_minutes": UNLOCK_SECS // 60,
+            "min_password": MIN_LOCK_PASSWORD}
+
+  def set_lock_password(self, body: dict, *, actor: str) -> dict:
+    """Set the vault password, or change it given the current one.
+
+    Changing it keeps the same lock, so every locked key stays locked and
+    opens with the new password. Without the current password a password can
+    be replaced only while no key is locked (a forgotten password: delete the
+    locked keys, then set a new one), since a new lock opens no old seal.
+    """
+    password, current = body.get("password"), body.get("current_password")
+    if self.lock.is_set and current is not None:
+      self.lock.set_password(password, self.lock.private_for(current))
+      outcome = "vault password changed"
+    else:
+      # Held so no key is locked under the old lock while it is replaced.
+      with self._lock:
+        if self.lock.is_set and any(record.get("locked") for record in self._records.values()):
+          raise VaultError(403, "Give the current vault password: some keys are locked with it.")
+        replacing = self.lock.is_set
+        self.lock.set_password(password, None)
+      outcome = "vault password replaced" if replacing else "vault password set"
+    self.log_event("(vault)", actor, outcome)
+    return self.lock_status()
+
+  def check_password(self, password, *, actor: str, purpose: str) -> dict:
+    """Whether ``password`` is the vault password, for ``purpose`` (audited),
+    such as opening Settings › Keys."""
+    try:
+      self.lock.private_for(password)
+    except VaultError as exc:
+      if exc.status == 403:
+        self.log_event("(vault)", actor, "denied", status=403, reason=f"wrong vault password ({purpose})")
+      raise
+    self.log_event("(vault)", actor, purpose)
+    return {"ok": True}
+
+  def _unlocked_until(self, name: str, record: dict) -> str | None:
+    """When a locked key locks again, while every locked part is unlocked."""
+    held = self._unlocked.get(name)
+    if held is None or held["until"] <= time.monotonic():
+      return None
+    if any(part.get("nonce") not in held["values"] for part in record["parts"] if part.get("locked")):
+      return None
+    return held["until_text"]
+
+  def unlock_key(self, name: str, password, *, actor: str, for_good: bool = False) -> dict:
+    """Open a locked key with the vault password: for ``UNLOCK_SECS``, kept
+    in memory only, or ``for_good`` (resealed under the master key)."""
+    validate_name(name)
+    with self._lock:
+      record = self._records.get(name)
+      if record is None:
+        raise VaultError(404, f"No key named {name}")
+      if not record.get("locked"):
+        raise VaultError(409, f"{name} isn't locked.")
+    try:
+      # Slow on purpose, so outside the store's lock.
+      private = self.lock.private_for(password)
+    except VaultError as exc:
+      if exc.status == 403:
+        self.log_event(name, actor, "denied", status=403, reason="wrong vault password")
+      raise
+    with self._change():
+      record = self._records.get(name)
+      if record is None or not record.get("locked"):
+        raise VaultError(409, f"{name} changed while it was being unlocked; try again.")
+      values = {part["nonce"]: KeyLock.open(private, part, self._sealed_for(name, part["name"])).decode()
+                for part in record["parts"] if part.get("locked")}
+      if for_good:
+        parts = [self._seal_part(name, _part_meta(part, part), values[part["nonce"]])
+                 if part.get("locked") else part for part in record["parts"]]
+        self._records[name] = {**{k: v for k, v in record.items() if k != "locked"}, "parts": parts,
+                               "updated_at": _now(), "revision": record.get("revision", 0) + 1}
+        self._unlocked.pop(name, None)
+        self._audit_change(name, actor, "unlocked for good")
+        return {"name": name, "locked": False, "unlocked_until": None}
+      until = time.time() + UNLOCK_SECS
+      until_text = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))
+      self._unlocked[name] = {"until": time.monotonic() + UNLOCK_SECS, "until_text": until_text,
+                              "values": values}
+    self.log_event(name, actor, "unlocked", reason=f"for {UNLOCK_SECS // 60} minutes")
+    return {"name": name, "locked": True, "unlocked_until": until_text}
+
+  def relock_key(self, name: str, *, actor: str) -> dict:
+    """Lock an unlocked key again now, before its hour is up."""
+    validate_name(name)
+    with self._lock:
+      if name not in self._records:
+        raise VaultError(404, f"No key named {name}")
+      held = self._unlocked.pop(name, None)
+    if held is not None:
+      self.log_event(name, actor, "locked again")
+    return {"name": name, "locked": True, "unlocked_until": None}
+
+  def drop_expired_unlocks(self) -> None:
+    """Forget what unlocks opened once their time is up (or the key is gone)."""
+    now = time.monotonic()
+    with self._lock:
+      for name in [n for n, held in self._unlocked.items() if held["until"] <= now or n not in self._records]:
+        del self._unlocked[name]
 
   # -- access requests (the handshake) ---------------------------------------
 
@@ -2290,6 +2611,8 @@ class Vault:
         item["chat_id"] = chat if isinstance(chat, str) and chat else None
         record = self._records.get(item["key"])
         item["key_exists"] = record is not None
+        # Agents never read a locked key: its card says so.
+        item["key_locked"] = bool(record and record.get("locked"))
         item["key_origin"] = dict(record["origin"]) if record is not None and record.get("origin") else None
         item["granted"] = record is not None and asker_grant(record["grants"], item) is not None
         # Whether Allow also sets how the key is sent (its card shows the new
@@ -2326,10 +2649,20 @@ class Vault:
     can't be approved until it is.
 
     Only the owner's own answer approves (``actor`` ``owner``); the server
-    refuses everyone else too.
+    refuses everyone else too. Once a vault password is set, a new key's
+    answer carries it (``password``), and the key is saved locked.
     """
     if actor != "owner":
       raise VaultError(403, "Only the owner can answer a key request, from Settings › Keys.")
+    if self.lock.is_set and (body.get("value") is not None or body.get("parts") is not None):
+      # A new key, pasted on the card: confirmed with the vault password like
+      # one added in Settings. Checked before the store is held (it is slow).
+      if not body.get("password"):
+        raise VaultError(403, "Enter your vault password to save a new key.")
+      self.lock.private_for(body["password"])
+      confirmed = True
+    else:
+      confirmed = False
     with self._change():
       request = self._requests.get(request_id)
       if request is None:
@@ -2372,7 +2705,7 @@ class Vault:
       put = {"grants": grants, "inject": inject}
       if existing is None:
         put.update(_new_key_parts(request, body))
-      result = self.put_key(name, put, actor=actor)
+      result = self.put_key(name, put, actor=actor, open_unlock=confirmed)
       self._requests.pop(request_id, None)
       self._audit_change(name, actor, f"granted {_asker_label(request)}")
     return {**result, "granted": request["app"] if not for_agents else "agents"}
@@ -2758,7 +3091,7 @@ def _single_value(record: dict) -> bool:
   sent in a header or a query parameter."""
   parts = record.get("parts") or []
   return (len(parts) == 1 and parts[0]["name"] == VALUE_PART and parts[0].get("secret")
-          and record["inject"]["type"] in ("header", "query"))
+          and record["inject"]["type"] in ("header", "query") and not record.get("locked"))
 
 
 def _store_payload(records: dict) -> dict:
@@ -3146,6 +3479,20 @@ class VaultHandler(BaseHTTPRequestHandler):
       part = query.get("part") or VALUE_PART
       answer = {"name": parts[1], "value": vault.reveal(parts[1], caller, part)}
       self._send_json(200, answer if part == VALUE_PART else {**answer, "part": part})
+    elif method == "GET" and parts == ["lock"]:
+      self._send_json(200, vault.lock_status())
+    elif method == "POST" and parts == ["lock", "check"]:
+      body = self._json_body()
+      self._send_json(200, vault.check_password(body.get("password"), actor=self._manager(),
+                                                purpose="opened Settings › Keys"))
+    elif method == "PUT" and parts == ["lock", "password"]:
+      self._send_json(200, vault.set_lock_password(self._json_body(), actor=self._manager()))
+    elif method == "POST" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "unlock":
+      body = self._json_body()
+      self._send_json(200, vault.unlock_key(parts[1], body.get("password"), actor=self._manager(),
+                                            for_good=body.get("for_good") is True))
+    elif method == "POST" and len(parts) == 3 and parts[0] == "keys" and parts[2] == "relock":
+      self._send_json(200, vault.relock_key(parts[1], actor=self._manager()))
     elif method == "GET" and parts == ["usage"]:
       limit = int(query.get("limit") or 100)
       self._send_json(200, {"usage": vault.usage(key=query.get("key") or None, limit=limit)})
@@ -3240,6 +3587,8 @@ class VaultHandler(BaseHTTPRequestHandler):
         if isinstance(exc, GrantRefusal) and caller_label.split(":", 1)[0] == "agent":
           # Agents do not widen a key themselves: the owner answers a card.
           answer["ask"] = AGENT_ASK
+        elif isinstance(exc, KeyLocked) and caller_label.split(":", 1)[0] == "agent":
+          answer["ask"] = AGENT_UNLOCK
         self._send_json(exc.status, answer, denied=True)
         return
       self._relay(logged_name, caller_label, request, body, loan.echoes(*_minted(loan, request, bearer)), started, deadline)
@@ -3542,6 +3891,7 @@ def serve(data_dir: Path, parent_pid: int | None) -> None:
   while not stop.wait(2):
     if parent_pid and os.getppid() != parent_pid:
       break
+    vault.drop_expired_unlocks()
   server.shutdown()
   remove_own_socket(socket_path, bound)
 

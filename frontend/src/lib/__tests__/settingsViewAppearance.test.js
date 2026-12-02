@@ -243,7 +243,8 @@ test('new provider connections use the curated unattended defaults', () => {
   assert.match(view, /codex: 'gpt-5\.6-terra'/)
   assert.match(view, /authProvidersAtStartRef\.current = new Set\(configuredProvidersRef\.current\)/)
   assert.match(view, /const newlyConnected = !providersBefore\.has\(provider\)/)
-  assert.match(view, /providersBefore\.size === 0[\s\S]*connectedRow[\s\S]*enabled: false/)
+  // The first-connection rule (it alone stays enabled) is rowsAfterConnect's, tested with it.
+  assert.match(view, /rowsAfterConnect\(current, \{[\s\S]*\}, \{ first: providersBefore\.size === 0 \}\)/)
   assert.match(view, /const onProviderConnected = useCallback\(async \(provider\)/)
   assert.match(view, /await persistBackgroundAgents\([\s\S]*providersBefore\.size === 0 \? \{ provider \} : \{\}/)
   assert.match(view, /api\.settings\.save\(\{[\s\S]*\.\.\.companionSettings,[\s\S]*background_agents: payload/)
@@ -333,4 +334,8 @@ test('every Settings layout scrolls its last rows clear of the device bottom bar
   for (const padding of paddings) {
     assert.match(padding, /var\(\s*--shell-bottom-inset,\s*env\(safe-area-inset-bottom,\s*0px\)\s*\)/)
   }
+})
+
+test('AI providers shows the Möbius logo through the shared colour mark, not a Settings-only override', () => {
+  assert.doesNotMatch(css, /\.csp__mobius-logo/)
 })

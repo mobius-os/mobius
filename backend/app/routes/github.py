@@ -49,6 +49,7 @@ from app import (
   app_git,
   contribution_assignments,
   contribution_attention,
+  contribution_choices,
   contribution_lifecycle as lifecycle,
   contribution_lifecycle_moves as lifecycle_moves,
   contribution_runtime,
@@ -1296,6 +1297,8 @@ class AutopilotCompleteBody(BaseModel):
 class AutopilotEscalateBody(BaseModel):
   run_id: str | None = None
   message: str = ""
+  # Points the round cannot decide alone, each with its options (contribution_choices).
+  choices: contribution_choices.Choices | None = None
 
 
 class AutopilotToggleBody(BaseModel):
@@ -1312,6 +1315,9 @@ class AutopilotToggleBody(BaseModel):
   # grant needs it: the confirmation covers exactly this head, and the route
   # refuses to start if the pull request is at another one by then.
   head_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+  # The owner's answers to the choices the last hand-back carried, one per choice.
+  # Only a plain Resume takes them (autopilot_toggle checks).
+  picks: contribution_choices.Picks | None = None
 
 
 class ContributionStackLandRequest(BaseModel):
@@ -6004,10 +6010,12 @@ def _autopilot_source_allowlisted(
 
 async def _autopilot_escalate_and_notify(
   db: Session, app_id: int, record_id: str, owner_id: int, message: str,
+  choices: list[dict] | None = None,
 ) -> bool:
   """Release the claim, write the human_required attention to the ledger, and
   fire the single owner notification. The ONLY notification autopilot sends
-  besides merged/closed (which job.sh owns)."""
+  besides merged/closed (which job.sh owns). ``choices`` ride on the attention
+  for the owner to answer; the notification text is the same either way."""
   from app import contribution_autopilot as autopilot
 
   if not autopilot.escalate(db, app_id, record_id):
@@ -6027,6 +6035,8 @@ async def _autopilot_escalate_and_notify(
     "url": (record or {}).get("url") or "",
     "detected_at": _now_iso(),
   }
+  if choices:
+    attention["choices"] = choices
   await autopilot.set_ledger_attention(
     app_id, record_id, attention, needs_attention=True,
   )
@@ -6169,8 +6179,9 @@ async def autopilot_respond(
         db, app_id, record_id, run_id=run_id,
       )
       return {"status": "no_chat"}
+    claimed = verdict["row"]
     brief = _autopilot_round_brief(
-      app_id, record_id, row, attention, run_id,
+      app_id, record_id, claimed, attention, run_id,
     )
     started = await autopilot.spawn_round_turn(
       db, chat_id, title=f"Autopilot: {title}", content=brief, provider=provider,
@@ -6181,6 +6192,8 @@ async def autopilot_respond(
         db, app_id, record_id, run_id=run_id,
       )
       return {"status": "busy_retry"}
+    if claimed.owner_choices_json:
+      autopilot.consume_owner_choices(db, app_id, record_id, run_id=run_id)
     await autopilot.mirror_to_ledger(app_id, record_id)
     return {"status": "responding", "chat_id": chat_id, "run_id": run_id}
   except Exception:
@@ -6210,6 +6223,7 @@ def _autopilot_round_brief(
   References reviewer content by url/id rather than inlining it (untrusted text
   stays out of the brief), and carries no secrets — the agent uses its own
   AGENT_TOKEN. The endpoint paths + run_id are the round's whole action surface.
+  The one text it does carry is the owner's picks for a hand-back (quoted data).
   """
   repo = row.target_repo or "the repo"
   url = (
@@ -6233,6 +6247,7 @@ def _autopilot_round_brief(
     f"Detected event type: {att_type}\n"
     f"Detected event id: {att_id}\n"
     f"Where to look: {url}\n\n"
+    f"{contribution_choices.brief_section(row.owner_choices_json)}"
   )
   if row.push_mode == "ask":
     return header + _autopilot_ask_mode_instructions(base)
@@ -6671,6 +6686,9 @@ async def autopilot_escalate(
   await _autopilot_escalate_and_notify(
     db, app_id, record_id, owner_id,
     body.message or "Autopilot needs your input to continue.",
+    choices=(
+      contribution_choices.stored_choices(body.choices) if body.choices else None
+    ),
   )
   await autopilot.mirror_to_ledger(app_id, record_id)
   return {"status": "escalated"}
@@ -6703,6 +6721,9 @@ async def autopilot_toggle(
   from app import contribution_autopilot as autopilot
 
   _validate_submit_app(app_id, principal, db)
+  owner_choices = await _autopilot_resolve_owner_picks(
+    db, principal, app_id, record_id, body,
+  )
   started = False
   if _autopilot_follow_needs_owner(
     autopilot.get_row(db, app_id, record_id), body,
@@ -6712,7 +6733,9 @@ async def autopilot_toggle(
     row = _autopilot_apply_follow_change(db, app_id, record_id, change)
     started = change["grant"] is not None
   else:
-    row = autopilot.set_enabled(db, app_id, record_id, body.enabled)
+    row = autopilot.set_enabled(
+      db, app_id, record_id, body.enabled, owner_choices=owner_choices,
+    )
   if row is None:
     raise HTTPException(status_code=404, detail="No autopilot grant for this record.")
   if body.enabled and not started:
@@ -6728,6 +6751,46 @@ async def autopilot_toggle(
   return {
     "status": "ok", "enabled": row.enabled, "push_mode": row.push_mode or "auto",
   }
+
+
+async def _autopilot_resolve_owner_picks(
+  db: Session, principal: Principal, app_id: int, record_id: str,
+  body: AutopilotToggleBody,
+) -> list[dict] | None:
+  """The owner's answers to the choices on the record's hand-back, or None.
+
+  Picks are the owner's own instruction for the next round, so only the owner's
+  tap may carry them (never an agent bearer, nor an app token one minted), and
+  only a plain Resume of a grant that exists, checked against the choices the
+  ledger shows now. Anything else is refused before the grant changes.
+  """
+  from app import contribution_autopilot as autopilot
+  from app.routes.contribution_reviews import _require_owner_hands
+
+  if body.picks is None:
+    return None
+  _require_owner_hands(
+    principal, "Only you can choose how these points are fixed. An agent cannot.",
+  )
+  row = autopilot.get_row(db, app_id, record_id)
+  if row is None:
+    raise HTTPException(status_code=404, detail="No autopilot grant for this record.")
+  if not body.enabled or _autopilot_follow_needs_owner(row, body):
+    raise HTTPException(
+      status_code=422, detail="Choices go with a plain Resume of this grant.",
+    )
+  async with fs_locks.app_storage_lock(app_id):
+    record = _read_record(_record_paths(app_id, record_id)[0])
+  attention = record.get("attention")
+  handed_back = (
+    attention.get("choices")
+    if isinstance(attention, dict) and attention.get("type") == "human_required"
+    else None
+  )
+  try:
+    return contribution_choices.resolve_picks(body.picks, handed_back)
+  except ValueError as exc:
+    raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _require_follow_owner_tap(
