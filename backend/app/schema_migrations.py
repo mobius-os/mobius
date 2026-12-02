@@ -7511,6 +7511,37 @@ def _add_autopilot_owner_choices(eng) -> None:
       ))
 
 
+def _add_app_chat_list_covering_index(eng) -> None:
+  """Serve an app's chat list (``GET /api/app-chats``) from an index.
+
+  SQLite stores each row's transcript JSON inline, before the columns that
+  list reads, so reading them from the rows walks every chat's whole history;
+  an app that owns a thousand chats read tens of MiB per call. The index leads
+  with the list's own filter and covers every column it projects. Other
+  databases store large values out of line and need no such index; the index
+  is only an optimization, so a schema lacking a column skips it.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  covered = (
+    "created_by_app_id", "deleted_at", "id", "title", "title_locked",
+    "created_at", "updated_at", "activity_at", "has_messages",
+    "pending_question_id", "provider", "agent_settings_json",
+  )
+  if eng.dialect.name != "sqlite":
+    return
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  if not set(covered) <= {c["name"] for c in inspector.get_columns("chats")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chats_app_list "
+      f"ON chats ({', '.join(covered)})"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7647,6 +7678,7 @@ _SCHEMA_MIGRATIONS = (
   ("0112_project_change_base_revision", _add_project_change_base_revision),
   ("0113_live_copy_columns", _add_live_copy_columns),
   ("0114_autopilot_owner_choices", _add_autopilot_owner_choices),
+  ("0115_app_chat_list_covering_index", _add_app_chat_list_covering_index),
 )
 
 

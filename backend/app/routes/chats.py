@@ -15,13 +15,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 from pydantic import AfterValidator, BaseModel, Field, field_validator
-from sqlalchemy import JSON, Text, case, cast, func, select
+from sqlalchemy import JSON, Text, and_, case, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.context_budget import CLAIM_SUMMARY_CHARS, CLAIM_TEXT_CHARS
 from app import chat_writer, transcript_rows
-from app.app_chat_scopes import SCOPE_MAX, ScopedStartRefused, chat_scope
+from app.app_chat_scopes import (
+  SCOPE_MAX, ScopedStartRefused, chat_scope, chat_scope_is,
+)
 from app.chat_handoffs import project_handoff
 from app import (
   activity,
@@ -3763,17 +3765,51 @@ def _app_chat_started(chat: models.Chat, db: Session) -> bool:
   )
 
 
+# Every column `_app_chat_summary` reads. SQLite stores the legacy transcript
+# inline before most of these, so reading them from the chat row walks that
+# chat's whole history; the ``ix_chats_app_list`` covering index (migration
+# 0115) serves them instead. A new summary column needs a new migration that
+# replaces the index under a new name (IF NOT EXISTS matches names only).
+_APP_CHAT_SUMMARY_COLUMNS = (
+  models.Chat.id,
+  models.Chat.title,
+  models.Chat.title_locked,
+  models.Chat.created_by_app_id,
+  models.Chat.created_at,
+  models.Chat.updated_at,
+  models.Chat.activity_at,
+  models.Chat.has_messages,
+  models.Chat.pending_question_id,
+  models.Chat.provider,
+  models.Chat.agent_settings_json,
+)
+# Newest first, as `_app_chat_sort_ts` orders loaded chats; the id breaks ties
+# so a page boundary is exact. Typed as the stored text so a page cursor
+# compares the exact stored value rather than a re-formatted datetime.
+_APP_CHAT_SORT_AT = func.coalesce(
+  models.Chat.activity_at, models.Chat.updated_at, models.Chat.created_at,
+  type_=Text,
+)
+
+
 @app_chat_router.get("")
 def list_app_chats(
   scope: str | None = None,
+  limit: int | None = Query(default=None, ge=1, le=500),
+  before: str | None = Query(default=None, max_length=64),
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ):
-  """Lists active app-owned chats for the calling app token.
+  """Lists active app-owned chats for the calling app token, newest first.
 
   `scope` is an app-defined grouping key for embedded UX (for example, a
   workout session id). Owner tokens stay on `/api/chats`; this endpoint is the
   app's private chat index and never returns another app's rows.
+
+  Without `limit` the answer is the complete list. With it, the answer is one
+  page; pass the last row's id as `before` for the next one, until a page is
+  shorter than `limit`. `before` resolves that chat's current position, so a
+  chat whose activity moves between reads may appear on two pages.
   """
   if principal.app_id is None:
     raise HTTPException(
@@ -3784,13 +3820,38 @@ def list_app_chats(
     clean_scope = _clean_app_chat_text(scope, _CHAT_SCOPE_MAX, "scope")
   except ValueError as exc:
     raise HTTPException(status_code=422, detail=str(exc))
-  chats = db.query(models.Chat).filter(
-    models.Chat.deleted_at.is_(None),
+  query = db.query(*_APP_CHAT_SUMMARY_COLUMNS).filter(
     models.Chat.created_by_app_id == principal.app_id,
-  ).all()
+    models.Chat.deleted_at.is_(None),
+  )
   if clean_scope is not None:
-    chats = [c for c in chats if chat_scope(c) == clean_scope]
-  chats.sort(key=_app_chat_sort_ts, reverse=True)
+    query = query.filter(chat_scope_is(clean_scope))
+  if before is not None:
+    # A deleted chat still marks its place, so a page walk survives the app
+    # deleting the row it last read.
+    cursor = db.query(_APP_CHAT_SORT_AT, models.Chat.id).filter(
+      models.Chat.id == before,
+      models.Chat.created_by_app_id == principal.app_id,
+    ).first()
+    if cursor is None:
+      raise HTTPException(status_code=422, detail="Unknown app chat cursor.")
+    cursor_at, cursor_id = cursor
+    # SQLite sorts undated chats last in a descending order.
+    undated_after = and_(
+      _APP_CHAT_SORT_AT.is_(None), models.Chat.id < cursor_id,
+    )
+    query = query.filter(
+      or_(
+        _APP_CHAT_SORT_AT < cursor_at,
+        and_(_APP_CHAT_SORT_AT == cursor_at, models.Chat.id < cursor_id),
+        _APP_CHAT_SORT_AT.is_(None),
+      )
+      if cursor_at is not None else undated_after,
+    )
+  query = query.order_by(_APP_CHAT_SORT_AT.desc(), models.Chat.id.desc())
+  if limit is not None:
+    query = query.limit(limit)
+  chats = query.all()
   usage_by_chat: dict[str, dict] = {}
   if chats:
     aggregate_fields = [
@@ -4005,11 +4066,11 @@ def _resolve_scoped_start(
       db.commit()
       binding = None
   if binding is None:
-    candidates = db.query(models.Chat).filter(
-      models.Chat.deleted_at.is_(None),
+    matches = db.query(models.Chat).filter(
       models.Chat.created_by_app_id == app_id,
+      models.Chat.deleted_at.is_(None),
+      chat_scope_is(scope),
     ).all()
-    matches = [chat for chat in candidates if chat_scope(chat) == scope]
     if not matches:
       return "absent", None, None
     chat = max(matches, key=_app_chat_sort_ts)
