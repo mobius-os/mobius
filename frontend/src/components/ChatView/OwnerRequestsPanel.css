@@ -257,6 +257,10 @@
   padding: 8px 0 0 32px;
   font-weight: 400;
 }
+/* A reply with no numbered options before it starts at the edge; so does its note. */
+.qcard.owner-requests .owner-requests__own:not(:has(> .qcard__mark--num)) + .owner-requests__attach-note {
+  padding-left: 0;
+}
 
 /* Submit: the card's button shape (QuestionCard.css .qcard__submit) in a
    neutral fill instead of the accent, at the bottom right

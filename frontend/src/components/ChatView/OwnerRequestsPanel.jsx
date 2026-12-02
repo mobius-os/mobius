@@ -37,6 +37,10 @@ const PRESS_NOTES = {
   gone: 'This restart changed before your press reached it. Nothing was restarted.',
   forbidden: 'You can’t restart Möbius from here.',
 }
+// The browser closed a paperclip's chooser by itself, at once
+// (ownerAnswerFiles): what it was, and what still works. A file dropped on
+// the chat goes to the message box, so only paste is offered here.
+export const PICKER_CLOSED_NOTE = 'Your browser closed the file picker straight away. A file dialog may already be open in another window. Quit and reopen the browser, or paste the file into your reply here.'
 // The server's bound on one submission's files, checked as they are attached.
 export const MAX_ANSWER_FILES = 20
 const fileLimitNote = left => `Answers take at most ${MAX_ANSWER_FILES} files at once; ${left === 1 ? '1 file wasn’t' : `${left} files weren’t`} attached.`
@@ -87,11 +91,14 @@ function newCid() {
  * `onConfirmClosed()` asks the chat to read its open requests once, when an
  * entry with such text left the list, before that text is moved.
  *
- * `onPickFiles({ requestId, revision })` opens the chat's file chooser for an
- * entry (ownerAnswerFiles.jsx: the input lives with the chat, not here, so a
- * file chosen while the block moved, stepped aside or was drawn again still
+ * `attachControl({ requestId, revision }, { disabled })` gives an entry's
+ * paperclip the props that make it the label of the chat's file chooser
+ * (ownerAnswerFiles.jsx: the input lives with the chat, not here, so a file
+ * chosen while the block moved, stepped aside or was drawn again still
  * arrives); the panel installs on `attachRef` the attach a chosen file is
  * delivered through, which says whether that entry took it.
+ * `attachClosedAtOnce`, the `{ requestId, revision }` whose chooser the
+ * browser closed by itself (ownerAnswerFiles), shows that entry a hint.
  *
  * `collapsed`: the block has stepped aside because the owner wrote a chat
  * message instead (ownerBlockAside); the chat draws the line that stands for
@@ -100,7 +107,7 @@ function newCid() {
  */
 export default function OwnerRequestsPanel({
   chatId, requests, hidden = false, turnActive, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
-  onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed, onPickFiles, attachRef,
+  onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
@@ -333,7 +340,8 @@ export default function OwnerRequestsPanel({
                   onInternalNav,
                   chatId,
                   locked: local.submitting,
-                  onAttach: () => onPickFiles?.({ requestId: entry.id, revision: entry.request.revision }),
+                  attachControl,
+                  pickerClosed: attachClosedAtOnce?.requestId === entry.id && attachClosedAtOnce?.revision === entry.request.revision,
                   onPasteFiles: list => attach(list, entry.request),
                   onRemoveFile: removeFile,
                   withFiles: takesFiles(entry.request),
@@ -387,7 +395,7 @@ function entryHead(entry) {
  */
 function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav,
-  chatId, locked, onAttach, onPasteFiles, onRemoveFile, withFiles,
+  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
 }) {
   const { request, state, answer, files } = entry
   const editable = isEditable(state)
@@ -455,15 +463,22 @@ function answerEntry({
             value={answer?.text || ''}
           />
         </div>
-        {/* The paperclip stays once sent, inert, so the row never moves. */}
+        {/* The paperclip stays once sent, inert, so the row never moves. It
+            is the label of the chat's file input, so a click opens the
+            chooser natively; the control's props say how (ownerAnswerFiles). */}
         {withFiles && (
-          <button type="button" className="qcard__attach" aria-label="Attach a photo or file to your answer to:"
+          <label className="qcard__attach" aria-label="Attach a photo or file to your answer to:"
             aria-labelledby={`${textId}-attach ${textId}`} id={`${textId}-attach`}
-            title="Attach a photo or file" disabled={!editable || locked} onClick={onAttach}>
+            title="Attach a photo or file"
+            {...(attachControl?.({ requestId: entry.id, revision: request.revision }, { disabled: !editable || locked })
+              || { 'aria-disabled': 'true' })}>
             <Paperclip width={18} height={18} aria-hidden="true" />
-          </button>
+          </label>
         )}
       </div>
+      {pickerClosed && withFiles && editable && !locked
+        ? <div className="qcard__action-status owner-requests__attach-note" role="status">{PICKER_CLOSED_NOTE}</div>
+        : null}
     </>
   )
 }

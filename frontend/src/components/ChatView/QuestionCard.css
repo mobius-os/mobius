@@ -388,10 +388,13 @@
   color: var(--muted);
   cursor: pointer;
 }
-.qcard__attach:hover:not(:disabled) {
+.qcard__attach:hover:not(:disabled):not([aria-disabled="true"]) {
   color: var(--text);
 }
-.qcard__attach:disabled {
+/* The question block's paperclip is a label (ownerAnswerFiles.jsx), inert
+   through aria-disabled rather than disabled. */
+.qcard__attach:disabled,
+.qcard__attach[aria-disabled="true"] {
   cursor: default;
   opacity: .5;
 }

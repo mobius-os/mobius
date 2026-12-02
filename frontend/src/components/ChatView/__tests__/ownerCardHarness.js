@@ -46,9 +46,11 @@ const vite = await createSsrRenderServer({
 })
 export const { renderHook } = await vite.ssrLoadModule(hooksPath)
 export const { default: QuestionCard } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
-export const { default: OwnerRequestsPanel, SecretEntry, AnsweredBlock, AsideTrace } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
+export const { default: OwnerRequestsPanel, SecretEntry, AnsweredBlock, AsideTrace, PICKER_CLOSED_NOTE } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 export const { default: SecureInputCard } = await vite.ssrLoadModule('/src/components/ChatView/SecureInputCard.jsx')
-export const { default: useOwnerAnswerFiles, deliverAnswerFiles } = await vite.ssrLoadModule('/src/components/ChatView/ownerAnswerFiles.jsx')
+export const {
+  default: useOwnerAnswerFiles, deliverAnswerFiles, CLOSED_AT_ONCE_MS,
+} = await vite.ssrLoadModule('/src/components/ChatView/ownerAnswerFiles.jsx')
 after(() => vite.close())
 
 class MemoryStorage {

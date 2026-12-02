@@ -6361,8 +6361,9 @@ export default function ChatView({
       onHeldAnswers={setOwnerBlockHeldCids}
       onRescue={rescueOwnerDraft}
       onConfirmClosed={confirmOwnerRequestsClosed}
-      onPickFiles={ownerAnswerFiles.pick}
+      attachControl={ownerAnswerFiles.attachControl}
       attachRef={ownerAnswerFiles.attachRef}
+      attachClosedAtOnce={ownerAnswerFiles.closedAtOnce}
       collapsed={ownerAside}
     />
   )

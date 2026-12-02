@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
-  option, renderHook, submit, text, tick, useOwnerAnswerFiles,
+  option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
 } from './ownerCardHarness.js'
 
 // The owner-requests block: the chat's open requests as one block in the
@@ -26,11 +26,18 @@ const secret = {
 
 // A panel whose server is a recorder: `sent` lists every answers body and
 // `presses` every Restart now; `answer` decides each submission's outcome.
-// `picks` lists every chooser the block opened; `attachRef` is the chat's,
-// kept across mounts as the chat view keeps it.
+// `picks` lists every chooser the block opened, through the chat's real
+// paperclip control (ownerAnswerFiles.jsx); `attachRef` is the chat's, kept
+// across mounts as the chat view keeps it.
 function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }), attachRef = { current: null } } = {}) {
   const sent = []
   const picks = []
+  const chooser = renderHook(useOwnerAnswerFiles, { onUnplaced: () => {} })
+  const attachControl = (target, options) => {
+    const control = chooser.result.current.attachControl(target, options)
+    if (!control.onClick) return control
+    return { ...control, onClick: event => { picks.push(target); control.onClick(event) } }
+  }
   const presses = []
   const rescued = []
   const held = []
@@ -42,7 +49,7 @@ function mount(requests, { answer = () => ({ status: 'started' }), press = () =>
     onRescue: rescue => rescued.push({ ...rescue, files: rescue.files.map(file => file.name) }),
     onHeldAnswers: cids => held.push(cids),
     onConfirmClosed: () => { confirms.count += 1 },
-    onPickFiles: target => picks.push(target),
+    attachControl,
     attachRef,
   }
   const panel = renderHook(OwnerRequestsPanel, props)
@@ -272,7 +279,10 @@ test('a file attached to one answer travels with it, tagged by its request, and 
     const shown = filesOf(view, 'r-tone')
     assert.deepEqual(shown.props.files.map(file => file.name), ['brief.pdf'])
     assert.equal(shown.props.readOnly, true, 'the same card it was attached as, without its remove, so nothing moves')
-    assert.equal(byClass(entryNode(view, 'r-tone'), 'qcard__attach')[0].props.disabled, true, 'the paperclip stays, inert')
+    const inert = byClass(entryNode(view, 'r-tone'), 'qcard__attach')[0].props
+    assert.equal(inert['aria-disabled'], 'true', 'the paperclip stays, inert')
+    assert.equal(inert.htmlFor, undefined, 'a label for nothing: it opens no chooser')
+    assert.equal(inert.tabIndex, undefined, 'and is not a stop for the keyboard, as a disabled button')
     assert.deepEqual(filesOf(view, 'r-publish').props.files, [], 'no other answer holds it')
   } finally { view.panel.unmount(); server.restore() }
 })
@@ -420,9 +430,12 @@ test('a tap on the paperclip opens the chooser for that entry, and the chosen fi
   const view = mount([tone, publish])
   try {
     const clip = () => byClass(entryNode(view, 'r-publish'), 'qcard__attach')[0]
-    // The tap opens the chat's chooser for this entry; the chosen file is
-    // attached to it and sent with its answer.
-    click(clip())
+    // The tap opens the chat's chooser for this entry, through the label's
+    // own activation; the chosen file is attached to it and sent with its
+    // answer.
+    let prevented = false
+    clip().props.onClick({ detail: 1, currentTarget: {}, preventDefault() { prevented = true } })
+    assert.equal(prevented, false, 'the label opens the chooser natively')
     assert.deepEqual(view.picks, [{ requestId: 'r-publish', revision: 1 }], 'the chooser opens for this entry')
     assert.equal(view.attachRef.current(view.picks[0], [new File(['png'], 'shot.png', { type: 'image/png' })]), true)
     await tick(); await tick()
@@ -811,7 +824,7 @@ test('the chat owns the chooser: it opens inside the tap, holds the block while 
   try {
     const { input } = hook.result.current
     let clicks = 0
-    input.ref.current = { click: () => { clicks += 1 } }
+    input.ref({ click: () => { clicks += 1 }, addEventListener() {}, removeEventListener() {} })
     hook.result.current.pick({ requestId: 'r-tone', revision: 1 })
     assert.equal(clicks, 1, 'opened synchronously, within the tap')
     assert.equal(hook.result.current.picking, true, 'the owner is still in the block while the chooser is open')
@@ -831,4 +844,30 @@ test('the chat owns the chooser: it opens inside the tap, holds the block while 
     hook.result.current.input.props.onChange({ target: { files: [pdf('c.pdf')], value: 'x' } })
     assert.deepEqual(unplaced, ['b.pdf', 'c.pdf'])
   } finally { hook.unmount() }
+})
+
+// The browser closed an entry's chooser by itself (ownerAnswerFiles.jsx):
+// that entry, at that revision and while open, says so in the block's muted
+// status line, and offers paste, which attaches to the entry.
+test('a chooser the browser closed at once shows its entry a hint, until it is answered', async () => {
+  const view = mount([tone, publish])
+  const notes = () => byClass(view.tree(), 'owner-requests__attach-note')
+  try {
+    assert.equal(notes().length, 0)
+    view.show({ attachClosedAtOnce: { requestId: 'r-tone', revision: 1 } })
+    assert.equal(notes().length, 1)
+    assert.equal(byClass(entryNode(view, 'r-tone'), 'owner-requests__attach-note').length, 1, 'on the entry it was opened for')
+    assert.equal(notes()[0].props.children, PICKER_CLOSED_NOTE)
+    assert.match(notes()[0].props.className, /qcard__action-status/)
+    assert.equal(notes()[0].props.role, 'status')
+    assert.match(PICKER_CLOSED_NOTE, /paste the file into your reply/)
+    view.show({ attachClosedAtOnce: { requestId: 'r-tone', revision: 2 } })
+    assert.equal(notes().length, 0, 'not for another revision of it')
+    view.show({ attachClosedAtOnce: { requestId: 'r-tone', revision: 1 } })
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
+    assert.equal(notes().length, 0, 'gone once the entry is submitted')
+  } finally { view.panel.unmount() }
 })
