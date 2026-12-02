@@ -48,6 +48,7 @@ from app.platform_update import (
 from app.restart_util import (
   RestartSourceInvalid,
   restart_this_worker,
+  schedule_reviewed_restart,
   validate_restart_source,
 )
 
@@ -495,34 +496,37 @@ async def create_platform_conflict_resolver_chat(
 
 
 @router.post("/restart", dependencies=[Depends(reject_cross_site)])
-def restart_platform(
+async def restart_platform(
   restart_episode: str | None = None,
   _: models.Owner = Depends(get_current_owner_for_full_access_control),
 ) -> JSONResponse:
-  """Owner-confirmed restart to finish an update. Sends the response, then
-  drains and asks the container supervisor to rerun the boot in place, so it
-  starts with the new code (force-exit fallback)."""
-  return _restarting_response(restart_episode=restart_episode)
-
-
-def _restarting_response(*, restart_episode: str | None = None) -> JSONResponse:
+  """Accept an exact reviewed restart only once the worker owns it."""
+  if restart_episode is None:
+    return await asyncio.to_thread(_restarting_response)
   try:
-    validate_restart_source()
-    if restart_episode is not None:
-      platform_update.check_reviewed_restart(restart_episode)
+    await schedule_reviewed_restart(restart_episode)
   except PlatformUpdateError as exc:
     raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
   except RestartSourceInvalid as exc:
-    raise HTTPException(
-      status_code=409,
-      detail={**exc.detail, "code": "platform_source_invalid", "message": str(exc)},
-    ) from exc
+    raise _restart_source_refusal(exc) from exc
+  return JSONResponse({"status": "restarting"})
+
+
+def _restart_source_refusal(exc: RestartSourceInvalid) -> HTTPException:
+  return HTTPException(
+    status_code=409,
+    detail={**exc.detail, "code": "platform_source_invalid", "message": str(exc)},
+  )
+
+
+def _restarting_response() -> JSONResponse:
+  try:
+    validate_restart_source()
+  except RestartSourceInvalid as exc:
+    raise _restart_source_refusal(exc) from exc
   return JSONResponse(
     {"status": "restarting"},
-    background=(
-      BackgroundTask(restart_this_worker)
-      if restart_episode is None else BackgroundTask(restart_this_worker, restart_episode=restart_episode)
-    ),
+    background=BackgroundTask(restart_this_worker),
   )
 
 

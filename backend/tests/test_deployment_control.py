@@ -2424,6 +2424,21 @@ async def test_apply_rechecks_the_host_inbox_after_acquiring_the_source_lock(tmp
   assert (inbox / "request.json").exists()
 
 
+@pytest.mark.parametrize("same_request", [True, False])
+def test_host_terminal_status_only_supersedes_its_exact_inbox_snapshot(tmp_path, monkeypatch, same_request):
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  release, nonce = "a" * 40, "e" * 32
+  path = inbox / "request.json"
+  path.write_text(json.dumps({"version": 1, "expected_sha": release, "nonce": nonce}), encoding="utf-8")
+  # Seeing an inbox just before the helper publishes this terminal result
+  # must not hide that result, but a new request for the same SHA still queues.
+  _write_host_status(control, state="no_change", expected_sha=release,
+                     request_nonce=nonce if same_request else "f" * 32)
+  status = dc._read_host_status()
+  assert status["state"] == ("no_change" if same_request else "queued")
+  assert status["request_nonce"] == nonce
+
+
 @pytest.mark.parametrize("kind", ["pipe", "link", "oversized"])
 def test_host_status_ignores_invalid_inbox_entries_without_blocking(tmp_path, monkeypatch, kind):
   control, inbox = _install_control(tmp_path, monkeypatch)

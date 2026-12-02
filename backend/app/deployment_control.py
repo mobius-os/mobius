@@ -472,18 +472,24 @@ def _read_host_status() -> dict[str, Any]:
       "controller_invalid_response",
       "The host controller returned unreadable replacement status.",
     )
-  if str(value.get("state") or "idle") not in (_ACTIVE_STATES | _UNRESOLVED_STATES):
-    expected = str(pending.get("expected_sha") or "") if isinstance(pending, dict) else ""
+  reported_state = value.get("state")
+  if str(reported_state or "idle") not in (_ACTIVE_STATES | _UNRESOLVED_STATES):
+    expected = str((pending or {}).get("expected_sha") or "")
+    nonce = str((pending or {}).get("nonce") or "") or None
     if queued_at is not None and _SHA_RE.fullmatch(expected):
+      # The earlier inbox snapshot may already have been claimed. A terminal
+      # result proves that only for the exact request, not the next one.
+      if (
+        nonce and value.get("request_nonce") == nonce and value.get("expected_sha") == expected
+        and reported_state in ("succeeded", "no_change", "failed", "rolled_back")
+      ):
+        return value
       synthesized = {
         "expected_sha": expected,
         "updated_at": queued_at.isoformat(),
         "handoff": value.get("handoff"),
         "request_versions": value.get("request_versions"),
-        "request_nonce": (
-          str(pending.get("nonce") or "") or None
-          if isinstance(pending, dict) else None
-        ),
+        "request_nonce": nonce,
         # Helpers predating image-owned protected runtime advertised the same
         # handoff version. Preserve their retired capability through this
         # synthesized state so a pending request cannot make them look current.

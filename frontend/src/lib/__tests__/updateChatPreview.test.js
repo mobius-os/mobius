@@ -119,7 +119,7 @@ function resolverFixtureStatus(status) {
   const unfinished = status.unfinished_update || { stage: 'resolve', action: 'restart', target_sha: status.checked_target_sha || reviewedTarget }
   return { ...status, unfinished_update: { resolver_episode: 'd'.repeat(64), resolver_target_sha: unfinished.target_sha, ...unfinished } }
 }
-function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, lostApplyPlan = 'lost', applyAdmissionRefusal = false, chooseResolverAgent = async () => ({ model: 'example-model' }), missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false } = {}) {
+function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, lostApplyPlan = 'lost', applyAdmissionRefusal = false, chooseResolverAgent = async () => ({ model: 'example-model' }), missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false, finishRefusal = null } = {}) {
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let rebuild = { state: 'idle' }
   let holdStatus
@@ -216,7 +216,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     }
     if (path === '/health') return reply({ boot_id: 'before-restart' })
     if (path === '/admin/restart' || path.startsWith('/platform/restart?')) {
-      return reply({ detail: 'The prepared source cannot start.' }, 409)
+      return reply({ detail: finishRefusal || 'The prepared source cannot start.' }, 409)
     }
     if (path === '/admin/rebuild') {
       if (holdRebuild) { const held = holdRebuild; holdRebuild = null; return held }
@@ -1618,6 +1618,30 @@ test('a deleted chat remembered only by the retry ledger offers a deliberate rep
   click(button('Ask Möbius'))
   await find(view, 'Update repair agent-2')
   assert.equal(sentRepairs.size, 2)
+})
+
+test('an exact Finish refusal returns to current Updates without waiting for a boot', async () => {
+  const prior = '9'.repeat(64)
+  const next = '8'.repeat(64)
+  const finish = restart_episode => ({
+    state: 'restart_needed', installed_release_sha: reviewedTarget,
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget, restart_episode },
+  })
+  const { update, button, calls, setPlatform } = controllerFixture(finish(prior), {
+    finishRefusal: { code: 'update_plan_stale', message: 'Review the current update.' },
+  })
+  await act(async () => {})
+  click(button('Restart to finish'))
+  await act(() => new Promise(resolve => setTimeout(resolve, 530)))
+  setPlatform(finish(next)) // The last rendered confirmation still belongs to the old preparation.
+  click(button('Confirm restart'))
+  await act(async () => {})
+  assert.equal(update().reconnecting, false)
+  assert.equal(update().error, 'Review the current update.')
+  assert.equal(update().platform.unfinished_update.restart_episode, next)
+  assert.ok(button('Restart to finish'))
+  assert.deepEqual(calls.filter(path => path.includes('/restart')), [`/platform/restart?restart_episode=${prior}`])
 })
 
 test('a pinned restart refusal offers scoped repair rather than hiding the new error', async () => {

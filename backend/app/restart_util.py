@@ -44,6 +44,7 @@ _CUTOVER_FAILSAFE_SECONDS = 90.0
 _RESTART_ADMISSION_LOCK = threading.Lock()
 _RESTART_ADMITTED = False
 _REVIEWED_RESTART_ADMITTED = False
+_reviewed_restart_task: asyncio.Task[None] | None = None
 
 
 class RestartSourceInvalid(RuntimeError):
@@ -357,15 +358,40 @@ async def _drain_exact_restart(
   return boot_id, restart_nonce, restart_runs
 
 
-async def restart_this_worker(
-  ready_path: Path | None = None,
-  *, restart_episode: str | None = None,
+async def schedule_reviewed_restart(restart_episode: str) -> None:
+  """Reserve the exact update and hand it to the worker before replying."""
+  from app.platform_update import admit_reviewed_restart
+
+  await asyncio.to_thread(validate_restart_source)
+  # This is the final admission decision, not a read before a later attempt.
+  # No await between reserving the update and transferring ownership. Retain
+  # the one task for this worker's lifetime, independent of the HTTP reply.
+  admit_reviewed_restart(restart_episode)
+  global _reviewed_restart_task
+  _reviewed_restart_task = asyncio.create_task(
+    _restart_admitted_worker(restart_episode=restart_episode),
+    name="reviewed-platform-restart",
+  )
+
+
+async def restart_this_worker(ready_path: Path | None = None) -> None:
+  """Ordinary restart: run startup preflight and claim after the reply."""
+  try:
+    validate_restart_source()
+  except RestartSourceInvalid:
+    log.error("planned restart rejected by startup preflight", exc_info=True)
+    return
+  if _claim_in_process_restart():
+    await _restart_admitted_worker(ready_path)
+
+
+async def _restart_admitted_worker(
+  ready_path: Path | None = None, *, restart_episode: str | None = None,
 ) -> None:
   """Drain live turns, then restart this uvicorn worker with the current code.
 
-  Runs as an async BackgroundTask (after the response is flushed), so the drain
-  executes on the event loop where the runner handles + writer acks live. The
-  sequence:
+  The drain executes on the event loop where the runner handles and writer
+  acknowledgements live. The sequence:
 
     1. Set the ``draining`` gate so sends arriving during the restart queue
        rather than start, and both liveness sweeps stand down.
@@ -391,28 +417,6 @@ async def restart_this_worker(
   drain flushes each paused note before the boot ends, so a hard kill loses
   nothing a graceful drain would have saved.
   """
-  # Last-chance defense for every caller, including future restart surfaces.
-  # The synchronous owner-facing paths run this before acknowledging the
-  # action; repeating it here closes the short source-change window without
-  # draining or interrupting work when the source is invalid.
-  try:
-    validate_restart_source()
-  except RestartSourceInvalid:
-    log.error("planned restart rejected by startup preflight", exc_info=True)
-    return
-
-  if restart_episode is not None:
-    from app.platform_update import PlatformUpdateError, admit_reviewed_restart
-    try:
-      admit_reviewed_restart(restart_episode)
-    except PlatformUpdateError as exc:
-      # Refused before draining, even when the approval response already went
-      # out. Settings observes the current boot; it never replays the restart.
-      log.info("prepared update restart not admitted: %s", exc)
-      return
-  elif not _claim_in_process_restart():
-    return
-
   # An approved restart of source that passed its startup check is an explicit
   # retry: a commit that boot set aside for not finishing its start gets new
   # boots.

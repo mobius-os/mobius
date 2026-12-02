@@ -601,31 +601,42 @@ def test_restart_refusal_names_the_package_gap(client, auth, monkeypatch):
   assert response.json()["detail"] == expected
 
 
-def test_finish_restart_never_dispatches_after_a_stale_admission(client, auth, monkeypatch):
-  from app import platform_update
+def test_finish_restart_returns_refusal_if_cancel_wins_before_admission(client, auth, monkeypatch):
+  from app import platform_update, restart_util
 
   calls = []
   episode = "b" * 64
+  pending = episode
 
-  def check(selected):
-    calls.append(("check", selected))
-    if selected != episode:
+  def preflight():
+    nonlocal pending
+    pending = None  # Cancel wins while the startup preflight is in flight.
+
+  def admit(selected):
+    calls.append(("admit", selected))
+    if selected != pending:
       raise platform_update.PlatformUpdateError("update_plan_stale")
 
   async def restart(*, restart_episode):
     calls.append(("restart", restart_episode))
 
-  monkeypatch.setattr("app.routes.platform.validate_restart_source", lambda: None)
-  monkeypatch.setattr(platform_update, "check_reviewed_restart", check)
-  monkeypatch.setattr("app.routes.platform.restart_this_worker", restart)
-  stale = client.post("/api/platform/restart?restart_episode=stale", headers=auth)
+  monkeypatch.setattr(restart_util, "validate_restart_source", preflight)
+  monkeypatch.setattr(platform_update, "admit_reviewed_restart", admit)
+  monkeypatch.setattr(restart_util, "_restart_admitted_worker", restart)
+  monkeypatch.setattr(restart_util, "_reviewed_restart_task", None)
+  stale = client.post(f"/api/platform/restart?restart_episode={episode}", headers=auth)
   assert stale.status_code == 409
   assert stale.json()["detail"]["code"] == "update_plan_stale"
-  assert calls == [("check", "stale")]
+  assert calls == [("admit", episode)]
+  assert restart_util._reviewed_restart_task is None
 
+  pending = episode
+  monkeypatch.setattr(restart_util, "validate_restart_source", lambda: None)
   response = client.post(f"/api/platform/restart?restart_episode={episode}", headers=auth)
   assert response.status_code == 200
-  assert calls == [("check", "stale"), ("check", episode), ("restart", episode)]
+  assert response.json() == {"status": "restarting"}
+  assert restart_util._reviewed_restart_task is not None
+  assert calls[:2] == [("admit", episode), ("admit", episode)]
 
 
 def test_conflict_resolver_route_requires_and_passes_the_expected_episode(client, auth, monkeypatch):

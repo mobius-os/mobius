@@ -597,7 +597,14 @@ def test_admitted_finish_keeps_its_episode_through_drain_and_swap(monkeypatch):
                       lambda **kwargs: calls.append(("swap", kwargs)))
   monkeypatch.setattr(restart_ledger, "request_restart", lambda **_kwargs: calls.append("request"))
   episode = "a" * 64
-  asyncio.run(ru.restart_this_worker(restart_episode=episode))
+  monkeypatch.setattr(ru, "_reviewed_restart_task", None)
+
+  async def request():
+    await ru.schedule_reviewed_restart(episode)
+    assert calls == [("admit", episode)]
+    await ru._reviewed_restart_task
+
+  asyncio.run(request())
   assert calls == [
     ("admit", episode), "drain", ("swap", {"cutover": False, "restart_episode": episode}), "request",
   ]
@@ -620,6 +627,9 @@ def test_finish_that_becomes_stale_before_drain_does_not_restart(monkeypatch):
 
   monkeypatch.setattr(platform_update, "admit_reviewed_restart", stale)
   monkeypatch.setattr(chat_mod, "begin_drain", unexpected)
-  asyncio.run(ru.restart_this_worker(restart_episode="a" * 64))
+  monkeypatch.setattr(ru, "_reviewed_restart_task", None)
+  with pytest.raises(platform_update.PlatformUpdateError, match="update_plan_stale"):
+    asyncio.run(ru.schedule_reviewed_restart("a" * 64))
+  assert ru._reviewed_restart_task is None
   assert attempted == ["a" * 64]
   assert not ru.restart_admission_in_progress()

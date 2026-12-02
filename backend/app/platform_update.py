@@ -5798,13 +5798,6 @@ def _reviewed_restart_publication(episode: str) -> PreparedUpdate | None:
   return record if pending and pending.get("restart_episode") == episode else None
 
 
-def check_reviewed_restart(episode: str) -> None:
-  """Check the selected update before acknowledging the Finish request."""
-  with _reconcile_flock(blocking=False):
-    if _reviewed_restart_publication(episode) is None:
-      raise PlatformUpdateError("update_plan_stale")
-
-
 def admit_reviewed_restart(episode: str) -> None:
   """Admit Finish and Cancel in publication order, not in click order.
 
