@@ -1908,7 +1908,10 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0109_channel_feeds",
     "0110_schedule_state_out_of_app_data",
     "0111_project_trust_and_repository",
-    "0112_embed_delegation_lineage",
+    "0112_project_change_base_revision",
+    "0113_live_copy_columns",
+    "0114_autopilot_owner_choices",
+    "0115_embed_delegation_lineage",
   ]
   assert second == first
 
@@ -2041,6 +2044,41 @@ def test_autopilot_push_mode_exists_after_fresh_and_frozen_upgrade(tmp_path, sta
     )).all())
   assert set(modes.values()) == {"auto"}
   assert ("sent-earlier" in modes) is (start == "schema_0013")
+  eng.dispose()
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_autopilot_owner_choices_exist_after_fresh_and_frozen_upgrade(tmp_path, start):
+  """A grant stamped before hand-backs carried choices starts with no owner picks."""
+  db_path = tmp_path / "owner-choices-boot.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+      connection.execute(
+        "INSERT INTO contribution_autopilot "
+        "(app_id, record_id, enabled, state, rounds_used, max_rounds, consecutive_failures) "
+        "VALUES (1, 'sent-earlier', 1, 'idle', 0, 5, 0)"
+      )
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  migrations._add_autopilot_owner_choices(eng)  # Idempotent on a crash retry.
+
+  assert "0114_autopilot_owner_choices" in {
+    row["version"] for row in schema_migration_history(eng)
+  }
+  assert migrations.mapped_schema_gaps(eng) == []
+  with eng.begin() as conn:
+    conn.execute(text(
+      "INSERT INTO contribution_autopilot "
+      "(app_id, record_id, enabled, state, rounds_used, max_rounds, consecutive_failures) "
+      "VALUES (1, 'sent-now', 1, 'idle', 0, 5, 0)"
+    ))
+    picks = dict(conn.execute(text(
+      "SELECT record_id, owner_choices_json FROM contribution_autopilot"
+    )).all())
+  assert set(picks.values()) == {None}
+  assert ("sent-earlier" in picks) is (start == "schema_0013")
   eng.dispose()
 
 

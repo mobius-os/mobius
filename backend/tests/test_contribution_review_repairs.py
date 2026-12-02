@@ -117,6 +117,35 @@ def test_prepare_requires_exact_push_rights(monkeypatch, tmp_path):
   assert exc.value.status_code == 403
 
 
+@pytest.mark.parametrize("head_push, maintainer_edits, base_push, archived, allowed", [
+  (True, False, False, False, True),    # the connected account can push to the fork itself
+  (False, True, True, False, True),     # the author allowed edits by maintainers of the base
+  (False, False, True, False, False),   # base rights alone never reach a fork
+  (False, True, False, False, False),   # maintainer edits need push rights on the base
+  (True, True, True, True, False),      # an archived head repository takes no pushes
+])
+def test_head_branch_push_follows_githubs_maintainer_edit_rule(head_push, maintainer_edits, base_push, archived, allowed):
+  from app.github_contribution_contract import can_push_pull_head
+  head = {"id": 2, "archived": archived, "permissions": {"push": head_push}}
+  base = {"id": 1, "permissions": {"push": base_push}}
+  pull = {"maintainer_can_modify": maintainer_edits}
+  assert can_push_pull_head(head, pull, base) is allowed
+
+
+def test_prepare_accepts_a_fork_that_allows_maintainer_edits(monkeypatch, tmp_path):
+  target = {"repo": "owner/base", "number": 4, "repo_id": 1,
+            "pr_id": "PR_4", "head_sha": "a" * 40, "base_ref": "main"}
+  pull = {"head": {"repo": {"id": 2, "full_name": "owner/fork"}, "ref": "topic"},
+          "maintainer_can_modify": True}
+  base = {"id": 1, "permissions": {"admin": True, "push": True}}
+  monkeypatch.setattr(repairs, "_read", lambda *a: {"id": 2, "permissions": {"push": False}})
+  assert repairs._head_destination(None, tmp_path, pull, base) == ("owner/fork", 2, "topic")
+  pull["maintainer_can_modify"] = False
+  with pytest.raises(HTTPException) as exc:
+    repairs._head_destination(None, tmp_path, pull, base)
+  assert exc.value.status_code == 403
+
+
 def test_private_path_gate_even_if_allowed_by_pr():
   with pytest.raises(HTTPException, match="private"):
     repairs._assert_path_scope({".claude/settings.json"}, {".claude/settings.json"})

@@ -36,7 +36,9 @@ export default function useKeyRequestCard(keyRequest, { live }) {
     id: keyRequest?.id, key: keyRequest?.key, sites: keyRequest?.sites,
     owner, live, keys: { data: keysQuery.data, error: keysQuery.error },
   })
-  const answer = useKeyAnswer(view.state === 'pending' ? view.request : null, names)
+  const answer = useKeyAnswer(view.state === 'pending' ? view.request : null, names, {
+    lockSet: Boolean(keysQuery.data?.lock?.password_set),
+  })
   if (!keyRequest) return null
   const needsValue = Boolean(answer.words?.needsValue)
 
