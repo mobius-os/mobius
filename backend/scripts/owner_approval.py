@@ -37,6 +37,11 @@ def request_question(questions: list[dict], message: str | None = None) -> dict:
   return save_card("question", _with_message({"questions": questions}, message))
 
 
+def request_deletion_confirmation() -> dict:
+  """Save a card about the removals this chat's agent copy held back."""
+  return save_card("deletion-confirmation", {})
+
+
 def request_key(
   key: str, reason: str, sites: list[dict] | None = None,
   inject: dict | None = None, parts: list[dict] | None = None, message: str | None = None,

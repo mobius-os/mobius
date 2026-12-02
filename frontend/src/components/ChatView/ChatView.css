@@ -31,8 +31,8 @@
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
    ║        - Same background: the page colour at 60%           ║
    ║          (--composer-backdrop-color).                      ║
-   ║        - Same backdrop-filter: blur(16px), 6px with a      ║
-   ║          desktop pointer (--composer-backdrop-blur).       ║
+   ║        - Same backdrop-filter: blur(16px), none from       ║
+   ║          1024px (desktop: tint only).                      ║
    ║          Write only the standard property: the build       ║
    ║          adds the -webkit- form, and a hand-written one    ║
    ║          after it would replace the standard one (Chrome   ║
@@ -1542,7 +1542,13 @@
   height: 14px;
   color: var(--muted); /* CONTRACT: low-contrast structural glyphs */
 }
-.chat__tool-icon--running { color: var(--accent); /* CONTRACT: vivid accent marks the active child step */ }
+/* A running step keeps the muted glyph (no colour accent) and breathes, so
+   live work is visible without a purple mark in the transcript. */
+.chat__tool-icon--running { animation: chat-tool-running 1.6s ease-in-out infinite; }
+@keyframes chat-tool-running { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) {
+  .chat__tool-icon--running { animation: none; }
+}
 
 .chat__tool-detail {
   display: flex;
@@ -2828,15 +2834,19 @@
   --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
   --composer-backdrop-blur: 16px;
 }
-/* A wide desktop pane has more open space around the field, where the strong
-   phone blur reads as an opaque slab; a pointer device gets a lighter frost. */
-@media (hover: hover) and (pointer: fine) {
-  .chat__input-row { --composer-backdrop-blur: 6px; }
-}
 .chat__pill,
 .chat__plus {
   background-color: var(--composer-backdrop-color);
   backdrop-filter: blur(var(--composer-backdrop-blur));
+}
+/* Desktop (from 1024px): the see-through tint only, no backdrop blur. The
+   owner found the blur too opaque on desktop, and Chrome painted blurred
+   ghost squares around the Brain and send/stop glyphs whenever these carried
+   a backdrop filter (the glyphs' SVG filters, since removed, were the trigger).
+   Declared after the shared rule above so it wins. */
+@media (min-width: 1024px) {
+  .chat__pill,
+  .chat__plus { backdrop-filter: none; }
 }
 
 .chat__pill {
@@ -2869,7 +2879,7 @@
 
 /* Multi-line: pill grows downward and the send/mic anchor to the
    bottom-right so the action stays near the cursor. An expanded draft keeps
-   the shared material above; it does not switch to a solid surface. */
+   the shared see-through material. */
 [data-composer-tall] { align-items: flex-end; }
 [data-composer-tall] .chat__send,
 [data-composer-tall] .chat__stop,
@@ -3334,8 +3344,8 @@
   background-image: none;
   border-color: var(--accent);
   color: var(--accent-fg);
-  /* Keep the .chat__plus backdrop-filter blur — purple frosted
-     glass instead of a flat opaque purple disc. */
+  /* Keep the .chat__plus see-through background (frosted on phones)
+     instead of a flat opaque purple disc. */
   box-shadow: none;
 }
 
