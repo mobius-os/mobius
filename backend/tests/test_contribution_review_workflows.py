@@ -25,7 +25,7 @@ CAPABILITIES = {"post_review": True, "post_review_merge": True, "propose_verdict
                 "mark_ready_now": True, "back_to_draft_now": True, "close_now": True,
                 "request_review_now": True, "request_rereview_now": True, "ask_approval_now": True,
                 "pr_machine": True, "owner_confirm": True, "post_findings_now": True,
-                "follow_after_send": True, "follow_ask_mode": True}
+                "follow_after_send": True, "follow_ask_mode": True, "autopilot_choices": True}
 
 def takeover(setup, monkeypatch):
   db, row, principal = setup
@@ -1105,7 +1105,7 @@ def test_repair_exact_destination_identity_and_rights_are_required(monkeypatch, 
     return SimpleNamespace(stdout=json.dumps(value))
   with pytest.raises(HTTPException):
     repo, live = repairs._live_head(gh, "/tmp", target)
-    repairs._head_destination(gh, "/tmp", live)
+    repairs._head_destination(gh, "/tmp", live, repo)
 
 
 def test_new_takeover_requires_preview_hash_not_merely_mode_scope(setup, monkeypatch):
