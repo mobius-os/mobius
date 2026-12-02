@@ -688,7 +688,7 @@ def _claim_unclaimed_request() -> dict | None:
   return value if isinstance(value, dict) else {}
 
 
-async def read_rebuild_status(*, project_abandoned_handoff: bool = True) -> RebuildStatus:
+async def read_rebuild_status() -> RebuildStatus:
   deployment = platform_activation.deployment_kind()
   if deployment == "railway":
     if not managed_cutover_ready():
@@ -703,8 +703,7 @@ async def read_rebuild_status(*, project_abandoned_handoff: bool = True) -> Rebu
       )
     raw = await asyncio.to_thread(_managed_request, "GET", "status")
     if (
-      project_abandoned_handoff
-      and raw.get("state") == "awaiting_handoff"
+      raw.get("state") == "awaiting_handoff"
       and raw.get("operation_id") != _managed_handoff
     ):
       # Retrying prepares a fresh handoff over this one.
@@ -742,11 +741,13 @@ def _bound_operation() -> dict | None:
 async def _bind_operation(
   expected_sha: str, operation: dict, replacing: dict | None,
   *, publish: Callable[[], None] | None = None,
+  railway_cancel_nonce: str | None = None,
 ) -> None:
   try:
     await asyncio.to_thread(
       lambda: platform_update.bind_update_operation(
         expected_sha, operation, replacing=replacing, publish=publish,
+        railway_cancel_nonce=railway_cancel_nonce,
       ),
     )
   except platform_update.PlatformUpdateError as exc:
@@ -801,38 +802,50 @@ def _host_request_ended(nonce: str) -> bool:
   return True
 
 
-async def _binding_ended(operation: dict) -> bool:
-  """Proof that a bound replacement can no longer start or succeed: the
-  exact operation reported terminal, or (Railway) a newer operation reported,
-  or (host) the request provably never claimed. Merely seeing nothing
-  running is not proof: a host request may be claimed but not yet reported."""
+async def _binding_disposition(operation: dict) -> Literal["blocked", "ended", "conditional_cancel"]:
+  """Use controller evidence, not the browser-facing idle projection."""
   if operation["controller"] == "host":
     def host_dispatch_ended() -> bool:
       with platform_update.observe_reconcile_state() as stable:
         return stable and _host_request_ended(operation["id"])
 
-    return await asyncio.to_thread(host_dispatch_ended)
-  if operation["id"] == _managed_handoff:
-    return False
+    return "ended" if await asyncio.to_thread(host_dispatch_ended) else "blocked"
+  if operation["id"] == _managed_handoff or not managed_cutover_ready():
+    return "blocked"
   try:
-    # "Idle" projected from a handoff that another caller cannot see is
-    # retry guidance, not evidence that the bound operation ended.
-    status = await read_rebuild_status(project_abandoned_handoff=False)
+    raw = await asyncio.to_thread(_managed_request, "GET", "status")
+    status = _normalize_managed_status(raw)
   except DeploymentControlError:
+    return "blocked"
+  if operation["id"] == _managed_handoff:
+    return "blocked"
+  if raw.get("state") == "awaiting_handoff" and status["operation_id"] == operation["id"]:
+    return "conditional_cancel"
+  if status["state"] in (_ACTIVE_STATES | _UNRESOLVED_STATES):
+    return "blocked"
+  return "ended"
+
+
+async def _binding_ended(operation: dict) -> bool:
+  return await _binding_disposition(operation) == "ended"
+
+
+async def _cancel_binding_selection(episode: str | None) -> tuple[dict | None, str | None]:
+  if episode:
+    return await asyncio.to_thread(platform_update.cancel_candidate_binding, episode)
+  return await asyncio.to_thread(_bound_operation), None
+
+
+async def cancel_blocked_by_replacement(episode: str | None = None) -> bool:
+  """Read-only availability. A stranded handoff stays bound until Cancel wins."""
+  try:
+    operation, nonce = await _cancel_binding_selection(episode)
+  except platform_update.PlatformUpdateError:
+    return True
+  if operation is None:
     return False
-  if (operation["id"] == _managed_handoff or not status.get("supported")
-      or status.get("state") in (_ACTIVE_STATES | _UNRESOLVED_STATES)):
-    return False
-  return True
-
-
-async def bound_replacement_may_run() -> bool:
-  """Whether the prepared update's bound replacement may still start or
-  succeed. Cancel requires proof that any bound replacement has ended."""
-  operation = await asyncio.to_thread(_bound_operation)
-  return operation is not None and not await _binding_ended(operation)
-
-
+  disposition = await _binding_disposition(operation)
+  return disposition != "ended" and not (disposition == "conditional_cancel" and nonce)
 async def _replacement_state_for_source_write() -> str:
   status = await read_rebuild_status()
   if not status["supported"] and _configured() and status.get("deployment") == "self_hosted":
@@ -855,7 +868,7 @@ async def ensure_source_apply_allowed() -> None:
     )
 
 
-async def ended_operation_for_cancel() -> dict | None:
+async def ended_operation_for_cancel(episode: str | None = None) -> dict | None:
   """Prove a binding ended without mutating it. Cancel compares this proof
   and the selected candidate under the source lock before discarding either."""
   # Do not discard an active or unresolved transaction even if its old
@@ -869,8 +882,25 @@ async def ended_operation_for_cancel() -> dict | None:
       "Wait for the container replacement to finish before cancelling this update.",
       status_code=409,
     )
-  operation = await asyncio.to_thread(_bound_operation)
-  return operation if operation is not None and await _binding_ended(operation) else None
+  operation, nonce = await _cancel_binding_selection(episode)
+  if operation is None:
+    return None
+  disposition = await _binding_disposition(operation)
+  if disposition == "ended":
+    return operation
+  if disposition != "conditional_cancel" or not nonce:
+    return None
+  try:
+    raw = await asyncio.to_thread(_managed_request, "POST", "cancel", {
+      "operation_id": operation["id"], "handoff_nonce": nonce,
+    })
+  except DeploymentControlError as exc:
+    # Provider error text must never reflect the one-time credential.
+    raise DeploymentControlError(
+      "cancel_unconfirmed", "Railway did not confirm cancellation. The update was kept.",
+      status_code=exc.status_code,
+    ) from None
+  return operation if raw.get("operation_id") == operation["id"] and raw.get("cancelled") is True else None
 
 
 _settle_window_ends: float | None = None
@@ -1268,7 +1298,9 @@ async def _request_managed_rebuild(
   reconciling = False
   try:
     replacing = await asyncio.to_thread(_bound_operation)
-    await _bind_operation(expected_sha, operation, replacing)
+    await _bind_operation(
+      expected_sha, operation, replacing, railway_cancel_nonce=handoff_nonce,
+    )
     bound = True
     restart_ledger.request_managed_cutover(
       boot_id=boot_id, cutover_id=operation_id,

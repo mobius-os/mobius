@@ -137,7 +137,7 @@ async def _owner_status(read_status, *, stall: bool = True, **kwargs) -> Platfor
   pending = status.get("unfinished_update")
   if (
     pending and pending["cancellable"]
-    and await deployment_control.bound_replacement_may_run()
+    and await deployment_control.cancel_blocked_by_replacement(pending.get("cancel_episode"))
   ):
     status["unfinished_update"] = {**pending, "cancellable": False}
   if not stall:
@@ -391,7 +391,7 @@ async def cancel_unfinished_platform_update(
     if legacy_episode is not None and cancel_episode is None:
       await asyncio.to_thread(platform_update.cancel_unfinished_update, legacy_episode=legacy_episode)
     elif legacy_episode is None and cancel_episode:
-      ended_operation = await deployment_control.ended_operation_for_cancel()
+      ended_operation = await deployment_control.ended_operation_for_cancel(cancel_episode)
       await asyncio.to_thread(
         platform_update.cancel_unfinished_update,
         cancel_episode=cancel_episode, ended_operation=ended_operation,

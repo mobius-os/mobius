@@ -3629,16 +3629,23 @@ def read_prepared_update() -> PreparedUpdate | None:
   return record
 
 
-def _read_prepared_publication() -> tuple[PreparedUpdate | None, str | None]:
+def _read_raw_prepared_update() -> tuple[dict | None, str | None]:
   try:
     content, episode = _read_atomic_publication(PREPARED_UPDATE_PATH)
     record = json.loads(content)
   except (OSError, ValueError):
     return None, None
-  if not isinstance(record, dict) or record.get("state") not in {
-    "prepared", "swapped", "reverted",
-  }:
+  if not isinstance(record, dict) or record.get("state") not in {"prepared", "swapped", "reverted"}:
     return None, None
+  return record, episode
+
+
+def _read_prepared_publication() -> tuple[PreparedUpdate | None, str | None]:
+  record, episode = _read_raw_prepared_update()
+  if record is None:
+    return None, None
+  # Only this shaped record may leave the updater. The one-time Railway
+  # credential is deliberately absent from it and all status responses.
   return PreparedUpdate(
     state=record["state"],
     snapshot=str(record.get("snapshot") or ""),
@@ -3669,8 +3676,24 @@ def _valid_operation(value: object) -> dict | None:
   return {"controller": controller, "id": ident}
 
 
-def _write_prepared_update(record: PreparedUpdate) -> None:
-  _atomic_write_text(PREPARED_UPDATE_PATH, json.dumps(record, sort_keys=True))
+def _private_railway_cancel_nonce(raw: dict, operation: dict | None) -> str | None:
+  if (not operation or operation["controller"] != "railway"
+      or operation != _valid_operation(raw.get("operation"))):
+    return None
+  nonce = raw.get("railway_cancel_nonce")
+  return nonce if isinstance(nonce, str) and nonce else None
+
+
+def _write_prepared_update(record: PreparedUpdate, *, railway_cancel_nonce: str | None = None) -> None:
+  payload = dict(record)
+  operation = _valid_operation(record.get("operation"))
+  if operation and operation["controller"] == "railway":
+    if railway_cancel_nonce is None:
+      raw, _ = _read_raw_prepared_update()
+      railway_cancel_nonce = _private_railway_cancel_nonce(raw or {}, operation)
+    if railway_cancel_nonce is not None:
+      payload["railway_cancel_nonce"] = railway_cancel_nonce
+  _atomic_write_text(PREPARED_UPDATE_PATH, json.dumps(payload, sort_keys=True))
 
 
 def _clear_prepared_update(repo: Path) -> None:
@@ -4035,6 +4058,33 @@ def _clearable_legacy_episode(repo: Path, flag: dict) -> str | None:
   return flag.get("resolver_episode")
 
 
+def _assert_cancel_selection(repo: Path, episode: str | None) -> None:
+  pending = unfinished_update(repo)
+  if pending is None:
+    raise PlatformUpdateError("update_candidate_changed")
+  if not pending["cancellable"]:
+    raise PlatformUpdateError("prepared_update_swapped")
+  if not episode or pending.get("cancel_episode") != episode:
+    raise PlatformUpdateError("update_candidate_changed")
+
+
+def cancel_candidate_binding(
+  episode: str, repo: Path = PLATFORM_REPO,
+) -> tuple[dict | None, str | None]:
+  """Return only the selected update's binding and private conditional-Cancel credential.
+
+  The caller may ask the account service about this operation outside the lock.
+  Local removal must still revalidate the same selection after it replies.
+  """
+  with observe_reconcile_state() as stable:
+    if not stable:
+      raise PlatformUpdateError("platform_update_in_progress")
+    _assert_cancel_selection(repo, episode)
+    raw, _ = _read_raw_prepared_update()
+    operation = _valid_operation((raw or {}).get("operation"))
+    return operation, _private_railway_cancel_nonce(raw or {}, operation)
+
+
 def cancel_unfinished_update(
   repo: Path = PLATFORM_REPO, *,
   cancel_episode: str | None = None,
@@ -4055,13 +4105,7 @@ def cancel_unfinished_update(
         raise PlatformUpdateError("The legacy update record changed. Recheck status before clearing it.")
       CONFLICT_FLAG.unlink()
       return
-    pending = unfinished_update(repo)
-    if pending is None:
-      raise PlatformUpdateError("update_candidate_changed")
-    if not pending["cancellable"]:
-      raise PlatformUpdateError("prepared_update_swapped")
-    if not cancel_episode or pending.get("cancel_episode") != cancel_episode:
-      raise PlatformUpdateError("update_candidate_changed")
+    _assert_cancel_selection(repo, cancel_episode)
     record = read_prepared_update()
     if (record is not None and record["operation"] is not None
         and record["operation"] != ended_operation):
@@ -4077,6 +4121,7 @@ def cancel_unfinished_update(
 def bind_update_operation(
   target_sha: str, operation: dict, repo: Path = PLATFORM_REPO,
   *, replacing: dict | None = None, publish: Callable[[], None] | None = None,
+  railway_cancel_nonce: str | None = None,
 ) -> None:
   """Bind the container replacement that is to confirm a prepared update.
 
@@ -4103,12 +4148,17 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
-    _write_prepared_update(PreparedUpdate(**{**record, "operation": bound}))
+    raw, _ = _read_raw_prepared_update()
+    previous_nonce = _private_railway_cancel_nonce(raw or {}, record["operation"])
+    # The binding and one-time credential survive a worker exit together.
+    _write_prepared_update(
+      PreparedUpdate(**{**record, "operation": bound}), railway_cancel_nonce=railway_cancel_nonce,
+    )
     if publish is not None:
       try:
         publish()
       except Exception:
-        _write_prepared_update(record)
+        _write_prepared_update(record, railway_cancel_nonce=previous_nonce)
         raise
 
 

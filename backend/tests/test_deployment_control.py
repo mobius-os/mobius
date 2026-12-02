@@ -2121,7 +2121,10 @@ async def test_railway_cancel_cannot_end_a_bound_handoff_before_start(tmp_path, 
   dispatch = asyncio.create_task(dc._request_managed_rebuild(target, _TEST_DIGEST))
   try:
     await asyncio.wait_for(binding_published.wait(), timeout=3)
-    assert updater.read_prepared_update()["operation"]["id"] == operation_id
+    episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+    operation, nonce = updater.cancel_candidate_binding(episode, repo=tmp_path)
+    assert operation["id"] == operation_id
+    assert nonce == "test-nonce"
     assert (await dc.read_rebuild_status())["state"] == "preparing"
     with pytest.raises(dc.DeploymentControlError) as exc:
       await dc.ended_operation_for_cancel()
@@ -2139,6 +2142,89 @@ async def test_railway_cancel_cannot_end_a_bound_handoff_before_start(tmp_path, 
   assert dc._managed_handoff is None
   assert (await dc.read_rebuild_status())["state"] == "idle"
   assert await dc.ended_operation_for_cancel() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["cancelled", "start_won", "wrong_operation", "unavailable"])
+async def test_stranded_railway_cancel_requires_the_exact_provider_confirmation(
+  tmp_path, monkeypatch, reply,
+):
+  target = "a" * 40
+  operation = {"controller": "railway", "id": "replace_12345678"}
+  secret = "synthetic-handoff"
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  updater.bind_update_operation(target, operation, railway_cancel_nonce=secret)
+  # A boot-time rewrite for this same binding must not strip its proof.
+  updater._write_prepared_update(updater.read_prepared_update())
+  episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+  assert updater.PREPARED_UPDATE_PATH.stat().st_mode & 0o777 == 0o600
+  assert secret not in json.dumps(updater.read_prepared_update())
+  assert secret not in json.dumps(updater.unfinished_update(tmp_path))
+  # No process-local reservation survives the worker exit.
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  calls = []
+
+  def managed_request(method, suffix, payload=None):
+    if (method, suffix) == ("GET", "status"):
+      return {"state": "awaiting_handoff", "operation_id": operation["id"]}
+    assert (method, suffix) == ("POST", "cancel")
+    assert payload == {"operation_id": operation["id"], "handoff_nonce": secret}
+    calls.append(suffix)
+    if reply == "unavailable":
+      raise dc.DeploymentControlError("controller_unavailable", secret)
+    return {
+      "operation_id": "replace_other" if reply == "wrong_operation" else operation["id"],
+      "cancelled": reply != "start_won",
+    }
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  assert not await dc.cancel_blocked_by_replacement(episode)
+  assert calls == []  # reading Settings must never cancel a replacement
+  with pytest.raises(updater.PlatformUpdateError, match="update_candidate_changed"):
+    await dc.ended_operation_for_cancel("0" * 64)
+  assert calls == []
+  if reply == "unavailable":
+    with pytest.raises(dc.DeploymentControlError) as exc:
+      await dc.ended_operation_for_cancel(episode)
+    assert exc.value.code == "cancel_unconfirmed"
+    assert secret not in exc.value.message
+  else:
+    proof = await dc.ended_operation_for_cancel(episode)
+    if reply == "cancelled":
+      assert proof == operation
+      updater.cancel_unfinished_update(tmp_path, cancel_episode=episode, ended_operation=proof)
+      assert not updater.PREPARED_UPDATE_PATH.exists()  # removes credential with the record
+    else:
+      assert proof is None
+      with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+        updater.cancel_unfinished_update(tmp_path, cancel_episode=episode, ended_operation=proof)
+  assert calls == ["cancel"]
+  if reply != "cancelled":
+    assert updater.unfinished_update(tmp_path)["cancel_episode"] == episode
+    assert updater.read_prepared_update()["operation"] == operation
+
+
+@pytest.mark.asyncio
+async def test_stranded_railway_cancel_never_guesses_when_old_binding_has_no_proof(tmp_path, monkeypatch):
+  target = "a" * 40
+  operation = {"controller": "railway", "id": "replace_12345678"}
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  updater.bind_update_operation(target, operation)
+  episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+
+  def managed_request(method, suffix):
+    assert (method, suffix) == ("GET", "status")
+    return {"state": "awaiting_handoff", "operation_id": operation["id"]}
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  assert await dc.cancel_blocked_by_replacement(episode)
+  assert await dc.ended_operation_for_cancel(episode) is None
+  assert updater.read_prepared_update()["operation"] == operation
 
 
 @pytest.mark.asyncio
@@ -2372,6 +2458,10 @@ async def test_cancel_proves_a_binding_ended_only_when_no_replacement_runs(
     return {"supported": True, "state": "failed"}
 
   monkeypatch.setattr(dc, "read_rebuild_status", idle)
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc, "_managed_request", lambda *_args: {
+    "state": "failed", "operation_id": operation["id"],
+  })
   assert await dc.ended_operation_for_cancel() == operation
   assert bound_operations == []
 
@@ -2406,17 +2496,17 @@ async def test_a_bound_replacement_may_run_until_its_end_is_proven(
   nonce = "e" * 32
   record = {**_prepared_record("c" * 40), "operation": None}
   monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: record)
-  assert await dc.bound_replacement_may_run() is False  # nothing bound
+  assert await dc.cancel_blocked_by_replacement() is False  # nothing bound
 
   record["operation"] = {"controller": "host", "id": nonce}
   (control / "status.json").write_text(
     json.dumps({"state": "preparing", "request_nonce": nonce}), encoding="utf-8",
   )
-  assert await dc.bound_replacement_may_run() is True
+  assert await dc.cancel_blocked_by_replacement() is True
   (control / "status.json").write_text(
     json.dumps({"state": "failed", "request_nonce": nonce}), encoding="utf-8",
   )
-  assert await dc.bound_replacement_may_run() is False
+  assert await dc.cancel_blocked_by_replacement() is False
 
 
 @pytest.mark.asyncio

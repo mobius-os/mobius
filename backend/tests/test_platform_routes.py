@@ -450,7 +450,7 @@ def test_update_check_reports_fetch_failure(client, auth, monkeypatch):
   }
 
 
-def test_status_offers_cancel_only_when_no_bound_replacement_may_run(
+def test_status_offers_cancel_only_when_no_cancel_blocked_by_replacement(
   client, auth, monkeypatch,
 ):
   """Cancel refuses while a bound replacement may still run, so status must
@@ -476,7 +476,7 @@ def test_status_offers_cancel_only_when_no_bound_replacement_may_run(
 
   may_run = [True]
 
-  async def bound_replacement_may_run():
+  async def cancel_blocked_by_replacement(_episode):
     return may_run[0]
 
   monkeypatch.setattr(
@@ -485,8 +485,8 @@ def test_status_offers_cancel_only_when_no_bound_replacement_may_run(
   monkeypatch.setattr("app.routes.platform.platform_update.platform_status", status)
   monkeypatch.setattr("app.routes.platform.platform_update.check_for_updates", status)
   monkeypatch.setattr(
-    "app.routes.platform.deployment_control.bound_replacement_may_run",
-    bound_replacement_may_run,
+    "app.routes.platform.deployment_control.cancel_blocked_by_replacement",
+    cancel_blocked_by_replacement,
   )
   for request in (
     lambda: client.get("/api/platform/status", headers=auth),
