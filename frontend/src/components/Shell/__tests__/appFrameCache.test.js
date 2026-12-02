@@ -12,7 +12,7 @@ import * as paneModel from '../paneModel.js'
 import * as tabModel from '../tabModel.js'
 import { deriveContentVisibility } from '../workspaceView.js'
 
-test('unknown and lower-memory devices keep the established six-frame budget', () => {
+test('unknown devices and those reporting 4 GB keep the established six-frame budget', () => {
   assert.equal(appFrameCacheMaxForDeviceMemory(undefined), BASE_APP_CACHE_MAX)
   assert.equal(appFrameCacheMaxForDeviceMemory(Number.NaN), BASE_APP_CACHE_MAX)
   assert.equal(appFrameCacheMaxForDeviceMemory(4), BASE_APP_CACHE_MAX)
