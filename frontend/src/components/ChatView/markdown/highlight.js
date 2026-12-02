@@ -2,9 +2,18 @@
  * Highlight.js wrapper loaded on the first code block.
  *
  * highlightSync() returns highlighted HTML if the library is already ready,
- * otherwise the CodeBlock renders plain text and upgrades after highlightCode
- * resolves. Empty chats never download the parser or language modules.
+ * otherwise the CodeBlock renders plain text and upgrades once
+ * whenHighlighterReady() resolves. Empty chats never download the parser or
+ * language modules.
+ *
+ * settledCodeHtml() and liveCodeHtml() are what a code block renders: the
+ * highlighted HTML already passed through DOMPurify. A finished block's HTML is
+ * cached by (language, code), so re-rendering or remounting the same block
+ * never highlights or sanitises it again; a block still streaming is
+ * highlighted uncached, because each of its texts is seen only once.
  */
+import DOMPurify from 'dompurify'
+import { createRenderCache } from './renderCache.js'
 
 let hljs = null
 let ready = null
@@ -39,6 +48,34 @@ function loadHighlighter() {
   return ready
 }
 
+/** Resolves once the highlighter has loaded (null if it failed to load). */
+export function whenHighlighterReady() {
+  return loadHighlighter()
+}
+
+/**
+ * Auto-detection runs every registered grammar over the whole block and keeps
+ * the best score: about eight times a tagged highlight, growing with the
+ * block. Past this many characters an untagged block's language is chosen
+ * from its opening sample (about a hundred lines, plenty to tell these eight
+ * languages apart) and the block is highlighted once in that language. Blocks
+ * up to this size render exactly as full auto-detection renders them.
+ */
+export const AUTO_DETECT_SAMPLE_CHARS = 4000
+
+function highlightWith(h, code, language) {
+  if (language && h.getLanguage(language)) {
+    return h.highlight(code, { language }).value
+  }
+  if (code.length <= AUTO_DETECT_SAMPLE_CHARS) return h.highlightAuto(code).value
+  const detected = h.highlightAuto(code.slice(0, AUTO_DETECT_SAMPLE_CHARS)).language
+  // No language beats plain text: an empty subset returns highlight.js's own
+  // escaped plain-text result, exactly as full detection would.
+  return detected
+    ? h.highlight(code, { language: detected }).value
+    : h.highlightAuto(code, []).value
+}
+
 /**
  * Synchronous highlight — returns HTML string or null.
  * Returns null if hljs hasn't loaded yet (first few hundred ms).
@@ -46,28 +83,43 @@ function loadHighlighter() {
 export function highlightSync(code, language) {
   if (!hljs) return null
   try {
-    if (language && hljs.getLanguage(language)) {
-      return hljs.highlight(code, { language }).value
-    }
-    return hljs.highlightAuto(code).value
+    return highlightWith(hljs, code, language)
   } catch {
     return null
   }
 }
 
-/**
- * Async highlight — waits for library to load.
- * Used during streaming where we can afford to wait.
- */
+/** Async highlight — waits for the library to load. */
 export async function highlightCode(code, language) {
   const h = await loadHighlighter()
   if (!h) return null
   try {
-    if (language && h.getLanguage(language)) {
-      return h.highlight(code, { language }).value
-    }
-    return h.highlightAuto(code).value
+    return highlightWith(h, code, language)
   } catch {
     return null
   }
+}
+
+// About forty 300-line blocks; one larger than the budget is simply uncached.
+const settledCode = createRenderCache({ maxEntries: 256, maxChars: 2_000_000 })
+
+function safeHighlight(code, language) {
+  const html = highlightSync(code, language)
+  return html == null ? null : DOMPurify.sanitize(html)
+}
+
+/** Sanitised highlighted HTML for a finished block, or null until the
+ *  highlighter has loaded. */
+export function settledCodeHtml(code, language = '') {
+  return settledCode.read(`${language}\0${code}`, () => safeHighlight(code, language))
+}
+
+/** Sanitised highlighted HTML for a block still being written, uncached. */
+export function liveCodeHtml(code, language = '') {
+  return safeHighlight(code, language)
+}
+
+/** Test seam: forget cached block HTML. */
+export function clearSettledCodeHtml() {
+  settledCode.clear()
 }
