@@ -741,13 +741,13 @@ def _bound_operation() -> dict | None:
 
 async def _bind_operation(
   expected_sha: str, operation: dict, replacing: dict | None,
-  *, publish: Callable[[], None] | None = None,
+  *, prepared_episode: str, publish: Callable[[], None] | None = None,
   railway_cancel_nonce: str | None = None,
 ) -> None:
   try:
     await asyncio.to_thread(
       lambda: platform_update.bind_update_operation(
-        expected_sha, operation, replacing=replacing, publish=publish,
+        expected_sha, operation, prepared_episode=prepared_episode, replacing=replacing, publish=publish,
         railway_cancel_nonce=railway_cancel_nonce,
       ),
     )
@@ -1013,7 +1013,7 @@ def _ensure_can_rebuild(status: RebuildStatus) -> None:
 
 
 async def _request_self_hosted_rebuild(
-  *, expected_sha: str, final_check: Callable[[], None],
+  *, expected_sha: str, prepared_episode: str, final_check: Callable[[], None],
 ) -> RebuildStatus:
   """Queue the host controller for the exact target already reviewed and applied.
 
@@ -1037,7 +1037,7 @@ async def _request_self_hosted_rebuild(
   # Bind and publish together, so no status read can mistake a request
   # between these two steps for a replacement that can no longer run.
   await _bind_operation(
-    expected_sha, operation, replacing, publish=lambda: _write_request(expected_sha, nonce),
+    expected_sha, operation, replacing, prepared_episode=prepared_episode, publish=lambda: _write_request(expected_sha, nonce),
   )
   return _normalize_status({
     "state": "queued",
@@ -1175,15 +1175,13 @@ async def _request_reviewed_rebuild_transaction(
         status_code=409,
       )
 
-  prepared = platform_update.read_prepared_update()
-  final_check: Callable[[], None]
-  if (
-    prepared and prepared["state"] == "prepared"
-    and prepared["target"] == target_sha
-  ):
-    # A resolver already prepared and checked this exact release.
+  selection = await asyncio.to_thread(
+    platform_update.reviewed_prepared_replacement, plan_id=plan_id,
+    current_sha=current_sha, target_sha=target_sha, image_digest=image_digest,
+  )
+  needs_preparation = selection is None
+  if selection is not None:
     started.set()
-    final_check = lambda: None  # noqa: E731
   else:
     await asyncio.to_thread(validate_reviewed_release)
     _ensure_can_rebuild(await read_rebuild_status())
@@ -1198,10 +1196,10 @@ async def _request_reviewed_rebuild_transaction(
       plan_id=plan_id, current_sha=current_sha,
       target_sha=target_sha, image_digest=image_digest,
     )
-    if outcome.get("state") != "prepared":
+    if not isinstance(outcome, platform_update.PreparedReplacement):
       return outcome  # parked for its resolver; nothing was prepared
-    prepared = outcome
-    final_check = validate_reviewed_release
+    selection = outcome
+  prepared = selection.record
   if not prepared["requires_image"]:
     raise DeploymentControlError(
       "activation_changed",
@@ -1215,13 +1213,18 @@ async def _request_reviewed_rebuild_transaction(
       "This container already runs the update's image. Restart Möbius to finish it.",
       status_code=409,
     )
+  def final_check() -> None:
+    if needs_preparation:
+      validate_reviewed_release()
+    platform_update.check_prepared_replacement(target_sha, selection.episode)
+
   if deployment != "railway":
     return await _request_self_hosted_rebuild(
-      expected_sha=target_sha, final_check=final_check,
+      expected_sha=target_sha, prepared_episode=selection.episode, final_check=final_check,
     )
   return await _request_managed_rebuild(
     target_sha, image_digest or prepared["image_digest"] or "",
-    final_check=final_check,
+    prepared_episode=selection.episode, final_check=final_check,
   )
 
 
@@ -1244,6 +1247,7 @@ async def _request_managed_rebuild(
   expected_sha: str,
   expected_digest: str,
   *,
+  prepared_episode: str,
   final_check: Callable[[], None] | None = None,
 ) -> RebuildStatus:
   # Reject a second local attempt before it can send Prepare, even while
@@ -1254,13 +1258,16 @@ async def _request_managed_rebuild(
       "already_running", "A managed container handoff is already under way.", status_code=409,
     )
   async with _managed_dispatch_lock:
-    return await _run_managed_rebuild(expected_sha, expected_digest, final_check=final_check)
+    return await _run_managed_rebuild(
+      expected_sha, expected_digest, prepared_episode=prepared_episode, final_check=final_check,
+    )
 
 
 async def _run_managed_rebuild(
   expected_sha: str,
   expected_digest: str,
   *,
+  prepared_episode: str,
   final_check: Callable[[], None] | None = None,
 ) -> RebuildStatus:
   global _managed_handoff
@@ -1316,7 +1323,8 @@ async def _run_managed_rebuild(
   try:
     replacing = await asyncio.to_thread(_bound_operation)
     await _bind_operation(
-      expected_sha, operation, replacing, railway_cancel_nonce=handoff_nonce,
+      expected_sha, operation, replacing, prepared_episode=prepared_episode,
+      railway_cancel_nonce=handoff_nonce,
     )
     bound = True
     restart_ledger.request_managed_cutover(

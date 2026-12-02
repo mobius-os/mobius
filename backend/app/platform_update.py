@@ -3624,6 +3624,13 @@ class PreparedUpdate(TypedDict):
   booted_tree: str | None
 
 
+@dataclass(frozen=True)
+class PreparedReplacement:
+  """Private result carrying the publication this request may bind to."""
+  record: PreparedUpdate
+  episode: str
+
+
 def read_prepared_update() -> PreparedUpdate | None:
   record, _ = _read_prepared_publication()
   return record
@@ -3849,6 +3856,22 @@ def prepare_reviewed_update(
   image_digest: str | None = None,
   repo: Path = PLATFORM_REPO,
 ) -> PreparedUpdate | ReconcileResult:
+  """Prepare a reviewed update without exposing the dispatch selection."""
+  outcome = _prepare_reviewed_replacement(
+    plan_id=plan_id, current_sha=current_sha, target_sha=target_sha,
+    image_digest=image_digest, repo=repo,
+  )
+  return outcome.record if isinstance(outcome, PreparedReplacement) else outcome
+
+
+def _prepare_reviewed_replacement(
+  *,
+  plan_id: str,
+  current_sha: str,
+  target_sha: str,
+  image_digest: str | None = None,
+  repo: Path = PLATFORM_REPO,
+) -> PreparedReplacement | ReconcileResult:
   """Prepare a reviewed update from a snapshot of the live source.
 
   The merge runs against the committed snapshot only; edits made afterwards
@@ -3859,6 +3882,9 @@ def prepare_reviewed_update(
       repo, plan_id=plan_id, current_sha=current_sha,
       target_sha=target_sha, image_digest=image_digest,
     )
+    existing = read_prepared_update()
+    if existing is not None and existing["state"] == "prepared":
+      raise PlatformUpdateError("update_plan_stale")
     carried = _Carried(served=current_sha, pre=current_sha, working=None)
     merged = _final_tree_merge(repo, current_sha, target_sha)
     base = merged.merge_base_oid or _git(
@@ -3880,7 +3906,10 @@ def prepare_reviewed_update(
       image_digest=image_digest,
     )
     _pin_if_retired(repo, target_sha, current_sha, outcome.reconciliation)
-    return record
+    _, episode = _read_prepared_publication()
+    if episode is None:
+      raise PlatformUpdateError("update_plan_stale")
+    return PreparedReplacement(record, episode)
 
 
 async def prepare_platform_update(
@@ -3889,14 +3918,14 @@ async def prepare_platform_update(
   current_sha: str,
   target_sha: str,
   image_digest: str | None = None,
-) -> PreparedUpdate | PlatformApplyResult:
+) -> PreparedReplacement | PlatformApplyResult:
   """Prepare a reviewed update off the event loop.
 
   Returns the prepared record, or the conflict the review sheet renders (the
   merge is parked for its resolver and nothing was prepared).
   """
   outcome = await asyncio.to_thread(
-    prepare_reviewed_update, plan_id=plan_id, current_sha=current_sha,
+    _prepare_reviewed_replacement, plan_id=plan_id, current_sha=current_sha,
     target_sha=target_sha, image_digest=image_digest,
   )
   if not isinstance(outcome, ReconcileResult):
@@ -4118,16 +4147,34 @@ def cancel_unfinished_update(
     _completed_resolver_path(repo).unlink(missing_ok=True)
 
 
+def _exact_prepared_replacement(target_sha: str, episode: str) -> PreparedUpdate:
+  record, current_episode = _read_prepared_publication()
+  if (
+    not episode or current_episode != episode
+    or record is None or record["state"] != "prepared"
+    or record["target"] != target_sha or not record["requires_image"]
+  ):
+    raise PlatformUpdateError("update_plan_stale")
+  return record
+
+
+def check_prepared_replacement(target_sha: str, episode: str) -> None:
+  """Refuse already-stale dispatch before calling a replacement controller."""
+  _exact_prepared_replacement(target_sha, episode)
+
+
 def bind_update_operation(
   target_sha: str, operation: dict, repo: Path = PLATFORM_REPO,
-  *, replacing: dict | None = None, publish: Callable[[], None] | None = None,
+  *, prepared_episode: str, replacing: dict | None = None,
+  publish: Callable[[], None] | None = None,
   railway_cancel_nonce: str | None = None,
 ) -> None:
   """Bind the container replacement that is to confirm a prepared update.
 
   Called before the replacement can start, so no other operation's success
   (an earlier attempt at the same release included) can retire the record.
-  Compare-and-set: the record must be unbound, already bound to exactly this
+  Compare-and-set the exact prepared publication, not just its release.
+  Its record must be unbound, already bound to exactly this
   operation, or bound to ``replacing``, a binding the caller observed after
   the controller proved no replacement was running. A concurrent Finish that
   bound first therefore wins, and the other is refused before it publishes.
@@ -4140,12 +4187,7 @@ def bind_update_operation(
   if bound is None:
     raise PlatformUpdateError("update_operation_invalid")
   with _reconcile_flock():
-    record = read_prepared_update()
-    if (
-      record is None or record["state"] != "prepared"
-      or record["target"] != target_sha or not record["requires_image"]
-    ):
-      raise PlatformUpdateError("update_plan_stale")
+    record = _exact_prepared_replacement(target_sha, prepared_episode)
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
     raw, _ = _read_raw_prepared_update()
@@ -6355,12 +6397,40 @@ def _with_prepared_image_requirement(
   )
 
 
+def _prepared_finish_plan_id(
+  repo: Path, record: PreparedUpdate, episode: str, current_sha: str,
+) -> str:
+  evidence = app_git.overlay_evidence_fingerprint(repo)
+  return _update_plan_id(
+    current_sha, record["target"], record["image_digest"],
+    evidence=f"{evidence}\0prepared-finish\0{episode}",
+  )
+
+
+def reviewed_prepared_replacement(
+  *, plan_id: str, current_sha: str, target_sha: str, image_digest: str | None,
+  repo: Path = PLATFORM_REPO,
+) -> PreparedReplacement | None:
+  """Validate an already prepared Finish, or let a new update use its own plan."""
+  record = read_prepared_update()
+  if not record or record["state"] != "prepared" or record["target"] != target_sha:
+    return None
+  with _reconcile_flock():
+    record, episode = _read_prepared_publication()
+    if (record is None or not episode or record["state"] != "prepared"
+        or record["target"] != target_sha or record["image_digest"] != image_digest
+        or _update_source_tip(repo) != current_sha
+        or _prepared_finish_plan_id(repo, record, episode, current_sha) != plan_id):
+      raise PlatformUpdateError("update_plan_stale")
+    return PreparedReplacement(record, episode)
+
+
 def prepared_update_preview(
   repo: Path = PLATFORM_REPO,
 ) -> PlatformUpdatePreview | None:
   """Finish review for a prepared update: what its swap still needs."""
-  record = read_prepared_update()
-  if record is None or record["state"] != "prepared":
+  record, episode = _read_prepared_publication()
+  if record is None or not episode or record["state"] != "prepared":
     return None
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
@@ -6376,10 +6446,7 @@ def prepared_update_preview(
   preview.update(
     state=PlatformUpdateState.ACTIVATION_NEEDED.value, actionable=True,
     operation="finish", activation=activation, incoming_activation=activation,
-    plan_id=_update_plan_id(
-      current, record["target"], record["image_digest"],
-      evidence=app_git.overlay_evidence_fingerprint(repo),
-    ),
+    plan_id=_prepared_finish_plan_id(repo, record, episode, current),
   )
   local_report = record["local_tests"]
   if local_report is not None:

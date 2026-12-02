@@ -17,6 +17,7 @@ from app import deployment_control as dc
 
 
 _BIND_UPDATE_OPERATION = dc.platform_update.bind_update_operation
+_CHECK_PREPARED_REPLACEMENT = dc.platform_update.check_prepared_replacement
 _TEST_DIGEST = "sha256:" + "d" * 64
 _REQUIRED_HELPER_PROTOCOL = dc._required_helper_protocol
 _ENSURE_HOST_HELPER = dc._ensure_host_helper_meets_release
@@ -48,6 +49,7 @@ def bound_operations(monkeypatch):
       publish()
 
   monkeypatch.setattr(dc.platform_update, "bind_update_operation", bind)
+  monkeypatch.setattr(dc.platform_update, "check_prepared_replacement", lambda _target, _episode: None)
   monkeypatch.setattr(
     dc.platform_update, "unbind_update_operation",
     lambda target, operation, **_kw: calls.append(("unbind", target, operation)),
@@ -79,7 +81,7 @@ def _install_source_apply(monkeypatch):
   async def ready():
     return {"supported": True, "state": "idle"}
   async def apply(**plan):
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
   monkeypatch.setattr(dc, "read_rebuild_status", ready)
   monkeypatch.setattr(dc.platform_update, "prepare_platform_update", apply)
 
@@ -271,7 +273,7 @@ async def test_reviewed_rebuild_uses_exact_plan_target_and_digest(monkeypatch):
     },
   )
 
-  async def start(expected_sha, expected_digest, *, final_check):
+  async def start(expected_sha, expected_digest, *, prepared_episode, final_check):
     captured.update(sha=expected_sha, digest=expected_digest)
     final_check()
     return {"state": "queued"}
@@ -329,7 +331,7 @@ async def test_reviewed_immutable_plan_does_not_reconsult_moving_ghcr_main(
     },
   )
 
-  async def start(expected_sha, expected_digest, *, final_check):
+  async def start(expected_sha, expected_digest, *, prepared_episode, final_check):
     final_check()
     return {
       "state": "queued", "expected_sha": expected_sha,
@@ -373,11 +375,11 @@ async def test_self_hosted_reviewed_rebuild_applies_then_queues_host_rebuild(
 
   async def fake_apply(**plan):
     calls.append(("apply", plan))
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
   monkeypatch.setattr(dc.platform_update, "prepare_platform_update", fake_apply)
 
-  async def fake_request_rebuild(*, expected_sha, final_check):
+  async def fake_request_rebuild(*, expected_sha, prepared_episode, final_check):
     final_check()
     assert expected_sha == target
     calls.append(("rebuild", expected_sha))
@@ -422,9 +424,9 @@ async def test_cancelled_reviewed_rebuild_finishes_after_source_apply_starts(
     apply_started.set()
     await release_apply.wait()
     calls.append("apply")
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
-  async def fake_request_rebuild(*, expected_sha, final_check):
+  async def fake_request_rebuild(*, expected_sha, prepared_episode, final_check):
     final_check()
     calls.append("rebuild")
     return {"state": "queued", "expected_sha": expected_sha}
@@ -570,7 +572,7 @@ async def test_managed_prepare_rejects_mismatched_release_echo(
   monkeypatch.setattr(dc, "_managed_request", managed_request)
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
 
   assert exc.value.code == "controller_invalid_response"
 
@@ -616,7 +618,7 @@ async def test_managed_start_rejects_mismatched_release_echo(
   )
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
 
   assert exc.value.code == "controller_invalid_response"
 
@@ -668,6 +670,7 @@ async def test_managed_final_validation_runs_before_the_handoff_swaps_source(
   result = await dc._request_managed_rebuild(
     "a" * 40,
     _TEST_DIGEST,
+    prepared_episode="reviewed-publication",
     final_check=final_check,
   )
 
@@ -785,7 +788,7 @@ async def test_abandoned_railway_handoff_reads_idle_so_the_update_can_retry(
   monkeypatch.setattr(restart_util, "restart_this_worker", restart)
 
   with pytest.raises(dc.DeploymentControlError):
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
   await asyncio.sleep(0)
 
   assert seen_during_handoff == ["preparing"]
@@ -913,7 +916,7 @@ async def test_managed_start_failure_restarts_only_after_definitive_rejection(
   )
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
   await asyncio.sleep(0)
 
   assert exc.value.code == error_code
@@ -1077,7 +1080,7 @@ async def test_pre_start_receipt_timeout_recovers_the_drained_worker(
   monkeypatch.setattr(restart_util, "restart_this_worker", restart)
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
   await asyncio.sleep(0)
 
   assert exc.value.code == "controller_unavailable"
@@ -1132,7 +1135,7 @@ async def test_definitive_rejection_owns_recovery_until_restart_settles(
   monkeypatch.setattr(restart_util, "restart_this_worker", restart)
 
   with pytest.raises(dc.DeploymentControlError, match="rejected"):
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
   await started.wait()
 
   assert len(owned) == 1
@@ -1159,6 +1162,7 @@ async def test_self_hosted_dispatch_writes_only_the_reviewed_sha(
     assert not (inbox / "request.json").exists()
 
   status = await dc._request_self_hosted_rebuild(
+    prepared_episode="reviewed-publication",
     expected_sha="c" * 40, final_check=final_check,
   )
 
@@ -1257,7 +1261,7 @@ async def test_self_hosted_revalidates_full_review_after_controller_readiness(
     }
 
   async def apply(**_plan):
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
   monkeypatch.setattr(dc, "read_rebuild_status", readiness)
   monkeypatch.setattr(dc.platform_update, "reviewed_container_rebuild_plan", review)
@@ -1284,6 +1288,7 @@ async def test_self_hosted_dispatch_refuses_invalid_target(tmp_path, monkeypatch
 
   with pytest.raises(dc.DeploymentControlError) as exc:
     await dc._request_self_hosted_rebuild(
+      prepared_episode="reviewed-publication",
       expected_sha="", final_check=lambda: pytest.fail("invalid target was checked"),
     )
   assert exc.value.code == "target_unavailable"
@@ -1314,6 +1319,7 @@ async def test_legacy_host_helper_is_visible_but_cannot_queue_replacement(
   assert status["code"] == "controller_upgrade_required"
   with pytest.raises(dc.DeploymentControlError) as exc:
     await dc._request_self_hosted_rebuild(
+      prepared_episode="reviewed-publication",
       expected_sha="a" * 40,
       final_check=lambda: pytest.fail("unsupported controller reached final check"),
     )
@@ -1342,6 +1348,7 @@ async def test_host_helper_below_the_release_protocol_cannot_queue_replacement(
   assert (await dc.read_rebuild_status())["supported"] is True
   with pytest.raises(dc.DeploymentControlError) as exc:
     await dc._request_self_hosted_rebuild(
+      prepared_episode="reviewed-publication",
       expected_sha="a" * 40,
       final_check=lambda: pytest.fail("outdated helper reached final check"),
     )
@@ -1389,15 +1396,16 @@ async def test_target_release_requiring_a_newer_helper_is_refused_before_dispatc
   monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
   with pytest.raises(dc.DeploymentControlError) as exc:
     await dc._request_self_hosted_rebuild(
+      prepared_episode="reviewed-publication",
       expected_sha=newer, final_check=lambda: pytest.fail("newer requirement reached final check"),
     )
   assert exc.value.code == "controller_upgrade_required"
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_self_hosted_rebuild(expected_sha="f" * 40, final_check=lambda: None)
+    await dc._request_self_hosted_rebuild(prepared_episode="reviewed-publication", expected_sha="f" * 40, final_check=lambda: None)
   assert exc.value.code == "helper_requirement_unavailable"
   assert not (inbox / "request.json").exists()
   for target in (older, unmarked):
-    status = await dc._request_self_hosted_rebuild(expected_sha=target, final_check=lambda: None)
+    status = await dc._request_self_hosted_rebuild(prepared_episode="reviewed-publication", expected_sha=target, final_check=lambda: None)
     assert status["state"] == "queued"
     (inbox / "request.json").unlink()
 
@@ -1578,8 +1586,8 @@ async def test_managed_update_prepares_before_cutover_and_keeps_its_failures(mon
   async def apply(**plan):
     calls.append(("apply", plan["target_sha"]))
     assert plan["current_sha"] == "1" * 40
-    return _prepared_record("2" * 40) if outcome == "activation_needed" else {"state": outcome}
-  async def cutover(sha, digest, *, final_check):
+    return dc.platform_update.PreparedReplacement(_prepared_record("2" * 40), "reviewed-publication") if outcome == "activation_needed" else {"state": outcome}
+  async def cutover(sha, digest, *, prepared_episode, final_check):
     final_check()
     calls.append(("cutover", sha))
     return {"state": "queued"}
@@ -1606,7 +1614,7 @@ async def test_managed_update_refuses_a_stale_final_check_and_stays_prepared(mon
       raise dc.platform_update.PlatformUpdateError("update_plan_stale")
     return {"activation": {"level": "image_rebuild", "required_actions": ["image_rebuild"]}}
   monkeypatch.setattr(dc.platform_update, "reviewed_container_rebuild_plan", verify)
-  async def cutover(sha, digest, *, final_check):
+  async def cutover(sha, digest, *, prepared_episode, final_check):
     final_check()
     pytest.fail("a stale review must never reach the cutover")
   monkeypatch.setattr(dc, "_request_managed_rebuild", cutover)
@@ -1635,7 +1643,7 @@ async def test_mixed_activation_cannot_dispatch_replacement(monkeypatch, deploym
     return {'supported': True, 'state': 'idle'}
   async def apply(**plan):
     calls.append('apply')
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
   async def forbidden(*args, **kwargs):
     kwargs['final_check']()  # every dispatch runs the final review first
     pytest.fail('independent deployment work must never dispatch a container replacement')
@@ -1709,9 +1717,9 @@ async def test_existing_python_drift_does_not_block_image_replacement(
     return {"supported": True, "state": "idle"}
 
   async def apply(**_plan):
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
-  async def replace(*, expected_sha, final_check):
+  async def replace(*, expected_sha, prepared_episode, final_check):
     final_check()
     return {"state": "queued", "expected_sha": expected_sha}
 
@@ -1753,14 +1761,14 @@ async def test_compatible_deployment_source_does_not_block_reviewed_replacement(
 
   async def apply(**_plan):
     calls.append('apply')
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
-  async def self_hosted(*, expected_sha, final_check):
+  async def self_hosted(*, expected_sha, prepared_episode, final_check):
     final_check()
     calls.append(('replace', expected_sha))
     return {'state': 'queued'}
 
-  async def managed(expected_sha, image_digest, *, final_check):
+  async def managed(expected_sha, image_digest, *, prepared_episode, final_check):
     final_check()
     calls.append(('replace', expected_sha, image_digest))
     return {'state': 'queued'}
@@ -1931,7 +1939,8 @@ async def test_finish_restarts_instead_of_replacing_when_the_target_image_runs(
 ):
   _install_reviewed_image_plan(monkeypatch)
   monkeypatch.setattr(
-    dc.platform_update, "read_prepared_update", lambda: _prepared_record("b" * 40),
+    dc.platform_update, "reviewed_prepared_replacement",
+    lambda **_plan: dc.platform_update.PreparedReplacement(_prepared_record("b" * 40), "reviewed-publication"),
   )
   monkeypatch.setattr(dc.platform_update, "frozen_image_sha", lambda: "b" * 40)
   monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
@@ -1961,7 +1970,7 @@ async def test_railway_reporting_no_change_for_another_image_is_inconsistent(
   )
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
 
   assert exc.value.code == "controller_inconsistent"
   assert bound_operations == []
@@ -2011,12 +2020,90 @@ async def test_package_updates_wait_for_an_image_that_runs_the_boot_transaction(
 def _install_real_prepared_binding(tmp_path, monkeypatch, target):
   updater = dc.platform_update
   monkeypatch.setattr(updater, "bind_update_operation", _BIND_UPDATE_OPERATION)
+  monkeypatch.setattr(updater, "check_prepared_replacement", _CHECK_PREPARED_REPLACEMENT)
   monkeypatch.setattr(updater, "RECONCILE_LOCK", tmp_path / "reconcile.lock")
   monkeypatch.setattr(updater, "UPDATE_PROGRESS_PATH", tmp_path / "progress.json")
   monkeypatch.setattr(updater, "CONFLICT_FLAG", tmp_path / "conflict")
   monkeypatch.setattr(updater, "PREPARED_UPDATE_PATH", tmp_path / "prepared.json")
   updater.PREPARED_UPDATE_PATH.write_text(json.dumps(_prepared_record(target)), encoding="utf-8")
   return updater
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployment", ["railway", "self_hosted"])
+async def test_cancel_wins_before_finish_can_bind_a_same_release_replacement(
+  tmp_path, monkeypatch, deployment,
+):
+  from app import restart_ledger
+
+  target, current = "a" * 40, "1" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  monkeypatch.setattr(updater, "_update_source_tip", lambda _repo: current)
+  monkeypatch.setattr(updater.app_git, "overlay_evidence_fingerprint", lambda _repo: "review-evidence")
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: deployment)
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  at_dispatch = threading.Event()
+  allow_dispatch = threading.Event()
+  writes = []
+
+  def pause():
+    at_dispatch.set()
+    if not allow_dispatch.wait(5):
+      raise AssertionError("test did not release Finish")
+
+  if deployment == "railway":
+    monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+    def managed_request(method, suffix, payload=None):
+      writes.append(suffix)
+      assert (method, suffix) == ("POST", "prepare")
+      pause()
+      return {
+        "state": "awaiting_handoff", "operation_id": "replace_12345678",
+        "expected_sha": target, "image_digest": _TEST_DIGEST, "handoff_nonce": "test-nonce",
+      }
+    monkeypatch.setattr(dc, "_managed_request", managed_request)
+    monkeypatch.setattr(restart_ledger, "current_boot_id", lambda: "boot-test")
+    monkeypatch.setattr(restart_ledger, "request_managed_cutover",
+                        lambda **_kwargs: pytest.fail("stale Finish must not drain the worker"))
+    digest = _TEST_DIGEST
+    updater._write_prepared_update({**updater.read_prepared_update(), "image_digest": digest})
+  else:
+    write = dc._write_request
+    def host_write(expected_sha, nonce):
+      writes.append("inbox")
+      return write(expected_sha, nonce)
+    monkeypatch.setattr(dc, "_write_request", host_write)
+    # Let the final read pass; then simulate a cancellation winning before
+    # the host dispatch acquires the authoritative binding lock.
+    check = updater.check_prepared_replacement
+    def pause_after_check(expected_sha, expected_episode):
+      check(expected_sha, expected_episode)
+      pause()
+    monkeypatch.setattr(updater, "check_prepared_replacement", pause_after_check)
+    digest = None
+
+  record, episode = updater._read_prepared_publication()
+  plan = updater._prepared_finish_plan_id(tmp_path, record, episode, current)
+  finish = asyncio.create_task(dc.request_reviewed_rebuild(
+    db=None, plan_id=plan, current_sha=current, target_sha=target, image_digest=digest,
+  ))
+  try:
+    assert await asyncio.to_thread(at_dispatch.wait, 3)
+    cancel_episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+    updater.cancel_unfinished_update(tmp_path, cancel_episode=cancel_episode)
+    # Even identical bytes at the same release are a separate preparation.
+    updater._write_prepared_update(record)
+    assert updater._read_prepared_publication()[1] != episode
+  finally:
+    allow_dispatch.set()
+    with pytest.raises(dc.DeploymentControlError) as exc:
+      await finish
+    assert exc.value.code == "update_plan_stale"
+
+  assert updater.read_prepared_update() == record
+  assert not (inbox / "request.json").exists()
+  assert writes == (["prepare"] if deployment == "railway" else [])
 
 
 @pytest.mark.asyncio
@@ -2030,7 +2117,7 @@ async def test_a_request_that_is_never_published_releases_its_binding(tmp_path, 
   before = updater.read_prepared_update()
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_self_hosted_rebuild(expected_sha=target, final_check=lambda: None)
+    await dc._request_self_hosted_rebuild(prepared_episode=updater._read_prepared_publication()[1], expected_sha=target, final_check=lambda: None)
 
   assert exc.value.code == "already_running"
   assert updater.read_prepared_update() == before
@@ -2057,6 +2144,7 @@ async def test_cancel_cannot_get_end_proof_between_host_binding_and_queue_public
 
   monkeypatch.setattr(dc, "_write_request", pause_before_inbox)
   dispatch = asyncio.create_task(dc._request_self_hosted_rebuild(
+    prepared_episode=updater._read_prepared_publication()[1],
     expected_sha=target, final_check=lambda: None,
   ))
   try:
@@ -2118,7 +2206,7 @@ async def test_railway_cancel_cannot_end_a_bound_handoff_before_start(tmp_path, 
     await allow_start.wait()
 
   monkeypatch.setattr(dc, "_bind_operation", pause_after_binding)
-  dispatch = asyncio.create_task(dc._request_managed_rebuild(target, _TEST_DIGEST))
+  dispatch = asyncio.create_task(dc._request_managed_rebuild(target, _TEST_DIGEST, prepared_episode=updater._read_prepared_publication()[1]))
   try:
     await asyncio.wait_for(binding_published.wait(), timeout=3)
     episode = updater.unfinished_update(tmp_path)["cancel_episode"]
@@ -2153,7 +2241,7 @@ async def test_stranded_railway_cancel_requires_the_exact_provider_confirmation(
   operation = {"controller": "railway", "id": "replace_12345678"}
   secret = "synthetic-handoff"
   updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
-  updater.bind_update_operation(target, operation, railway_cancel_nonce=secret)
+  updater.bind_update_operation(target, operation, prepared_episode=updater._read_prepared_publication()[1], railway_cancel_nonce=secret)
   # A boot-time rewrite for this same binding must not strip its proof.
   updater._write_prepared_update(updater.read_prepared_update())
   episode = updater.unfinished_update(tmp_path)["cancel_episode"]
@@ -2217,7 +2305,7 @@ async def test_railway_cancel_requires_terminal_evidence_for_its_bound_operation
   target = "a" * 40
   operation = {"controller": "railway", "id": "replace_12345678"}
   updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
-  updater.bind_update_operation(target, operation, railway_cancel_nonce="synthetic-handoff")
+  updater.bind_update_operation(target, operation, prepared_episode=updater._read_prepared_publication()[1], railway_cancel_nonce="synthetic-handoff")
   episode = updater.unfinished_update(tmp_path)["cancel_episode"]
   monkeypatch.setattr(dc, "_managed_handoff", None)
   monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
@@ -2250,11 +2338,11 @@ async def test_a_second_railway_finish_is_refused_before_sending_prepare(monkeyp
     raise dc.DeploymentControlError("controller_unavailable", "Prepare did not complete.")
 
   monkeypatch.setattr(dc, "_managed_request", managed_request)
-  first = asyncio.create_task(dc._request_managed_rebuild("a" * 40, _TEST_DIGEST))
+  first = asyncio.create_task(dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication"))
   try:
     assert await asyncio.to_thread(preparing.wait, 3)
     with pytest.raises(dc.DeploymentControlError) as second:
-      await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+      await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
     assert second.value.code == "already_running"
     assert calls == [("POST", "prepare")]
   finally:
@@ -2289,7 +2377,7 @@ async def test_stranded_railway_cancel_never_guesses_when_old_binding_has_no_pro
   target = "a" * 40
   operation = {"controller": "railway", "id": "replace_12345678"}
   updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
-  updater.bind_update_operation(target, operation)
+  updater.bind_update_operation(target, operation, prepared_episode=updater._read_prepared_publication()[1])
   episode = updater.unfinished_update(tmp_path)["cancel_episode"]
   monkeypatch.setattr(dc, "_managed_handoff", None)
   monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
@@ -2421,7 +2509,7 @@ async def test_unresolved_host_recovery_keeps_exact_binding_and_status_even_with
       repo=tmp_path, cancel_episode=dc.platform_update.unfinished_update(tmp_path)["cancel_episode"],
     )
   for action in (
-    lambda: dc._request_self_hosted_rebuild(expected_sha=target, final_check=lambda: None),
+    lambda: dc._request_self_hosted_rebuild(prepared_episode="reviewed-publication", expected_sha=target, final_check=lambda: None),
     dc.withdraw_unclaimed_host_request,
   ):
     with pytest.raises(dc.DeploymentControlError) as exc:
@@ -2470,6 +2558,7 @@ async def test_safe_terminal_host_status_proves_binding_ended_and_allows_retry(
   assert await dc.ended_operation_for_cancel() == old
   assert bound_operations == []
   outcome = await dc._request_self_hosted_rebuild(
+    prepared_episode="reviewed-publication",
     expected_sha=target, final_check=lambda: None,
   )
   assert outcome["state"] == "queued"

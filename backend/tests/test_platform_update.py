@@ -2933,6 +2933,23 @@ async def test_apply_conflict_waits_for_owner_before_opening_chat(
   assert flag["paths"] == ["backend/app/main.py"]
 
 
+def test_prepared_finish_review_does_not_match_an_identical_republication(clone_env):
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  review = pu.prepared_update_preview(platform)
+  plan = {key: review[key] for key in ("plan_id", "current_sha", "target_sha", "image_digest")}
+
+  first = pu.reviewed_prepared_replacement(**plan, repo=platform)
+  assert len(first.episode) == 64
+  pu._write_prepared_update(record)
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.reviewed_prepared_replacement(**plan, repo=platform)
+
+  fresh = pu.prepared_update_preview(platform)
+  plan["plan_id"] = fresh["plan_id"]
+  assert pu.reviewed_prepared_replacement(**plan, repo=platform).episode != first.episode
+
+
 def test_a_targetless_legacy_flag_does_not_hide_the_prepared_update(clone_env):
   origin, platform = clone_env
   prepared = _prepare_package_update(platform, origin)
@@ -4212,7 +4229,7 @@ def test_rebuild_request_and_finish_review_use_the_host_certification(
       "local_tests": None,
     }
     with monkeypatch.context() as m:
-      m.setattr(pu, "read_prepared_update", lambda: record)
+      m.setattr(pu, "_read_prepared_publication", lambda: (record, "reviewed-publication"))
       return pu.prepared_update_preview(platform)["activation"]
 
   plan = reviewed()
@@ -6835,7 +6852,7 @@ def test_only_this_boot_s_transaction_certifies_image_updates(clone_env):
 
 def _activate_bound(platform: Path, origin: Path, operation: dict) -> dict:
   record = _prepare_package_update(platform, origin)
-  pu.bind_update_operation(record["target"], operation, repo=platform)
+  pu.bind_update_operation(record["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
   _boot_image(record["target"])
   assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
   _boot_started_server(platform)
@@ -6900,7 +6917,7 @@ def test_a_railway_success_for_another_image_digest_does_not_retire(clone_env):
   record = _prepare_package_update(platform, origin)
   pu._write_prepared_update({**record, "image_digest": "sha256:" + "1" * 64})
   pu.bind_update_operation(
-    record["target"], {"controller": "railway", "id": "replace_1"}, repo=platform,
+    record["target"], {"controller": "railway", "id": "replace_1"}, prepared_episode=pu._read_prepared_publication()[1], repo=platform,
   )
   _boot_image(record["target"])
   pu.settle_prepared_update_for_this_image(platform)
@@ -6922,7 +6939,7 @@ def test_a_replacement_that_never_booted_the_target_releases_its_binding(
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   operation = {"controller": "railway", "id": "replace_1"}
-  pu.bind_update_operation(record["target"], operation, repo=platform)
+  pu.bind_update_operation(record["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
   status = {
     "state": state, "expected_sha": record["target"],
     "operation_id": "replace_1", "image_digest": None,
@@ -6937,7 +6954,7 @@ def test_only_the_exact_binding_is_released_after_a_definitive_failure(clone_env
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   bound = {"controller": "railway", "id": "replace_2"}
-  pu.bind_update_operation(record["target"], bound, repo=platform)
+  pu.bind_update_operation(record["target"], bound, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
 
   pu.unbind_update_operation(
     record["target"], {"controller": "railway", "id": "replace_1"}, repo=platform,
@@ -7005,7 +7022,7 @@ def test_a_late_edit_conflict_resolution_keeps_the_replacement_binding(clone_env
     "backend/requirements.lock": "late-local-package==1\n",
   }, msg="late conflicting commit")
   pu.bind_update_operation(
-    record["target"], {"controller": "host", "id": "d" * 32}, repo=platform,
+    record["target"], {"controller": "host", "id": "d" * 32}, prepared_episode=pu._read_prepared_publication()[1], repo=platform,
   )
   _boot_image(record["target"])
   assert pu.settle_prepared_update_for_this_image(platform) == "conflict"
@@ -7134,14 +7151,14 @@ def test_a_second_finish_cannot_rebind_an_update_already_bound(clone_env):
   record = _prepare_package_update(platform, origin)
   first = {"controller": "host", "id": "a" * 32}
   second = {"controller": "host", "id": "b" * 32}
-  pu.bind_update_operation(record["target"], first, repo=platform)
+  pu.bind_update_operation(record["target"], first, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
 
-  pu.bind_update_operation(record["target"], first, repo=platform)  # idempotent
+  pu.bind_update_operation(record["target"], first, prepared_episode=pu._read_prepared_publication()[1], repo=platform)  # idempotent
   with pytest.raises(pu.PlatformUpdateError, match="update_operation_bound"):
-    pu.bind_update_operation(record["target"], second, repo=platform)
+    pu.bind_update_operation(record["target"], second, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
   # Only a caller that saw the first binding after its replacement ended may
   # replace it.
-  pu.bind_update_operation(record["target"], second, repo=platform, replacing=first)
+  pu.bind_update_operation(record["target"], second, prepared_episode=pu._read_prepared_publication()[1], repo=platform, replacing=first)
   assert pu.read_prepared_update()["operation"] == second
 
 
@@ -7149,7 +7166,7 @@ def test_a_bound_update_can_only_be_cancelled_with_proof_it_ended(clone_env):
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   operation = {"controller": "railway", "id": "replace_1"}
-  pu.bind_update_operation(record["target"], operation, repo=platform)
+  pu.bind_update_operation(record["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
   episode = pu.unfinished_update(platform)["cancel_episode"]
 
   with pytest.raises(pu.PlatformUpdateError, match="update_operation_bound"):
@@ -7169,7 +7186,7 @@ async def test_apply_cannot_overtake_a_replacement_bound_during_admission(clone_
   async def verify_admission():
     # The controller read idle, but another request bound the replacement
     # before Apply acquired the source lock.
-    pu.bind_update_operation(prepared["target"], operation, repo=platform)
+    pu.bind_update_operation(prepared["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
 
   with pytest.raises(pu.PlatformUpdateError, match="update_operation_bound"):
     await pu.apply_platform_update(None, **plan, verify_admission=verify_admission)
@@ -7196,7 +7213,7 @@ def test_a_stale_cancel_preserves_a_republished_prepared_candidate_and_its_bindi
   origin, platform = clone_env
   prepared = _prepare_package_update(platform, origin)
   operation = {"controller": "railway", "id": "replace_1"}
-  pu.bind_update_operation(prepared["target"], operation, repo=platform)
+  pu.bind_update_operation(prepared["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
   episode = pu.unfinished_update(platform)["cancel_episode"]
   record = pu.read_prepared_update()
   # Even a new atomic publication with identical contents is a new candidate.
@@ -7216,7 +7233,7 @@ def _bound_late_conflict(platform: Path, origin: Path, *, uncommitted: bool) -> 
   else:
     _local_commit(platform, edits={"backend/requirements.lock": conflicting})
   pu.bind_update_operation(
-    record["target"], {"controller": "host", "id": "d" * 32}, repo=platform,
+    record["target"], {"controller": "host", "id": "d" * 32}, prepared_episode=pu._read_prepared_publication()[1], repo=platform,
   )
   _boot_image(record["target"])
   assert pu.settle_prepared_update_for_this_image(platform) == "conflict"
