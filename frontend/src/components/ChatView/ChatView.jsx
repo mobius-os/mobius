@@ -87,6 +87,10 @@ import { previousVisibleMessage } from './recoveryCard.js'
 import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
+import useFileUpload from './useFileUpload.js'
+import { blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
+import { uploadStagedFiles } from './chatOutboxTransport.js'
+import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 import useComposerDraftState from './hooks/useComposerDraftState.js'
 import useChatRuntimePolicy from './hooks/useChatRuntimePolicy.js'
 import useOffscreenNudge, { useNudgeTargetRef } from './hooks/useOffscreenNudge.js'
@@ -735,6 +739,7 @@ export default function ChatView({
     clearFiles,
     restoreFiles,
     releaseFiles,
+    forgetFiles,
     handleComposerInputChange,
     handleComposerAddFiles,
     handleComposerRemoveFile,
@@ -747,9 +752,19 @@ export default function ChatView({
     const current = inputValueRef.current || ''
     handleComposerInputChange(current.trim() ? `${current.trimEnd()}\n${text}` : text)
   }, [handleComposerInputChange, inputValueRef])
+  const [queuedInComposer, setQueuedInComposer] = useState(null)
+  const {
+    files: queuedEditFiles, addFiles: addQueuedEditFiles, removeFile: removeQueuedEditFile,
+    forgetFiles: forgetQueuedEditFiles, markUploaded: markQueuedEditFilesUploaded,
+  } = useFileUpload({ chatId, deferUnavailable: isOwnerWorkspace() })
+  const addChatFiles = useCallback((files) => (
+    queuedInComposer?.cid
+      ? addQueuedEditFiles(files, queuedInComposer.cid)
+      : handleComposerAddFiles(files)
+  ), [queuedInComposer, addQueuedEditFiles, handleComposerAddFiles])
   // Big uploads wait here until the owner chooses to share the folder instead.
   const uploadGate = useSharedFolderUploadGate({
-    chatId, addFiles: handleComposerAddFiles, appendToComposer,
+    chatId, addFiles: addChatFiles, appendToComposer,
   })
   const composerDraftAside = useMemo(
     () => ({ set: setDraftAside, take: takeDraftBack }),
@@ -941,7 +956,6 @@ export default function ChatView({
   // reports which queued message the box is editing and whether it is saving,
   // for the row that offers Stop editing.
   const queuedComposerRef = useRef(null)
-  const [queuedInComposer, setQueuedInComposer] = useState(null)
   // The model/effort picker can accept another choice before the prior save
   // settles. Keep its serialized write tail at ChatView scope so both a closed
   // + popover and an immediate Send still observe the same ordering boundary.
@@ -3261,6 +3275,7 @@ export default function ChatView({
     bridgeHook.markBridged()
   }
 
+  const stagedSendRef = useRef(false)
   const doSend = useCallback(async (text, opts = {}) => {
     if (isProviderSwitchBlocking(chatId)) return false
     // Every submit path funnels through doSend, including shell-owned
@@ -3276,15 +3291,17 @@ export default function ChatView({
     // claim scroll ownership, or freeze queue geometry when nothing will send.
     const usesComposerFiles = !Array.isArray(opts.attachments)
     const composerFileSnapshot = usesComposerFiles ? [...pendingFiles] : []
-    const attachments = Array.isArray(opts.attachments)
-      ? opts.attachments
-      : pendingFiles
-          .filter(f => f.status === 'done')
-          .map(f => ({ name: f.name, size: f.size, mime_type: f.mime_type }))
-    // Only a send that takes the draft's files waits for their uploads; a
-    // history resend (attachments supplied, `[]`) goes without them.
-    if (usesComposerFiles && pendingFiles.some(c => c.status === 'uploading')) return false
-    if (!hasSendablePayload(text, attachments)) return false
+    const payload = chatAttachmentPayload(composerFileSnapshot)
+    const attachments = usesComposerFiles ? payload.attachments : opts.attachments
+    const stagedFiles = payload.files
+    const stagesFiles = stagedFiles.length > 0
+    const boxAtSubmit = inputValueRef.current
+    if (usesComposerFiles && (blocksAttachmentSubmission(composerFileSnapshot) || stagedSendRef.current)) return false
+    if (!hasSendablePayload(text, attachments) && !stagesFiles) return false
+    if (stagesFiles && opts.directSteer === true) {
+      setSendFailure('This attachment is still on this device. Use Send to queue it for upload.')
+      return false
+    }
 
     const pin = opts.pin !== false  // default true
     // `composer: false` sends a message that is not the composer's draft (an
@@ -3315,7 +3332,7 @@ export default function ChatView({
     const queuesBehindLocalAnswer = localAnswerIntents.some(record => (
       record.body?.question_id === liveQuestionId
     ))
-    const deliveryDeferred = !getDeliveryReadySnapshot() || queuesBehindLocalAnswer
+    const deliveryDeferred = stagesFiles || !getDeliveryReadySnapshot() || queuesBehindLocalAnswer
     const queuesBehindActiveTurn = !!(
       deliveryDeferred
       || sendingRef.current
@@ -3427,7 +3444,9 @@ export default function ChatView({
     // latest commit and dodge that.
     if (queuesBehindActiveTurn) {
       const queuedMsg = { role: 'user', content: text, ts: Date.now(), cid, queued: true }
-      if (attachments.length > 0) queuedMsg.attachments = attachments
+      if (attachments.length > 0 || stagesFiles) {
+        queuedMsg.attachments = [...attachments, ...deferredFileMetadata(stagedFiles)]
+      }
       // The shared send decision was captured AT SEND TIME, before blur or the
       // POST. If this queued send is promoted into the active turn (the backend
       // returns started, either as `queued+started` or the `started` race),
@@ -3450,7 +3469,10 @@ export default function ChatView({
         // its first presentation is the inline steering surface, never the tray.
         pendingQueue.reserveForSteer([cid])
       }
-      clearComposerForSend()
+      // Unlike an uploaded reference, these bytes have no server copy yet.
+      // Keep the draft until IndexedDB confirms it owns the whole message.
+      if (stagesFiles) stagedSendRef.current = true
+      else clearComposerForSend()
       let queueRequest = null
       try {
         queueRequest = sendAfterSettingsSaved(
@@ -3458,14 +3480,18 @@ export default function ChatView({
           attachments.length > 0 ? attachments : undefined,
           directSteer
             ? { directSteer: true, cid }
-            : { queueOnly: true, cid, deferDelivery: queuesBehindLocalAnswer },
+            : { queueOnly: true, cid, deferDelivery: queuesBehindLocalAnswer, stagedFiles },
         )
         if (!directSteer) queuedSendRequestsRef.current.set(cid, queueRequest)
         const result = await queueRequest
         if (result?.status === 'locally_queued' || result?.status === 'locally_settled') {
+          if (stagesFiles) {
+            if (inputValueRef.current === boxAtSubmit) setComposerInput('')
+            forgetFiles(new Set(composerFileSnapshot.map(chip => chip.id)))
+          }
           pendingQueue.clearInFlight(cid)
           if (result.status === 'locally_settled') void fetchMessages({ force: true, authoritative: true })
-          releaseComposerFilesAfterAccepted()
+          if (!stagesFiles) releaseComposerFilesAfterAccepted()
           clearComposerFailedAttempt()
           return true
         }
@@ -3632,13 +3658,13 @@ export default function ChatView({
             transportContent: text,
             attachments: composerFileSnapshot,
           }
-          keepFailedDraft(failedAttempt, err)
+          if (!stagesFiles) keepFailedDraft(failedAttempt, err)
         }
         const banner = modelSelectionBlocked ? null : sendFailureNotice(err, {
           online: getOnlineSnapshot(), onInternalNav: internalNav,
         })
         setSendFailure(banner)
-        if (!keepQueued && isAmbiguousSendFailure(err)) settleAmbiguousFailure(failedAttempt)
+        if (!stagesFiles && !keepQueued && isAmbiguousSendFailure(err)) settleAmbiguousFailure(failedAttempt)
         if (modelSelectionBlocked) {
           setModelSelectionRequest(request => request + 1)
         } else if (pendingQuestionBlocked) {
@@ -3646,6 +3672,7 @@ export default function ChatView({
         }
         return false
       } finally {
+        if (stagesFiles) stagedSendRef.current = false
         if (!directSteer
             && queuedSendRequestsRef.current.get(cid) === queueRequest) {
           queuedSendRequestsRef.current.delete(cid)
@@ -3905,6 +3932,8 @@ export default function ChatView({
     clearFiles,
     restoreFiles,
     releaseFiles,
+    forgetFiles,
+    inputValueRef,
     acknowledgeFirstMessageAccepted,
     internalNav,
   ])
@@ -4569,9 +4598,10 @@ export default function ChatView({
     if (result.status !== 'queued') setSendFailure('Couldn’t retry yet. Your message is still kept on this device.')
   }, [chatId, setSendFailure])
 
-  const updateQueuedContent = useCallback(async (cid, content) => {
+  const updateQueuedContent = useCallback(async (cid, content, chips) => {
+    const { attachments, files } = chatAttachmentPayload(chips)
     const local = await editLocalIntent(cid, {
-      chatId, principalKey: outboxPrincipalKey(getToken()), content,
+      chatId, principalKey: outboxPrincipalKey(getToken()), content, attachments, files,
     })
     if (local.status === 'saved') return 'saved'
     if (local.status === 'unsupported') return 'context_pending'
@@ -4585,12 +4615,21 @@ export default function ChatView({
     if ((local.status === 'uncertain' || currentRow?.localOnly) && currentRow?.serverTs !== true) return 'confirming'
     if (!getDeliveryReadySnapshot()) return 'waiting'
     try {
+      if (files.length) {
+        const uploaded = await uploadStagedFiles(chatId, files)
+        if (!uploaded.attachments) return 'attachment_error'
+        const localChips = chips.filter(chip => chip.status === 'deferred')
+        markQueuedEditFilesUploaded(new Map(localChips.map((chip, index) => [chip.id, uploaded.attachments[index]])))
+        attachments.push(...uploaded.attachments)
+        if (!getDeliveryReadySnapshot()) return 'waiting'
+      }
+      const addAttachments = attachments.map(attachment => attachment.name)
       const res = await apiFetch(
         `${chatPath(chatId)}/pending/${encodeURIComponent(cid)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content }),
+          body: JSON.stringify({ content, ...(addAttachments.length ? { add_attachments: addAttachments } : {}) }),
           timeoutMs: CHAT_FETCH_TIMEOUT_MS,
         },
       )
@@ -4599,6 +4638,9 @@ export default function ChatView({
         // This edit confirms only its own row, not the pre-cut snapshot of
         // siblings. A concurrent steer must not be undone by that old list.
         const serverMsg = data.pending_messages.find(row => cidOf(row) === cid)
+        if (addAttachments.some(name => !serverMsg?.attachments?.some(file => file.name === name))) {
+          return 'attachment_error'
+        }
         if (serverMsg) {
           pendingQueue.confirmQueued(cid, { serverMsg, revision: data.pending_revision })
         }
@@ -4612,11 +4654,18 @@ export default function ChatView({
     } catch {
       return 'error'
     }
-  }, [chatId, pendingQueue])
+  }, [chatId, pendingQueue, markQueuedEditFilesUploaded])
 
-  const handleUpdatePending = useCallback((cid, content) => (
-    queuedEditOrder.run(cid, () => updateQueuedContent(cid, content))
-  ), [queuedEditOrder, updateQueuedContent])
+  const handleUpdatePending = useCallback((cid, content, chips = []) => (
+    queuedEditOrder.run(cid, async () => {
+      const result = await updateQueuedContent(cid, content, chips)
+      if (result === 'saved' && chips.length) {
+        const remaining = forgetQueuedEditFiles(new Set(chips.map(chip => chip.id)))
+        if (remaining.some(chip => chip.group === cid)) return 'saved_more'
+      }
+      return result
+    })
+  ), [queuedEditOrder, updateQueuedContent, forgetQueuedEditFiles])
 
   async function handleStop() {
     // Stop interrupts the running turn and nothing else. The server holds
@@ -6673,6 +6722,8 @@ export default function ChatView({
           messageHistory={messageHistory}
           queuedMessages={pendingQueue.visiblePendingMessages}
           onSaveQueued={handleUpdatePending}
+          queuedEditFiles={queuedEditFiles}
+          onRemoveQueuedEditFile={removeQueuedEditFile}
           draftAside={composerDraftAside}
           queuedComposerRef={queuedComposerRef}
           onQueuedInComposerChange={setQueuedInComposer}

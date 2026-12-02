@@ -2268,46 +2268,47 @@ async def update_pending_message(
   principal: Principal = Depends(get_owner_or_chat_embed_principal),
   db: Session = Depends(get_db),
 ):
-  """Edits one queued (not-yet-started) user message in place, identified by
-  its stable `cid`. Only the visible text changes; the actor's UpdatePending
-  preserves the row's identity, ordering, attachments, and queue position.
-  Rewrites by an agent keep those facts but drop direct-owner authority.
+  """Edit text and add uploaded files to a still-queued row, in place.
 
-  The request carries just the owner's text. The hidden session-file manifest
-  is re-derived here through the same `_content_with_uploads` the send path
-  uses, so the edit can never blank a row or drop its file references, and the
-  browser is never trusted to round-trip that hidden content.
-
-  Returns `updated` plus the current pending queue so the client can reconcile
-  drift: `updated` is False when a racing promotion or cancellation pulled the
-  message into the active turn between the owner saving and the PATCH landing.
+  Text and canonical attachment references commit together under the same
+  lock as upload/discard and message admission. Existing files are kept.
   """
   if principal.scope == "app":
     raise HTTPException(status_code=403, detail="App token is not valid here.")
   require_chat_embed_operation(principal, "chat:send")
   require_nondelegated_owner_control(principal)
-  chat = get_active_chat_for_principal(
-    db, chat_id, principal,
-    load_fields=(models.Chat.uploads, models.Chat.pending_messages),
-  )
-  content = body.content.strip()
-  if not content:
-    raise HTTPException(status_code=422, detail="Queued message cannot be empty.")
-  # A row's attachments never change after admission, so this snapshot read
-  # is safe even if the writer later finds the row already promoted.
-  row = next((m for m in chat.pending_messages or [] if m.get("cid") == cid), {})
-  content = _content_with_uploads(chat, content, row.get("attachments"))
-  # The actor's UpdatePending is the SOLE runtime mutator of pending_messages,
-  # so an edit racing a concurrent promote/cancel can't lost-update.
-  ack = get_writer().submit(
-    UpdatePending(
-      chat_id=chat_id,
-      run_token="",
-      cid=cid,
-      content=content,
+  async with chat_queue.get_lock(chat_id):
+    db.rollback()  # Read the queue after the lock, not the auth read snapshot.
+    chat = get_active_chat_for_principal(
+      db, chat_id, principal,
+      load_fields=(models.Chat.uploads, models.Chat.pending_messages, models.Chat.pending_revision),
     )
-  )
-  result = await await_ack(ack)
+    row = next((m for m in chat.pending_messages or [] if cid_of(m) == cid), None)
+    if row is None:
+      return {
+        "updated": False,
+        "pending_messages": chat.pending_messages or [],
+        "pending_revision": chat.pending_revision,
+      }
+    content = body.content.strip()
+    attachments = list(row.get("attachments") or [])
+    existing = attachment_names(attachments)
+    uploads = {item.get("name"): item for item in (chat.uploads or [])}
+    for name in dict.fromkeys(body.add_attachments):
+      upload = uploads.get(name)
+      if upload is None or upload_file(chat_id, name) is None:
+        raise HTTPException(409, detail=f"{name or 'An attached file'} is no longer available. Attach it again.")
+      if name not in existing:
+        attachments.append({key: upload[key] for key in ("name", "size", "mime_type")})
+    if not content and not attachments:
+      raise HTTPException(status_code=422, detail="Queued message cannot be empty.")
+    content = _content_with_uploads(chat, content, attachments)
+    result = await await_ack(get_writer().submit(
+      UpdatePending(
+        chat_id=chat_id, run_token="", cid=cid, content=content,
+        attachments=attachments if body.add_attachments else None,
+      )
+    ))
   return {
     "updated": result["updated"],
     "pending_messages": result["pending"],

@@ -1135,10 +1135,9 @@ class RejectBrowserPending(_Command):
 
 @dataclass
 class UpdatePending(_Command):
-  """Replace one queued message's text without changing its identity.
+  """Edit one queued message without changing its identity.
 
-  The stable `cid`, ordering `ts`, attachments, and queue position stay
-  untouched. A non-owner rewrite drops direct-owner authority. Returns
+  The stable `cid`, ordering `ts`, and queue position stay untouched. A non-owner rewrite drops direct-owner authority. Returns
   `{"updated", "pending"}`; `updated` is False when a
   racing promotion or cancellation already pulled the row from the queue, so
   the caller can tell a real edit from a no-op instead of assuming success.
@@ -1148,6 +1147,7 @@ class UpdatePending(_Command):
   run_token: str = ""
   cid: str = ""
   content: str = ""
+  attachments: list[dict] | None = None
 
 
 @dataclass
@@ -6025,11 +6025,11 @@ class ChatWriterActor:
     return {"pending": remaining, "pending_revision": revision}
 
   def _update_pending(self, db, cmd: UpdatePending) -> dict:
-    """Replace one still-queued message's text and preserve its identity.
+    """Edit one still-queued message and preserve its identity.
 
     Matches on `cid_of` like `_cancel_pending`. `updated` reports whether the
     row is still queued (True even for a no-op edit to identical text); the
-    commit and `updated_at` bump happen only when the content actually changed,
+    commit and `updated_at` bump happen only when the content or attachments changed,
     mirroring `_cancel_pending`. `updated` is False only when a racing promote
     or cancel already removed the row, so the caller can distinguish a real
     edit from a message that has already left the queue. A non-owner editor
@@ -6049,10 +6049,16 @@ class ChatWriterActor:
     for message in pending:
       if not updated and cid_of(message) == cmd.cid:
         updated = True
-        if message.get("content") == cmd.content:
+        if message.get("content") == cmd.content and (
+          cmd.attachments is None or message.get("attachments") == cmd.attachments
+        ):
           next_pending.append(message)
         else:
-          next_pending.append({**message, "content": cmd.content})
+          edited = {**message, "content": cmd.content}
+          if cmd.attachments is not None:
+            edited["attachments"] = cmd.attachments
+            claim_uploads(chat, cmd.attachments)
+          next_pending.append(edited)
           changed = True
       else:
         next_pending.append(message)

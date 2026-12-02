@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
+import { getDeliveryReadySnapshot } from '../../lib/connectivityStore.js'
 import { getAuthHeaders, BASE, chatPath } from '../../api/client.js'
 
 /**
@@ -15,18 +16,29 @@ import { getAuthHeaders, BASE, chatPath } from '../../api/client.js'
  *   releaseFiles: (files: Array) => void,
  * }}
  */
-export default function useFileUpload({ chatId, initialFiles = [], onFilesChange }) {
-  const normalizedInitialFiles = initialFiles.map((file, index) => ({
+function isUploadInterruption(error) {
+  return error instanceof TypeError || error?.name === 'TimeoutError'
+    || error?.status === 408 || error?.status === 429 || error?.status >= 500
+}
+
+/** A saved draft file as a chip. Only local files keep their original id. */
+function restoredFile(file, index) {
+  return {
     id: file.id || `restored-${index}-${file.name || 'file'}`,
     name: file.name,
     size: file.size,
     mime_type: file.mime_type,
-    objectUrl: file.objectUrl || null,
+    objectUrl: file.objectUrl || (file.sourceFile?.type.startsWith('image/')
+      ? URL.createObjectURL(file.sourceFile) : null),
+    sourceFile: file.sourceFile,
     status: file.status || 'done',
     error: file.error || null,
     group: file.group,
-  }))
-  const [files, setFiles] = useState(() => normalizedInitialFiles)
+  }
+}
+
+export default function useFileUpload({ chatId, initialFiles = [], onFilesChange, deferUnavailable = false }) {
+  const [files, setFiles] = useState(() => initialFiles.map(restoredFile))
   // Keep a ref in sync so the unmount cleanup can revoke object URLs
   // without closing over a stale `files` state value.
   const filesRef = useRef(files)
@@ -85,10 +97,15 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
       size: f.size,
       mime_type: f.type,
       objectUrl: f.type.startsWith('image/') ? URL.createObjectURL(f) : null,
-      status: 'uploading',
+      sourceFile: deferUnavailable ? f : undefined,
+      status: deferUnavailable && !getDeliveryReadySnapshot() ? 'deferred' : 'uploading',
       error: null,
     }))
     commitFiles(prev => [...prev, ...newChips])
+
+    if (newChips[0].status === 'deferred') return
+    const deferChips = (ids) => commitFiles(prev => prev.map(c => ids.has(c.id)
+      ? { ...c, status: 'deferred', error: null } : c))
 
     // Ask the owning upload route for its effective limit. A server override
     // may lower it, so a client-side literal would mislead the picker.
@@ -97,8 +114,11 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
         chatId,
         promise: fetch(`${BASE}/api${chatPath(chatId)}/upload-limits`, {
           headers: getAuthHeaders(),
+          ...(deferUnavailable ? { signal: AbortSignal.timeout(15_000) } : {}),
         }).then(async res => {
-          if (!res.ok) throw new Error('Could not check upload limit. Try again.')
+          if (!res.ok) throw Object.assign(
+            new Error('Could not check upload limit. Try again.'), { status: res.status },
+          )
           const maxBytes = (await res.json()).max_bytes
           if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
             throw new Error('Upload limit is unavailable. Try again.')
@@ -113,6 +133,10 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     } catch (error) {
       uploadLimitRef.current = null
       for (const chip of newChips) discardedIds.current.delete(chip.id)
+      if (deferUnavailable && isUploadInterruption(error)) {
+        deferChips(new Set(newChips.map(chip => chip.id)))
+        return
+      }
       commitFiles(prev => prev.map(c => newChips.some(chip => chip.id === c.id)
         ? { ...c, status: 'error', error: error.message } : c))
       return
@@ -122,6 +146,10 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
       const chip = newChips[i]
       // Removal during limit discovery happens before any upload has started.
       if (discardedIds.current.delete(chip.id)) continue
+      if (deferUnavailable && !getDeliveryReadySnapshot()) {
+        deferChips(new Set([chip.id]))
+        continue
+      }
       if (fileList[i].size > maxBytes) {
         commitFiles(prev => prev.map(c => c.id === chip.id ? {
           ...c, status: 'error',
@@ -138,8 +166,13 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
           method: 'POST',
           headers: getAuthHeaders(),
           body: fd,
+          ...(deferUnavailable ? { signal: AbortSignal.timeout(120_000) } : {}),
         })
         if (!res.ok) {
+          if (deferUnavailable && isUploadInterruption({ status: res.status })) {
+            deferChips(new Set([chip.id]))
+            continue
+          }
           const body = await res.text().catch(() => '')
           let msg = body || 'Upload failed'
           try { msg = JSON.parse(body).detail || msg } catch { /* plain response */ }
@@ -157,11 +190,15 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
           }
           commitFiles(prev => prev.map(c =>
             c.id === chip.id
-              ? { ...c, name: uploaded.name, size: uploaded.size, mime_type: uploaded.mime_type, status: 'done' }
+              ? { ...c, name: uploaded.name, size: uploaded.size, mime_type: uploaded.mime_type, status: 'done', sourceFile: undefined }
               : c
           ))
         }
       } catch (err) {
+        if (deferUnavailable && isUploadInterruption(err)) {
+          deferChips(new Set([chip.id]))
+          continue
+        }
         commitFiles(prev => prev.map(c =>
           c.id === chip.id ? { ...c, status: 'error', error: err.message } : c
         ))
@@ -169,7 +206,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
         discardedIds.current.delete(chip.id)
       }
     }
-  }, [chatId, commitFiles, discardUpload])
+  }, [chatId, commitFiles, discardUpload, deferUnavailable])
 
   const removeFile = useCallback((id) => {
     // Extract the side effects (URL revoke + network DELETE) from the
@@ -208,9 +245,24 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   }, [clearFiles, discardUpload])
 
   const restoreFiles = useCallback((fileList) => {
-    const restored = Array.isArray(fileList) ? fileList : []
+    const restored = Array.isArray(fileList) ? fileList.map(restoredFile) : []
     commitFiles(restored)
   }, [commitFiles])
 
-  return { files, addFiles, removeFile, clearFiles, restoreFiles, releaseFiles, discardFiles }
+  // A committed send/edit takes ownership of these particular chips without
+  // deleting a server upload or affecting files added while saving.
+  const forgetFiles = useCallback((ids) => {
+    const current = filesRef.current
+    releaseFiles(current.filter(file => ids.has(file.id)))
+    return commitFiles(current.filter(file => !ids.has(file.id)))
+  }, [commitFiles, releaseFiles])
+
+  const markUploaded = useCallback((uploaded) => {
+    commitFiles(prev => prev.map(chip => {
+      const file = uploaded.get(chip.id)
+      return file ? { ...chip, ...file, sourceFile: undefined, status: 'done' } : chip
+    }))
+  }, [commitFiles])
+
+  return { files, addFiles, removeFile, clearFiles, restoreFiles, releaseFiles, discardFiles, forgetFiles, markUploaded }
 }
