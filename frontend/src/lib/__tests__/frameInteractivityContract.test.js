@@ -37,6 +37,7 @@ test('frame suspension reaches the live app before paint', () => {
 })
 
 test('hidden app-frame history stays device-bounded without limiting open tabs', () => {
+  assert.match(frameCacheModel, /const LOW_MEMORY_APP_CACHE_MAX = 4/)
   assert.match(frameCacheModel, /const BASE_APP_CACHE_MAX = 6/)
   assert.match(frameCacheModel, /const HIGH_MEMORY_APP_CACHE_MAX = 10/)
   assert.doesNotMatch(shell, /openTabs\.slice\(/)
