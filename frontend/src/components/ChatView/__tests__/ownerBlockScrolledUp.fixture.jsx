@@ -186,6 +186,7 @@ window.blockFrames = {
       this.frames.push({
         t: Math.round(performance.now()),
         scrollTop: scroller ? Math.round(scroller.scrollTop) : null,
+        mode: scroller?.dataset.scrollMode ?? null,
         scrollHeight: scroller?.scrollHeight ?? null,
         clientHeight: scroller?.clientHeight ?? null,
         rows: rows.length,
