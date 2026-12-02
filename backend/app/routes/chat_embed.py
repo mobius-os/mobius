@@ -118,6 +118,8 @@ def mint_embed_capability(
     delegation_id=principal.delegation_id,
     delegation_chat=principal.delegation_chat,
     via_agent_chat=principal.via_agent_chat,
+    # The app token was already matched to this acceptance (_enforce_app_scope).
+    consent_id=app_consent.session_id(app),
     role="participant",
     operations_json=list(PARTICIPANT_OPERATIONS),
     expires_at=expires_at,
@@ -167,7 +169,7 @@ def exchange_embed_capability(
     or owner.token_epoch != grant.owner_epoch
     or app is None
     or app.token_nonce != grant.app_nonce
-    or app_consent.dormant(app)
+    or not app_consent.session_valid(app, grant.consent_id)
     or chat is None
     or chat.created_by_app_id != grant.app_id
   ):

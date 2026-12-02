@@ -5875,13 +5875,18 @@ def _add_embed_browser_lineage(eng) -> None:
 
 
 def _add_embed_delegation_lineage(eng) -> None:
-  """Embedded app chats retain the agent lineage of the token that opened them."""
+  """Embedded app chats retain the agent lineage and app acceptance of the
+  token that opened them. Existing grants keep no acceptance, so a live
+  session of an app with a recorded acceptance ends and is opened again."""
   from sqlalchemy import inspect as sa_inspect, text
   if not sa_inspect(eng).has_table("chat_embed_grants"):
     return
   columns = {c["name"] for c in sa_inspect(eng).get_columns("chat_embed_grants")}
   with eng.begin() as conn:
-    for name, sqltype in (("delegation_id", "VARCHAR(64)"), ("delegation_chat", "VARCHAR(64)"), ("via_agent_chat", "VARCHAR(64)")):
+    for name, sqltype in (
+      ("delegation_id", "VARCHAR(64)"), ("delegation_chat", "VARCHAR(64)"),
+      ("via_agent_chat", "VARCHAR(64)"), ("consent_id", "VARCHAR(64)"),
+    ):
       if name not in columns:
         conn.execute(text(f"ALTER TABLE chat_embed_grants ADD COLUMN {name} {sqltype}"))
 

@@ -514,7 +514,8 @@ def test_consent_revocation_ends_embed_sessions_and_pending_grants(
   client, owner_token, db,
 ):
   """Taking back a Store app's acceptance ends its embedded chat at once:
-  live sessions, their media tokens, and grants minted before the revoke."""
+  live sessions, their media tokens, and grants minted before the revoke.
+  Accepting again never revives them, the same as the app's own tokens."""
   from app import app_consent
   from app.deps import chat_embed_session_is_active
   from tests.test_app_consent import _app, _contract
@@ -535,6 +536,7 @@ def test_consent_revocation_ends_embed_sessions_and_pending_grants(
   session = live.json()
   headers = _embed_headers(session)
   pending = _mint(client, app_token, chat_id, "embed-consent-pending")
+  reaccept_pending = _mint(client, app_token, chat_id, "embed-consent-reaccept")
   assert client.post(
     f"/api/chats/{chat_id}/uploads",
     files={"files": ("note.txt", b"hello", "text/plain")}, headers=headers,
@@ -557,3 +559,26 @@ def test_consent_revocation_ends_embed_sessions_and_pending_grants(
   ).status_code == 401
   assert not chat_embed_session_is_active(session_id)
   assert _exchange(client, pending, "embed-consent-pending").status_code == 401
+
+  digest = client.get(f"/api/apps/{app.id}/consent", headers=owner_headers).json()["digest"]
+  accepted = client.post(
+    f"/api/apps/{app.id}/consent", json={"digest": digest}, headers=owner_headers,
+  )
+  assert accepted.status_code == 200, accepted.text
+
+  assert client.get(f"/api/chats/{chat_id}", headers=headers).status_code == 401
+  assert client.get(
+    f"/api/chats/{chat_id}/uploads/note.txt?token={media_token}",
+  ).status_code == 401
+  assert not chat_embed_session_is_active(session_id)
+  assert _exchange(client, reaccept_pending, "embed-consent-reaccept").status_code == 401
+  fresh = client.post("/api/auth/app-token", json={"app_id": app.id}, headers=owner_headers)
+  assert fresh.status_code == 200, fresh.text
+  reopened = _exchange(
+    client, _mint(client, fresh.json()["token"], chat_id, "embed-consent-new"),
+    "embed-consent-new",
+  )
+  assert reopened.status_code == 200, reopened.text
+  assert client.get(
+    f"/api/chats/{chat_id}", headers=_embed_headers(reopened.json()),
+  ).status_code == 200

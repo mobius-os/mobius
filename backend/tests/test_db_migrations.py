@@ -5136,8 +5136,9 @@ def test_project_trust_upgrade_pins_imported_repositories_and_trusts_none(tmp_pa
 
 
 def test_embed_delegation_lineage_columns_added_idempotently(tmp_path):
-  """An existing chat_embed_grants table gains the nullable agent-lineage
-  columns; old rows read as owner-opened and a crash retry changes nothing."""
+  """An existing chat_embed_grants table gains the nullable agent-lineage and
+  acceptance columns; old rows read as owner-opened with no acceptance, and a
+  crash retry changes nothing."""
   eng = create_engine(f"sqlite:///{tmp_path / 'embed-lineage.db'}")
   with eng.begin() as conn:
     conn.execute(text(
@@ -5148,10 +5149,10 @@ def test_embed_delegation_lineage_columns_added_idempotently(tmp_path):
   migrations._add_embed_delegation_lineage(eng)
   migrations._add_embed_delegation_lineage(eng)
   columns = {c["name"] for c in inspect(eng).get_columns("chat_embed_grants")}
-  assert {"delegation_id", "delegation_chat", "via_agent_chat"} <= columns
+  assert {"delegation_id", "delegation_chat", "via_agent_chat", "consent_id"} <= columns
   with eng.connect() as conn:
     row = conn.execute(text(
-      "SELECT delegation_id, delegation_chat, via_agent_chat FROM chat_embed_grants"
+      "SELECT delegation_id, delegation_chat, via_agent_chat, consent_id FROM chat_embed_grants"
     )).one()
-  assert tuple(row) == (None, None, None)
+  assert tuple(row) == (None, None, None, None)
   eng.dispose()
