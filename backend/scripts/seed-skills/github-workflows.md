@@ -205,7 +205,9 @@ Use `preview --mode review_fix_merge` only when the owning chat explicitly
 authorizes repairing the named PR. The saved selection binds
 `named_pr_repairs_and_reviewed_successors` scope. On the owner's own PR it is
 "Finish it for me"; on someone else's it is "Take over", for maintainers
-(maintain or admin) only, with the owner's reason. Starting a takeover posts
+(maintain or admin) only, with the owner's reason. Repairs push to the PR's
+own branch, so a takeover also needs push rights there: on the head
+repository, or, for a fork, edits by maintainers allowed on the PR. Starting a takeover posts
 one comment on the PR from the owner's account, `Taking this PR over:
 <reason>`: if GitHub refuses it nothing starts, and an unconfirmed one is
 never sent again. The agent never posts it.

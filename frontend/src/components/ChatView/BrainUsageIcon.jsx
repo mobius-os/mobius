@@ -17,7 +17,7 @@
  * transparent/half colored. `null` (not loaded / unavailable) stays
  * transparent instead of guessing.
  *
- * Mask/filter ids MUST be unique per rendered instance (via `useId()`), not a
+ * Mask ids MUST be unique per rendered instance (via `useId()`), not a
  * static string. Möbius routinely keeps more than one chat pane mounted at
  * once (background/companion panes), so a static id collided across
  * instances — the browser resolves `url(#id)` to the FIRST matching element
@@ -36,12 +36,12 @@ import { Brain } from '@openai/apps-sdk-ui/components/Icon'
 const PROVIDER_COLOR = 'var(--accent)'
 const CONTEXT_COLOR = '#d97757'
 const DEFAULT_SIZE = 38
-// The partner's artifact reference used the pre-v4 middle treatment: eroding
-// 0.25 units from the SDK glyph's nominal 2-unit bands. The matching fill inset
-// below meets that visible inner edge without letting color escape the brain.
-const OUTLINE_EROSION_RADIUS = 0.25
+// The SDK glyph draws the boundary as 2-unit bands; the fill inset meets their
+// inner edge without letting color escape the brain. The glyph is drawn as is:
+// an SVG filter on it (the earlier erosion) inside the frosted composer button
+// made Chrome paint the filter's square region as a blurred patch.
 const NOMINAL_BOUNDARY_WIDTH = 2
-const FILL_INSET = NOMINAL_BOUNDARY_WIDTH - OUTLINE_EROSION_RADIUS
+const FILL_INSET = NOMINAL_BOUNDARY_WIDTH
 
 // Full brain silhouette, both lobes in one contour. Bounding box is roughly
 // x:[2.3, 21.7] y:[2.3, 21.7] in the 24x24 viewBox — centered, so the two
@@ -90,7 +90,6 @@ export default function BrainUsageIcon({
   // mounted chat panes must never resolve this fill to another icon's mask.
   const uid = useId()
   const fillMaskId = `${uid}-fill-mask`
-  const outlineFilterId = `${uid}-outline`
   const leftKnown = typeof leftPercent === 'number' && Number.isFinite(leftPercent)
   const rightKnown = typeof rightPercent === 'number' && Number.isFinite(rightPercent)
 
@@ -118,20 +117,6 @@ export default function BrainUsageIcon({
           strokeLinejoin="round"
         />
       </mask>
-      <filter
-        id={outlineFilterId}
-        x="-1"
-        y="-1"
-        width="26"
-        height="26"
-        filterUnits="userSpaceOnUse"
-      >
-        <feMorphology
-          in="SourceGraphic"
-          operator="erode"
-          radius={OUTLINE_EROSION_RADIUS}
-        />
-      </filter>
       <g mask={`url(#${fillMaskId})`}>
         {leftKnown && (
           <HemisphereFill
@@ -151,9 +136,7 @@ export default function BrainUsageIcon({
 
       {/* Canonical visible boundary. The SDK path supplies every lobe/fold;
           the fill above only shows through its transparent spaces. */}
-      <g filter={`url(#${outlineFilterId})`}>
-        <Brain width="24" height="24" color={color} />
-      </g>
+      <Brain width="24" height="24" color={color} />
     </svg>
   )
 }

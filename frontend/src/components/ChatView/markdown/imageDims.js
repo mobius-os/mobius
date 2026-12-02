@@ -1,4 +1,5 @@
 /* Intrinsic layout metadata for chat Markdown images. */
+import { dpx } from '../../../lib/desktopDensity.js'
 
 const FRAME_MAX_WIDTH = 520
 const FRAME_MIN_WIDTH = 120
@@ -51,10 +52,11 @@ export function imageVarsFromDims(width, height, viewportH) {
   const vh = Number.isFinite(viewportH) && viewportH > 0
     ? viewportH
     : DEFAULT_VIEWPORT_H
-  const cappedH = Math.min(vh * FRAME_VIEWPORT_FRACTION, FRAME_CAP_H)
+  // Frame sizes are CSS lengths: read them as rendered (desktop density).
+  const cappedH = Math.min(vh * FRAME_VIEWPORT_FRACTION, dpx(FRAME_CAP_H))
   const fitWidth = Math.min(
-    FRAME_MAX_WIDTH,
-    Math.max(FRAME_MIN_WIDTH, Math.round(cappedH * ratio)),
+    dpx(FRAME_MAX_WIDTH),
+    Math.max(dpx(FRAME_MIN_WIDTH), Math.round(cappedH * ratio)),
   )
   return {
     '--md-image-ratio': `${width} / ${height}`,
