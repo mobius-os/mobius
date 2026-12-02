@@ -535,8 +535,7 @@ async def test_claude_compaction_refreshes_brief_at_next_root_tool_result(monkey
   refresh = _stale_refresh()
   await _run_turn("chat-claude-refresh", bc=_Bus(), cwd="/data", goal_brief_refresh=refresh)
   hooks = clients[0].options.hooks
-  brief_hook = next(hook for matcher in hooks["PostToolUse"] for hook in matcher.hooks
-                    if hook.__name__ == "goal_brief_after_compaction_hook")
+  [brief_hook] = hooks["PostToolUse"][0].hooks
   tool = {"hook_event_name": "PostToolUse", "tool_name": "Bash"}
   assert await brief_hook(tool, "t0", {}) == {"continue_": True}
   await hooks["PreCompact"][0].hooks[0]({"trigger": "auto"}, None, {})
@@ -687,8 +686,7 @@ def test_goal_less_turn_arms_lazy_refresh_for_mid_turn_promotion(
       clients = _install_fake_client(monkeypatch)
       await _run_turn(chat_id, bc=_Bus(), goal_brief_refresh=refresh)
       hooks = clients[0].options.hooks
-      brief_hook = next(hook for matcher in hooks["PostToolUse"] for hook in matcher.hooks
-                        if hook.__name__ == "goal_brief_after_compaction_hook")
+      [brief_hook] = hooks["PostToolUse"][0].hooks
 
       async def compact():
         await hooks["PreCompact"][0].hooks[0]({"trigger": "auto"}, None, {})
