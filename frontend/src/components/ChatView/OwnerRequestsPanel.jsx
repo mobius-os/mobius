@@ -108,6 +108,7 @@ function newCid() {
 export default function OwnerRequestsPanel({
   chatId, requests, hidden = false, turnActive, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
   onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
+  recordedRestarts = [],
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
@@ -171,6 +172,12 @@ export default function OwnerRequestsPanel({
     window.addEventListener('pointercancel', release, true)
   }
   useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
+  // A press an answer's record in the conversation now shows leaves the
+  // block, so it is drawn once and reads as it stands there.
+  const recordedKey = recordedRestarts.join(' ')
+  useEffect(() => {
+    if (recordedRestarts.length) dispatch({ type: 'recorded', ids: recordedRestarts })
+  }, [recordedKey, local.held]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per recorded set and press
   // A request this panel showed that left the open list closed elsewhere
   // (answered in another tab or by another participant, withdrawn or
   // resolved by the agent) goes once two lists in a row lack it, so one late
@@ -408,6 +415,12 @@ const ASIDE_NOTE = 'Not sent: an option is picked. Type here to send this reply 
  * read-only, once sent. A plain render function, so the panel's own tree
  * holds the controls.
  */
+// What a pressed restart came to, as its record shows it once Möbius restarted.
+const RESTARTED_NOTES = {
+  activated: 'Möbius restarted',
+  activation_uncertain: 'Möbius restarted; the agent is checking the outcome',
+}
+
 function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav,
   chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
@@ -420,7 +433,9 @@ function answerEntry({
   const restartOption = {
     ...RESTART_OPTION,
     ...(state === RESTART_PRESSING ? { description: 'Requesting the restart…' } : {}),
-    ...(state === RESTART_REQUESTED ? { description: 'Requested. Restarts once work finishes.' } : {}),
+    ...(state === RESTART_REQUESTED || entry.restartStatus === RESTART_REQUESTED
+      ? { description: 'Requested. Restarts once work finishes.' } : {}),
+    ...(entry.restartStatus && RESTARTED_NOTES[entry.restartStatus] ? { description: RESTARTED_NOTES[entry.restartStatus] } : {}),
   }
   const options = request.kind === 'restart' ? [restartOption] : (request.options || [])
   const role = request.kind === 'question' && request.multiple ? 'checkbox' : 'radio'

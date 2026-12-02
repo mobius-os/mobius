@@ -65,6 +65,23 @@ test('an answer leaves the block where it was asked, read-only: picks marked, th
   assert.equal((html.match(/qcard__submit/g) || []).length, 1)
 })
 
+test('a Restart now pressed from the block shows in its record as it stands: requested, then restarted', () => {
+  const asked = { id: 'r-restart', kind: 'restart', prompt: 'Restart Möbius now?', options: [] }
+  const record = status => renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
+    { key: 'pick', kind: 'question', prompt: 'Which one?', selected: ['A'], chosen: ['0'],
+      asked: { id: 'r-pick', kind: 'question', prompt: 'Which one?', options: [{ id: '0', label: 'A' }] } },
+    { key: 'restart', kind: 'restart', prompt: asked.prompt, restart: status, asked },
+  ] }))
+  const requested = record('restart_requested')
+  assert.match(requested, /Restart now/)
+  assert.match(requested, /Requested\. Restarts once work finishes\./)
+  assert.doesNotMatch(requested, /not answered here/)
+  const restarted = record('activated')
+  assert.match(restarted, /Möbius restarted/)
+  assert.doesNotMatch(restarted, /Requested\. Restarts once work finishes|not answered here/)
+  assert.equal((restarted.match(/aria-checked="true"/g) || []).length, 2, 'A and Restart now')
+})
+
 test('a record saved before answers kept their request shows its picks and text in the block layout', () => {
   const html = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
     { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['EU', 'US'], text: 'and APAC' },

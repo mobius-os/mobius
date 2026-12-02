@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
-  isRestartPress, restartPressOutcome,
+  isRestartPress, restartPressOutcome, answeredBlockView, recordedRestartIds,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -116,6 +116,38 @@ test('a restart requested stays after a turn ends', () => {
     { type: 'turn', active: true }, { type: 'turn', active: false },
   ])
   assert.equal(stateOf([], local, restart.id), 'restart_requested')
+})
+
+test('a requested restart leaves the block once an answer record shows its press, and only then', () => {
+  const pressed = run([
+    { type: 'press', entry: { id: restart.id, request: restart, index: 0 } }, { type: 'press_ok', id: restart.id },
+  ])
+  // A record of other answers says nothing about the press.
+  assert.equal(reduce(pressed, { type: 'recorded', ids: [] }), pressed)
+  assert.equal(stateOf([], reduce(pressed, { type: 'recorded', ids: [tone.id] }), restart.id), 'restart_requested')
+  // Shown in a record (requested or restarted), it is drawn there, not here.
+  assert.equal(entryOf([], reduce(pressed, { type: 'recorded', ids: [restart.id] }), restart.id), undefined)
+  // A press still on its way stays: nothing records it yet.
+  const pressing = run([{ type: 'press', entry: { id: restart.id, request: restart, index: 0 } }])
+  assert.equal(stateOf([], reduce(pressing, { type: 'recorded', ids: [restart.id] }), restart.id), 'restart_pressing')
+})
+
+test('a record shows a pressed restart answered, as it stands, and names it among recorded presses', () => {
+  const asked = { id: restart.id, kind: 'restart', prompt: restart.prompt, options: [] }
+  const record = {
+    hidden: true, cid: 'answer-1',
+    owner_answers: [
+      { key: 'tone', kind: 'question', text: 'Casual', asked: { id: tone.id, kind: 'question', prompt: tone.prompt, options: [] } },
+      { key: 'restart', kind: 'restart', prompt: restart.prompt, restart: 'activated', asked },
+    ],
+  }
+  const { entries, unanswered } = answeredBlockView(record.owner_answers, [])
+  assert.deepEqual(unanswered, [])
+  const shown = entries.find(entry => entry.id === restart.id)
+  assert.equal(shown.restartStatus, 'activated')
+  assert.deepEqual(shown.answer.selected, ['restart'], 'Restart now is the pick')
+  assert.deepEqual(recordedRestartIds([record, { hidden: true, owner_answers: [record.owner_answers[0]] }, { role: 'user' }]),
+    [restart.id])
 })
 
 test('a refusal as changed keeps every draft and marks the named entries', () => {

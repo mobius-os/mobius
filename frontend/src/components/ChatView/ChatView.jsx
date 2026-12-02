@@ -2,7 +2,7 @@ import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import {
-  isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, ownerBlockPlace, ownerRequestsOf, recordPlaces, replyHostAt,
+  isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, recordedRestartIds, ownerBlockPlace, ownerRequestsOf, recordPlaces, replyHostAt,
   restartPressOutcome, withAsked, withOwnerBlock, withRecordsInPlace, withTraces,
 } from './ownerRequests.js'
 import {
@@ -6347,6 +6347,9 @@ export default function ChatView({
     : null
   const branchOriginAtEnd = branchOriginIndex != null
     && branchOriginIndex === offset + displayedMessages.length
+  // Restart presses the answer records drawn here show; they leave the block.
+  const ownerRecordedRestarts = recordedRestartIds(displayedMessages.map((msg, i) => peerTimeline.messages[i] || msg)
+    .filter(msg => !ownerBlockHeldCids.includes(msg?.cid)))
   // The chat's open requests: one block, never part of the saved transcript,
   // after row `ownerBlockAfter` or at the end.
   const ownerBlock = (
@@ -6367,6 +6370,7 @@ export default function ChatView({
       attachRef={ownerAnswerFiles.attachRef}
       attachClosedAtOnce={ownerAnswerFiles.closedAtOnce}
       collapsed={ownerAside}
+      recordedRestarts={ownerRecordedRestarts}
     />
   )
   // The lines left where the block stepped aside: the one standing for it now,

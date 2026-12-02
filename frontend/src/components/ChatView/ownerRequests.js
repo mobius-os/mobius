@@ -294,6 +294,13 @@ export function ownerRequestsReducer(state, action) {
       const { [action.id]: _sent, ...drafts } = state.drafts
       return { ...withHeld(state, action.id, { status: RESTART_REQUESTED }), drafts }
     }
+    case 'recorded': {
+      // A press the conversation now shows in an answer's record, as it
+      // stands (requested, or restarted), leaves the block: never drawn twice,
+      // and never left reading as pending after its restart.
+      const ids = action.ids.filter(id => state.held[id]?.status === RESTART_REQUESTED)
+      return ids.length ? { ...state, held: withoutHeld(state, ids) } : state
+    }
     case 'press_failed':
       // The chat was read once after the failure: either the press was
       // recorded, or the entry is shown again with what that read said.
@@ -399,12 +406,15 @@ export function answeredBlockView(answers, unanswered = [], attachments = []) {
       ...(asked?.multiple ? { multiple: true } : {}),
     }
     const names = Array.isArray(item.files) ? item.files : []
+    // A Restart now press: its one option picked, and what it has come to.
+    const pressed = kind === 'restart' && typeof item.restart === 'string'
     return {
       id: request.id,
       index,
       request,
       state: SENT,
-      answer: { selected: chosen, text: typeof item.text === 'string' ? item.text : '' },
+      ...(pressed ? { restartStatus: item.restart } : {}),
+      answer: { selected: pressed ? [RESTART_OPTION.id] : chosen, text: typeof item.text === 'string' ? item.text : '' },
       // A file names the request it answers; older records only its name.
       files: (Array.isArray(attachments) ? attachments : []).filter(file => names.includes(file?.name)
         && (!file.request_id || !asked?.id || file.request_id === asked.id)),
@@ -426,6 +436,20 @@ export function answeredBlockView(answers, unanswered = [], attachments = []) {
 /** Whether a transcript row is an answer's record (a hidden continuation
  * carrying `owner_answers`). */
 export const isAnswerRecord = msg => Boolean(msg?.hidden) && Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0
+
+/** The restart requests whose Restart now press the answer records `records`
+ * show (the server places a press in the record of the block it was made
+ * from, or on the continuation reporting its restart). */
+export function recordedRestartIds(records) {
+  const ids = new Set()
+  for (const msg of records || []) {
+    if (!isAnswerRecord(msg)) continue
+    for (const item of msg.owner_answers) {
+      if (item?.kind === 'restart' && typeof item.restart === 'string' && item.asked?.id) ids.add(String(item.asked.id))
+    }
+  }
+  return [...ids].sort()
+}
 
 /** The row a turn's block follows when that turn's first reply row is
  * `first`: the row before the messages that started it (the owner's words,
