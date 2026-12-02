@@ -2,7 +2,7 @@ import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import {
-  isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, recordedRestartIds, ownerBlockPlace, ownerRequestsOf, recordPlaces, replyHostAt,
+  isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, recordedRestartIds, ownerBlockPlace, ownerRequestsDrawn, ownerRequestsOf, recordPlaces, replyHostAt,
   restartPressOutcome, withAsked, withOwnerBlock, withRecordsInPlace, withTraces,
 } from './ownerRequests.js'
 import {
@@ -6141,6 +6141,18 @@ export default function ChatView({
   const runningRoot = turnActive
     ? assistantReplyRoot({ role: 'assistant', id: activeAssistantMessageId || streamAssistantMessageId })
     : null
+  // The requests open when the run in progress here began (keyed by its
+  // reply), read once this view has its authoritative transcript. The block
+  // draws only those until that run is over here (ownerRequestsDrawn): one a
+  // turn's end shows just before its done arrives is first drawn at the end
+  // of the reply that asked it, never for a moment where the block held its
+  // place during the run.
+  const ownerRunKey = turnStarting && activationSettled ? `${chatId}\n${runningRoot ?? ''}` : null
+  const [ownerRunBegan, setOwnerRunBegan] = useState(() => ({ key: null, ids: null }))
+  const ownerRunIds = ownerRunBegan.key === ownerRunKey ? ownerRunBegan.ids
+    : ownerRunKey ? new Set(ownerRequests.map(request => String(request?.id))) : null
+  if (ownerRunBegan.key !== ownerRunKey) setOwnerRunBegan({ key: ownerRunKey, ids: ownerRunIds })
+  const ownerRequestsNow = ownerRequestsDrawn(ownerRequests, ownerRunIds)
   // Where the block of open requests sits (ownerBlockPlace): at the end at
   // rest; while a turn runs, where the conversation ended before it.
   const ownerBlockPlacing = {
@@ -6177,10 +6189,12 @@ export default function ChatView({
     ? (ownerAsideRef.current?.chatId === chatId ? ownerAsideRef.current : { chatId, id: Date.now().toString(36), asked: [] })
     : null
   const ownerAsideAsked = ownerAsideNow
-    ? withAsked(ownerAsideNow.asked, ownerRequestsHidden ? [] : ownerRequests) : []
+    ? withAsked(ownerAsideNow.asked, ownerRequestsHidden ? [] : ownerRequestsNow) : []
   useLayoutEffect(() => {
-    // A window detached from the latest rows is not where the block sits.
-    if (hasUnloadedNewer) return
+    // A window detached from the latest rows is not where the block sits,
+    // nor one this view has not read yet (its first, empty commit): a turn
+    // running when the chat opens places the block by its own rows instead.
+    if (hasUnloadedNewer || !activationSettled) return
     const at = ownerBlockMoves ? displayedMessages.length - 1 : ownerBlockAfter
     if (at == null) return
     // Remembered at rest, and wherever a turn placed it, so an owner still in
@@ -6356,7 +6370,7 @@ export default function ChatView({
     <OwnerRequestsPanel
       key={`${OWNER_REQUESTS_ROW_KEY}:${chatId}`}
       chatId={chatId}
-      requests={ownerRequests}
+      requests={ownerRequestsNow}
       hidden={ownerRequestsHidden}
       turnActive={turnActive}
       onSubmitAnswers={submitOwnerAnswers}
@@ -6400,7 +6414,7 @@ export default function ChatView({
   const ownerRecordPlaces = recordPlaces(displayedMessages, assistantReplyRoot)
   // The block counts while it draws something: open requests, or answers
   // this view still shows as sent.
-  const ownerBlockShows = (!ownerRequestsHidden && ownerRequests.length > 0) || ownerBlockHeldCids.length > 0
+  const ownerBlockShows = (!ownerRequestsHidden && ownerRequestsNow.length > 0) || ownerBlockHeldCids.length > 0
   const ownerPlacedAt = [
     ownerBlockShows ? ownerBlockAt : null,
     ...ownerTraceRows.map(trace => trace.after),

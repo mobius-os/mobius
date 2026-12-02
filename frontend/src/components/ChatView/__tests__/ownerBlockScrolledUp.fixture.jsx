@@ -33,8 +33,9 @@ const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
 let open = carried ? [tone] : []
-// `?idle=1`: the chat opens at rest and the owner's own message starts the
-// turn; otherwise it opens with that turn already running.
+// `?idle=1`: the chat opens at rest, and the owner's answer on the block
+// (`?carried=1`) starts the turn; otherwise it opens with the turn that the
+// owner's message started already running.
 const idle = params.get('idle') === '1'
 if (!idle) messages.push({ role: 'user', id: 'u-run', cid: 'c-run', ts: now - 120000, content: 'Now write the summary section.' })
 let running = !idle
@@ -55,7 +56,6 @@ const runtime = () => {
 const nativeFetch = window.fetch.bind(window)
 const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
 let live = null
-let system = null
 const send = event => live?.enqueue(encode({ assistant_message_id: 'a-run', ...event }))
 const runningStream = () => new Response(new ReadableStream({ start(controller) {
   live = controller
@@ -65,16 +65,6 @@ const runningStream = () => new Response(new ReadableStream({ start(controller) 
 
 // The turn, as the page drives it.
 window.turn = {
-  // In a chat opened at rest: the owner's message starts the turn (as from
-  // another device), and the shell hears that it started.
-  start() {
-    messages.push({ role: 'user', id: 'u-run', cid: 'c-run', ts: Date.now(), content: 'Now write the summary section.' })
-    running = true
-    chats[0].running = true
-    chats[0].updated_at = new Date().toISOString()
-    system?.enqueue(encode({ type: 'chat_run_started', chatId: CHAT, chat_id: CHAT }))
-  },
-  reconcile() { system?.enqueue(encode({ type: 'chat_wait_changed', chatId: CHAT, chat_id: CHAT, source: 'owner_requests' })) },
   text(content) { reply += content; send({ type: 'text', content, text_item_id: 't1' }) },
   // The agent records a request (or the list otherwise changes): the server
   // list changes and the stream says so.
@@ -115,17 +105,8 @@ window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
   if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
   const path = parsed.pathname
-  if (params.get('debug')) console.log('[[fetch', (options.method || 'GET'), path + parsed.search, messages.length, running)
   // Every response takes a little time, as it does over a real network.
   await new Promise(resolve => setTimeout(resolve, 20))
-  if (path === `/api/chats/${CHAT}/messages` && (options.method || '').toUpperCase() === 'POST') {
-    const body = typeof options.body === 'string' ? JSON.parse(options.body) : Object.fromEntries(options.body.entries())
-    const row = { role: 'user', id: 'u-run', cid: body.cid, ts: Date.now(), content: body.content }
-    messages.push(row)
-    running = true
-    chats[0].running = true
-    return json({ status: 'started', answer_turn: 'new', message: row, requests: open, running: true }, 202)
-  }
   if (path === `/api/chats/${CHAT}/input-requests/answers` && (options.method || '').toUpperCase() === 'POST') {
     // The owner answers on the block: the answer's hidden row, and its turn.
     const body = JSON.parse(options.body)
@@ -152,7 +133,6 @@ window.fetch = async (input, options = {}) => {
   }
   if (path === '/api/events/system') {
     return new Response(new ReadableStream({ start(controller) {
-      system = controller
       controller.enqueue(encode({ type: 'system_stream_open', subscriptionId: 'sub-1' }))
     } }), { headers: { 'Content-Type': 'text/event-stream' } })
   }
@@ -191,7 +171,6 @@ window.blockFrames = {
       const rows = list ? [...list.children] : []
       const blocks = [...document.querySelectorAll('.owner-requests-row, .owner-requests-record')].map(node => {
         const box = node.getBoundingClientRect()
-        const foot = document.querySelector('.chat__foot')?.getBoundingClientRect()
         return {
           kind: node.classList.contains('owner-requests-record') ? 'record' : node.classList.contains('owner-requests-row--aside') ? 'line'
             : node.querySelector('.owner-requests[data-collapsed], .owner-requests--collapsed') ? 'folded' : 'live',
@@ -200,7 +179,7 @@ window.blockFrames = {
           of: rows.length,
           top: view ? Math.round(box.top - view.top) : null,
           height: Math.round(box.height),
-          aboveFoot: !!foot && box.height > 0 && box.bottom > (foot.top - 200) && box.bottom <= foot.top + 1,
+          ids: [...node.querySelectorAll('[data-request-id]')].map(entry => entry.dataset.requestId),
           inView: !!view && box.height > 0 && box.bottom > view.top && box.top < view.bottom,
         }
       })

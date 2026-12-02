@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   answeredBlockView, askedItem, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord, isOwnerPendingMessage,
-  ownerBlockAside, ownerBlockPlace, ownerRequestsReducer, recordPlaces, replyHostAt, rescuedDrafts, withAsked, withLingering,
+  ownerBlockAside, ownerBlockPlace, ownerRequestsDrawn, ownerRequestsReducer, recordPlaces, replyHostAt, rescuedDrafts, withAsked, withLingering,
   withOwnerBlock, withRecordsInPlace, withTraces,
 } from '../ownerRequests.js'
 
@@ -309,4 +309,19 @@ test('an answer sent while a run wrote is placed before that run’s first row',
   const messages = [owner('u1'), reply('a1'), reply('r2:assistant:1'), during]
   assert.deepEqual([...recordPlaces(messages, rootOf)], [[3, 1]])
   assert.deepEqual(recordPlaces([owner('u1'), reply('a1'), record('ans')], rootOf).size, 0)
+})
+
+test('while a run is in progress the block draws only the requests open when it began', () => {
+  const tone = { id: 'r-tone', revision: 1 }
+  const publish = { id: 'r-publish', revision: 1 }
+  const requests = [tone, publish]
+  // No run in progress: everything open is drawn, as it is.
+  assert.equal(ownerRequestsDrawn(requests, null), requests)
+  // A request a turn's end shows before its done arrives waits for it.
+  assert.deepEqual(ownerRequestsDrawn(requests, new Set(['r-tone'])), [tone])
+  assert.deepEqual(ownerRequestsDrawn([publish], new Set()), [])
+  // Those open at the start are drawn as they are now, revised or closed.
+  const revised = { id: 'r-tone', revision: 2 }
+  assert.deepEqual(ownerRequestsDrawn([revised], new Set(['r-tone', 'r-old'])), [revised])
+  assert.equal(ownerRequestsDrawn(requests, new Set(['r-tone', 'r-publish'])), requests)
 })

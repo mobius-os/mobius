@@ -505,6 +505,21 @@ export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged
 }
 
 /**
+ * The requests the block draws, of the chat's open `requests`. While a run is
+ * in progress in this view, `began` holds the ids open when it began, and the
+ * block draws only those: it holds the place it had then (ownerBlockPlace),
+ * so a request opened since, which a turn's end shows just before that run is
+ * over here, waits until it is, and is first drawn where it belongs, at the
+ * end of the reply that asked it, not for a moment where the block was.
+ * `began` is null when no run is in progress: every request is drawn.
+ */
+export function ownerRequestsDrawn(requests, began) {
+  if (!began) return requests
+  const drawn = requests.filter(request => began.has(String(request?.id)))
+  return drawn.length === requests.length ? requests : drawn
+}
+
+/**
  * Whether the block steps aside, at its place, into one folded line: as the
  * request-list card did once anything but the owner's answer on it carried
  * the conversation on below it. A message of the owner's is queued or
