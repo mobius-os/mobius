@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
@@ -116,11 +117,12 @@ def _save_refusal(status: int, body: dict) -> str:
 
 def _request_saved(
   spec: dict, command: list[str], action: str, cwd: str | None = None,
+  *, env: Mapping[str, str] = os.environ,
 ) -> dict:
   """Commit a sealed request, without retaining a waiting helper or values."""
-  base = os.environ.get("API_BASE_URL", "").rstrip("/")
-  token = os.environ.get("AGENT_TOKEN", "")
-  chat_id = os.environ.get("CHAT_ID", "")
+  base = env.get("API_BASE_URL", "").rstrip("/")
+  token = env.get("AGENT_TOKEN", "")
+  chat_id = env.get("CHAT_ID", "")
   if not base or not token or not chat_id:
     raise RuntimeError("Secure input is unavailable: chat environment is incomplete.")
   if not command:

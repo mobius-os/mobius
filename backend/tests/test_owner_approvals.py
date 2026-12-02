@@ -883,7 +883,7 @@ def test_question_helper_leaves_canonicalization_to_server(monkeypatch):
 
   helper = _control_module()._APPROVALS
   captured = []
-  monkeypatch.setattr(helper, "save_card", lambda kind, body: (
+  monkeypatch.setattr(helper, "save_card", lambda kind, body, **_env: (
     captured.append((kind, body)) or {"state": "waiting_for_owner"}
   ))
 
@@ -1230,7 +1230,7 @@ def test_question_tool_saves_receipt_and_never_returns_a_default_answer(monkeypa
   control = _control_module()
   expected = {"state": "waiting_for_owner", "question_id": "q1", "next_action": "End"}
   captured = []
-  monkeypatch.setattr(control._APPROVALS, "request_question", lambda questions: (
+  monkeypatch.setattr(control._APPROVALS, "request_question", lambda questions, **_env: (
     captured.append(questions) or expected
   ))
   payload = [{"id": "choice", "header": "Choice", **QUESTION_PROMPT}]
