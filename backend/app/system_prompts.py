@@ -265,6 +265,10 @@ def backfill_started_chat_prompt_snapshots(
   established rows initially have a NULL snapshot; capturing them at boot
   prevents a later app install/uninstall from changing those existing chats
   before their next message. Empty drafts deliberately remain live previews.
+
+  It runs on every boot, so keep the filter and order served by the partial
+  index ``ix_chats_prompt_unsnapshotted`` (migration 0116) rather than a scan
+  of every chat row.
   """
   run_chat_ids = {
     row[0]

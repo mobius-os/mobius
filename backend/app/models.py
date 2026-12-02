@@ -214,6 +214,12 @@ class Chat(Base):
         "deleted_at IS NULL AND CAST(pending_messages AS TEXT) != '[]'"
       ),
     ).ddl_if(dialect="sqlite"),
+    # Boot's prompt-snapshot backfill reads only these rows (migration 0116
+    # adds it to existing databases, create_all to fresh ones).
+    Index(
+      "ix_chats_prompt_unsnapshotted", "created_at", "id",
+      sqlite_where=text("system_prompt_snapshot_id IS NULL"),
+    ).ddl_if(dialect="sqlite"),
   )
 
   id = Column(String(64), primary_key=True)
