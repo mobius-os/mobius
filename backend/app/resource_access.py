@@ -53,9 +53,20 @@ def get_active_chat_for_principal(
     if load_fields is not None
     else None
   )
+  # A project member's own chat (``project_guest_chats``) is reachable either
+  # through that member's embedded session or through the chat's own confined
+  # project agent run: that run saves the member's question and approval cards
+  # and settles its deletions in their chat, all of which pass through here.
+  # The owner and her agents are bound to their own chats, so they never match
+  # this chat id and still find a member's chat is not there.
+  member_run = (
+    principal.app_agent is not None
+    and bool(principal.app_agent.project)
+    and principal.chat_id == chat_id
+  )
   chat = get_active_chat_or_404(
     db, chat_id, load_fields=required_fields,
-    member_session=principal.scope == "chat_embed",
+    member_session=principal.scope == "chat_embed" or member_run,
   )
   if principal.scope == "chat_embed" and principal.chat_id != chat_id:
     raise HTTPException(
