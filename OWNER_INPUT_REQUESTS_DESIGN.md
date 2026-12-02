@@ -203,7 +203,10 @@ open.
   writing below the block keeps its record where the block was then
   (`answered_during_run`). Submitting moves nothing: the asking message's
   footer keeps its line until the started turn's Thinking row takes its place
-  in the same frame (`replyFooters`, `thinkingShown`).
+  in the same frame (`replyFooters`, `thinkingShown`), and that footer and the
+  turn's opening rows (Thinking, then its first activity line or compaction
+  notice, `replyOpening`) share one slot below the block
+  (`--owner-block-slot`), so nothing moves until the turn's first text.
 - **A chat message instead, or a turn the owner did not start.** When the
   owner sends a chat message (from the composer, queued or steering) while the
   block is offered, or a turn starts that is not the owner's answer on it (a
@@ -311,7 +314,8 @@ card hides it.
   fields) and the picked option ids (`chosen`); `owner_unanswered` lists the
   block's other open requests at that moment. The transcript draws the
   answered block from these, where it was asked. A record without `asked`
-  shows its picks and typed text as it can.
+  (saved by an earlier revision of this design) shows its picks and typed
+  text compactly, with no Submitted foot.
 - The owner may answer some requests and come back for the rest, any number
   of times.
 
