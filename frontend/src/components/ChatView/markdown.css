@@ -585,6 +585,7 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   will-change: transform;
   backface-visibility: hidden;
 }
+.md-app-card__preview-staging { visibility: hidden; }
 .md-app-card__map,
 .md-app-card__map-tiles { position: absolute; inset: 0; }
 .md-app-card__map-tiles { display: grid; grid-template-columns: repeat(3, 1fr); }

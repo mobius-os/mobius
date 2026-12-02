@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { apiFetch } from '../../../api/client.js'
+import {
+  getArtifactPreviewCache, readArtifactPreview, rememberArtifactPreview, subscribeToPreviewSession,
+} from './artifactPreviewCache.js'
 
 function staticArtifactDocument(source) {
   const parser = new DOMParser()
@@ -49,16 +52,20 @@ async function responseJson(path, signal) {
   return response.json()
 }
 
-async function artifactPreview(appId, itemId, signal) {
-  const safeId = encodeURIComponent(itemId)
-  const record = await responseJson(`/storage/apps/${appId}/artifacts/${safeId}.json`, signal)
-  const version = Number(record?.current_version) || 1
-  const response = await apiFetch(
-    `/storage/apps/${appId}/versions/${safeId}/v${version}.html`,
-    { signal, timeoutMs: 8000 },
-  )
-  if (!response.ok) throw new Error(`Artifact preview failed: ${response.status}`)
-  return { type: 'artifact', html: staticArtifactDocument(await response.text()) }
+async function loadArtifactPreview(path, itemId, cached, signal) {
+  const record = await apiFetch(`${path}/artifacts/${itemId}.json`, { signal, timeoutMs: 8000 })
+  if (!record.ok) return artifactPreviewFailure(record.status)
+  const version = Number((await record.json())?.current_version) || 1
+  if (cached?.version === version) return cached
+
+  const response = await apiFetch(`${path}/versions/${itemId}/v${version}.html`, { signal, timeoutMs: 8000 })
+  if (!response.ok) return artifactPreviewFailure(response.status)
+  return { version, html: staticArtifactDocument(await response.text()) }
+}
+
+function artifactPreviewFailure(status) {
+  // Do not keep showing a deleted page or one the session can no longer read.
+  return { failure: [401, 403, 404, 410].includes(status) ? 'unavailable' : 'temporary' }
 }
 
 async function mapPreview(appId, itemId, signal) {
@@ -93,60 +100,111 @@ async function mapPreview(appId, itemId, signal) {
   return { type: 'map', tiles, pins }
 }
 
-export default function AppLinkPreview({ appId, card, fallbackIcon }) {
-  const [hostRef, near] = useNearViewport()
+function PreviewFallback({ icon }) {
+  return (
+    <span className="md-app-card__preview-fallback">
+      <img src={icon} alt="" loading="lazy" />
+    </span>
+  )
+}
+
+const getServerPreviewCache = () => null
+
+function ArtifactPreview({ appId, itemId, near, fallbackIcon }) {
+  const cache = useSyncExternalStore(subscribeToPreviewSession, getArtifactPreviewCache, getServerPreviewCache)
+  const [request, setRequest] = useState(null)
+  const [painted, setPainted] = useState(null)
+
+  useEffect(() => {
+    if (!near || !appId) return undefined
+    const controller = new AbortController()
+    const { signal } = controller
+    const safeId = encodeURIComponent(itemId)
+    const path = `/storage/apps/${appId}`
+    const key = `${path}/${safeId}`
+    const cached = readArtifactPreview(cache, key)
+    if (cached) setRequest({ cache, preview: cached })
+    loadArtifactPreview(path, safeId, cached, signal).then(preview => {
+      if (signal.aborted || cache !== getArtifactPreviewCache()) return
+      if (preview.failure) {
+        if (preview.failure === 'temporary' && cached) return
+        if (preview.failure === 'unavailable') cache?.delete(key)
+        setPainted(null)
+        setRequest({ cache, failed: true })
+      } else {
+        rememberArtifactPreview(cache, key, preview)
+        setRequest({ cache, preview })
+      }
+    }).catch(() => {
+      if (!signal.aborted && !cached) setRequest({ cache, failed: true })
+    })
+    return () => controller.abort()
+  }, [appId, itemId, near, cache])
+
+  const active = request?.cache === cache ? request : null
+  if (active?.failed) return <PreviewFallback icon={fallbackIcon} />
+  const current = painted?.cache === cache ? painted.preview : null
+  const next = active?.preview
+  // Keep the old frame painted while a newer version loads. Stable version
+  // keys let React promote the loaded frame without remounting it.
+  const frames = [current, next?.version !== current?.version ? next : null].filter(Boolean)
+  return frames.map(preview => (
+    <iframe
+      key={preview.version}
+      title=""
+      sandbox=""
+      srcDoc={preview.html}
+      tabIndex="-1"
+      className={preview === current ? undefined : 'md-app-card__preview-staging'}
+      onLoad={() => setPainted({ cache, preview })}
+    />
+  ))
+}
+
+function MapPreview({ appId, itemId, near, fallbackIcon }) {
   const [preview, setPreview] = useState(null)
 
   useEffect(() => {
     if (!near || !appId) return undefined
     const controller = new AbortController()
     let ownedUrls = []
-    let disposed = false
     setPreview(null)
-    const load = card.kindKey === 'artifact'
-      ? artifactPreview(appId, card.itemId, controller.signal)
-      : card.kindKey === 'map'
-        ? mapPreview(appId, card.itemId, controller.signal)
-        : Promise.reject(new Error('Unsupported preview kind.'))
-    load.then((next) => {
-      const nextUrls = next.tiles || []
-      if (disposed) {
-        nextUrls.forEach((url) => URL.revokeObjectURL(url))
+    mapPreview(appId, itemId, controller.signal).then(next => {
+      if (controller.signal.aborted) {
+        next.tiles.forEach(url => URL.revokeObjectURL(url))
         return
       }
-      ownedUrls = nextUrls
+      ownedUrls = next.tiles
       setPreview(next)
     }).catch(() => {
-      if (!disposed) setPreview({ type: 'fallback' })
+      if (!controller.signal.aborted) setPreview(null)
     })
     return () => {
-      disposed = true
       controller.abort()
-      ownedUrls.forEach((url) => URL.revokeObjectURL(url))
+      ownedUrls.forEach(url => URL.revokeObjectURL(url))
     }
-  }, [appId, card.itemId, card.kindKey, near])
+  }, [appId, itemId, near])
 
+  if (!preview) return <PreviewFallback icon={fallbackIcon} />
+  return (
+    <span className="md-app-card__map">
+      <span className="md-app-card__map-tiles">
+        {preview.tiles.map((source) => <img src={source} alt="" key={source} />)}
+      </span>
+      {preview.pins.map((pin) => (
+        <i key={pin.id} style={{ left: `${pin.left}%`, top: `${pin.top}%` }} />
+      ))}
+      <small>© OpenStreetMap</small>
+    </span>
+  )
+}
+
+export default function AppLinkPreview({ appId, card, fallbackIcon }) {
+  const [hostRef, near] = useNearViewport()
+  const Preview = card.kindKey === 'artifact' ? ArtifactPreview : MapPreview
   return (
     <span ref={hostRef} className={`md-app-card__visual md-app-card__visual--${card.app}`} aria-hidden="true">
-      {preview?.type === 'artifact' && (
-        <iframe title="" sandbox="" srcDoc={preview.html} tabIndex="-1" />
-      )}
-      {preview?.type === 'map' && (
-        <span className="md-app-card__map">
-          <span className="md-app-card__map-tiles">
-            {preview.tiles.map((source) => <img src={source} alt="" key={source} />)}
-          </span>
-          {preview.pins.map((pin) => (
-            <i key={pin.id} style={{ left: `${pin.left}%`, top: `${pin.top}%` }} />
-          ))}
-          <small>© OpenStreetMap</small>
-        </span>
-      )}
-      {(!preview || preview.type === 'fallback') && (
-        <span className="md-app-card__preview-fallback">
-          <img src={fallbackIcon} alt="" loading="lazy" />
-        </span>
-      )}
+      <Preview key={`${appId}:${card.itemId}`} {...{ appId, itemId: card.itemId, near, fallbackIcon }} />
     </span>
   )
 }
