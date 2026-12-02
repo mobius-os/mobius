@@ -145,7 +145,7 @@ async def _run_update(session_factory, schedule: AutoUpdateSchedule, owed_restar
   status = await asyncio.to_thread(platform_update.check_for_updates, target_sha=target)
   unfinished = status["unfinished_update"]
   if unfinished and unfinished["stage"] == "finish":
-    return _finish_prepared(unfinished)
+    return await _finish_prepared(session_factory, schedule, unfinished)
   if unfinished or status["state"] == "conflict":
     return RunResult("skipped_unfinished")
   preview = await asyncio.to_thread(
@@ -170,14 +170,25 @@ async def _run_update(session_factory, schedule: AutoUpdateSchedule, owed_restar
   return await _after_apply(session_factory, schedule, plan, result)
 
 
-def _finish_prepared(unfinished: dict, chat_id: str | None = None) -> RunResult:
+async def _finish_prepared(
+  session_factory, schedule: AutoUpdateSchedule, unfinished: dict, chat_id: str | None = None,
+) -> RunResult:
   """An update already prepared (by an update agent, or before a postponed
-  restart) is finished instead of skipped: its restart when quiet, or a
-  container replacement the owner finishes from Settings."""
+  restart) is finished instead of skipped: its restart when quiet, or its
+  container replacement when the owner chose automatic (otherwise the owner
+  finishes it from Settings)."""
   target = unfinished["target_sha"]
   if unfinished["action"] == "restart":
     return RunResult(None, pending=pending_step("restart", target, chat_id))
-  return RunResult("container_ready", target, chat_id)
+  if schedule.container == "ask":
+    return RunResult("container_ready", target, chat_id)
+  release, digest = await _release_target()
+  preview = await asyncio.to_thread(
+    platform_update.platform_update_preview, target_sha=release or target, image_digest=digest,
+  )
+  if preview["target_sha"] != target or "image_rebuild" not in preview["activation"]["required_actions"]:
+    return RunResult("container_ready", target, chat_id)
+  return await _hand_container(session_factory, schedule, _plan(preview), chat_id)
 
 
 async def _after_apply(session_factory, schedule, plan: dict, result: dict) -> RunResult:
@@ -209,12 +220,14 @@ async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) ->
   return RunResult("agent_fixing", target, chat_id, pending=pending_step("agent", target, chat_id))
 
 
-async def _hand_container(session_factory, schedule, plan: dict) -> RunResult:
+async def _hand_container(
+  session_factory, schedule, plan: dict, chat_id: str | None = None,
+) -> RunResult:
   """A new container is needed. By default the update waits for the owner's
   review: nothing is prepared, so Settings offers Review update."""
   target = plan["target_sha"]
   if schedule.container == "ask":
-    return RunResult("needs_review", target)
+    return RunResult("needs_review", target, chat_id)
   try:
     with session_factory() as db:
       owner = db.query(models.Owner).first()
@@ -223,10 +236,10 @@ async def _hand_container(session_factory, schedule, plan: dict) -> RunResult:
       result = await deployment_control.request_reviewed_rebuild(db=db, **plan)
   except deployment_control.DeploymentControlError as exc:
     # This server cannot replace its own container: the update waits for review.
-    return RunResult("needs_review", target, detail=exc.message)
+    return RunResult("needs_review", target, chat_id, detail=exc.message)
   if result.get("state") in ("conflict", "rolled_back"):
     return await _after_apply(session_factory, schedule, plan, result)
-  return RunResult(None, pending=pending_step("container", target))
+  return RunResult(None, pending=pending_step("container", target, chat_id))
 
 
 # ── steps that wait ───────────────────────────────────────────────────────
@@ -242,7 +255,7 @@ async def advance_pending(session_factory, state: dict) -> RunResult:
   if stage == "restart":
     return await _await_quiet(session_factory, state["schedule"], pending, status)
   if stage == "agent":
-    return _await_agent(pending, status)
+    return await _await_agent(session_factory, state["schedule"], pending, status)
   return _await_boot(pending, status)
 
 
@@ -281,12 +294,13 @@ async def _await_quiet(session_factory, schedule, pending: PendingStep, status: 
   return RunResult(None, pending=pending_step("restarting", target, chat_id))
 
 
-def _await_agent(pending: PendingStep, status: dict) -> RunResult:
-  """The agent prepares the update; this run then restarts it when quiet."""
+async def _await_agent(session_factory, schedule, pending: PendingStep, status: dict) -> RunResult:
+  """The agent prepares the update; this run then finishes it: a restart when
+  quiet, or the container replacement the owner chose to leave automatic."""
   target, chat_id = pending["target_sha"], pending["chat_id"]
   unfinished = status["unfinished_update"]
   if unfinished and unfinished["stage"] == "finish":
-    return _finish_prepared(unfinished, chat_id)
+    return await _finish_prepared(session_factory, schedule, unfinished, chat_id)
   if unfinished or status["state"] == "conflict":
     return _until_limit(pending)
   if status["needs_restart"] and status["installed_release_sha"] == target:

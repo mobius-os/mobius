@@ -354,3 +354,51 @@ def test_automatic_container_update_falls_back_to_review_when_the_server_cannot_
   result = asyncio.run(runner.run_update(_OwnerSession, _schedule(container="automatic")))
 
   assert result.outcome == "needs_review" and result.pending is None
+
+
+_PREPARED_REPLACE = {"stage": "finish", "action": "replace", "target_sha": "2" * 40}
+_IMAGE_PREVIEW = {"required_actions": ["image_rebuild"], "level": "image_rebuild"}
+
+
+def _replace_world(world, monkeypatch, *, rebuilds):
+  state, _ = world
+  state["status"] = _status(unfinished_update=_PREPARED_REPLACE)
+  state["preview"] = _preview(available=False, activation=_IMAGE_PREVIEW)
+
+  async def rebuild(**plan):
+    rebuilds.append(plan)
+    return {"state": "queued"}
+
+  monkeypatch.setattr(runner.auth, "write_service_token", lambda *_: None)
+  monkeypatch.setattr(runner.deployment_control, "request_reviewed_rebuild", rebuild)
+
+
+def test_a_prepared_container_update_is_replaced_when_the_owner_chose_automatic(world, monkeypatch):
+  rebuilds: list[dict] = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+
+  result = asyncio.run(runner.run_update(_OwnerSession, _schedule(container="automatic")))
+
+  assert [{k: v for k, v in plan.items() if k != "db"} for plan in rebuilds] == [PLAN]
+  assert result.outcome is None and result.pending["stage"] == "container"
+
+
+def test_a_prepared_container_update_waits_for_finish_when_the_owner_chose_ask(world, monkeypatch):
+  rebuilds: list[dict] = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+
+  result = asyncio.run(runner.run_update(_OwnerSession, _schedule(container="ask")))
+
+  assert rebuilds == [] and result.outcome == "container_ready"
+
+
+def test_an_agent_prepared_container_update_is_replaced_when_automatic(world, monkeypatch):
+  rebuilds: list[dict] = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+  state = {"schedule": _schedule(container="automatic"),
+           "pending": record.pending_step("agent", "2" * 40, "resolver-chat")}
+
+  result = asyncio.run(runner.advance_pending(_OwnerSession, state))
+
+  assert len(rebuilds) == 1
+  assert result.pending["stage"] == "container" and result.pending["chat_id"] == "resolver-chat"
