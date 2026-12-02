@@ -146,6 +146,7 @@ async function withPublicHost(pages, run) {
     }) },
     app: { contentWindow: frameWindow, addEventListener() {} },
   }
+  const requested = []
   let sequence = 0
   const bridgeCall = (method, args) => new Promise((resolve, reject) => {
     const requestId = `storage-${++sequence}`
@@ -175,6 +176,7 @@ async function withPublicHost(pages, run) {
       getElementById: id => elements[id] || { textContent: '', className: '' },
     },
     async fetch(url) {
+      requested.push(url)
       const page = pages[new URL(url, 'https://mobius.test').searchParams.get('cursor') || '']
       if (!page) return { ok: false, status: 503, json: async () => null }
       return { ok: true, status: 200, json: async () => page }
@@ -186,7 +188,7 @@ async function withPublicHost(pages, run) {
     const { makeStorage } = await import('../../runtime/storage.js')
     await run(makeStorage({
       appId: 7, appInstanceId: 'nonce', getToken: async () => null, isOnline: () => true,
-    }))
+    }), requested)
   } finally {
     Object.assign(globalThis, saved)
   }
@@ -211,5 +213,16 @@ test('a published app lists its public storage through the public host', async (
     const status = await storage.listWithStatus('public')
     assert.deepEqual(status.entries.map(item => item.name), ['a.json'])
     assert.equal(status.complete, false)
+  })
+})
+
+test('the public host sends a storage name as the path the server decodes once', async () => {
+  await withPublicHost({ '': { value: 1 } }, async (storage, requested) => {
+    await storage.get('public/Caf%C3%A9.json').catch(() => null)
+    await storage.get('public/C#.json').catch(() => null)
+    assert.deepEqual(requested, [
+      '/api/public-storage/public/Caf%C3%A9.json',
+      '/api/public-storage/public/C%23.json',
+    ])
   })
 })

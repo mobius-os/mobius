@@ -39,7 +39,9 @@ function httpError(response) {
   return error
 }
 
-const encodePath = (path) => String(path ?? '').split('/').map(encodeURIComponent).join('/')
+// Escape only URL syntax (`#`, `?`): the server decodes the path once, so a name
+// an app escaped itself keeps naming the same file. Same as the runtime's.
+const encodePath = (path) => String(path ?? '').replace(/[#?]/g, encodeURIComponent)
 
 // Answers the runtime's storage RPC with the public storage endpoints (reads
 // of public/, writes inside the declared write_prefix, CAS) and answers its

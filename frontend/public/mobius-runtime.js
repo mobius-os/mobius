@@ -97,7 +97,15 @@ const MAX_GLOBAL_PENDING_SIGNALS = 2e3;
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8388608;
 const SIGNAL_SEND_BATCH = 100;
 const MAX_BLOB_BYTES = 26214400;
-const encodePath = (path) => String(path ?? "").split("/").map(encodeURIComponent).join("/");
+const encodePath = (path) => String(path ?? "").replace(/[#?]/g, encodeURIComponent);
+const SERVER_NAME_RE = /^[\p{L}\p{N}_.\-\/]+$/u;
+function assertStorableName(path) {
+	let name = String(path ?? "").replace(/\\/g, "/");
+	try {
+		name = decodeURIComponent(name);
+	} catch {}
+	if (!SERVER_NAME_RE.test(name)) throw new TypeError(`mobius.storage: ${JSON.stringify(String(path))} is not a valid storage name; use letters, digits, "_", ".", "-" and "/"`);
+}
 function overlayPending(ops, path, fallback) {
 	let pending;
 	for (const op of ops) if (op.path === path) pending = op;
@@ -1454,6 +1462,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		}
 	}
 	async function writeDirect(path, data, kind, contentType, opts = {}) {
+		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("durableWrite", [
 			path,
 			data,
@@ -1479,6 +1488,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return sent || {};
 	}
 	async function removeDirect(path) {
+		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("remove", [path]);
 		if (!onlineNow()) throw new Error("mobius.storage: offline saving is unavailable in this sandbox");
 		const sent = await send({
@@ -1490,6 +1500,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return sent || {};
 	}
 	async function writeLocal(path, data, kind, contentType, opts = {}) {
+		assertStorableName(path);
 		let conflictContext = null;
 		if (opts.conflictContext !== void 0) {
 			let encoded;
@@ -1533,6 +1544,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		};
 	}
 	async function removeLocal(path) {
+		assertStorableName(path);
 		const prev = await cacheGet(path);
 		const kind = prev ? prev.kind : null;
 		const ver = nextVer();

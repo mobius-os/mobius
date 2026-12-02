@@ -38,10 +38,29 @@ const SIGNAL_SEND_BATCH = 100
 // large media belongs in OPFS / a direct upload, not the offline outbox.
 const MAX_BLOB_BYTES = 25 * 1024 * 1024
 
-// Storage paths are app-chosen names, not URL syntax: encode each segment so a
-// `#`, `?` or `%` names the file instead of ending or rewriting the URL path.
-// Same shape as the public host's encodePath.
-const encodePath = (path) => String(path ?? '').split('/').map(encodeURIComponent).join('/')
+// A storage name travels as the URL path, which the server decodes once. Escape
+// only what a URL would take as syntax (`#` ends the path, `?` starts a query),
+// so every name that works today, including one an app escaped itself, still
+// names the same file. Same as the public host's encodePath.
+const encodePath = (path) => String(path ?? '').replace(/[#?]/g, encodeURIComponent)
+
+// The server accepts only letters, digits, `_`, `.`, `-` and `/` in the name it
+// decodes (backend/app/routes/storage.py _SAFE_RE). Checking that name before a
+// write is queued tells the app at the call site, instead of a save that
+// resolves and is later dropped.
+const SERVER_NAME_RE = /^[\p{L}\p{N}_.\-\/]+$/u
+
+function assertStorableName(path) {
+  // What the server receives: the browser sends `\` as `/`, then `%XX` decodes once.
+  let name = String(path ?? '').replace(/\\/g, '/')
+  try { name = decodeURIComponent(name) } catch { /* a stray `%` stays and is refused */ }
+  if (!SERVER_NAME_RE.test(name)) {
+    throw new TypeError(
+      `mobius.storage: ${JSON.stringify(String(path))} is not a valid storage name; ` +
+      'use letters, digits, "_", ".", "-" and "/"',
+    )
+  }
+}
 
 // PURE: given the outbox ops (FIFO by seq), the path, and a fallback value
 // (the server/cache value), return what the caller should SEE — read-your-
@@ -1787,6 +1806,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   }
 
   async function writeDirect(path, data, kind, contentType, opts = {}) {
+    assertStorableName(path)
     if (bridgeCall) {
       return bridgeCall('durableWrite', [path, data, {
         kind,
@@ -1809,6 +1829,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   }
 
   async function removeDirect(path) {
+    assertStorableName(path)
     if (bridgeCall) return bridgeCall('remove', [path])
     if (!onlineNow()) {
       throw new Error('mobius.storage: offline saving is unavailable in this sandbox')
@@ -1841,6 +1862,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // the mirror never shows a value with no outbox op + no server write (a
   // "ghost") and never loses the previously-stored value.
   async function writeLocal(path, data, kind, contentType, opts = {}) {
+    assertStorableName(path)
     let conflictContext = null
     if (opts.conflictContext !== undefined) {
       let encoded
@@ -1880,6 +1902,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   }
 
   async function removeLocal(path) {
+    assertStorableName(path)
     // Carry the existing record's kind onto the tombstone + DELETE op so a
     // fatal-DELETE reconcile (or a re-delete) re-reads the server value with the
     // right type — a blob/text path re-fetched as json would throw.

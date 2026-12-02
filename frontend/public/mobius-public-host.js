@@ -405,7 +405,7 @@ function httpError(response) {
 	error.status = response.status;
 	return error;
 }
-const encodePath = (path) => String(path ?? "").split("/").map(encodeURIComponent).join("/");
+const encodePath = (path) => String(path ?? "").replace(/[#?]/g, encodeURIComponent);
 async function handleStorageRpc(message) {
 	const requestId = message.requestId;
 	if (!requestId) return;
