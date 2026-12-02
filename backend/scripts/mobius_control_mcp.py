@@ -1798,7 +1798,10 @@ _TOOL_DEFINITIONS = {
           },
         },
         "multiple": {
-          "type": "boolean", "description": "Several options may be picked together.",
+          "type": "boolean", "description": (
+            "Several options may be picked together, plus typed text. Otherwise, "
+            "and on an approval, the owner sends one option or typed text, never both."
+          ),
         },
         "blocks": {
           "type": "object",

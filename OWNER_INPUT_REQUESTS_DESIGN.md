@@ -261,7 +261,12 @@ card hides it.
   same `cid` is acknowledged (`status: duplicate`) without a second answer.
 - Picks and typed text never mix: a pick is an option id, typed text is text.
   An approval is settled only by exactly one of its own option ids; typed
-  text alone reaches the agent as a message and leaves it open. A restart
+  text alone reaches the agent as a message and leaves it open. On an
+  approval and a one-choice question a picked option is the whole answer:
+  the panel sends a pick or the owner's reply (text and files), never both,
+  and the server refuses both together (`answer_invalid`), so a reply never
+  grants an approval; a multiple-choice question takes picks and a reply
+  together. A restart
   takes text only (settling it without restarting). A secret is never
   answered here. A participant other than the owner may answer only a
   question, and attaches no files.
