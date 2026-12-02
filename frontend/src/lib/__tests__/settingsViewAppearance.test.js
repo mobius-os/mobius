@@ -108,7 +108,7 @@ function mountUpdates(t) {
   }
 }
 
-for (const label of ['Restart to finish', 'Restart']) {
+for (const label of ['Restart Möbius', 'Restart']) {
   test(`${label}: first click arms, a double-click cannot restart, later confirmation restarts once`, t => {
     const { view, advance, restarts } = mountUpdates(t)
     click(view, label)
@@ -142,7 +142,7 @@ for (const label of ['Restart to finish', 'Restart']) {
   })
 }
 
-for (const [first, other] of [['Restart to finish', 'Restart'], ['Restart', 'Restart to finish']]) {
+for (const [first, other] of [['Restart Möbius', 'Restart'], ['Restart', 'Restart Möbius']]) {
   test(`arming ${first} cannot be confirmed by ${other}`, t => {
     const { view, advance, restarts } = mountUpdates(t)
     click(view, first)

@@ -2,7 +2,7 @@
 import useAgentRepair from '../../hooks/useAgentRepair.js'
 import { errorRecoveryFingerprint } from '../../lib/errorRecovery.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
-import { observedTarget, replacementRepairIdentity, updateRepairStage } from './usePlatformUpdates.js'
+import { replacementRepairIdentity, updateRepairStage } from './usePlatformUpdates.js'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
@@ -11,31 +11,36 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
   // Recovery belongs to the blocked replacement, not to an unrelated Apply
   // review. Use the same evidence for the prompt, fingerprint and chat link.
   const recovery = !!replacementRecovery
-  const review = recovery ? null : preview
+  const reviewOnly = selectedRepairStage !== undefined
+  // A failed maintenance restart never selects a release. Update status is
+  // diagnostic context, not permission inherited by that separate action.
+  const maintenance = !recovery && !reviewOnly && failure?.kind === 'maintenance-restart'
+  const review = recovery || maintenance ? null : preview
   const evidence = platformUpdateRepairEvidence(recovery
     ? { rebuild: replacementRecovery } : { preview: review, platform, rebuild, error, errorCode })
   // The server identifies a source rollback by the failed release. Local
   // request errors, the selected release and restart readiness can all change
   // while that same rollback still needs attention.
-  const rollbackTarget = platform?.state === 'rolled_back' && !recovery
+  const rollbackTarget = platform?.state === 'rolled_back' && !recovery && !maintenance
     && (!review?.target_sha || review.target_sha === platform.rollback_target_sha)
     ? platform.rollback_target_sha : null
-  const installedBlocker = !recovery && !rollbackTarget && !restartTarget
+  const installedBlocker = !recovery && !maintenance && !rollbackTarget && !restartTarget
     && (!review || (review.operation === 'finish' && review.target_sha === activationTarget))
     ? activationTarget : null
-  const replacement = !rollbackTarget && !installedBlocker && !restartTarget
+  const replacement = !maintenance && !rollbackTarget && !installedBlocker && !restartTarget
     ? replacementRepairIdentity(evidence.replacement) : null
   const legacyFingerprint = platformUpdateRepairFingerprint(evidence)
-  const fingerprint = rollbackTarget
+  const fingerprint = maintenance
+    ? errorRecoveryFingerprint('platform-restart-diagnosis', JSON.stringify([evidence.installed_release, error]))
+    : rollbackTarget
     ? errorRecoveryFingerprint('platform-update', JSON.stringify({ rollbackTarget }))
     : installedBlocker ? errorRecoveryFingerprint('platform-update', JSON.stringify({
       installedBlocker, actions: [...platform.activation.required_actions].sort(),
     })) : legacyFingerprint
-  const reviewOnly = selectedRepairStage !== undefined
-  const operation = rollbackTarget ? 'rollback'
+  const operation = maintenance ? 'restart-diagnosis' : rollbackTarget ? 'rollback'
     : replacement ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation
-  const targetSha = rollbackTarget || installedBlocker || replacement?.targetSha || review?.target_sha
-    || restartTarget || observedTarget(observedPlatform, rebuild, operation)
+  const targetSha = maintenance ? null
+    : rollbackTarget || installedBlocker || replacement?.targetSha || review?.target_sha || restartTarget
   const context = {
     stage: reviewOnly ? selectedRepairStage : updateRepairStage(observedPlatform),
     reviewOnly,
@@ -43,7 +48,7 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
     // actionable rollback, activation requirement, or replacement failure.
     failure: !rollbackTarget && !installedBlocker && !replacement && (error || errorCode) ? failure : null,
     preview: review, replacementRecovery, replacement, targetSha, operation,
-    kind: restartTarget ? 'restart'
+    kind: maintenance || restartTarget ? 'restart'
       : !rollbackTarget && !installedBlocker && (reviewedUpdateUsesContainerRebuild(review) || replacement) ? 'rebuild' : 'apply',
   }
   // The old fingerprint did not encode a bare rollback_target_sha. Reuse
@@ -54,7 +59,7 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
   const admissionPending = !!pendingRepairs?.has(fingerprint)
   const { repair, repairActive, attempt } = useAgentRepair({
     surfaceKey: `platform-update:${fingerprint}`, legacySurfaceKey: 'platform-update',
-    legacyFingerprint: compatibleLegacy ? legacyFingerprint : null, fingerprint, admissionPending,
+    legacyFingerprint: !maintenance && compatibleLegacy ? legacyFingerprint : null, fingerprint, admissionPending,
     prompt: buildPlatformUpdateRepairPrompt(rollbackTarget ? { ...evidence, rollback_target: rollbackTarget }
       : installedBlocker ? { ...evidence, installed_release: installedBlocker, replacement: null } : evidence, targetSha ?? null),
   })

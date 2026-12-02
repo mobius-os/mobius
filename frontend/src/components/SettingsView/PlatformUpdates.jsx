@@ -183,7 +183,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     : finishingWithRestart
       ? pinnedRestart && !restartEpisode
         ? { label: 'Recheck status', act: check }
-        : { label: confirmRestart === primaryRestartKey ? 'Confirm restart' : 'Restart to finish',
+        : { label: confirmRestart === primaryRestartKey ? 'Confirm restart' : pinnedRestart ? 'Restart to finish' : 'Restart Möbius',
           act: () => pressRestart(primaryRestartKey, restartEpisode) }
     : unfinished
       ? { label: 'Finish update', act: () => openReview('finish') }

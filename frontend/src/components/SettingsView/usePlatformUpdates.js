@@ -114,6 +114,7 @@ function sameReplacement(rebuild, selected) {
 }
 
 export function observedTarget(platform, rebuild, operation) {
+  if (operation === 'restart-diagnosis') return null
   if (operation === 'replacement') return replacementRepairIdentity(rebuild)?.targetSha
   if (platform?.status_unavailable) return null
   if (operation === 'activation') return installedActivationTarget(platform)
@@ -640,7 +641,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       await responseBody(await (episode ? api.platform.restart(episode) : api.admin.restart()))
       setReconnect({ kind: 'restart', bootId: before.bootId })
     } catch (cause) {
-      setError(cause.message || 'The restart could not be confirmed. Check its status before trying again.')
+      publishFailure({
+        error: cause.message || 'The restart could not be confirmed. Check its status before trying again.',
+        kind: episode ? 'update-restart' : 'maintenance-restart',
+      })
       if (!cause.definitive) setReconnect({ kind: 'restart', bootId: before.bootId })
       else if (cause.code === 'update_plan_stale' || cause.code === 'platform_update_in_progress'
         || cause.code === 'reviewed_restart_in_progress') {
@@ -649,7 +653,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         setPhase('idle')
       } else {
         const finish = platform?.unfinished_update
-        if (finish?.stage === 'finish' && finish.action === 'restart') setRefusedRestartTarget(finish.target_sha)
+        if (episode && finish?.restart_episode === episode) setRefusedRestartTarget(finish.target_sha)
         setPhase('idle')
       }
     } finally { pending.current = false }

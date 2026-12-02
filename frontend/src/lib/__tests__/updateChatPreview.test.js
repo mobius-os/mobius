@@ -1620,6 +1620,25 @@ test('a deleted chat remembered only by the retry ledger offers a deliberate rep
   assert.equal(sentRepairs.size, 2)
 })
 
+test('repairing an ordinary restart does not approve the available release', async () => {
+  const installed = 'a'.repeat(40)
+  const { view, button, calls, prompts } = controllerFixture({
+    state: 'available', available: true, checked_target_sha: reviewedTarget,
+    contained_upstream_sha: installed, installed_release_sha: installed,
+  })
+  await act(async () => {})
+  assert.ok(button('Review update'))
+  click(button('Restart'))
+  await act(() => new Promise(resolve => setTimeout(resolve, 530)))
+  click(button('Confirm restart'))
+  await act(async () => {})
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  assert.ok(calls.includes('/admin/restart'))
+  assert.match(prompts[0], /Diagnose only; do not Apply, Restart, or Rebuild/)
+  assert.doesNotMatch(prompts[0], /Authorized release for update actions|\/api\/platform\/(apply|rebuild)/)
+})
+
 test('an exact Finish refusal returns to current Updates without waiting for a boot', async () => {
   const prior = '9'.repeat(64)
   const next = '8'.repeat(64)

@@ -302,7 +302,7 @@ test('a clean apply closes the review and exposes the restart step', async ({ pa
     current_sha: preview.current_sha,
     target_sha: preview.target_sha,
   })
-  const restart = page.getByRole('button', { name: 'Restart to finish' })
+  const restart = page.getByRole('button', { name: 'Restart Möbius' })
   await expect(restart).toBeVisible()
   await expect(restart).toBeFocused()
 })
@@ -344,7 +344,7 @@ test('a staged update can review another release before one restart', async ({ p
   // Opening Settings does not move focus; PlatformUpdates restores focus to its
   // action only after a review closes, which the end of this case asserts.
   await expect(page.getByRole('button', { name: 'Restart', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Restart Möbius' })).toHaveCount(0)
   await review.click()
 
   const dialog = page.getByRole('dialog', { name: 'Review update' })
@@ -353,7 +353,7 @@ test('a staged update can review another release before one restart', async ({ p
 
   await expect(dialog).toHaveCount(0)
   await expect(page.getByText('Ready to restart', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Restart Möbius' })).toBeFocused()
   await expect(page.getByRole('button', { name: 'Restart', exact: true })).toBeVisible()
 })
 
@@ -382,7 +382,7 @@ test('staged-update actions stack without overflow in a narrow settings pane', a
   expect(box.x + box.width).toBeLessThanOrEqual(viewport.width)
   await expect(page.getByRole('button', { name: 'Review update' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Restart', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Restart Möbius' })).toHaveCount(0)
 })
 
 test('a blocked apply stays open, focuses its result, and shows resolver failures', async ({ page }) => {
@@ -712,7 +712,7 @@ test('a clean apply remains truthful when every follow-up status read fails', as
   await expect(
     page.locator('.platform-updates').getByText('Ready to restart', { exact: true }),
   ).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Restart Möbius' })).toBeFocused()
 })
 
 test('a conflict result closes to truthful repair state when status reads fail', async ({ page }) => {
@@ -927,13 +927,13 @@ test('server restart completion confirms on the pressed button and an unconfirme
     activation: { level: 'server_restart', required_actions: ['server_restart'], deployment: 'self_hosted', reasons: [], guidance: [] } } }
   await mockPlatform(page, state)
   const updates = await openSettings(page)
-  await updates.getByRole('button', { name: 'Restart to finish' }).click()
+  await updates.getByRole('button', { name: 'Restart Möbius' }).click()
   // The first press arms that same button as its own confirmation.
   await expect(updates.getByRole('button', { name: 'Confirm restart' })).toBeEnabled()
   await expect(updates.getByText(/briefly pauses active chats/)).toBeVisible()
   expect(state.unexpectedMutations).toEqual([])
   // Left unconfirmed, the prompt expires and nothing restarts.
-  await expect(updates.getByRole('button', { name: 'Restart to finish' })).toBeVisible({ timeout: 6000 })
+  await expect(updates.getByRole('button', { name: 'Restart Möbius' })).toBeVisible({ timeout: 6000 })
   await expect(updates.getByText(/briefly pauses active chats/)).toHaveCount(0)
   expect(state.unexpectedMutations).toEqual([])
 })
