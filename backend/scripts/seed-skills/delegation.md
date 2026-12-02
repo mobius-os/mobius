@@ -41,14 +41,17 @@ Start independent helpers together when their file scopes do not overlap.
 Serialize shared writes and integration. Helpers use the existing durable chat
 and recovery system, not a separate execution lane.
 
-**All helpers share one small container.** Whatever `nproc` claims, the cgroup
-quota is about 4 CPUs, 1000 process/thread ids, and ~4 GB of memory for the
-platform and every running chat together — and Python's `os.cpu_count()`
-reports the misleading host number. Parallel helpers doing light work are
-fine; several helpers each running a test suite, build, or browser at once can
-exhaust the pid or memory limit and restart the instance. Serialize heavy
-test, build, and browser work across helpers, and fan out only the cheap
-read/analyze stages.
+**All helpers share one container.** Its CPU, process/thread and memory
+limits vary by install and hold the platform and every running chat together;
+`nproc` and Python's `os.cpu_count()` report the host, not them. Parallel
+helpers doing light work are fine; several each running a build or browser at
+once can exhaust the limits and restart the instance, so serialize those and
+fan out only the cheap read/analyze stages. Where a test runner sizes and
+admits runs itself, never dictate test parallelism or full-suite runs in a
+helper brief; ask for focused tests and let the runner decide. Tell helpers
+that a runner refusal, `Terminated`, `node down` or an out-of-memory kill is a
+stop-and-report signal, and that they must never detach a run with `nohup` or
+`setsid` to survive termination.
 
 ## Receive and assess results
 

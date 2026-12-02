@@ -1035,7 +1035,8 @@ def test_send_agent_message_reports_wrong_keys_and_target_shape_without_echoing_
 
   send = control._TOOL_DEFINITIONS["send_agent_message"]
   followup = control._TOOL_DEFINITIONS["message_agent"]
-  assert "finished helper's follow-up" in send["description"]
+  assert "A finished helper is unreachable: send to its parent" in send["description"]
+  assert "follow up with message_agent" in send["description"]
   assert "live helper" in followup["description"]
 
 

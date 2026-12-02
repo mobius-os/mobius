@@ -3869,7 +3869,7 @@ def test_still_short_resource_park_waits_without_a_new_turn_or_card(
   hold = [chat_mod.AgentTurnDeferred("still short", resource=park_reason)]
   checks = []
 
-  async def deferral(data_dir):
+  async def deferral(data_dir, **_kwargs):
     checks.append(data_dir)
     return hold[0]
 
@@ -3899,6 +3899,77 @@ def test_still_short_resource_park_waits_without_a_new_turn_or_card(
     assert scheduled[0]["next_user"]["continuation_reason"] == park_reason
   finally:
     chat_mod.discard_starting(cid)
+
+
+def _owner_typed(token):
+  with SessionLocal() as db:
+    db.get(models.ChatRun, token).owner_input_at = datetime.now(UTC).replace(tzinfo=None)
+    db.commit()
+
+
+def _resume_without_starting(monkeypatch):
+  scheduled = []
+  monkeypatch.setattr(
+    chat_mod, "_schedule_continuation", lambda **kw: scheduled.append(kw),
+  )
+  monkeypatch.setattr(chat_mod, "_limit_auto_resume_now", lambda: 10**9)
+  return scheduled
+
+
+def test_owner_message_parked_for_memory_resumes_as_an_owner_turn(
+  owner_token, monkeypatch,
+):
+  """The continuation the sweep starts for the owner's memory-parked message
+  is still the owner's turn, so it keeps the owner's memory line and OOM
+  preference instead of turning into background work."""
+  del owner_token
+  scheduled = _resume_without_starting(monkeypatch)
+  cid = "sweep-owner-memory"
+  token = f"rt-{cid}"
+  _due_park(cid, token, park_reason="memory")
+  _owner_typed(token)
+  try:
+    assert _run_sweep() == [cid]
+    resumed = scheduled[0]["run_token"]
+    assert resumed != token
+    assert _run_row(resumed)["continuation"]["reason"] == "memory"
+    assert chat_mod._run_is_owner_started(cid, resumed)
+  finally:
+    chat_mod.discard_starting(cid)
+
+
+def test_sweep_resumes_an_owner_memory_park_where_a_background_park_still_waits(
+  owner_token, monkeypatch,
+):
+  """At 85% of a 10 GiB limit the owner's line (90%) has room and the
+  background line (80%) does not: one sweep measures each line once and
+  resumes only the owner's park."""
+  from app import agent_admission
+  from app.resource_pressure import GIB, assess_memory_pressure
+  del owner_token
+  reads = []
+
+  def at_85_percent(_data_dir):
+    reads.append(_data_dir)
+    return {"pressure": {"memory": assess_memory_pressure({
+      "available": True, "working_set_bytes": int(8.5 * GIB), "limit_bytes": 10 * GIB,
+    })}}
+
+  monkeypatch.setattr(agent_admission, "resource_status", at_85_percent)
+  scheduled = _resume_without_starting(monkeypatch)
+  owner_cid, background_cid = "sweep-memo-owner", "sweep-memo-background"
+  _due_park(owner_cid, f"rt-{owner_cid}", park_reason="memory")
+  _owner_typed(f"rt-{owner_cid}")
+  _due_park(background_cid, f"rt-{background_cid}", park_reason="memory")
+  _due_park(f"{background_cid}-2", f"rt-{background_cid}-2", park_reason="memory")
+  try:
+    assert _run_sweep() == [owner_cid]
+    assert [kw["chat_id"] for kw in scheduled] == [owner_cid]
+    assert _run_row(f"rt-{background_cid}")["status"] == "parked"
+    assert _run_row(f"rt-{background_cid}-2")["status"] == "parked"
+    assert len(reads) == 2  # one measurement per line, not one per park
+  finally:
+    chat_mod.discard_starting(owner_cid)
 
 
 def test_postpone_resource_park_leaves_other_parks_alone(owner_token):

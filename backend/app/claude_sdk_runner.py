@@ -104,6 +104,7 @@ from app.platform_tools import (
 )
 from app.process_groups import (
   isolated_process_group_id,
+  agent_oom_score_adj,
   lower_process_group_priority,
   RUN_MARKER_ENV,
   terminate_agent_processes,
@@ -1186,6 +1187,7 @@ async def run_claude_sdk_turn(
   fork_from: dict | None = None,
   run_generation: int | None = None,
   app_room=None,
+  owner_turn: bool = False,
 ) -> RunnerResult:
   """Runs one Claude SDK turn and translates SDK messages to Möbius events.
 
@@ -1862,6 +1864,7 @@ async def run_claude_sdk_turn(
         process_group_id,
         logger=log,
         label="Claude CLI",
+        oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
       )
       active_client.set_process_group_id(process_group_id)
       if not active_client.accepts_native_prompt:
