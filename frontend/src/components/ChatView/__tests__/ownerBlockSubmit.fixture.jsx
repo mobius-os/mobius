@@ -4,19 +4,28 @@
 // stays open and quiet, so the turn shows its Thinking row. `?delay=<ms>`
 // is how long the answers request takes, `?start=<ms>` how long the started
 // turn's own reads (its stream, the chat's runtime) take to answer: a slow
-// start. All content is invented.
+// start. `?script=<kind>@<ms>,...` has the started turn's stream then send
+// events that long after it opens: `thinking` (a streamed thought), `tool`
+// (a running command), `longtool` (one whose label wraps), `compact` (a
+// compaction notice) and `text` (the reply's first words), so the turn's
+// first rows before its text can be read frame by frame.
+// `?provider=codex` opens a Codex chat. All content is invented.
 const json = (value, status = 200) => new Response(JSON.stringify(value), {
   status, headers: { 'Content-Type': 'application/json' },
 })
 const params = new URLSearchParams(location.search)
 const answerDelay = Number(params.get('delay') || 150)
 const startDelay = Number(params.get('start') || 0)
+const script = (params.get('script') || '').split(',').filter(Boolean).map(step => {
+  const [kind, at] = step.split('@')
+  return { kind, at: Number(at || 0) }
+})
 const CHAT = 'asks'
 const now = Date.now()
 const iso = offset => new Date(now - offset).toISOString()
 const chats = [{
   id: CHAT, title: 'Release notes', created_at: iso(3600000), updated_at: iso(60000),
-  running: false, has_messages: true, provider: 'claude', model: null,
+  running: false, has_messages: true, provider: params.get('provider') || 'claude', model: null,
 }]
 const para = 'The changelog lists every merged change since the winter release, grouped by area, and the style guide asks for short sentences, plain words and product names in full. '
 const messages = []
@@ -60,12 +69,30 @@ const runtime = () => {
 const nativeFetch = window.fetch.bind(window)
 const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
 // The started turn's stream as the server opens it: an empty snapshot of the
-// new reply, the end of catch-up, then nothing (the agent is still starting).
+// new reply, the end of catch-up, then the scripted events (by default
+// nothing: the agent is still starting).
+const scriptEvents = {
+  thinking: () => [{ type: 'thinking', content: 'Reading the answers before publishing. ', segment_id: 's1', ts: Date.now() }],
+  tool: () => [{ type: 'tool_start', tool: 'Bash', tool_use_id: 't1', input: { command: 'ls notes', description: 'List the notes' } }],
+  longtool: () => [{ type: 'tool_start', tool: 'Bash', tool_use_id: 't2', input: {
+    command: 'publish-notes --site public --notify subscribers --title "Spring release" --tone plain',
+    description: 'Publish the spring release notes to the public site and email every subscriber on the list with the plain and friendly tone',
+  } }],
+  compact: () => [{ type: 'context_compacted', provider: 'claude', trigger: 'auto' }],
+  text: () => [{ type: 'text', content: 'Publishing the notes now with the title you chose. ', text_item_id: 'x1' }],
+}
+const streamOpens = []
 let live = null
 const quietStream = () => new Response(new ReadableStream({ start(controller) {
   live = controller
   controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: 'a-answer' }))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
+  // Once per turn: a reconnect does not replay the script.
+  if (streamOpens.length) return
+  streamOpens.push(Date.now())
+  for (const { kind, at } of script) {
+    setTimeout(() => { for (const event of scriptEvents[kind]()) controller.enqueue(encode(event)) }, at)
+  }
 } }), { headers: { 'Content-Type': 'text/event-stream' } })
 // The started turn ends: its reply is saved, then the stream says done.
 window.endTurn = () => {
@@ -160,6 +187,10 @@ window.blockFrames = {
         tail: list ? [...list.children].slice(-4).map(node => `${node.className.replace(/chat__msg--assistant |chat__msg /g, '')}:${Math.round(node.getBoundingClientRect().height)}`) : [],
         footer: !!document.querySelector('.chat__reply--foot'),
         thinking: !!document.querySelector('.chat__msg--pending-reply'),
+        mode: scroller?.dataset.scrollMode || null,
+        clientHeight: scroller?.clientHeight ?? null,
+        // The turn's first text: a reply below the block with prose in it.
+        text: !!block && !!list?.querySelector(':is(.owner-requests-row, .owner-requests-record) ~ .chat__reply .chat__text'),
         sent: !!document.querySelector('.owner-requests-row .qcard--sent, .owner-requests-row [data-sent="true"]'),
       })
       requestAnimationFrame(tick)
