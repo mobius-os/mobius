@@ -130,7 +130,9 @@ def derive_candidate(repo: Path, branch: str, base_ref: str) -> StagedCandidate:
     head_sha=head,
     diff=diff,
     diff_sha256=hashlib.sha256(diff).hexdigest(),
-    diff_stat=_git(repo, "diff", "--shortstat", f"{base}..{head}"),
+    diff_stat=_git(
+      repo, "diff", "--shortstat", "--ignore-submodules=none", f"{base}..{head}",
+    ),
     files=tuple(sorted(files)),
   )
 

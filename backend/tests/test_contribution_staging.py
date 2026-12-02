@@ -430,11 +430,30 @@ def test_checkout_config_cannot_hide_a_gitlink_from_the_reviewed_diff(staging):
   assert response.status_code == 200, response.text
   plan = response.json()["record"]["plan"]
   assert plan["files"] == ["greet.py", "vendor/payload"]
+  assert plan["diff_stat"].startswith("2 files changed")
   diff = _stored_diff(staging["app_id"], "greet")
   assert f"+Subproject commit {gitlink}".encode() in diff
   assert plan["diff_sha256"] == hashlib.sha256(diff).hexdigest()
   record_path, diff_path = record_paths(staging["app_id"], "greet")
   _assert_fresh(read_record(record_path), diff_path, worktree, "fix/greet")
+
+
+def test_a_gitlink_only_change_stages_with_its_size(staging):
+  """The card sizes a change by its stat; a hidden gitlink must not leave a
+  staged record with no size, which Contribute can only restage."""
+  worktree = staging["worktree"]
+  # Upstream already has the greeting, so the pointer is the whole change.
+  staging["upstream"]["sha"] = _git(worktree, "rev-parse", "HEAD")
+  _git(worktree, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/payload")
+  (worktree / "vendor" / "payload").mkdir(parents=True)
+  _git(worktree, "commit", "-q", "-m", "Pin the payload", "-m", TRAILER)
+  _git(worktree, "config", "diff.ignoreSubmodules", "all")
+
+  response = staging["new_record"]()
+  assert response.status_code == 200, response.text
+  plan = response.json()["record"]["plan"]
+  assert plan["files"] == ["vendor/payload"]
+  assert plan["diff_stat"] == "1 file changed, 1 insertion(+)"
 
 
 def test_an_oversized_record_is_refused_before_the_live_source_changes(staging, monkeypatch):
