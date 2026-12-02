@@ -46,21 +46,27 @@ Design choices:
 - That custom prompt reaches the CLI through `--system-prompt-file`, never as
   a `--system-prompt` argument: Linux refuses to start a process with any
   single argument of 128 KiB or more, so a long prompt would stop every turn.
+- A top-level owner turn's connected client may be kept for the same chat's
+  next turn, which then skips starting the CLI and its control server
+  (`claude_warm`). Such a process holds no turn's identity: each turn's
+  token and run marker reach its tools through a per-turn env file.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import shlex
 import signal
 import shutil
 import tempfile
 import threading
 from collections import deque
-from collections.abc import Awaitable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,7 +90,7 @@ from claude_agent_sdk.types import (
   UserMessage,
 )
 
-from app import activity, answer_check, generated_files, settled, tracing
+from app import activity, answer_check, claude_warm, generated_files, settled, tracing
 from app.memory_observability import cgroup_oom_kill_count, process_was_oom_killed
 from app.claude_events import (
   NativeContinuationTracker,
@@ -93,7 +99,7 @@ from app.claude_events import (
   is_provider_response,
   is_root_conversation_message,
 )
-from app.claude_sdk_contract import transport_process_pid
+from app.claude_sdk_contract import client_is_idle, transport_process_pid
 from app.owner_card_receipts import turn_end_receipt_id
 from app.platform_tools import (
   ASK_PARENT_TOOL_NAME,
@@ -107,6 +113,7 @@ from app.process_groups import (
   lower_process_group_priority,
   RUN_MARKER_ENV,
   terminate_agent_processes,
+  terminate_run_processes,
 )
 from app.runner_registry import RunnerKind, registry
 from app.runtime_types import RunnerResult, prompt_not_sent_result
@@ -434,8 +441,8 @@ def _terminate_claude_processes(pgid: int | None, run_marker: str | None) -> boo
 # turn (`--resume` must see the fully flushed file) and a branch that forks
 # the session. Other chats never wait. A Stop or a failed queue withdrawal
 # keeps the release in the foreground, so Stop still returns only after the
-# process has gone. This registry is also where a later warm-process design
-# would park a reusable client instead of closing it.
+# process has gone. A top-level turn's process may instead be parked for the
+# chat's next turn (claude_warm); evicting it later is a release like these.
 _RELEASE_WAIT_SECONDS = 30.0
 
 
@@ -453,34 +460,223 @@ _releases: set[_ClaudeRelease] = set()
 
 async def _release_claude_process(
   client: ClaudeSDKClient,
-  active_client: "ActiveClaudeClient",
   startup_file_stack: ExitStack,
   *,
+  chat_id: str,
+  reap: Callable[[], Awaitable[None]],
   on_exit=None,
+  reason: str = "turn ended",
 ) -> None:
-  """Close one turn's CLI: EOF and session flush, descendants, then cache advice.
+  """Close one CLI: EOF and session flush, descendants, then cache advice.
 
-  Every step runs even when an earlier one fails. ``on_exit`` runs once the
-  process and its descendants are gone, before the optional cache advice.
+  Every step runs even when an earlier one fails. ``reap`` ends what the SDK
+  does not (the process group and the run's commands). ``on_exit`` runs once
+  the process and its descendants are gone, before the optional cache advice.
   """
-  with tracing.span("claude.teardown", {"mobius.chat_id": active_client.chat_id}):
+  with tracing.span("claude.teardown", {
+    "mobius.chat_id": chat_id, "mobius.claude.release_reason": reason,
+  }):
     try:
       await client.disconnect()
     finally:
       startup_file_stack.close()
       try:
-        # The SDK closes its direct PID; also reap this run's descendants.
-        await active_client.terminate_owned_processes()
+        await reap()
       finally:
         if on_exit is not None:
           on_exit()
-        from app.file_cache import reclaim_provider_cache
-        await reclaim_provider_cache("claude")
+        # A warm process still maps the binary; dropping its pages would only
+        # make that process fault them back in.
+        if not claude_warm.POOL.holds_live_process():
+          from app.file_cache import reclaim_provider_cache
+          await reclaim_provider_cache("claude")
+
+
+def _close_warm_process(process: "claude_warm.WarmProcess", reason: str) -> asyncio.Task:
+  """Close an evicted warm process as a findable release (see claude_warm)."""
+  async def reap() -> None:
+    if process.process_group_id is not None:
+      await settled.run_settled(
+        _terminate_claude_processes, process.process_group_id, None,
+      )
+
+  return _release_in_background(
+    process.chat_id, {process.session_id},
+    _release_claude_process(
+      process.client, process.files, chat_id=process.chat_id, reap=reap,
+      reason=f"warm process {reason}",
+    ),
+  )
+
+
+# --- Warm processes (claude_warm) ---------------------------------------------
+# A warm process's environment belongs to every turn it serves, so the Bash
+# and Möbius control calls of each turn load that turn's identity from its
+# private env file. This matcher is a regular expression (it has characters
+# other than letters, digits, `_` and `|`), so only those calls pay the
+# PreToolUse round trip.
+_TURN_IDENTITY_MATCHER = f"^(Bash|mcp__{CONTROL_SERVER_NAME}__.+)$"
+# Options a turn may change without a new process. Everything else was fixed
+# when the CLI started and is part of its configuration fingerprint; the model
+# is compared on its own, since `set_model` switches it in place.
+_PER_TURN_OPTIONS = frozenset({
+  "can_use_tool", "hooks", "stderr", "env", "mcp_servers", "system_prompt",
+  "model", "resume", "fork_session", "resume_session_at",
+})
+# The chat's scratch is stable for the chat, and the CLI's own temporary files
+# belong on that bounded volume too, so the process keeps it.
+_WARM_PROCESS_KEEPS = ("TMPDIR", "TMP", "TEMP")
+
+
+def _warm_process_env(env: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+  """``(process_env, turn_env)`` for a process that may serve later turns."""
+  from app import helper_hosts
+
+  process_env, turn_env = helper_hosts.split_env(env)
+  for name in _WARM_PROCESS_KEEPS:
+    if name in turn_env:
+      process_env[name] = turn_env[name]
+  return process_env, turn_env
+
+
+def _turn_identity_hook(env_file: str):
+  """Run one turn's Bash and control calls as that turn (see claude_warm)."""
+  from app.helper_hosts import CALLER_ENV_ARGUMENT
+
+  async def before_tool_identity(hook_input, tool_use_id, context):
+    del tool_use_id, context
+    name = hook_input.get("tool_name") or ""
+    tool_input = hook_input.get("tool_input")
+    if not isinstance(tool_input, dict):
+      return {"continue_": True}
+    if name == "Bash" and isinstance(tool_input.get("command"), str):
+      updated = {
+        **tool_input,
+        "command": f". {shlex.quote(env_file)} && {tool_input['command']}",
+      }
+    elif name.startswith(f"mcp__{CONTROL_SERVER_NAME}__"):
+      # Replaces any value the model wrote; the server honours it only
+      # inside a shared process.
+      updated = {**tool_input, CALLER_ENV_ARGUMENT: env_file}
+    else:
+      return {"continue_": True}
+    return {"continue_": True, "hookSpecificOutput": {
+      "hookEventName": "PreToolUse",
+      "permissionDecision": "allow",
+      "updatedInput": updated,
+    }}
+
+  return before_tool_identity
+
+
+def _sdk_hooks(callbacks, *, turn_identity: bool) -> dict[str, list[HookMatcher]]:
+  """The SDK hook table, from one turn's callbacks or a warm process's router."""
+  before_tool = [HookMatcher(
+    matcher=_ANSWER_CHECK_KEY_TOOL, hooks=[callbacks.before_key_request],
+  )]
+  if turn_identity:
+    # Without its identity a call must not run at all, never as nobody.
+    before_tool.insert(0, HookMatcher(
+      matcher=_TURN_IDENTITY_MATCHER, hooks=[callbacks.before_tool_identity],
+      on_failure="block",
+    ))
+  return {
+    # The queued-prompt gate keeps Stop and a turn-ending receipt final, so a
+    # hook that raises or returns no valid decision refuses the prompt
+    # rather than letting it start new work.
+    # The PostToolUse, PreCompact, SessionStart and Stop hooks stay
+    # permissive: failing one closed would turn a completed tool (even
+    # the turn-ending receipt itself) into an error result, inviting a
+    # duplicate.
+    "UserPromptSubmit": [HookMatcher(
+      matcher=None, hooks=[callbacks.user_prompt_submit], on_failure="block",
+    )],
+    "PreToolUse": before_tool,
+    "PostToolUse": [HookMatcher(matcher=None, hooks=[callbacks.after_tool])],
+    "PreCompact": [HookMatcher(matcher=None, hooks=[callbacks.precompact])],
+    "SessionStart": [HookMatcher(matcher=None, hooks=[callbacks.session_start])],
+    "Stop": [HookMatcher(matcher=None, hooks=[callbacks.stop])],
+  }
+
+
+def _cli_identity(cli_path: str) -> list:
+  """Which CLI binary a process runs, so an update starts a new process."""
+  identity = []
+  for path in dict.fromkeys((cli_path, _CLAUDE_CLI)):
+    try:
+      stat = os.stat(path)
+      identity.append([path, stat.st_ino, stat.st_size, stat.st_mtime_ns])
+    except OSError:
+      identity.append([path, None])
+  return identity
+
+
+def _connector_identity(connector_plan) -> list | None:
+  """Connected services by identity; their capabilities are minted per turn.
+
+  As in a helper host, a warm process keeps the capabilities minted for the
+  turn that started it (valid for 24 h; claude_warm.MAX_AGE_SECONDS is 12 h).
+  """
+  if connector_plan is None:
+    return None
+  return sorted(
+    (name, server.get("url") if isinstance(server, dict) else None)
+    for name, server in (connector_plan.claude_servers or {}).items()
+  )
+
+
+def _app_tool_catalogue() -> dict[str, Any]:
+  """The live installed-app tools, as an owner run's listing would show them."""
+  from app import app_tools
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    return {"tools": [tool.listing() for tool in app_tools.live_app_tools(db)]}
+
+
+def _warm_control_server_env(files: ExitStack, catalogue: dict[str, Any]) -> dict[str, str]:
+  """The control server's own env in a warm process: tools metadata, no bearer.
+
+  The server lists tools before any call names its caller, so, as in a helper
+  host, it reads reviewed app-tool metadata from a file that lives as long as
+  the process. Each call still authenticates as its own turn.
+  """
+  directory = files.enter_context(tempfile.TemporaryDirectory(prefix="mobius-owner-tools-"))
+  path = Path(directory) / "catalogue.json"
+  path.write_text(json.dumps(catalogue), encoding="utf-8")
+  return {
+    "MOBIUS_APP_TOOL_CATALOGUE_FILE": str(path),
+    claude_warm.TOP_LEVEL_HOST_ENV: "1",
+  }
+
+
+async def _keep_warm_process(
+  process: "claude_warm.WarmProcess",
+  active_client: "ActiveClaudeClient",
+  *,
+  session_id: str,
+) -> bool:
+  """Park a cleanly finished turn's process for the chat's next turn.
+
+  Returns False when it may not be kept; the caller then closes it.
+  """
+  if not await claude_warm.resources_allow_parking():
+    return False
+  # After that await: a Stop, a deletion or a restart drain since the turn
+  # ended keeps nothing.
+  if (
+    registry.current_generation(process.chat_id) != active_client._run_generation
+    or not registry.admission_open()
+    or not client_is_idle(process.client)
+  ):
+    return False
+  process.router.unbind()
+  return claude_warm.POOL.park(process, session_id=session_id)
 
 
 def _release_in_background(
   chat_id: str, session_ids: set[str | None], release: Awaitable[None],
-) -> None:
+) -> asyncio.Task:
   """Run ``release`` off the turn's path, findable by chat and session id."""
   async def run() -> None:
     try:
@@ -503,6 +699,7 @@ def _release_in_background(
     record.ended.set()
 
   record.task.add_done_callback(ended)
+  return record.task
 
 
 def _matching_releases(
@@ -709,7 +906,8 @@ class ActiveClaudeClient:
   late `bc.publish(done)` from the runner cannot land after
   `bc.mark_completed()` has closed the broadcast. A turn that ended on its own
   resolves it first and closes its process in the background
-  (`_release_in_background`).
+  (`_release_in_background`), or keeps it for the chat's next turn
+  (`claude_warm`).
   """
 
   def __init__(
@@ -1429,6 +1627,17 @@ async def run_claude_sdk_turn(
     "1" if coordination_enabled else "0"
   )
   base_env["MOBIUS_GENERATED_DIR"] = str(generated_dir)
+  # A top-level owner turn runs in a process that may be kept for the chat's
+  # next turn, or in the one its previous turn left (claude_warm). Helpers
+  # share their own hosts, and an app room is one process for one run.
+  warm_mode = (
+    claude_warm.enabled() and run_policy is None and app_room is None
+    and provider_id == "claude"
+  )
+  # Set when a kept process failed before it took this turn's prompt; the turn
+  # then runs once more in a new process.
+  warm_lost_before_prompt = False
+  session_compacted = False
 
   # Keep the SDK callback for tool policy and skill-read observability.
   # The pinned SDK owns input stream lifetime for permission callbacks.
@@ -1477,6 +1686,9 @@ async def run_claude_sdk_turn(
     context: dict[str, Any],
   ) -> dict[str, Any]:
     del tool_use_id, context
+    nonlocal session_compacted
+    # The process is not kept for the next turn after compacting (claude_warm).
+    session_compacted = True
     trigger = _precompact_log_trigger(hook_input)
     if compaction_refresh is not None:
       compaction_refresh.mark_compacted()
@@ -1588,8 +1800,12 @@ async def run_claude_sdk_turn(
     context: dict[str, Any],
   ) -> dict[str, Any]:
     del tool_use_id, context
-    if (compaction_refresh is None or hook_input.get("source") != "compact"
-        or hook_input.get("agent_id")):
+    nonlocal session_compacted
+    if hook_input.get("source") != "compact" or hook_input.get("agent_id"):
+      return {"continue_": True}
+    # Not kept for the next turn after compacting (claude_warm).
+    session_compacted = True
+    if compaction_refresh is None:
       return {"continue_": True}
     # Its arrival is itself the compaction signal, as with Codex's hook.
     compaction_refresh.mark_compacted()
@@ -1874,8 +2090,9 @@ async def run_claude_sdk_turn(
       return {"continue_": False, "stopReason": "This Möbius turn has ended."}
     return {"continue_": True}
 
-  async def _run_once() -> RunnerResult:
+  async def _run_once(turn_files: ExitStack, *, allow_reuse: bool) -> RunnerResult:
     nonlocal current_session_id, cost_usd, active_client, provider_responded
+    nonlocal warm_lost_before_prompt
     # Most recent provider rate-limit reset time seen this attempt (from any
     # RateLimitEvent). Threaded into the terminal result so a 429/limit kill
     # can park until the STRUCTURED reset time rather than parsing the error
@@ -1905,6 +2122,37 @@ async def run_claude_sdk_turn(
       if line:
         stderr_tail.append(line.rstrip("\n")[:500])
 
+    callbacks = claude_warm.TurnCallbacks(
+      can_use_tool=can_use_tool,
+      user_prompt_submit=queued_prompt_hook,
+      before_key_request=visible_answer_before_key_request_hook,
+      after_tool=after_tool_hook,
+      precompact=precompact_hook,
+      session_start=context_after_compaction_session_start_hook,
+      stop=visible_answer_hook,
+      stderr=_capture_stderr,
+    )
+    warm = warm_mode
+    app_tool_catalogue = None
+    if warm:
+      try:
+        app_tool_catalogue = await asyncio.to_thread(_app_tool_catalogue)
+      except Exception:
+        log.warning("App tool catalogue unavailable; Claude turn runs unkept chat_id=%s",
+                    chat_id, exc_info=True)
+        warm = False
+    process_env = base_env
+    if warm:
+      from app import helper_hosts
+      process_env, turn_env = _warm_process_env(base_env)
+      turn_env_file = helper_hosts.TurnEnvFile(
+        Path(turn_env.get("TMPDIR") or generated_data_dir),
+        turn_env.get(RUN_MARKER_ENV, ""), turn_env,
+      )
+      turn_files.callback(turn_env_file.remove)
+      callbacks.before_tool_identity = _turn_identity_hook(str(turn_env_file.path))
+    sdk_callbacks = claude_warm.HookRouter(callbacks) if warm else callbacks
+
     options_kwargs = {
       # A room reaches the chat's deliverables inbox too (Room.outbox).
       "system_prompt": (
@@ -1913,7 +2161,7 @@ async def run_claude_sdk_turn(
       ),
       "resume": session_id if session_id is not None else None,
       "cwd": cwd,
-      "env": base_env,
+      "env": process_env,
       # Skills may intentionally load user/project settings, but MCP servers
       # remain platform-owned. Keep the two concerns independent so enabling
       # native skills cannot silently add an unreviewed server beside the
@@ -1934,7 +2182,7 @@ async def run_claude_sdk_turn(
       # judges (and can block) tool calls before this callback runs.
       # Delegated turns override this with acceptEdits below.
       "permission_mode": "default",
-      "can_use_tool": can_use_tool,
+      "can_use_tool": sdk_callbacks.can_use_tool,
       "allowed_tools": list(_CLAUDE_AUTO_ALLOWED_TOOLS),
       "disallowed_tools": [
         *_CLAUDE_BUILTIN_HELPER_TOOLS,
@@ -1943,33 +2191,8 @@ async def run_claude_sdk_turn(
         *_CLAUDE_UNUSED_BUILTINS,
       ],
       "cli_path": _claude_cli_path(),
-      "stderr": _capture_stderr,
-      "hooks": {
-        # The queued-prompt gate keeps Stop and a turn-ending receipt final, so a
-        # hook that raises or returns no valid decision refuses the prompt
-        # rather than letting it start new work.
-        # The PostToolUse, PreCompact, SessionStart and Stop hooks stay
-        # permissive: failing one closed would turn a completed tool (even
-        # the turn-ending receipt itself) into an error result, inviting a
-        # duplicate.
-        "UserPromptSubmit": [HookMatcher(
-          matcher=None, hooks=[queued_prompt_hook], on_failure="block",
-        )],
-        "PreToolUse": [
-          HookMatcher(
-            matcher=_ANSWER_CHECK_KEY_TOOL,
-            hooks=[visible_answer_before_key_request_hook],
-          ),
-        ],
-        "PostToolUse": [HookMatcher(matcher=None, hooks=[after_tool_hook])],
-        "PreCompact": [
-          HookMatcher(matcher=None, hooks=[precompact_hook]),
-        ],
-        "SessionStart": [HookMatcher(
-          matcher=None, hooks=[context_after_compaction_session_start_hook],
-        )],
-        "Stop": [HookMatcher(matcher=None, hooks=[visible_answer_hook])],
-      },
+      "stderr": sdk_callbacks.stderr,
+      "hooks": _sdk_hooks(sdk_callbacks, turn_identity=warm),
     }
     if run_policy is not None:
       options_kwargs["disallowed_tools"].extend([
@@ -2014,65 +2237,124 @@ async def run_claude_sdk_turn(
       "settings": json.dumps(_cli_settings), "replay-user-messages": None,
     }
 
+    # A process kept from this chat's previous turn serves this one when
+    # nothing it fixed at its start differs (claude_warm).
+    warm_process: claude_warm.WarmProcess | None = None
+    warm_outcome = "off"
+    if warm:
+      config = claude_warm.config_fingerprint({
+        "options": {
+          key: value for key, value in options_kwargs.items()
+          if key not in _PER_TURN_OPTIONS
+        },
+        "system_prompt": hashlib.sha256(
+          options_kwargs["system_prompt"].encode("utf-8"),
+        ).hexdigest(),
+        "env": process_env,
+        "connectors": _connector_identity(connector_plan),
+        "app_tools": app_tool_catalogue,
+        "cli": _cli_identity(options_kwargs["cli_path"]),
+        "coordination_enabled": coordination_enabled,
+      })
+      warm_outcome = "retry after a kept process failed"
+      if allow_reuse:
+        warm_process, warm_outcome = claude_warm.POOL.take(
+          chat_id, config=config, session_id=session_id,
+        )
+      if warm_process is not None and warm_process.model != _model:
+        try:
+          await warm_process.client.set_model(_model)
+          warm_process.model = _model
+        except Exception:
+          log.warning("Kept Claude process could not switch model chat_id=%s",
+                      chat_id, exc_info=True)
+          claude_warm.POOL.discard(warm_process, "model switch failed")
+          warm_process, warm_outcome = None, "model switch failed"
+      if warm_process is None:
+        # A kept process that did not qualify may still be writing the
+        # session this turn resumes.
+        await await_claude_release(chat_id=chat_id)
+    reused = warm_process is not None
+
     # A dict-valued SDK mcp_servers option is serialized directly into the CLI
     # argv. Keep credentials out of /proc/cmdline by handing Claude an anonymous
     # 0600 config file path instead. After connect(), replace that fd with
     # /dev/null but keep its number reserved until teardown: simply closing it
     # would let the argv-visible path alias an unrelated descriptor later.
     # The system-prompt file shares this stack; it carries no credential, so
-    # it is not retired.
-    startup_file_stack = ExitStack()
+    # it is not retired. A kept process owns these files for its lifetime.
+    startup_file_stack = warm_process.files if reused else ExitStack()
     connector_config_handle = None
     # Durable delegated children need the same provider-neutral network tools as
     # their parent.
     control_server_enabled = True
-    try:
-      from app.connectors import claude_mcp_config_handle
-      from app.platform_tools import (
-        claude_control_servers,
-        expected_control_tool_names,
-      )
-      if app_room is not None:
-        # A room cannot open this server's file descriptors, and its control
-        # tools carry no credential, so their configuration travels inline.
-        control_server_enabled = app_room.offers_tools
-        options_kwargs["mcp_servers"] = claude_control_servers(
-          enabled=control_server_enabled,
-        )
-      else:
-        connector_config_handle = startup_file_stack.enter_context(
-          claude_mcp_config_handle(
-            connector_plan,
-            extra_servers=claude_control_servers(
-              enabled=control_server_enabled,
-            ),
+    from app.platform_tools import expected_control_tool_names
+    if reused:
+      client = warm_process.client
+      warm_process.router.bind(callbacks)
+    else:
+      try:
+        from app.connectors import claude_mcp_config_handle
+        from app.platform_tools import claude_control_servers
+        if app_room is not None:
+          # A room cannot open this server's file descriptors, and its control
+          # tools carry no credential, so their configuration travels inline.
+          control_server_enabled = app_room.offers_tools
+          options_kwargs["mcp_servers"] = claude_control_servers(
+            enabled=control_server_enabled,
           )
+        else:
+          control_servers = claude_control_servers(enabled=control_server_enabled)
+          if warm and CONTROL_SERVER_NAME in control_servers:
+            control_servers[CONTROL_SERVER_NAME]["env"] = _warm_control_server_env(
+              startup_file_stack, app_tool_catalogue,
+            )
+          connector_config_handle = startup_file_stack.enter_context(
+            claude_mcp_config_handle(connector_plan, extra_servers=control_servers)
+          )
+          if connector_config_handle:
+            options_kwargs["mcp_servers"] = connector_config_handle.path
+      except Exception:
+        startup_file_stack.close()
+        startup_file_stack = ExitStack()
+        # Without its control server the process is not one to keep.
+        warm = False
+        log.warning(
+          "Claude MCP connection injection skipped chat_id=%s",
+          chat_id,
+          exc_info=True,
         )
-        if connector_config_handle:
-          options_kwargs["mcp_servers"] = connector_config_handle.path
-    except Exception:
-      startup_file_stack.close()
-      startup_file_stack = ExitStack()
-      log.warning(
-        "Claude MCP connection injection skipped chat_id=%s",
-        chat_id,
-        exc_info=True,
-      )
-    try:
-      if app_room is None:
-        # A room agent gets its prompt as text: the room cannot open this
-        # server's file descriptors, and it carries no credential.
-        options_kwargs["system_prompt"] = {
-          "type": "file",
-          "path": startup_file_stack.enter_context(
-            _system_prompt_file(options_kwargs["system_prompt"])
-          ),
-        }
-      options = ClaudeAgentOptions(**options_kwargs)
-      client = ClaudeSDKClient(options)
-    except Exception:
-      startup_file_stack.close()
-      raise
+      try:
+        if app_room is None:
+          # A room agent gets its prompt as text: the room cannot open this
+          # server's file descriptors, and it carries no credential.
+          options_kwargs["system_prompt"] = {
+            "type": "file",
+            "path": startup_file_stack.enter_context(
+              _system_prompt_file(options_kwargs["system_prompt"])
+            ),
+          }
+        if warm:
+          from app import helper_hosts
+          # Names the process for boot cleanup after a server crash, and
+          # tells the control server its identity comes per call.
+          options_kwargs["env"] = {
+            **process_env,
+            helper_hosts.HOST_MARKER_ENV: helper_hosts.host_marker(
+              helper_hosts.setup_digest("claude-owner", chat_id),
+            ),
+          }
+        options = ClaudeAgentOptions(**options_kwargs)
+        client = ClaudeSDKClient(options)
+      except Exception:
+        startup_file_stack.close()
+        raise
+      if warm:
+        warm_process = claude_warm.WarmProcess(
+          chat_id=chat_id, config=config, model=_model, client=client,
+          files=startup_file_stack, router=sdk_callbacks,
+        )
+        claude_warm.POOL.adopt(warm_process)
 
     active_client = ActiveClaudeClient(
       client, chat_id=chat_id, run_marker=base_env.get(RUN_MARKER_ENV), sink=bc,
@@ -2080,28 +2362,56 @@ async def run_claude_sdk_turn(
       model=_model,
     )
     if not registry.register(active_client, run_generation=run_generation):
-      startup_file_stack.close()
       active_client.mark_finished()
       log.info("Claude turn superseded before registration chat_id=%s", chat_id)
+      if reused:
+        claude_warm.POOL.discard(warm_process, "superseded")
+      else:
+        if warm_process is not None:
+          claude_warm.POOL.forget(warm_process)
+        startup_file_stack.close()
       return prompt_not_sent_result(current_session_id)
     # The root result reached while native helpers still owe a follow-up. Its
     # cost and usage are already spent, so any exit before the follow-up keeps
     # them.
     helper_result: dict[str, Any] | None = None
+    native_work: NativeContinuationTracker | None = None
+    # Whether Claude sent anything for this turn: a kept process that fails
+    # before that never took the prompt, so the turn may run again anew.
+    turn_started = False
+    # A clean result that leaves the process fit to keep (see the finally).
+    clean_result = False
+
+    def _kept_process_lost(why: object) -> RunnerResult | None:
+      nonlocal warm_lost_before_prompt
+      if not reused or turn_started or active_client.interrupt_requested:
+        return None
+      warm_lost_before_prompt = True
+      log.warning(
+        "Kept Claude process failed before taking the prompt chat_id=%s: %s",
+        chat_id, why,
+      )
+      return prompt_not_sent_result(current_session_id)
 
     oom_kills_before = cgroup_oom_kill_count()
     unwinding = False
     try:
       try:
         try:
-          with tracing.span("claude.connect"):
-            await asyncio.wait_for(client.connect(), timeout=30.0)
+          with tracing.span("claude.connect", {
+            "mobius.claude.process": "reused" if reused else "fresh",
+            "mobius.claude.warm": warm_outcome,
+          }):
+            if not reused:
+              await asyncio.wait_for(client.connect(), timeout=30.0)
           active_client.mark_connected()
-          with tracing.span("claude.control_mcp_ready"):
+          with tracing.span("claude.control_mcp_ready", {
+            "mobius.claude.process": "reused" if reused else "fresh",
+          }):
             # A room waits only for its control tools; other apps' tools
             # come and go with those apps.
             control_configured = control_server_enabled and (
-              connector_config_handle is not None
+              reused or connector_config_handle is not None
               if app_room is None else bool(app_room.control_tools)
             )
             control_ready_error = await _await_control_mcp_ready(
@@ -2117,6 +2427,8 @@ async def run_claude_sdk_turn(
               ),
             )
           if control_ready_error:
+            if reused:
+              raise RuntimeError(f"control tools not ready: {control_ready_error}")
             log.warning(
               "Claude control MCP unavailable before query chat_id=%s: %s",
               chat_id,
@@ -2140,13 +2452,18 @@ async def run_claude_sdk_turn(
           "cost_usd": None,
           "error": "connect timeout",
         }
-      process_group_id = _claude_process_group_id(client)
-      lower_process_group_priority(
-        process_group_id,
-        logger=log,
-        label="Claude CLI",
-        oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
-      )
+      if reused:
+        process_group_id = warm_process.process_group_id
+      else:
+        process_group_id = _claude_process_group_id(client)
+        lower_process_group_priority(
+          process_group_id,
+          logger=log,
+          label="Claude CLI",
+          oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
+        )
+        if warm_process is not None:
+          warm_process.process_group_id = process_group_id
       active_client.set_process_group_id(process_group_id)
       if not active_client.accepts_native_prompt:
         # Stopped or superseded while connecting: end here, through the
@@ -2171,6 +2488,7 @@ async def run_claude_sdk_turn(
       usage_state: dict[str, Any] = {}
       while True:
         async for sdk_msg in client.receive_response():
+          turn_started = True
           if first_message_span is not None:
             tracing.annotate(first_message_span, {"mobius.message_type": type(sdk_msg).__name__})
             tracing.end_span(first_message_span)
@@ -2261,6 +2579,7 @@ async def run_claude_sdk_turn(
             else:
               terminal["terminal_status"] = "interrupted"
           cost_usd = terminal.get("cost_usd")
+          clean_result = not terminal.get("error")
           if rate_limit_resets_at is not None:
             terminal.setdefault("rate_limit_resets_at", rate_limit_resets_at)
           # Observe every provider result even when steered input also keeps
@@ -2283,6 +2602,9 @@ async def run_claude_sdk_turn(
       # phase (before the first result, or while native work is outstanding). That is an error exit, not a clean turn: return it
       # error-shaped so chat.py publishes it and finalize() persists a durable
       # error block instead of a silent clean $0 "done".
+      clean_result = False
+      if (lost := _kept_process_lost("stream ended")) is not None:
+        return lost
       if active_client.interrupt_requested:
         # A graceful interrupt may close the response stream without its usual
         # ResultMessage. The local ownership flag is enough here: there is no
@@ -2315,6 +2637,9 @@ async def run_claude_sdk_turn(
         ),
       }
     except ProcessError as exc:
+      clean_result = False
+      if (lost := _kept_process_lost(exc)) is not None:
+        return lost
       if (
         active_client.interrupt_requested
         and _claude_process_was_force_stopped(exc)
@@ -2346,6 +2671,9 @@ async def run_claude_sdk_turn(
         ),
       }
     except Exception as exc:
+      clean_result = False
+      if (lost := _kept_process_lost(exc)) is not None:
+        return lost
       return {
         **_helper_phase_spend(helper_result),
         "session_id": current_session_id,
@@ -2361,8 +2689,14 @@ async def run_claude_sdk_turn(
       # is held until the unregister, disconnect and reap have all run.
       teardown = settled.Teardown(log, f"chat_id={chat_id}")
       active_client.close_admission()
+      queue_withdrawn = False
+
+      async def withdraw_native_queue() -> None:
+        nonlocal queue_withdrawn
+        queue_withdrawn = await active_client.cancel_native_queue()
+
       queue_cancel_failed = not await teardown.step(
-        active_client.cancel_native_queue(), "Claude native queue cancellation",
+        withdraw_native_queue(), "Claude native queue cancellation",
       )
       # A failed receipt seal ends the turn with an explicit error. Preserve
       # proven consumption before final file events so the pending row cannot
@@ -2388,19 +2722,54 @@ async def run_claude_sdk_turn(
       current_handle = registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK)
       if current_handle is active_client:
         registry.unregister(chat_id, RunnerKind.CLAUDE_SDK)
-      if not (
+      ended_on_its_own = not (
         unwinding or queue_cancel_failed or active_client.interrupt_requested
+      )
+      kept = False
+      if (
+        ended_on_its_own and warm_process is not None and clean_result
+        # A withdrawn queue, a compaction or a task still running can each
+        # make the CLI act again after this turn: such a process is not kept.
+        and not queue_withdrawn and not session_compacted
+        and native_work is not None and not native_work.left_tasks_running
+        and current_session_id
       ):
+        try:
+          kept = await _keep_warm_process(
+            warm_process, active_client, session_id=current_session_id,
+          )
+        except Exception:
+          log.warning("Keeping the Claude process failed chat_id=%s", chat_id,
+                      exc_info=True)
+      if kept:
+        # The process stays for the chat's next turn; only this turn's own
+        # commands end. The next turn waits for that like for a release.
+        _release_in_background(
+          chat_id, set(), settled.run_settled(
+            terminate_run_processes, base_env.get(RUN_MARKER_ENV),
+            logger=log, label="Claude turn",
+          ),
+        )
+        active_client.mark_finished()
+        teardown.finish()
+      elif ended_on_its_own:
+        if warm_process is not None:
+          claude_warm.POOL.forget(warm_process)
         # The turn ended on its own: its reply is complete, so chat.py can
         # save it and publish `done` while the process exits. The same chat's
         # next turn waits for this release (await_claude_release).
         _release_in_background(
           chat_id, {current_session_id, session_id},
-          _release_claude_process(client, active_client, startup_file_stack),
+          _release_claude_process(
+            client, startup_file_stack, chat_id=chat_id,
+            reap=active_client.terminate_owned_processes,
+          ),
         )
         active_client.mark_finished()
         teardown.finish()
       else:
+        if warm_process is not None:
+          claude_warm.POOL.forget(warm_process)
         try:
           # Only a failed queue withdrawal forfeits graceful EOF: otherwise the
           # SDK retires its hooks and can execute rejected input during its
@@ -2410,13 +2779,21 @@ async def run_claude_sdk_turn(
         finally:
           try:
             await _release_claude_process(
-              client, active_client, startup_file_stack,
+              client, startup_file_stack, chat_id=chat_id,
+              reap=active_client.terminate_owned_processes,
               on_exit=active_client.mark_finished,
+              reason="stopped" if active_client.interrupt_requested else "turn ended",
             )
           finally:
             teardown.finish()
 
-  result = await _run_once()
+  with ExitStack() as turn_files:
+    result = await _run_once(turn_files, allow_reuse=True)
+    if warm_lost_before_prompt:
+      # The kept process failed before it took this prompt, so nothing of
+      # this turn ran: run it once in a new process.
+      warm_lost_before_prompt = False
+      result = await _run_once(turn_files, allow_reuse=False)
   if provider_responded:
     result["provider_responded"] = True
   # CLI 2.1.277+ restores the earlier session's cost on resume, and the source

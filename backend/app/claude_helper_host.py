@@ -448,7 +448,7 @@ class ClaudeHelperHost(Host):
     if name.startswith("mcp__mobius_control__"):
       # Read by mobius_control_mcp's _CallerEnv inside a helper host.
       return _allow({
-        **tool_input, "_mobius_caller_env_file": str(turn.env_file.path),
+        **tool_input, helper_hosts.CALLER_ENV_ARGUMENT: str(turn.env_file.path),
       })
     return {}
 
