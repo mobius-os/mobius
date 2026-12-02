@@ -1934,14 +1934,14 @@ def _retire_member_chats(member_id: str, *, removed: bool) -> None:
   from anyio import from_thread
   from app import project_guest_chats
   from app.database import SessionLocal
-  from app.routes.chats import delete_chat
+  from app.routes.chats import soft_delete_chat
 
   async def retire() -> None:
     with SessionLocal() as db:
       owner = db.query(models.Owner).first()
       for row in project_guest_chats.chats_of(db, member_id):
         if removed and row.shared_at is None:
-          await delete_chat(row.chat_id, owner, db)
+          await soft_delete_chat(row.chat_id, owner, db)
         elif is_chat_running(row.chat_id):
           await stop_chat_for(row.chat_id)
 
@@ -2038,11 +2038,13 @@ def list_project_agent_messages(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  chat = db.query(models.Chat).filter(
+  # The owner's own project chats only; a member's are theirs alone.
+  from app import project_guest_chats
+  chat = project_guest_chats.exclude(db.query(models.Chat).filter(
     models.Chat.id == chat_id,
     models.Chat.project_id == project.id,
     models.Chat.deleted_at.is_(None),
-  ).first()
+  )).first()
   if chat is None:
     raise HTTPException(404, "Project chat not found.")
   from app.agent_coordination import scope_for_project, visible_peer_messages

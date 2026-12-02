@@ -112,10 +112,10 @@ async def delete_guest_chat(
 ):
   """Delete the member's chat as any chat is deleted (the owner, who never
   saw it, gets no recovery notice)."""
-  from app.routes.chats import delete_chat
+  from app.routes.chats import soft_delete_chat
   _project, member = _member(db, project_id, principal)
   _own_chat(db, chat_id, member)
-  await delete_chat(chat_id, principal.owner, db)
+  await soft_delete_chat(chat_id, principal.owner, db)
   return Response(status_code=204)
 
 

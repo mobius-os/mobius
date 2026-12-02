@@ -1351,6 +1351,8 @@ def list_agent_lifecycle(
     .join(models.Chat, models.Chat.id == models.AgentLifecycleEvent.chat_id)
     .filter(
       models.Chat.deleted_at.is_(None),
+      # A project member's own chats are theirs alone (project_guest_chats).
+      ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
       models.AgentLifecycleEvent.id > after_id,
     )
     .order_by(models.AgentLifecycleEvent.id.asc())
@@ -1382,6 +1384,7 @@ def list_agent_lifecycle(
       # events under their parent root. Suppressing their private child
       # ChatRun here prevents Workflows from rendering a duplicate root.
       models.Delegation.id.is_(None),
+      ~models.Chat.id.in_(select(models.ProjectGuestChat.chat_id)),
       models.ChatRunUpdate.id > runs_after_id,
     )
     .order_by(models.ChatRunUpdate.id.asc())
@@ -2084,6 +2087,8 @@ async def branch_owner_chat(
   db: Session = Depends(get_db),
 ):
   """Start a new chat that continues this one from the chosen reply."""
+  # A project member's own chat is not the owner's to read, so not to copy.
+  get_active_chat_or_404(db, chat_id)
   project_id = db.query(models.Chat.project_id).filter(models.Chat.id == chat_id).scalar()
   db.rollback()
   # A branch joins its source's project; serialize with project deletion so
@@ -2814,7 +2819,18 @@ async def delete_chat(
   owner: models.Owner = Depends(get_current_owner_for_full_access_control),
   db: Session = Depends(get_db),
 ):
-  """Soft-deletes a chat and stops any running agent for it."""
+  """Soft-deletes a chat and stops any running agent for it. A project
+  member's own chat is theirs to delete (``routes/project_guest_chats``); to
+  the owner it is not there."""
+  if db.get(models.ProjectGuestChat, chat_id) is not None:
+    raise HTTPException(status_code=404, detail="Chat not found.")
+  return await soft_delete_chat(chat_id, owner, db)
+
+
+async def soft_delete_chat(chat_id: str, owner: models.Owner, db: Session) -> Response:
+  """Soft-delete a chat and stop any running agent for it, for whoever may
+  delete it: the owner's ``delete_chat``, a member deleting their own chat,
+  or a removed member's private chats."""
   released_claims = []
   recovery_notification_id = None
   project_id = db.query(models.Chat.project_id).filter(models.Chat.id == chat_id).scalar()
@@ -2974,8 +2990,11 @@ async def recover_chat(
   owner: models.Owner = Depends(get_current_owner_for_full_access_control),
   db: Session = Depends(get_db),
 ):
-  """Restores a soft-deleted chat if the TTL window has not expired."""
+  """Restores a soft-deleted chat if the TTL window has not expired. A
+  project member's deleted chat was never the owner's to recover."""
   from app import chat_queue
+  if db.get(models.ProjectGuestChat, chat_id) is not None:
+    raise HTTPException(404, "Chat not found.")
   completed_at = None
   already_completed = False
   project_id = db.query(models.Chat.project_id).filter(models.Chat.id == chat_id).scalar()

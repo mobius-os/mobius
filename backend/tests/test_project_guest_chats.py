@@ -250,3 +250,91 @@ def test_upgrading_rebuilds_the_embed_grant_table_for_members(tmp_path):
   assert columns["app_id"]["nullable"] and "project_member_id" in columns
   with eng.connect() as conn:
     assert conn.execute(text("SELECT COUNT(*) FROM chat_embed_grants")).scalar() == 0
+
+
+def _owner_chat(db, project):
+  import uuid
+  from app.chat_writer import create_chat
+  chat_id = str(uuid.uuid4())
+  db.add(create_chat(id=chat_id, title="Mine", messages=[], pending_messages=[], project_id=project))
+  db.commit()
+  return chat_id
+
+
+def _upload(chat_id, name="note.txt"):
+  from pathlib import Path
+  from app.config import get_settings
+  folder = Path(get_settings().data_dir) / "chats" / chat_id / "uploads"
+  folder.mkdir(parents=True, exist_ok=True)
+  (folder / name).write_text("private")
+
+
+def test_a_members_chat_files_reach_only_their_embedded_session(client, auth, db):
+  project, _member_id, sam = _member(client, auth)
+  chat = _start(client, project, sam)
+  _share(client, project, chat["id"], sam)
+  _upload(chat["id"])
+  # Denied: the owner's own sign-in, for the member's uploads and media.
+  for path in (f"/api/chats/{chat['id']}/uploads/note.txt", f"/api/chats/{chat['id']}/media/note.png"):
+    assert client.get(path, headers=auth).status_code == 404, path
+  assert client.post(f"/api/chats/{chat['id']}/media-token", headers=auth).status_code == 404
+  # Allowed: the member, through their own embedded session's media link.
+  _session, headers = _open(client, project, chat["id"], sam)
+  media = client.post(f"/api/chats/{chat['id']}/media-token", headers=headers)
+  assert media.status_code == 200, media.text
+  served = client.get(f"/api/chats/{chat['id']}/uploads/note.txt?token={media.json()['token']}")
+  assert served.status_code == 200 and served.content == b"private"
+  # And the owner still reaches her own chat's files.
+  own = _owner_chat(db, project)
+  _upload(own)
+  assert client.get(f"/api/chats/{own}/uploads/note.txt", headers=auth).status_code == 200
+
+
+def test_a_members_chat_activity_is_not_the_owners(client, auth, db):
+  from datetime import datetime
+  project, _member_id, sam = _member(client, auth)
+  chat = _start(client, project, sam)
+  _share(client, project, chat["id"], sam)
+  own = _owner_chat(db, project)
+  for chat_id in (chat["id"], own):
+    db.add(models.ChatRun(
+      id=f"run-{chat_id}", chat_id=chat_id, provider="claude", status="running",
+      started_at=datetime(2026, 12, 2, 10, 0, 0),
+    ))
+  db.commit()
+  # Denied: the owner's run feed, agent notes, created apps and branches.
+  feed = client.get("/api/chats/lifecycle-events?after_id=0&runs_after_id=0", headers=auth).json()
+  assert {run["chat_id"] for run in feed["runs"]} == {own}
+  scoped = client.get(
+    f"/api/chats/lifecycle-events?after_id=0&runs_after_id=0&chat_id={chat['id']}", headers=auth,
+  ).json()
+  assert scoped["runs"] == [] and scoped["events"] == []
+  for method, path, body in (
+    ("GET", f"/api/projects/{project}/agent-messages?chat_id={chat['id']}", None),
+    ("GET", f"/api/apps/chat-artifacts/{chat['id']}", None),
+    ("POST", f"/api/apps/chat-artifacts/{chat['id']}/seen", {"touches": []}),
+    ("POST", f"/api/chats/{chat['id']}/branch", {"through_id": "anything"}),
+  ):
+    response = client.request(method, path, headers=auth, json=body)
+    assert response.status_code == 404, (method, path, response.status_code, response.text)
+  # Allowed: the same views of the owner's own chat.
+  assert client.get(f"/api/projects/{project}/agent-messages?chat_id={own}", headers=auth).status_code == 200
+  assert client.get(f"/api/apps/chat-artifacts/{own}", headers=auth).status_code == 200
+
+
+def test_only_the_member_deletes_their_chat_and_the_owner_cannot_recover_it(client, auth, db):
+  project, _member_id, sam = _member(client, auth)
+  chat = _start(client, project, sam)
+  _share(client, project, chat["id"], sam)
+  # Denied: the owner deleting it, or recovering it once the member did.
+  assert client.delete(f"/api/chats/{chat['id']}", headers=auth).status_code == 404
+  db.expire_all()
+  assert db.get(models.Chat, chat["id"]).deleted_at is None
+  assert client.delete(f"/api/projects/{project}/guest-chats/{chat['id']}", headers=sam).status_code == 204
+  assert client.post(f"/api/chats/{chat['id']}/recover", headers=auth).status_code == 404
+  db.expire_all()
+  assert db.get(models.Chat, chat["id"]).deleted_at is not None
+  # Allowed: the owner deletes and recovers her own chat as before.
+  own = _owner_chat(db, project)
+  assert client.delete(f"/api/chats/{own}", headers=auth).status_code == 204
+  assert client.post(f"/api/chats/{own}/recover", headers=auth).status_code == 200

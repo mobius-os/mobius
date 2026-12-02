@@ -372,12 +372,18 @@ def resolve_media_or_header_owner(
   browser history, and Referer headers. A media token is 15 minutes, scoped
   to one chat, and only appears in URLs for that chat's own resources.
 
-  Genuine unscoped owner tokens remain broad when carried in the header. Media
+  Genuine unscoped owner tokens remain broad when carried in the header,
+  except for a project member's own chat, which they never reach. Media
   and embedded-media tokens are accepted from either transport only for their
   exact ``media_chat``. Every other scoped principal is rejected centrally.
   """
   owner, payload = _resolve_owner(token, db)
   scope = payload.get("scope")
+  if scope != "chat_embed_media" and db.get(models.ProjectGuestChat, chat_id) is not None:
+    # A project member's own chat (``project_guest_chats``): its files are
+    # reached only through that member's embedded session; to the owner, as
+    # in ``resource_access.get_active_chat_or_404``, the chat is not there.
+    raise HTTPException(status_code=404, detail="Chat not found.")
   if scope is None:
     if from_query:
       raise HTTPException(
