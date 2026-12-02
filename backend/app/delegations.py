@@ -2057,8 +2057,15 @@ def delegation_execution_token(
   )
 
 
-def latch_cancelled(db: Session, row: models.Delegation) -> None:
-  """Stage cancellation without committing, for a caller that commits it with other writes."""
+def latch_cancelled(db: Session, row: models.Delegation) -> list:
+  """Stage cancellation without committing, for a caller that commits it with other writes.
+
+  A stopped helper never runs again, so its open work claims are released in
+  the same commit; returns them so the caller can nudge their followers.
+  """
+  from app.agent_work_claims import (
+    STOPPED_HELPER_OUTCOME, stage_release_claims_for_chat,
+  )
   child = db.query(models.Chat).filter(
     models.Chat.id == row.child_chat_id,
   ).first()
@@ -2067,16 +2074,20 @@ def latch_cancelled(db: Session, row: models.Delegation) -> None:
     child.auto_resume_on_limit = False
   if row.cancelled_at is None:
     row.cancelled_at = now_naive_utc()
+  return stage_release_claims_for_chat(
+    db, row.child_chat_id, outcome=STOPPED_HELPER_OUTCOME,
+  )
 
 
-def mark_cancelled(db: Session, row: models.Delegation) -> None:
+def mark_cancelled(db: Session, row: models.Delegation) -> list:
   """Latch cancellation and its Workflows terminal projection idempotently."""
-  latch_cancelled(db, row)
+  released = latch_cancelled(db, row)
   # Stage cancellation before recording the terminal lifecycle fact.
   # ``record_event`` commits both when the event is new; the explicit commit
   # covers an idempotent replay where that deterministic event already exists.
   _record_lifecycle(db, row, "cancelled")
   db.commit()
+  return released
 
 
 def interrupt_legacy_read_helpers(
@@ -2136,6 +2147,18 @@ def active_delegation_ids_for_chat(db: Session, chat_id: str) -> list[str]:
     | (models.Delegation.child_chat_id == chat_id)
   ).order_by(models.Delegation.created_at.asc()).all()
   return [row.id for row in rows if _delegation_is_active(db, row)]
+
+
+async def cancel_active_delegations_for_chat(db: Session, chat_id: str) -> bool:
+  """Stop every active delegation of a chat being deleted.
+
+  Returns ``False`` when a provider will not stop, so the caller refuses the
+  deletion as retryable rather than tombstoning under live delegated work.
+  """
+  for delegation_id in active_delegation_ids_for_chat(db, chat_id):
+    if not await cancel_delegation_execution(delegation_id):
+      return False
+  return True
 
 
 async def cancel_delegation_execution(
@@ -2235,7 +2258,11 @@ async def _cancel_delegation_execution_locked(
     ).first() is not None
     if durable_active or is_chat_running(row.child_chat_id):
       return False
-    mark_cancelled(db, row)
+    released_claims = mark_cancelled(db, row)
+  if released_claims:
+    # Off this lifecycle lock, like Stop: followers may now reclaim the action.
+    from app.agent_coordination import schedule_claim_settlement
+    schedule_claim_settlement(child_id)
   # Cancellation is a settle transition that bypasses run_chat's finally when
   # the child was not running. The hook's first-observation latch keeps an
   # earlier Stop's frontier; its cancelled guard never wakes the parent.

@@ -1362,6 +1362,74 @@ def test_cancelled_uninstall_holds_the_skills_lock_until_its_snapshot_ends(
   assert d.is_dir() and "tips" in json.loads(sidecar.read_text())
 
 
+def _uninstall_with_snapshot_recorder(client, auth, skills_dir, monkeypatch, name):
+  """DELETE one skill with a /data repo present; return (response, calls)."""
+  from app.routes import skills as rs
+
+  git_dir = skills_dir.parents[1] / ".git"
+  created_git_dir = not git_dir.is_dir()
+  if created_git_dir:
+    git_dir.mkdir()
+  flat = skills_dir / f"{name}.md"
+  calls = []
+
+  def snapshot(data_dir_, relative_path, commit_message):
+    calls.append((relative_path, commit_message, flat.is_file()))
+    return True, "committed"
+
+  monkeypatch.setattr(rs.data_git, "snapshot_path", snapshot)
+  try:
+    r = client.delete(f"/api/skills/{name}", headers=auth)
+  finally:
+    if created_git_dir:
+      git_dir.rmdir()
+  return r, calls
+
+
+def test_uninstall_snapshots_a_flat_installed_file_before_removal(
+  client, auth, skills_dir, monkeypatch,
+):
+  """A legacy flat install is git-snapshotted before deletion, like a dir."""
+  import hashlib
+
+  content = b"# tips\n\nInstalled, then edited by the agent.\n"
+  (skills_dir / "tips.md").write_bytes(content)
+  (skills_dir / skills_mod.INSTALLED_SKILLS_SIDECAR).write_text(json.dumps({
+    "tips": {"source": "o/r", "skill_sha256": hashlib.sha256(content).hexdigest()},
+  }))
+
+  r, calls = _uninstall_with_snapshot_recorder(
+    client, auth, skills_dir, monkeypatch, "tips",
+  )
+
+  assert r.status_code == 200, r.text
+  assert calls == [(
+    "shared/skills/tips.md", "pre-uninstall snapshot of skill tips", True,
+  )]
+  assert not (skills_dir / "tips.md").exists()
+
+
+def test_uninstall_refuses_a_flat_file_that_is_not_the_installed_bytes(
+  client, auth, skills_dir, monkeypatch,
+):
+  """A same-named flat file the agent wrote after the installed dir was
+  removed is not the install: refuse rather than delete it."""
+  (skills_dir / "foo.md").write_text("# foo\n\nThe agent's own procedure.\n")
+  sidecar = skills_dir / skills_mod.INSTALLED_SKILLS_SIDECAR
+  sidecar.write_text(json.dumps({
+    "foo": {"source": "o/r", "skill_sha256": "0" * 64},
+  }))
+
+  r, calls = _uninstall_with_snapshot_recorder(
+    client, auth, skills_dir, monkeypatch, "foo",
+  )
+
+  assert r.status_code == 409, r.text
+  assert calls == []
+  assert (skills_dir / "foo.md").is_file()
+  assert "foo" in json.loads(sidecar.read_text())
+
+
 def test_uninstall_rejects_traversal_name(client, auth, skills_dir):
   r = client.delete("/api/skills/..%2Fetc", headers=auth)
   assert r.status_code in (400, 404, 409)
