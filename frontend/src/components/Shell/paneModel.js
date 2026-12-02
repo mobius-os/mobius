@@ -50,6 +50,9 @@ export const PANE_GAP = 7
 // row (design §2). Shell publishes it as --shell-tabstrip-height so the flow
 // and positioned renderers cannot drift.
 export const STRIP_H = 34
+// On-screen sizes at the current desktop density (whole pixels).
+export const stripH = () => Math.round(STRIP_H * desktopDensityScale())
+export const paneGap = () => Math.round(PANE_GAP * desktopDensityScale())
 
 // The smallest a pane may be. canSplit refuses a split whose either resulting
 // child would fall below this within the pane's current projected rect — the
@@ -1409,7 +1412,7 @@ function subtreeMinExtent(node, axis) {
   const a = subtreeMinExtent(node.a, axis)
   const b = subtreeMinExtent(node.b, axis)
   const sameAxis = (node.dir === 'row' && axis === 'w') || (node.dir === 'col' && axis === 'h')
-  return sameAxis ? a + PANE_GAP + b : Math.max(a, b)
+  return sameAxis ? a + paneGap() + b : Math.max(a, b)
 }
 
 // Wide mode: full tree walk. Divide each split's box along its own axis at the
@@ -1424,33 +1427,33 @@ function layoutTree(node, box, rects, dividers) {
   }
   if (!isSplit(node)) return
   if (node.dir === 'row') {
-    const usable = box.w - PANE_GAP
+    const usable = box.w - paneGap()
     const r = clampRatioPx(node.ratio, usable, subtreeMinExtent(node.a, 'w'), subtreeMinExtent(node.b, 'w'))
     const wA = Math.round(usable * r)
     dividers.push({
       splitId: node.id, dir: 'row',
-      x: box.x + wA, y: box.y, w: PANE_GAP, h: box.h,
+      x: box.x + wA, y: box.y, w: paneGap(), h: box.h,
       span: usable, origin: box.x, ratio: r,
     })
     layoutTree(node.a, { x: box.x, y: box.y, w: wA, h: box.h }, rects, dividers)
     layoutTree(
       node.b,
-      { x: box.x + wA + PANE_GAP, y: box.y, w: usable - wA, h: box.h },
+      { x: box.x + wA + paneGap(), y: box.y, w: usable - wA, h: box.h },
       rects, dividers,
     )
   } else {
-    const usable = box.h - PANE_GAP
+    const usable = box.h - paneGap()
     const r = clampRatioPx(node.ratio, usable, subtreeMinExtent(node.a, 'h'), subtreeMinExtent(node.b, 'h'))
     const hA = Math.round(usable * r)
     dividers.push({
       splitId: node.id, dir: 'col',
-      x: box.x, y: box.y + hA, w: box.w, h: PANE_GAP,
+      x: box.x, y: box.y + hA, w: box.w, h: paneGap(),
       span: usable, origin: box.y, ratio: r,
     })
     layoutTree(node.a, { x: box.x, y: box.y, w: box.w, h: hA }, rects, dividers)
     layoutTree(
       node.b,
-      { x: box.x, y: box.y + hA + PANE_GAP, w: box.w, h: usable - hA },
+      { x: box.x, y: box.y + hA + paneGap(), w: box.w, h: usable - hA },
       rects, dividers,
     )
   }
@@ -1464,24 +1467,24 @@ function layoutTree(node, box, rects, dividers) {
 function layoutPair(aId, bId, dir, ratio, box, withDivider, splitId) {
   const rects = {}
   if (dir === 'row') {
-    const usable = box.w - PANE_GAP
+    const usable = box.w - paneGap()
     const r = clampRatioPx(ratio, usable, minPaneW(), minPaneW())
     const wA = Math.round(usable * r)
     rects[aId] = { x: box.x, y: box.y, w: wA, h: box.h }
-    rects[bId] = { x: box.x + wA + PANE_GAP, y: box.y, w: usable - wA, h: box.h }
+    rects[bId] = { x: box.x + wA + paneGap(), y: box.y, w: usable - wA, h: box.h }
     const divider = withDivider ? {
-      splitId, dir: 'row', x: box.x + wA, y: box.y, w: PANE_GAP, h: box.h,
+      splitId, dir: 'row', x: box.x + wA, y: box.y, w: paneGap(), h: box.h,
       span: usable, origin: box.x, ratio: r,
     } : null
     return { rects, divider }
   }
-  const usable = box.h - PANE_GAP
+  const usable = box.h - paneGap()
   const r = clampRatioPx(ratio, usable, minPaneH(), minPaneH())
   const hA = Math.round(usable * r)
   rects[aId] = { x: box.x, y: box.y, w: box.w, h: hA }
-  rects[bId] = { x: box.x, y: box.y + hA + PANE_GAP, w: box.w, h: usable - hA }
+  rects[bId] = { x: box.x, y: box.y + hA + paneGap(), w: box.w, h: usable - hA }
   const divider = withDivider ? {
-    splitId, dir: 'col', x: box.x, y: box.y + hA, w: box.w, h: PANE_GAP,
+    splitId, dir: 'col', x: box.x, y: box.y + hA, w: box.w, h: paneGap(),
     span: usable, origin: box.y, ratio: r,
   } : null
   return { rects, divider }
@@ -1613,10 +1616,10 @@ export function canSplit(ws, paneId, edge, mode, contentRect) {
   if (!rect) return false
   const row = edge === 'left' || edge === 'right'
   if (row) {
-    const childW = (rect.w - PANE_GAP) / 2
+    const childW = (rect.w - paneGap()) / 2
     return childW >= minPaneW() && rect.h >= minPaneH()
   }
-  const childH = (rect.h - PANE_GAP) / 2
+  const childH = (rect.h - paneGap()) / 2
   return rect.w >= minPaneW() && childH >= minPaneH()
 }
 
@@ -1638,10 +1641,10 @@ export function canRootSplit(ws, edge, mode, contentRect) {
   const box = normalizeRect(contentRect)
   const row = edge === 'left' || edge === 'right'
   if (row) {
-    const childW = (box.w - PANE_GAP) / 2
+    const childW = (box.w - paneGap()) / 2
     return childW >= minPaneW() && box.h >= minPaneH()
   }
-  const childH = (box.h - PANE_GAP) / 2
+  const childH = (box.h - paneGap()) / 2
   return box.w >= minPaneW() && childH >= minPaneH()
 }
 

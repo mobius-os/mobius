@@ -44,7 +44,14 @@ function trim(n) {
   return String(Number(n.toFixed(4)))
 }
 
-export function scalePx(value, factor = DESKTOP_DENSITY, { even = false, custom = false } = {}) {
+export function scalePx(value, factor = DESKTOP_DENSITY, options = {}) {
+  // url(...) contents are never lengths.
+  return value.split(/(url\([^)]*\))/).map((part, i) => (i % 2
+    ? part
+    : scaleLengths(part, factor, options))).join('')
+}
+
+function scaleLengths(value, factor, { even = false, custom = false } = {}) {
   return value.replace(LENGTH, (whole, raw, unit) => {
     const n = Number(raw)
     if (!Number.isFinite(n) || n === 0) return whole
@@ -66,12 +73,34 @@ export function scalePx(value, factor = DESKTOP_DENSITY, { even = false, custom 
   })
 }
 
-/** One selector, gated to the shell document without changing specificity. */
-export function gateSelector(selector) {
+// Where the first compound of a selector ends, and where its pseudo-element
+// (which must stay last) begins.
+function firstCompoundInsertAt(selector) {
+  let depth = 0
+  for (let i = 0; i < selector.length; i += 1) {
+    const ch = selector[i]
+    if (ch === '(' || ch === '[') depth += 1
+    else if (ch === ')' || ch === ']') depth -= 1
+    else if (depth === 0) {
+      if (/[\s>+~]/.test(ch)) return i
+      if (ch === ':' && (selector[i + 1] === ':'
+        || /^:(before|after|first-line|first-letter)\b/i.test(selector.slice(i)))) return i
+    }
+  }
+  return selector.length
+}
+
+/**
+ * One selector, gated on a class of <html> without changing specificity. The
+ * zero-specificity condition joins the selector's first compound, so it holds
+ * whether that compound is <html> itself (`[data-theme=light] .x`, `:root`)
+ * or any element inside it.
+ */
+export function gateSelector(selector, cls = DESKTOP_DENSITY_CLASS, { negate = false } = {}) {
   const s = selector.trim()
-  const root = /^(:root|html)(?=$|[\s.:#[>+~])/.exec(s)
-  if (root) return `${root[1]}:where(.${DESKTOP_DENSITY_CLASS})${s.slice(root[1].length)}`
-  return `${GATE} ${s}`
+  const html = negate ? `html:not(.${cls})` : `html.${cls}`
+  const at = firstCompoundInsertAt(s)
+  return `${s.slice(0, at)}:where(${html}, ${html} *)${s.slice(at)}`
 }
 
 function insideSkippedAtRule(node) {
@@ -109,7 +138,7 @@ export default function desktopDensity({ factor = DESKTOP_DENSITY } = {}) {
         if (first < 0) continue
         const media = new AtRule({ name: 'media', params: DESKTOP_DENSITY_MEDIA })
         media.raws.mobiusDensity = true
-        const copy = rule.clone({ nodes: [], selectors: rule.selectors.map(gateSelector) })
+        const copy = rule.clone({ nodes: [], selectors: rule.selectors.map(sel => gateSelector(sel)) })
         for (const decl of decls.slice(first)) {
           const value = SKIP_PROPS.has(decl.prop)
             ? decl.value
@@ -122,7 +151,45 @@ export default function desktopDensity({ factor = DESKTOP_DENSITY } = {}) {
         media.append(copy)
         rule.after(media)
       }
+      // Container thresholds were met in the old zoomed layout space, so in
+      // the dense shell they apply at 0.9 of their written width. Phones keep
+      // the written query; desktop pages outside the shell keep it too.
+      const containers = []
+      root.walkAtRules('container', (atRule) => {
+        if (insideSkippedAtRule(atRule) || neverDesktop(atRule)) return
+        const params = atRule.params.replace(CONTAINER_LENGTH, (whole, raw, unit) => (
+          `${trim(Number(raw) * (unit === 'rem' ? 16 : 1) * factor)}px`))
+        if (params !== atRule.params) containers.push([atRule, params])
+      })
+      for (const [atRule, params] of containers) {
+        const gateRules = (node, negate) => node.walkRules((rule) => {
+          if (insideDensityCopy(rule, node)) return
+          rule.selectors = rule.selectors.map(sel => gateSelector(sel, DESKTOP_DENSITY_CLASS, { negate }))
+        })
+        const shell = atRule.clone({ params })
+        gateRules(shell, false)
+        const elsewhere = atRule.clone()
+        elsewhere.walkAtRules('media', (m) => { if (m.raws.mobiusDensity) m.remove() })
+        gateRules(elsewhere, true)
+        const desktop = new AtRule({ name: 'media', params: DESKTOP_DENSITY_MEDIA })
+        desktop.raws.mobiusDensity = true
+        desktop.append(elsewhere, shell)
+        const phone = new AtRule({ name: 'media', params: `not all and ${DESKTOP_DENSITY_MEDIA}` })
+        phone.raws.mobiusDensity = true
+        atRule.replaceWith(phone)
+        phone.append(atRule)
+        phone.after(desktop)
+      }
     },
   }
+}
+
+const CONTAINER_LENGTH = /(\d*\.?\d+)(px|rem)\b/g
+
+function insideDensityCopy(rule, stop) {
+  for (let parent = rule.parent; parent && parent !== stop; parent = parent.parent) {
+    if (parent.type === 'atrule' && parent.raws.mobiusDensity) return true
+  }
+  return false
 }
 desktopDensity.postcss = true

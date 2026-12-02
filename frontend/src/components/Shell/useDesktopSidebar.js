@@ -1,7 +1,7 @@
-import { DESKTOP_DENSITY } from '../../lib/desktopDensity.js'
+import { DESKTOP_DENSITY, DESKTOP_DENSITY_MEDIA } from '../../lib/desktopDensity.js'
 import { useCallback, useEffect, useState } from 'react'
 
-export const DESKTOP_SIDEBAR_QUERY = '(min-width: 1024px)'
+export const DESKTOP_SIDEBAR_QUERY = DESKTOP_DENSITY_MEDIA
 export const DESKTOP_SIDEBAR_STORAGE_KEY = 'mobius:desktop-sidebar-open:v1'
 // Desktop sizes are whole on-screen px at the 0.9 desktop density (see
 // scripts/postcss-desktop-density.mjs). v1 widths were saved in the old

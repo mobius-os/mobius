@@ -510,8 +510,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }, [modeView.active])
   const shellRootStyle = useMemo(() => ({
     '--desktop-sidebar-width': `${desktopSidebarWidth}px`,
-    '--shell-tabstrip-height': `${paneModel.STRIP_H}px`,
-  }), [desktopSidebarWidth])
+    '--shell-tabstrip-height': `${paneModel.stripH()}px`,
+    // desktopSidebarMode tracks the density breakpoint, so the strip height
+    // follows a window resized across it.
+  }), [desktopSidebarWidth, desktopSidebarMode])
   // Immersive mode (moebius:immersive, .pm/128). One state value owns the app
   // id and requested mode; it's APPLIED — bar hidden, canvas
   // full-viewport — only while that app is the active canvas of the FOCUSED
@@ -1336,8 +1338,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (!pane || !pane.activeTabKey || !rect) continue
       map.set(pane.activeTabKey, {
         paneId,
-        x: rect.x, y: rect.y + paneModel.STRIP_H,
-        w: rect.w, h: Math.max(0, rect.h - paneModel.STRIP_H),
+        x: rect.x, y: rect.y + paneModel.stripH(),
+        w: rect.w, h: Math.max(0, rect.h - paneModel.stripH()),
       })
     }
     return map
@@ -1358,9 +1360,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       map.set(pane.activeTabKey, {
         paneId,
         x: rect.x,
-        y: rect.y + paneModel.STRIP_H,
+        y: rect.y + paneModel.stripH(),
         w: rect.w,
-        h: Math.max(0, rect.h - paneModel.STRIP_H),
+        h: Math.max(0, rect.h - paneModel.stripH()),
       })
     }
     return map

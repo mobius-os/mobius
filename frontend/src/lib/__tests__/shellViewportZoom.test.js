@@ -63,19 +63,36 @@ test('desktop density copies follow their rule, keep later refinements, and stay
     '@keyframes k { from { left: 10px } }',
   ].join('\n')
   const out = (await postcss([desktopDensity()]).process(css, { from: undefined })).css
-  const gate = ':where(html.mobius-desktop-density)'
-  assert.ok(out.includes(`${gate} .a { padding: 9px }`))
+  const gate = ':where(html.mobius-desktop-density, html.mobius-desktop-density *)'
+  assert.ok(out.includes(`.a${gate} { padding: 9px }`))
   assert.ok(out.indexOf('padding: 18px') < out.indexOf('.tick'), 'each copy sits right after its rule')
   // A later declaration that refines an earlier one is repeated after it.
-  assert.ok(out.includes(`${gate} .tick::after { border: 1px solid red; border-top: 0; border-left: 0 }`))
-  assert.ok(out.includes(`${gate} .num { font: 11px/1.4 sans-serif; font-variant-numeric: tabular-nums }`))
+  assert.ok(out.includes(`.tick${gate}::after { border: 1px solid red; border-top: 0; border-left: 0 }`))
+  assert.ok(out.includes(`.num${gate} { font: 11px/1.4 sans-serif; font-variant-numeric: tabular-nums }`))
   // The shell gate keeps specificity and handles root selectors.
-  assert.ok(out.includes(':root:where(.mobius-desktop-density) { --rail: 52px }'))
-  assert.ok(out.includes('html:where(.mobius-desktop-density).dark .c { margin: 9px }'))
+  assert.ok(out.includes(`:root${gate} { --rail: 52px }`))
+  assert.ok(out.includes(`html.dark${gate} .c { margin: 9px }`))
   assert.doesNotMatch(out, /\.phone \{ margin: 9px/)
   assert.doesNotMatch(out, /\.phone-rem \{ margin: 9px/)
-  assert.ok(out.includes(`${gate} .touch { margin: 18px }`), 'a landscape iPad scales touch rules too')
+  assert.ok(out.includes(`.touch${gate} { margin: 18px }`), 'a landscape iPad scales touch rules too')
   assert.doesNotMatch(out, /left: 9px/)
+})
+
+test('desktop density gates html-anchored selectors, leaves url() alone, and scales container thresholds', async () => {
+  const { default: postcss } = await import('postcss')
+  const { default: desktopDensity, gateSelector, scalePx } = await import('../../../scripts/postcss-desktop-density.mjs')
+  const on = ':where(html.mobius-desktop-density, html.mobius-desktop-density *)'
+  const off = ':where(html:not(.mobius-desktop-density), html:not(.mobius-desktop-density) *)'
+  // data-theme lives on <html>: the gate joins that compound instead of nesting below it.
+  assert.equal(gateSelector('[data-theme=light] .ctx'), `[data-theme=light]${on} .ctx`)
+  assert.equal(gateSelector('.b:hover > .c'), `.b:hover${on} > .c`)
+  assert.equal(scalePx('url(icon-10px.svg) 10px'), 'url(icon-10px.svg) 9px')
+  const out = (await postcss([desktopDensity()]).process(
+    '@container (max-width: 620px) { .s { gap: 20px } }', { from: undefined },
+  )).css
+  assert.ok(out.includes('@media not all and (min-width: 1024px)'), 'phones keep the written query')
+  assert.ok(out.includes(`@container (max-width: 620px) { .s${off}`), 'non-shell desktop pages keep it too')
+  assert.ok(out.includes(`@container (max-width: 558px) { .s${on}`), 'the dense shell meets it at 0.9')
 })
 
 test('only the shell window turns desktop density on', async () => {
