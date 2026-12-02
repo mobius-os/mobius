@@ -70,21 +70,27 @@ test('the same code under a different language is a different cache entry', () =
   assert.equal(calls.highlight.length, 2)
 })
 
-test('an untagged block within the sample renders exactly as full auto-detection', () => {
+test('a streaming untagged block within the sample renders exactly as full auto-detection', () => {
   resetCalls()
   const code = pythonLines.slice(0, AUTO_DETECT_SAMPLE_CHARS)
-  assert.equal(highlightSync(code, ''), original.highlightAuto.call(hljs, code).value)
+  assert.equal(liveCodeHtml(code, ''), original.highlightAuto.call(hljs, code).value)
 })
 
-test('a long untagged block detects its language from the opening sample only', () => {
+test('a long untagged block still being written detects its language from the opening sample only', () => {
   resetCalls()
   assert.ok(pythonLines.length > AUTO_DETECT_SAMPLE_CHARS * 2)
-  const html = highlightSync(pythonLines, '')
+  const html = liveCodeHtml(pythonLines, '')
   assert.deepEqual(calls.highlightAuto, [AUTO_DETECT_SAMPLE_CHARS],
     'auto-detection never runs every grammar over the whole block')
   const detected = original.highlightAuto.call(hljs, pythonLines.slice(0, AUTO_DETECT_SAMPLE_CHARS)).language
   assert.equal(detected, 'python')
   assert.equal(html, original.highlight.call(hljs, pythonLines, { language: 'python' }).value)
+})
+
+test('a long untagged finished block renders exactly as full auto-detection', () => {
+  resetCalls()
+  assert.equal(settledCodeHtml(pythonLines, ''), original.highlightAuto.call(hljs, pythonLines).value)
+  assert.deepEqual(calls.highlightAuto, [pythonLines.length])
 })
 
 test('the render cache evicts the least recently used entry past its entry limit', () => {

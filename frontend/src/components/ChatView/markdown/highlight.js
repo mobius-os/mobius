@@ -56,18 +56,19 @@ export function whenHighlighterReady() {
 /**
  * Auto-detection runs every registered grammar over the whole block and keeps
  * the best score: about eight times a tagged highlight, growing with the
- * block. Past this many characters an untagged block's language is chosen
- * from its opening sample (about a hundred lines, plenty to tell these eight
- * languages apart) and the block is highlighted once in that language. Blocks
- * up to this size render exactly as full auto-detection renders them.
+ * block. While an untagged block is still being written and is past this many
+ * characters, its language is chosen from its opening sample (about a hundred
+ * lines, plenty to tell these eight languages apart) and the block is
+ * highlighted once in that language. Finished blocks always use full
+ * auto-detection, so they render exactly as before.
  */
 export const AUTO_DETECT_SAMPLE_CHARS = 4000
 
-function highlightWith(h, code, language) {
+function highlightWith(h, code, language, { sampleDetection = false } = {}) {
   if (language && h.getLanguage(language)) {
     return h.highlight(code, { language }).value
   }
-  if (code.length <= AUTO_DETECT_SAMPLE_CHARS) return h.highlightAuto(code).value
+  if (!sampleDetection || code.length <= AUTO_DETECT_SAMPLE_CHARS) return h.highlightAuto(code).value
   const detected = h.highlightAuto(code.slice(0, AUTO_DETECT_SAMPLE_CHARS)).language
   // No language beats plain text: an empty subset returns highlight.js's own
   // escaped plain-text result, exactly as full detection would.
@@ -80,10 +81,10 @@ function highlightWith(h, code, language) {
  * Synchronous highlight — returns HTML string or null.
  * Returns null if hljs hasn't loaded yet (first few hundred ms).
  */
-export function highlightSync(code, language) {
+export function highlightSync(code, language, options) {
   if (!hljs) return null
   try {
-    return highlightWith(hljs, code, language)
+    return highlightWith(hljs, code, language, options)
   } catch {
     return null
   }
@@ -103,8 +104,8 @@ export async function highlightCode(code, language) {
 // About forty 300-line blocks; one larger than the budget is simply uncached.
 const settledCode = createRenderCache({ maxEntries: 256, maxChars: 2_000_000 })
 
-function safeHighlight(code, language) {
-  const html = highlightSync(code, language)
+function safeHighlight(code, language, options) {
+  const html = highlightSync(code, language, options)
   return html == null ? null : DOMPurify.sanitize(html)
 }
 
@@ -116,7 +117,7 @@ export function settledCodeHtml(code, language = '') {
 
 /** Sanitised highlighted HTML for a block still being written, uncached. */
 export function liveCodeHtml(code, language = '') {
-  return safeHighlight(code, language)
+  return safeHighlight(code, language, { sampleDetection: true })
 }
 
 /** Test seam: forget cached block HTML. */
