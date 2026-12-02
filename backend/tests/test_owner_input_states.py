@@ -403,3 +403,80 @@ def test_only_the_owner_attaches_files_to_an_answer(client, auth, chat, db, run_
 
   assert _status(response) == 'answer_invalid', response.text
   assert f.request_row('tone').status == 'open'
+
+
+TIER = {'prompt': 'Which tier?', 'options': [{'label': 'Basic'}, {'label': 'Pro'}]}
+REGIONS = {'prompt': 'Which regions?', 'multiple': True,
+           'options': [{'label': 'EU'}, {'label': 'US'}]}
+
+
+@pytest.mark.parametrize('kind, reply', [
+  ('approval', 'text'), ('approval', 'file'), ('question', 'text'), ('question', 'file'),
+])
+def test_a_pick_sent_with_a_reply_is_refused_where_one_excludes_the_other(
+    client, auth, chat, db, run_auth, tmp_path, no_wake, kind, reply):
+  # On an approval and a one-choice question a picked option is the whole
+  # answer: typed text or a file beside it never settles (an approval would
+  # be granted by a reply that only asked what it means).
+  body = f.APPROVAL if kind == 'approval' else TIER
+  response = f.add(client, chat.id, run_auth, 'target', **body)
+  assert response.status_code == 200, response.text
+  row = f.request_row('target')
+  _show(chat, f.asking_run_id(chat))
+  extra = {'attachments': [{'name': _upload(client, auth, chat.id, 'notes.png'), 'request_id': row.id}]} \
+    if reply == 'file' else {}
+  text = 'What does this mean?' if reply == 'text' else None
+
+  response = f.answer(client, auth, chat.id, f.item('target', selected=['0'], text=text), **extra)
+
+  assert _status(response) == 'answer_invalid', response.text
+  assert 'whole answer' in response.text
+  row = f.request_row('target')
+  assert (row.status, row.answer_json) == ('open', None)
+  with SessionLocal() as s:
+    assert s.get(models.Chat, chat.id).pending_messages in (None, [])
+
+
+def test_a_restart_reply_never_carries_a_pick(client, auth, chat, db, run_auth, tmp_path,
+                                              boot, no_wake):
+  _add(client, chat, run_auth, 'restart', tmp_path)
+  _show(chat, f.asking_run_id(chat))
+
+  response = f.answer(client, auth, chat.id, f.item('target', selected=['restart'], text='Later'))
+
+  assert _status(response) == 'answer_invalid', response.text
+  assert f.request_row('target').status == 'open'
+
+
+@pytest.mark.parametrize('kind, item, settles, lines', [
+  ('approval', {'selected': ['0']}, True, ['  Chose: Publish']),
+  ('approval', {'text': 'What does this mean?'}, False,
+   ['  Wrote (their own words, not a choice):', '  > What does this mean?',
+    '  Not approved: an approval is settled only by one of its options; it stays open.']),
+  ('question', {'selected': ['1']}, True, ['  Chose: Pro']),
+  ('question', {'text': 'Enterprise'}, True,
+   ['  Wrote (their own words, not a choice):', '  > Enterprise']),
+  ('multiple', {'selected': ['0'], 'text': 'and APAC'}, True,
+   ['  Chose: EU', '  Wrote (their own words, not a choice):', '  > and APAC']),
+])
+def test_each_allowed_answer_shape_reads_apart_to_the_agent(
+    client, auth, chat, db, run_auth, tmp_path, no_wake, kind, item, settles, lines):
+  body = {'approval': f.APPROVAL, 'question': TIER, 'multiple': REGIONS}[kind]
+  assert f.add(client, chat.id, run_auth, 'target', **body).status_code == 200
+  _show(chat, f.asking_run_id(chat))
+
+  response = f.answer(client, auth, chat.id, f.item('target', **item))
+
+  assert response.status_code == 202, response.text
+  assert f.request_row('target').status == ('answered' if settles else 'open')
+  with SessionLocal() as s:
+    pending = list(s.get(models.Chat, chat.id).pending_messages or [])
+    report = requests.settled_since_last_turn(s, chat.id)
+  message = next(m for m in [*f.transcript(chat.id)[1], *pending] if m.get('owner_answers'))
+  content = message['content'].splitlines()
+  start = next(i for i, line in enumerate(content) if line.startswith('- target'))
+  assert content[start + 1:start + 1 + len(lines)] == lines
+  if settles:
+    answer = next(e for e in report if e['key'] == 'target')['answer']
+    assert ('text' in answer) == ('text' in item)
+    assert bool(answer.get('selected')) == bool(item.get('selected'))

@@ -1436,7 +1436,9 @@ def stage_owner_answers(
   revision (`RequestChanged`) or is malformed (`AnswerInvalid`). Typed text is
   a message, never a choice: an approval is settled only by exactly one of
   its own option ids and is left open by text alone; a restart reply settles
-  it without restarting; a secret is never answered here. A participant other
+  it without restarting; a secret is never answered here. On an approval and
+  a one-choice question a picked option is the whole answer: a pick sent with
+  text or files is refused, so a reply never rides along with a grant. A participant other
   than the owner (``owner`` False) may answer only a question. ``files``
   names, per request id, the uploaded files sent with that answer: like typed
   text they answer a question and leave an approval open, and a restart or a
@@ -1514,6 +1516,9 @@ def _owner_answer(row: models.OwnerInputRequest, item: dict[str, Any], *,
     raise AnswerInvalid(f"{row.key!r} takes one option")
   if files and kind == RESTART:
     raise AnswerInvalid("a restart reply takes no files")
+  if selected and (text or files) and (kind == APPROVAL or not field.get("multiple")):
+    raise AnswerInvalid(
+      f"{row.key!r}: a picked option is the whole answer; send a reply without a pick")
   if not selected and not text and not files:
     raise AnswerInvalid(f"{row.key!r}: pick an option or write an answer")
   answer = {
