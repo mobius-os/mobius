@@ -249,6 +249,18 @@ function chatMediaSrc(rawSrc, param) {
   return src.includes('/generated-files/') ? previewSrcForChatMedia(src) : src
 }
 
+// A rendered image keeps the media token it resolved with, which lives 15
+// minutes. Showing the original later, or retrying a late (lazy) preview, asks
+// the token cache again; it mints a new token once the old one nears expiry.
+// Anything that is not chat media keeps `src`.
+export async function refreshedImageSrc(href, src) {
+  const rawSrc = safeImageHref(href)
+  const chatId = rawSrc ? getMediaChatId(rawSrc) : null
+  if (!chatId) return src
+  const param = await mediaTokenParam(chatId)
+  return param ? chatMediaSrc(rawSrc, param) : src
+}
+
 export function ExpandableImage({
   href,
   alt,
@@ -261,6 +273,7 @@ export function ExpandableImage({
   const [open, setOpen] = useState(false)
   const buttonRef = useRef(null)
   const [resolvedSrc, setResolvedSrc] = useState(null)
+  const [viewerSrc, setViewerSrc] = useState(null)
   const [previewResult, setPreviewResult] = useState(null)
   const historyDismiss = useHistoryDismiss(() => setOpen(false))
 
@@ -316,17 +329,28 @@ export function ExpandableImage({
     return () => { cancelled = true }
   }, [rawSrc, mediaChatId, dimensionError])
 
-  // The media token in resolvedSrc was minted at mount and lives 15 minutes.
-  // Opening the original or retrying a failed (late, lazy) preview asks the
-  // token cache again, which mints a new one once the old one nears expiry.
-  function withFreshSrc(next) {
-    if (!mediaChatId) return next(resolvedSrc)
-    const requested = rawSrc
-    mediaTokenParam(mediaChatId).then(param => {
-      if (rawSrcRef.current !== requested) return
-      const src = param ? chatMediaSrc(requested, param) : resolvedSrc
-      if (src !== resolvedSrc) setResolvedSrc(src)
-      next(src)
+  // Only a failed preview takes the refreshed URL into resolvedSrc: a new
+  // preview URL is the point of the retry. The same URL failing is final.
+  function retryFailedPreview() {
+    const failed = previewSrc
+    refreshedImageSrc(href, resolvedSrc).then(src => {
+      if (rawSrcRef.current !== rawSrc) return
+      if (previewSrcForChatMedia(src) === failed) {
+        setPreviewResult({ src: failed, state: 'failed' })
+      } else {
+        setResolvedSrc(src)
+      }
+    })
+  }
+
+  // Opening shows the original under a fresh token without touching the
+  // preview's URL, which would download it again behind the viewer.
+  function openInlineViewer() {
+    historyDismiss.open()
+    setOpen(true)
+    setViewerSrc(null)
+    refreshedImageSrc(href, resolvedSrc).then(src => {
+      if (rawSrcRef.current === rawSrc) setViewerSrc(src)
     })
   }
 
@@ -361,13 +385,9 @@ export function ExpandableImage({
         disabled={!resolvedSrc}
         onClick={() => {
           if (!resolvedSrc) return
-          withFreshSrc(src => {
-            if (onOpen) onOpen(imageIndex, { href, src, alt })
-            else {
-              historyDismiss.open()
-              setOpen(true)
-            }
-          })
+          // A gallery refreshes the token of whichever image its viewer shows.
+          if (onOpen) onOpen(imageIndex, { href, src: resolvedSrc, alt })
+          else openInlineViewer()
         }}
       >
         {previewState !== 'loaded' && (
@@ -383,20 +403,12 @@ export function ExpandableImage({
             loading={loading || 'lazy'}
             decoding="async"
             onLoad={() => setPreviewResult({ src: previewSrc, state: 'loaded' })}
-            onError={() => {
-              const failed = previewSrc
-              withFreshSrc(src => {
-                // Retry once with a new token; the same URL failing again is final.
-                if (previewSrcForChatMedia(src) === failed) {
-                  setPreviewResult({ src: failed, state: 'failed' })
-                }
-              })
-            }}
+            onError={retryFailedPreview}
           />
         )}
       </button>
-      {!onOpen && open && resolvedSrc && <ChatPanePortal anchorRef={buttonRef}>
-        <ImageLightbox src={resolvedSrc} alt={alt} onClose={historyDismiss.close} />
+      {!onOpen && open && viewerSrc && <ChatPanePortal anchorRef={buttonRef}>
+        <ImageLightbox src={viewerSrc} alt={alt} onClose={historyDismiss.close} />
       </ChatPanePortal>}
     </>
   )

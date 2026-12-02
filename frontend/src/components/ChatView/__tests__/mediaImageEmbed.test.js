@@ -483,7 +483,7 @@ describe('ExpandableImage media token lifetime', async () => {
     plugins: [{
       name: 'expandable-image-hooks', enforce: 'pre',
       transform(source, id) {
-        if (/\/(InlineContent|useHistoryDismiss)\.jsx$/.test(id)) {
+        if (/\/(InlineContent|ImageGallery|useHistoryDismiss)\.jsx$/.test(id)) {
           return source.replaceAll("from 'react'", "from 'expandable-image-hooks'")
         }
       },
@@ -504,11 +504,15 @@ describe('ExpandableImage media token lifetime', async () => {
   after(() => vite.close())
   const { renderHook } = await vite.ssrLoadModule(hooksPath)
   const { ExpandableImage } = await vite.ssrLoadModule('/src/components/ChatView/markdown/InlineContent.jsx')
+  const { default: ImageGallery } = await vite.ssrLoadModule('/src/components/ChatView/markdown/ImageGallery.jsx')
+  const { default: ImageLightbox } = await vite.ssrLoadModule('/src/components/ChatView/markdown/ImageLightbox.jsx')
   const tick = () => new Promise(resolve => setImmediate(resolve))
   const nodes = node => !node || typeof node !== 'object' ? []
     : Array.isArray(node) ? node.flatMap(nodes) : [node, ...nodes(node.props?.children)]
+  const TOKEN_LIFETIME = 16 * 60 * 1000
 
-  function mount(t, chatId, props = {}) {
+  // Each media-token request mints T1, T2, ... for the chat under test.
+  function mockMediaTokens(t, chatId) {
     let minted = 0
     t.mock.method(globalThis, 'fetch', async url => {
       assert.match(String(url), new RegExp(`/chats/${chatId}/media-token$`))
@@ -518,34 +522,45 @@ describe('ExpandableImage media token lifetime', async () => {
     const clock = { now: 5_000_000 }
     t.mock.method(Date, 'now', () => clock.now)
     globalThis.location = { origin: 'http://localhost' }
-    const hook = renderHook(ExpandableImage, {
-      href: `/api/chats/${chatId}/media/shot.png`, alt: 'shot', imageIndex: 0, ...props,
-    })
-    const img = () => nodes(hook.result.current).find(node => node.type === 'img')
-    const button = () => nodes(hook.result.current).find(node => node.type === 'button')
-    return { hook, clock, img, button }
+    return clock
   }
 
-  test('opening the original after the token expired uses a fresh token', async t => {
-    const opened = []
-    const { hook, clock, img, button } = mount(t, 'lightbox-chat', {
-      onOpen: (index, item) => opened.push(item.src),
+  function render(component, props) {
+    const hook = renderHook(component, props)
+    const find = type => nodes(hook.result.current).filter(node => node.type === type)
+    return { hook, find }
+  }
+
+  function mount(t, chatId, props = {}) {
+    const clock = mockMediaTokens(t, chatId)
+    const { hook, find } = render(ExpandableImage, {
+      href: `/api/chats/${chatId}/media/shot.png`, alt: 'shot', imageIndex: 0, ...props,
     })
+    return { hook, clock, find, img: () => find('img')[0], button: () => find('button')[0] }
+  }
+
+  test('opening the original after the token expired shows it under a fresh token', async t => {
+    const { hook, clock, find, img, button } = mount(t, 'lightbox-chat')
     try {
       await tick()
-      assert.equal(img().props.src, '/api/chats/lightbox-chat/media/shot.png?token=T1&preview=true')
-      clock.now += 16 * 60 * 1000
+      const preview = '/api/chats/lightbox-chat/media/shot.png?token=T1&preview=true'
+      assert.equal(img().props.src, preview)
+      img().props.onLoad()
+      clock.now += TOKEN_LIFETIME
       button().props.onClick()
       await tick()
-      assert.deepEqual(opened, ['/api/chats/lightbox-chat/media/shot.png?token=T2'])
+      assert.equal(find(ImageLightbox)[0].props.src, '/api/chats/lightbox-chat/media/shot.png?token=T2')
+      // The already-loaded preview keeps its URL: no second download, no placeholder.
+      assert.equal(img().props.src, preview)
+      assert.equal(button().props['data-preview-state'], 'loaded')
     } finally { hook.unmount() }
   })
 
   test('a preview that fails after the token expired retries once with a fresh token', async t => {
-    const { hook, clock, img } = mount(t, 'lazy-chat')
+    const { hook, clock, img, button } = mount(t, 'lazy-chat')
     try {
       await tick()
-      clock.now += 16 * 60 * 1000
+      clock.now += TOKEN_LIFETIME
       img().props.onError()
       await tick()
       assert.equal(img().props.src, '/api/chats/lazy-chat/media/shot.png?token=T2&preview=true')
@@ -553,8 +568,37 @@ describe('ExpandableImage media token lifetime', async () => {
       img().props.onError()
       await tick()
       assert.equal(img().props.src, '/api/chats/lazy-chat/media/shot.png?token=T2&preview=true')
-      const frame = nodes(hook.result.current).find(node => node.type === 'button')
-      assert.equal(frame.props['data-preview-state'], 'failed')
+      assert.equal(button().props['data-preview-state'], 'failed')
+    } finally { hook.unmount() }
+  })
+
+  test('gallery viewer swipes to another image after expiry under a fresh token', async t => {
+    const clock = mockMediaTokens(t, 'gallery-chat')
+    const media = name => `/api/chats/gallery-chat/media/${name}`
+    const { hook, find } = render(ImageGallery, {
+      images: [{ href: media('a.png'), text: 'a' }, { href: media('b.png'), text: 'b' }],
+    })
+    try {
+      // Both rail images registered the URLs they resolved at mount.
+      const rail = find(ExpandableImage)
+      rail.forEach(({ props }) => props.onResolved(props.imageIndex, {
+        href: props.href, src: `${props.href}?token=T0`, alt: props.alt,
+      }))
+      clock.now += TOKEN_LIFETIME
+      rail[0].props.onOpen(0, { href: media('a.png'), src: `${media('a.png')}?token=T0`, alt: 'a' })
+      await tick()
+      const viewer = () => find(ImageLightbox)[0].props
+      assert.equal(viewer().src, `${media('a.png')}?token=T1`)
+
+      viewer().onNavigate(1)
+      await tick()
+      assert.equal(viewer().index, 1)
+      assert.equal(viewer().src, `${media('b.png')}?token=T1`)
+
+      clock.now += TOKEN_LIFETIME
+      viewer().onNavigate(0)
+      await tick()
+      assert.equal(viewer().src, `${media('a.png')}?token=T2`)
     } finally { hook.unmount() }
   })
 })
