@@ -2249,7 +2249,18 @@ async def delete_project(
     ).all()
     chat_ids = [str(chat.id) for chat in chats]
     db.rollback()
+    from app.delegations import (
+      active_delegation_ids_for_chat,
+      cancel_active_delegations_for_chat,
+    )
     for chat_id in chat_ids:
+      # Deleting a project stops its chats' delegated helpers, as deleting
+      # each chat would; one that will not stop makes the delete retryable.
+      if not await cancel_active_delegations_for_chat(db, chat_id):
+        raise HTTPException(
+          409, "Could not stop a project agent's delegated work yet; retry.",
+        )
+      db.rollback()
       if is_chat_running(chat_id):
         try:
           stopped, _ = await stop_chat_for(chat_id, db=db)
@@ -2263,42 +2274,54 @@ async def delete_project(
     # One timestamp and one commit make the project and all currently-live chats
     # a recovery unit. Chats deleted earlier keep their own tombstone and are not
     # unexpectedly recovered with the project.
-    with PROJECT_LIFECYCLE_LOCK:
-      with drawer_pins.serialized_write():
-        db.rollback()
-        project = _live_project(db, project_id)
-        chats = db.query(models.Chat).filter(
-          models.Chat.project_id == project_id,
-          models.Chat.deleted_at.is_(None),
-        ).all()
-        chat_ids = [str(chat.id) for chat in chats]
-        for chat_id in chat_ids:
-          bump_run_generation(chat_id)
-        deleted_at = now_naive_utc()
-        project.deleted_at = deleted_at
-        from app.shared_app_retention import stage_project_shared_app_delete
-        stage_project_shared_app_delete(db, str(project.id), deleted_at)
-        from app.chat_waits import stage_cancel_waits_for_chat
-        from app.decision_cards import stage_delete_decisions
-        from app.goal_dependencies import stage_retire_chat_dependencies
-        for chat in chats:
-          stage_delete_decisions(db, chat)
-          stage_retire_chat_dependencies(db, chat.id)
-          stage_cancel_waits_for_chat(db, chat.id)
-          chat.deleted_at = deleted_at
-        recovery_notification_id = stage_recovery_notification(
-          db,
-          owner_id=owner.id,
-          resource_type="project",
-          resource_id=str(project.id),
-          resource_generation=recovery_resource_generation(
-            "project", project.created_at,
-          ),
-          deleted_at=project.deleted_at,
-          expires_at=project.deleted_at + SOFT_DELETE_TTL,
-          resource_name=project.name or "Untitled project",
+    # Create and delete share each chat's transition lock (see delete_chat).
+    async with contextlib.AsyncExitStack() as transitions:
+      for chat_id in sorted(chat_ids):
+        await transitions.enter_async_context(
+          chat_queue.get_transition_lock(chat_id),
         )
-        db.commit()
+      with PROJECT_LIFECYCLE_LOCK:
+        with drawer_pins.serialized_write():
+          db.rollback()
+          project = _live_project(db, project_id)
+          chats = db.query(models.Chat).filter(
+            models.Chat.project_id == project_id,
+            models.Chat.deleted_at.is_(None),
+          ).all()
+          chat_ids = [str(chat.id) for chat in chats]
+          # Delegated work that started while deletion was waiting must prevent
+          # the tombstone; creation rechecks its parent under the same locks.
+          if any(active_delegation_ids_for_chat(db, chat_id) for chat_id in chat_ids):
+            raise HTTPException(
+              409, "Delegated work started while deletion was waiting; retry.",
+            )
+          for chat_id in chat_ids:
+            bump_run_generation(chat_id)
+          deleted_at = now_naive_utc()
+          project.deleted_at = deleted_at
+          from app.shared_app_retention import stage_project_shared_app_delete
+          stage_project_shared_app_delete(db, str(project.id), deleted_at)
+          from app.chat_waits import stage_cancel_waits_for_chat
+          from app.decision_cards import stage_delete_decisions
+          from app.goal_dependencies import stage_retire_chat_dependencies
+          for chat in chats:
+            stage_delete_decisions(db, chat)
+            stage_retire_chat_dependencies(db, chat.id)
+            stage_cancel_waits_for_chat(db, chat.id)
+            chat.deleted_at = deleted_at
+          recovery_notification_id = stage_recovery_notification(
+            db,
+            owner_id=owner.id,
+            resource_type="project",
+            resource_id=str(project.id),
+            resource_generation=recovery_resource_generation(
+              "project", project.created_at,
+            ),
+            deleted_at=project.deleted_at,
+            expires_at=project.deleted_at + SOFT_DELETE_TTL,
+            resource_name=project.name or "Untitled project",
+          )
+          db.commit()
     from app import secure_inputs
     for chat_id in chat_ids:
       questions.cancel(chat_id)
