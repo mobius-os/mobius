@@ -17,3 +17,18 @@ export function desktopDensityScale(win = typeof window === 'undefined' ? null :
   if (!win?.document?.documentElement?.classList?.contains(DESKTOP_DENSITY_CLASS)) return 1
   return win.matchMedia?.(DESKTOP_DENSITY_MEDIA).matches ? DESKTOP_DENSITY : 1
 }
+
+/**
+ * A CSS pixel length as the stylesheet renders it right now: the whole-pixel
+ * desktop copy inside the dense shell (the same rounding as the build step;
+ * `even` for box sizes), the written value elsewhere. Code that mirrors a CSS
+ * length (a row height, a tile width, a gap) uses this so the two agree.
+ */
+export function dpx(px, { even = false } = {}) {
+  const scale = desktopDensityScale()
+  if (scale === 1 || Math.abs(px) < 1) return px
+  const exact = Math.abs(px) * scale
+  let scaled = even && Math.abs(px) % 2 === 0 ? 2 * Math.round(exact / 2) : Math.round(exact)
+  if (scaled < 1) scaled = 1
+  return px < 0 ? -scaled : scaled
+}

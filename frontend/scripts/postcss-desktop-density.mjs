@@ -35,6 +35,7 @@ const LENGTH = /(-?\d*\.?\d+)(px|rem)\b/g
 const SKIP_AT_RULES = new Set(['keyframes', '-webkit-keyframes', 'font-face', 'page', 'property'])
 const SKIP_PROPS = new Set(['scroll-margin', 'scroll-padding'])
 const EVEN_PROPS = new Set([
+  'grid-template-columns', 'grid-template-rows', 'grid-auto-columns', 'grid-auto-rows',
   'width', 'height', 'min-width', 'min-height', 'inline-size', 'block-size',
   'min-inline-size', 'min-block-size', 'flex-basis', 'flex',
 ])

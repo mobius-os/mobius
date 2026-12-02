@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import * as tabModel from '../tabModel.js'
 import * as paneModel from '../paneModel.js'
+import { dpx } from '../../../lib/desktopDensity.js'
+import { drawerRowHeight } from '../../Drawer/drawerRowWindow.js'
 
 const { makeTab, tabKey } = tabModel
 
@@ -1753,6 +1755,11 @@ test('desktop density: tiers, minimum pane sizes and strip height follow the she
     assert.equal(paneModel.modeForRect({ w: 864, h: 540 }), 'wide')
     assert.equal(paneModel.stripH(), 31)
     assert.equal(paneModel.paneGap(), 6)
+    // Code that mirrors CSS lengths reads them as the desktop copy renders them.
+    assert.equal(dpx(40, { even: true }), 36)
+    assert.equal(dpx(48, { even: true }), 44)
+    assert.equal(dpx(10), 9)
+    assert.equal(drawerRowHeight(), 36)
   } finally {
     globalThis.window = saved
   }
