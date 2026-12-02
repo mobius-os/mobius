@@ -83,7 +83,7 @@ test('restart keeps interruption guidance without a cancel or unreviewed rebuild
 
 function mountUpdates(t) {
   let now = 0
-  let restarts = 0
+  const restarts = []
   t.mock.timers.enable({ apis: ['setTimeout'] })
   t.mock.method(performance, 'now', () => now)
   const update = {
@@ -92,13 +92,18 @@ function mountUpdates(t) {
       activation: { level: 'server_restart', required_actions: ['server_restart'] },
     },
     rebuild: null, version: null, phase: 'idle', busy: false,
-    clearError() {}, restart() { restarts++ },
+    clearError() {}, restart(episode) { restarts.push(episode) },
   }
   const view = renderHook(() => PlatformUpdatesView({ update }))
   t.after(() => view.unmount())
   return {
     view,
-    restarts: () => restarts,
+    restarts: () => restarts.length,
+    requestedEpisodes: restarts,
+    setFinish(episode) {
+      update.platform.unfinished_update = { stage: 'finish', action: 'restart', restart_episode: episode }
+      view.rerender()
+    },
     advance(ms) { now += ms; t.mock.timers.tick(ms) },
   }
 }
@@ -155,6 +160,25 @@ for (const [first, other] of [['Restart to finish', 'Restart'], ['Restart', 'Res
     assert.ok(button(view, other))
   })
 }
+
+test('an armed Finish cannot silently confirm a newly prepared update', t => {
+  const { view, advance, requestedEpisodes, setFinish } = mountUpdates(t)
+  setFinish('first')
+  click(view, 'Restart to finish')
+  const oldConfirm = button(view, 'Confirm restart').onClick
+  advance(600)
+  setFinish('second')
+  assert.ok(button(view, 'Restart to finish'), 'the new publication is not armed')
+  oldConfirm()
+  assert.deepEqual(requestedEpisodes, ['first'], 'a delayed event still carries the reviewed preparation')
+  click(view, 'Restart to finish')
+  advance(500)
+  click(view, 'Confirm restart')
+  click(view, 'Restart')
+  advance(500)
+  click(view, 'Confirm restart')
+  assert.deepEqual(requestedEpisodes, ['first', 'second', undefined])
+})
 
 test('Settings omits historical container diagnostics but keeps current action errors', () => {
   assert.doesNotMatch(updates, /Last container update|Update details|rebuild\.expected_sha|rebuild\.updated_at/)

@@ -1892,7 +1892,7 @@ export const api = {
       method: 'POST',
       ...(body ? { body: JSON.stringify(body) } : {}),
     }),
-    restart: () => apiFetch('/platform/restart', { method: 'POST' }),
+    restart: episode => apiFetch(`/platform/restart?restart_episode=${encodeURIComponent(episode)}`, { method: 'POST' }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',

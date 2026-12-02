@@ -87,7 +87,9 @@ from app import (
   runtime_provenance,
 )
 from app.platform_activation import PlatformActivationImpact
-from app.restart_util import run_candidate_startup_check
+from app.restart_util import (
+  claim_reviewed_update_restart, reviewed_update_restart_in_progress, run_candidate_startup_check,
+)
 
 
 log = logging.getLogger(__name__)
@@ -297,6 +299,8 @@ class UnfinishedUpdate(TypedDict):
   cancellable: bool
   # Exact candidate generation selected for Cancel, not a release SHA.
   cancel_episode: NotRequired[str]
+  # The exact preparation shown by the update-specific Restart action.
+  restart_episode: NotRequired[str]
   # Set by ``with_update_stall`` when nothing has moved it for a while.
   stalled: NotRequired[StalledUpdate]
   resolver_episode: NotRequired[str]
@@ -4000,7 +4004,7 @@ def _finish_swap(repo: Path, record: PreparedUpdate) -> None:
 
 
 def swap_in_prepared_update(
-  *, cutover: bool, repo: Path = PLATFORM_REPO,
+  *, cutover: bool, repo: Path = PLATFORM_REPO, restart_episode: str | None = None,
 ) -> bool:
   """At shutdown, after every chat is paused, swap in a prepared update that
   this image can run: a restart-only update.
@@ -4025,7 +4029,10 @@ def swap_in_prepared_update(
   if not swappable(read_prepared_update()):
     return False
   with _reconcile_flock():
-    record = read_prepared_update()
+    if restart_episode is None:
+      record = read_prepared_update()
+    else:
+      record = _reviewed_restart_publication(restart_episode)
     if not swappable(record):
       return False
     try:
@@ -4095,6 +4102,8 @@ def _assert_cancel_selection(repo: Path, episode: str | None) -> None:
     raise PlatformUpdateError("prepared_update_swapped")
   if not episode or pending.get("cancel_episode") != episode:
     raise PlatformUpdateError("update_candidate_changed")
+  if reviewed_update_restart_in_progress():
+    raise PlatformUpdateError("reviewed_restart_in_progress")
 
 
 def cancel_candidate_binding(
@@ -5713,10 +5722,9 @@ def boot_guard_sync() -> str:
     return boot_guard_clean_served_tree(PLATFORM_REPO)
 
 
-def _cancel_episode(flag: dict | None, prepared_episode: str | None) -> str:
-  # Both publications can point at work that Cancel would remove. Include
-  # even a legacy flag alongside a prepared update, so it cannot change
-  # underneath the selection without invalidating the episode.
+def _unfinished_publication_episode(flag: dict | None, prepared_episode: str | None) -> str:
+  # Count both publications, including a legacy flag: a change in the
+  # visible recovery context invalidates either update action.
   conflict_episode = flag["resolver_episode"] if flag else ""
   return hashlib.sha256(f"{conflict_episode}:{prepared_episode or ''}".encode()).hexdigest()
 
@@ -5731,7 +5739,7 @@ def _unfinished_conflict(
     resolver_episode=flag["resolver_episode"], resolver_target_sha=str(flag["upstream"]),
   )
   if pending["cancellable"]:
-    pending["cancel_episode"] = _cancel_episode(flag, prepared_episode)
+    pending["cancel_episode"] = _unfinished_publication_episode(flag, prepared_episode)
   return pending
 
 
@@ -5764,8 +5772,12 @@ def _describe_unfinished_update(
       action="replace" if replace else "restart",
       cancellable=prepared["state"] == "prepared",
     )
-    if pending["cancellable"] and prepared_episode:
-      pending["cancel_episode"] = _cancel_episode(flag, prepared_episode)
+    if prepared_episode:
+      selection = _unfinished_publication_episode(flag, prepared_episode)
+      if pending["cancellable"]:
+        pending["cancel_episode"] = selection
+      if pending["action"] == "restart":
+        pending["restart_episode"] = selection
     return pending
   marker = _read_activation_marker()
   if marker and marker["upstream_sha"] and any(
@@ -5778,6 +5790,33 @@ def _describe_unfinished_update(
       cancellable=False,
     )
   return None
+
+
+def _reviewed_restart_publication(episode: str) -> PreparedUpdate | None:
+  record, publication = _read_prepared_publication()
+  pending = _describe_unfinished_update(record, publication, _read_conflict_flag())
+  return record if pending and pending.get("restart_episode") == episode else None
+
+
+def check_reviewed_restart(episode: str) -> None:
+  """Check the selected update before acknowledging the Finish request."""
+  with _reconcile_flock(blocking=False):
+    if _reviewed_restart_publication(episode) is None:
+      raise PlatformUpdateError("update_plan_stale")
+
+
+def admit_reviewed_restart(episode: str) -> None:
+  """Admit Finish and Cancel in publication order, not in click order.
+
+  A prepared update's own image can install it during boot. Once Finish
+  wins the lock, Cancel must not replace that candidate during the drain.
+  The swap itself also rechecks the publication under the same lock.
+  """
+  with _reconcile_flock(blocking=False):
+    if _reviewed_restart_publication(episode) is None:
+      raise PlatformUpdateError("update_plan_stale")
+    if not claim_reviewed_update_restart():
+      raise PlatformUpdateError("reviewed_restart_in_progress")
 
 
 _UPDATE_STALL_HOURS = 6.0
@@ -7339,13 +7378,16 @@ def _platform_conflict_resolver_resume_message(flag: dict) -> str:
 FINISH_UPDATE_INSTRUCTIONS = (
   "finish this same update yourself; the owner's request to resolve it "
   "covers that. Read `mapi '/api/platform/update-preview?intent=finish'`: it "
-  "names the prepared release and never offers a newer one. If "
+  "names the prepared release and never offers a newer one. Stop if its "
+  "`target_sha` does not match the release this chat was asked to finish. If "
   "`activation.required_actions` includes `image_rebuild`, POST its "
   "`plan_id`, `current_sha`, `target_sha` and `image_digest` to "
   "`/api/platform/rebuild`: the prepared update is swapped in at that "
-  "container cutover and Möbius restarts once. Otherwise request a restart "
-  "with the restart card; the prepared update is swapped in at that restart. "
-  "Either way this chat resumes after boot: confirm the release is running. "
+  "container cutover and Möbius restarts once. If this prepared release only "
+  "needs a restart, direct the owner to its Restart to finish button in "
+  "Settings → Updates. Do not offer a generic restart card for that step: "
+  "it does not identify which update the owner reviewed. Confirm the "
+  "release is running after boot when the owner returns to this chat. "
   "A plain restart never swaps in an update that needs a new image. If it "
   "cannot finish, say exactly why: Settings keeps offering Finish update for "
   "this release until it does, and Cancel update until it is swapped in."

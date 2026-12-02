@@ -631,18 +631,23 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     return { ok: result.ok, state: result.state }
   }
 
-  async function restart() {
+  async function restart(episode) {
     if (pending.current || busy) return
     pending.current = true
     setPhase('restarting'); clearError(); setSlow(false)
     const before = await health()
     try {
-      await responseBody(await api.admin.restart())
+      await responseBody(await (episode ? api.platform.restart(episode) : api.admin.restart()))
       setReconnect({ kind: 'restart', bootId: before.bootId })
     } catch (cause) {
       setError(cause.message || 'The restart could not be confirmed. Check its status before trying again.')
       if (!cause.definitive) setReconnect({ kind: 'restart', bootId: before.bootId })
-      else {
+      else if (cause.code === 'update_plan_stale' || cause.code === 'platform_update_in_progress'
+        || cause.code === 'reviewed_restart_in_progress') {
+        setErrorCode(cause.code)
+        await refreshPlatform()
+        setPhase('idle')
+      } else {
         const finish = platform?.unfinished_update
         if (finish?.stage === 'finish' && finish.action === 'restart') setRefusedRestartTarget(finish.target_sha)
         setPhase('idle')

@@ -4,7 +4,7 @@ import { errorRecoveryFingerprint } from './errorRecovery.js'
 import { requiresAgentActivation } from './platformUpdateState.js'
 
 const REVIEW_AGAIN = new Set([
-  'update_plan_stale', 'update_plan_invalid', 'activation_changed',
+  'update_plan_stale', 'update_plan_invalid', 'activation_changed', 'reviewed_restart_in_progress', 'platform_update_in_progress',
 ])
 
 function repairTarget({ preview, platform }) {
@@ -106,7 +106,7 @@ export function buildPlatformUpdateRepairPrompt(evidence, selectedTarget = null)
       `Authorized release for update actions: ${target}. Every fresh review must return this exact target_sha before you Apply, Restart, or Rebuild.`,
       'For a prepared or already-applied release, read `mapi \'/api/platform/update-preview?intent=finish\'`. Finish never offers a newer one, but it can describe a different prepared or installed release. Do not act on a different target_sha.',
       'For an unapplied or rolled-back release, request a fresh Update review with `mapi \'/api/platform/update-preview?intent=update\'`. Use it only when its target_sha matches the authorized release and it is actionable. If no fresh review matches, stop and explain the mismatch; do not substitute the installed or newest release.',
-      'On a matching actionable review, if `activation.required_actions` includes `image_rebuild`, POST its `plan_id`, `current_sha`, `target_sha` and `image_digest` to `/api/platform/rebuild`. For a restart-only `operation: finish` preview, use the restart card directly; do not POST it to Apply. Only POST an ordinary reviewed source update (`operation: update`, with no outstanding external activation requirement) to `/api/platform/apply`, then use the restart card if `server_restart` remains. Never use a plain restart in place of the rebuild. Confirm the same release after boot. Re-read a stale plan or an uncertain attempt; never retry it blindly.',
+      'On a matching actionable review, if `activation.required_actions` includes `image_rebuild`, POST its `plan_id`, `current_sha`, `target_sha` and `image_digest` to `/api/platform/rebuild`. For a matching restart-only `operation: finish` preview, direct the owner to Restart to finish in Settings → Updates; do not POST it to Apply or offer a generic restart card. Only POST an ordinary reviewed source update (`operation: update`, with no outstanding external activation requirement) to `/api/platform/apply`. If `server_restart` remains, direct the owner to the matching action in Settings → Updates. Never use a plain restart in place of the rebuild. Confirm the same release after boot. Re-read a stale plan or an uncertain attempt; never retry it blindly.',
     ] : [
       'No exact release was confirmed when this repair was requested. Diagnose only; do not Apply, Restart, or Rebuild without the owner confirming a fresh, exact review.',
     ]),

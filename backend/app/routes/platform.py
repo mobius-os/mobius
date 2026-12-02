@@ -90,6 +90,9 @@ _PLAN_ERROR_MESSAGES = {
   "update_candidate_changed": (
     "The update waiting to finish has changed. Check its status before cancelling."
   ),
+  "reviewed_restart_in_progress": (
+    "Möbius is already restarting. Check Updates when it comes back."
+  ),
   "replay_conflict_must_finish": (
     "Finish merging your recent edits into this update; dropping them now "
     "would lose the way back to the previous version."
@@ -493,17 +496,22 @@ async def create_platform_conflict_resolver_chat(
 
 @router.post("/restart", dependencies=[Depends(reject_cross_site)])
 def restart_platform(
+  restart_episode: str | None = None,
   _: models.Owner = Depends(get_current_owner_for_full_access_control),
 ) -> JSONResponse:
   """Owner-confirmed restart to finish an update. Sends the response, then
   drains and asks the container supervisor to rerun the boot in place, so it
   starts with the new code (force-exit fallback)."""
-  return _restarting_response()
+  return _restarting_response(restart_episode=restart_episode)
 
 
-def _restarting_response() -> JSONResponse:
+def _restarting_response(*, restart_episode: str | None = None) -> JSONResponse:
   try:
     validate_restart_source()
+    if restart_episode is not None:
+      platform_update.check_reviewed_restart(restart_episode)
+  except PlatformUpdateError as exc:
+    raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
   except RestartSourceInvalid as exc:
     raise HTTPException(
       status_code=409,
@@ -511,7 +519,10 @@ def _restarting_response() -> JSONResponse:
     ) from exc
   return JSONResponse(
     {"status": "restarting"},
-    background=BackgroundTask(restart_this_worker),
+    background=(
+      BackgroundTask(restart_this_worker)
+      if restart_episode is None else BackgroundTask(restart_this_worker, restart_episode=restart_episode)
+    ),
   )
 
 

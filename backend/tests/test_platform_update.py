@@ -785,6 +785,39 @@ def test_a_cancel_racing_the_shutdown_swap_keeps_the_live_source(
   assert _served_sha(platform) == served
 
 
+def test_old_finish_cannot_swap_a_new_preparation_of_the_same_release(clone_env, monkeypatch):
+  from app import restart_util
+
+  origin, platform = clone_env
+  served, target, _ = _park_resolved_line_a_conflict(platform, origin)
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  selected = pu.unfinished_update(platform)
+  record = pu.read_prepared_update()
+  pu.cancel_unfinished_update(platform, cancel_episode=selected["cancel_episode"])
+  # Recreating an identical preparation still publishes a different attempt.
+  pu._write_prepared_update(record)
+  current = pu.unfinished_update(platform)
+  assert current["target_sha"] == target
+  assert current["restart_episode"] != selected["restart_episode"]
+
+  monkeypatch.setattr(restart_util, "_RESTART_ADMITTED", False)
+  monkeypatch.setattr(restart_util, "_REVIEWED_RESTART_ADMITTED", False)
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.admit_reviewed_restart(selected["restart_episode"])
+  assert not restart_util.restart_admission_in_progress()
+  assert not pu.swap_in_prepared_update(
+    cutover=False, repo=platform, restart_episode=selected["restart_episode"],
+  )
+  assert _served_sha(platform) == served
+
+  pu.admit_reviewed_restart(current["restart_episode"])
+  with pytest.raises(pu.PlatformUpdateError, match="reviewed_restart_in_progress"):
+    pu.cancel_unfinished_update(platform, cancel_episode=current["cancel_episode"])
+  assert pu.swap_in_prepared_update(
+    cutover=False, repo=platform, restart_episode=current["restart_episode"],
+  )
+
+
 def test_a_parked_resolution_can_be_cancelled_before_its_swap(clone_env):
   """The owner's exit from a resolver that cannot finish: nothing is live yet."""
   origin, platform = clone_env
@@ -1022,7 +1055,9 @@ def _assert_restored_late_edits_finish_once_loaded(platform: Path) -> None:
   assert record["state"] == "swapped"
   assert record["replayed"] == _served_sha(platform)
   assert pu.late_edits_pending()
-  assert pu.unfinished_update(platform) == {
+  pending = pu.unfinished_update(platform)
+  assert pending.pop("restart_episode")
+  assert pending == {
     "target_sha": record["target"], "stage": "finish", "action": "restart",
     "cancellable": False,
   }
@@ -3102,6 +3137,7 @@ def test_platform_conflict_resolver_message_points_at_the_parked_worktree():
   assert "finish this same update yourself" in content
   assert "update-preview?intent=finish" in content
   assert "/api/platform/rebuild" in content
+  assert "Do not offer a generic restart card" in content
   assert "without touching the live checkout" in content
   assert "merged back after it boots" in content
   assert "A plain restart never swaps in an update that needs a new image" in content

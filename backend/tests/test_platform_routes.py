@@ -601,6 +601,33 @@ def test_restart_refusal_names_the_package_gap(client, auth, monkeypatch):
   assert response.json()["detail"] == expected
 
 
+def test_finish_restart_never_dispatches_after_a_stale_admission(client, auth, monkeypatch):
+  from app import platform_update
+
+  calls = []
+  episode = "b" * 64
+
+  def check(selected):
+    calls.append(("check", selected))
+    if selected != episode:
+      raise platform_update.PlatformUpdateError("update_plan_stale")
+
+  async def restart(*, restart_episode):
+    calls.append(("restart", restart_episode))
+
+  monkeypatch.setattr("app.routes.platform.validate_restart_source", lambda: None)
+  monkeypatch.setattr(platform_update, "check_reviewed_restart", check)
+  monkeypatch.setattr("app.routes.platform.restart_this_worker", restart)
+  stale = client.post("/api/platform/restart?restart_episode=stale", headers=auth)
+  assert stale.status_code == 409
+  assert stale.json()["detail"]["code"] == "update_plan_stale"
+  assert calls == [("check", "stale")]
+
+  response = client.post(f"/api/platform/restart?restart_episode={episode}", headers=auth)
+  assert response.status_code == 200
+  assert calls == [("check", "stale"), ("check", episode), ("restart", episode)]
+
+
 def test_conflict_resolver_route_requires_and_passes_the_expected_episode(client, auth, monkeypatch):
   calls = []
   expectation = {"target_sha": "a" * 40, "resolver_episode": "b" * 64}

@@ -43,6 +43,7 @@ _FORCE_KILL_AFTER_SECONDS = 5.0
 _CUTOVER_FAILSAFE_SECONDS = 90.0
 _RESTART_ADMISSION_LOCK = threading.Lock()
 _RESTART_ADMITTED = False
+_REVIEWED_RESTART_ADMITTED = False
 
 
 class RestartSourceInvalid(RuntimeError):
@@ -274,18 +275,28 @@ def _fail_this_boot(pid: int) -> None:
   os.kill(pid, signal.SIGKILL)
 
 
-def _claim_in_process_restart() -> bool:
+def _claim_in_process_restart(*, reviewed_update: bool = False) -> bool:
   """Admit one Settings/platform/card restart for this worker lifetime.
 
   The winner never releases the latch after admission: losing the HTTP
   acknowledgement must not permit another drain, nonce, timer, or restart.
   """
-  global _RESTART_ADMITTED
+  global _RESTART_ADMITTED, _REVIEWED_RESTART_ADMITTED
   with _RESTART_ADMISSION_LOCK:
     if _RESTART_ADMITTED:
       return False
     _RESTART_ADMITTED = True
+    _REVIEWED_RESTART_ADMITTED = reviewed_update
     return True
+
+
+def claim_reviewed_update_restart() -> bool:
+  return _claim_in_process_restart(reviewed_update=True)
+
+
+def reviewed_update_restart_in_progress() -> bool:
+  with _RESTART_ADMISSION_LOCK:
+    return _REVIEWED_RESTART_ADMITTED
 
 
 def restart_admission_in_progress() -> bool:
@@ -295,7 +306,7 @@ def restart_admission_in_progress() -> bool:
 
 
 async def _drain_exact_restart(
-  *, cutover: bool = False,
+  *, cutover: bool = False, restart_episode: str | None = None,
 ) -> tuple[str, str, list[dict[str, str]]]:
   """Gate admission, bind every live run to one fresh restart nonce, and swap
   in a prepared platform update once every chat is paused."""
@@ -340,7 +351,7 @@ async def _drain_exact_restart(
     log.warning("drain-for-restart failed; restarting anyway", exc_info=True)
   try:
     from app.platform_update import swap_in_prepared_update
-    await asyncio.to_thread(swap_in_prepared_update, cutover=cutover)
+    await asyncio.to_thread(swap_in_prepared_update, cutover=cutover, restart_episode=restart_episode)
   except Exception:
     log.warning("prepared platform update was not swapped in", exc_info=True)
   return boot_id, restart_nonce, restart_runs
@@ -348,6 +359,7 @@ async def _drain_exact_restart(
 
 async def restart_this_worker(
   ready_path: Path | None = None,
+  *, restart_episode: str | None = None,
 ) -> None:
   """Drain live turns, then restart this uvicorn worker with the current code.
 
@@ -389,7 +401,16 @@ async def restart_this_worker(
     log.error("planned restart rejected by startup preflight", exc_info=True)
     return
 
-  if not _claim_in_process_restart():
+  if restart_episode is not None:
+    from app.platform_update import PlatformUpdateError, admit_reviewed_restart
+    try:
+      admit_reviewed_restart(restart_episode)
+    except PlatformUpdateError as exc:
+      # Refused before draining, even when the approval response already went
+      # out. Settings observes the current boot; it never replays the restart.
+      log.info("prepared update restart not admitted: %s", exc)
+      return
+  elif not _claim_in_process_restart():
     return
 
   # An approved restart of source that passed its startup check is an explicit
@@ -413,7 +434,10 @@ async def restart_this_worker(
 
   from app import restart_ledger
 
-  boot_id, restart_nonce, restart_runs = await _drain_exact_restart()
+  boot_id, restart_nonce, restart_runs = (
+    await _drain_exact_restart() if restart_episode is None
+    else await _drain_exact_restart(restart_episode=restart_episode)
+  )
 
   try:
     if not boot_id:

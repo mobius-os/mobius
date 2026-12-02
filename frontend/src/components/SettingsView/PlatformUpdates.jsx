@@ -59,6 +59,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const packageWarning = platformPackageWarning(platform, rebuild)
   const available = platform?.available
   const pinnedRestart = unfinished?.action === 'restart'
+  const restartEpisode = pinnedRestart ? unfinished.restart_episode : undefined
+  const primaryRestartKey = `primary:${restartEpisode || ''}`
   const finishingWithRestart = pinnedRestart || (!unfinished && !available && !imageNeeded && restartNeeded)
   // A newer release waits behind the update in flight. Only a suggestion:
   // finishing this update stays the primary action.
@@ -158,14 +160,14 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }
   // The first press arms that button as its own confirmation; the second restarts.
   // A press right after arming is the same double-click, not a confirmation.
-  function pressRestart(source) {
-    if (confirmRestart !== source) {
+  function pressRestart(key, episode) {
+    if (confirmRestart !== key) {
       armedAt.current = performance.now()
-      return setConfirmRestart(source)
+      return setConfirmRestart(key)
     }
     if (performance.now() - armedAt.current < RESTART_CONFIRM_MIN_MS) return
     setConfirmRestart(null)
-    update.restart()
+    update.restart(episode)
   }
 
   const legacyRecovery = platform?.legacy_conflict && !resolverId && !preparedBehindLegacy
@@ -179,7 +181,10 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     : settling
       ? { label: phase === 'checking' ? 'Checking…' : 'Check again', act: check }
     : finishingWithRestart
-      ? { label: confirmRestart === 'primary' ? 'Confirm restart' : 'Restart to finish', act: () => pressRestart('primary') }
+      ? pinnedRestart && !restartEpisode
+        ? { label: 'Recheck status', act: check }
+        : { label: confirmRestart === primaryRestartKey ? 'Confirm restart' : 'Restart to finish',
+          act: () => pressRestart(primaryRestartKey, restartEpisode) }
     : unfinished
       ? { label: 'Finish update', act: () => openReview('finish') }
     : available
@@ -289,7 +294,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           {phase === 'restarting' ? 'Restarting…' : confirmRestart === 'dedicated' ? 'Confirm restart' : 'Restart'}
         </button>
       </div>
-      {confirmRestart && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}
+      {(confirmRestart === 'dedicated' || (finishingWithRestart && confirmRestart === primaryRestartKey)) && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}
       {!busy && !conflict && !settling && !unfinished && !recoveryRequired && level === 'live' && platform?.image_build_applied === false && (
         <p className="platform-updates__description">{available && platform.update_contains_image_release
           ? 'The container is updated, but the code update is still required. Review the update to bring them together while keeping your local changes.'

@@ -215,7 +215,9 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
         : { updated_at: 1 })
     }
     if (path === '/health') return reply({ boot_id: 'before-restart' })
-    if (path === '/admin/restart') return reply({ detail: 'The prepared source cannot start.' }, 409)
+    if (path === '/admin/restart' || path.startsWith('/platform/restart?')) {
+      return reply({ detail: 'The prepared source cannot start.' }, 409)
+    }
     if (path === '/admin/rebuild') {
       if (holdRebuild) { const held = holdRebuild; holdRebuild = null; return held }
       return reply(rebuild)
@@ -1362,7 +1364,7 @@ test('advancing the same release to restart revokes the previous blocker’s uns
   setPlatform({
     state: 'restart_needed', available: true,
     activation: { level: 'server_restart', required_actions: ['server_restart'] },
-    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget, restart_episode: '9'.repeat(64) },
   })
   await act(async () => { await update().refreshUpdateStatus() })
   await act(async () => { acceptCreate('agent-1') })
@@ -1622,20 +1624,22 @@ test('a pinned restart refusal offers scoped repair rather than hiding the new e
   const { view, settings, button, calls, sentRepairs, setPlatform } = controllerFixture({
     state: 'restart_needed', installed_release_sha: reviewedTarget,
     activation: { level: 'server_restart', required_actions: ['server_restart'] },
-    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget, restart_episode: '9'.repeat(64) },
   })
   await act(async () => {})
   click(button('Restart to finish'))
   await act(() => new Promise(resolve => setTimeout(resolve, 530)))
   click(button('Confirm restart'))
   await act(async () => {})
-  assert.ok(calls.includes('/admin/restart'))
+  const finishPath = `/platform/restart?restart_episode=${'9'.repeat(64)}`
+  assert.ok(calls.includes(finishPath))
   assert.match(view.container.textContent, /The prepared source cannot start/)
   click(button('Restart'))
   assert.ok(button('Confirm restart'))
   assert.ok(button('Ask Möbius'))
   assert.match(view.container.textContent, /The prepared source cannot start/)
-  assert.equal(calls.filter(path => path === '/admin/restart').length, 1)
+  assert.equal(calls.filter(path => path === finishPath).length, 1)
+  assert.equal(calls.filter(path => path === '/admin/restart').length, 0)
   click(button('Check again'))
   await act(async () => {})
   click(button('Ask Möbius'))
@@ -1645,7 +1649,7 @@ test('a pinned restart refusal offers scoped repair rather than hiding the new e
   setPlatform({
     state: 'restart_needed', installed_release_sha: reviewedTarget, restart_blocker: null,
     activation: { level: 'server_restart', required_actions: ['server_restart'] },
-    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget, restart_episode: '9'.repeat(64) },
   })
   click(button('Check again'))
   await act(async () => {})
@@ -1762,7 +1766,7 @@ test('a same-release restart to finish takes precedence over the earlier blocker
   setPlatform({
     state: 'restart_needed', available: true,
     activation: { level: 'server_restart', required_actions: ['server_restart'] },
-    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget, restart_episode: '9'.repeat(64) },
   })
   await act(async () => { notifyChatRun('agent-1') })
   assert.ok(button('Restart to finish'))
