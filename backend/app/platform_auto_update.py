@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
+import threading
 from typing import Literal, NamedTuple, TypedDict
 from zoneinfo import ZoneInfo
 
@@ -154,14 +155,39 @@ def write_state(state: dict, path: Path | None = None) -> None:
   atomic_write(path or STATE_PATH, json.dumps(record, indent=2), mode=0o600)
 
 
+# One lock serialises every read-modify-write of the record: the owner's save
+# through the route, and the runner's own writes. A scheduled run can take
+# minutes, so the runner never holds it across a run; instead each writer
+# re-reads under the lock and changes only the fields it owns, so a schedule
+# the owner saves mid-run is kept rather than clobbered by the run's own write.
+_LOCK = threading.Lock()
+
+
+def update_state(mutate, path: Path | None = None) -> dict:
+  """Read-modify-write the record under the shared lock. ``mutate`` receives
+  the freshly read state and changes only the fields it owns."""
+  with _LOCK:
+    state = read_state(path)
+    mutate(state)
+    write_state(state, path)
+    return state
+
+
 def save_schedule(schedule: AutoUpdateSchedule, path: Path | None = None) -> dict:
   """Save the owner's choices. Times already past count as handled, so saving
   at 09:00 a schedule for 03:00 waits for the next 03:00 instead of starting now."""
-  state = read_state(path)
-  state["schedule"] = schedule
-  state["last_handled"] = iso(latest_slot(schedule, now()))
-  write_state(state, path)
-  return state
+  def mutate(state: dict) -> None:
+    state["schedule"] = schedule
+    state["last_handled"] = iso(latest_slot(schedule, now()))
+  return update_state(mutate, path)
+
+
+def claim_slot(slot: datetime, path: Path | None = None) -> None:
+  """Mark a scheduled time as handled before its run starts, keeping a schedule
+  the owner saves in the same moment."""
+  def mutate(state: dict) -> None:
+    state["last_handled"] = iso(slot)
+  update_state(mutate, path)
 
 
 def record_run(state: dict, outcome: str, *, target_sha=None, chat_id=None, detail=None) -> RunRecord:

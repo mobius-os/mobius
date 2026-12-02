@@ -259,6 +259,7 @@ def test_a_started_restart_is_never_started_again_while_waiting(world):
   state, calls = world
   state["status"] = _status(needs_restart=True)
   saved = {"schedule": AutoUpdateSchedule(enabled=True), "pending": record.pending_step("restart", "2" * 40)}
+  record.write_state(saved)
 
   asyncio.run(runner._settle(_Session, saved, runner.RunResult(None, pending=record.pending_step("restarting", "2" * 40))))
   asyncio.run(runner._settle(_Session, saved, runner.RunResult(None, pending=saved["pending"])))
@@ -305,6 +306,28 @@ def test_turning_the_schedule_off_hands_a_waiting_restart_back(world):
 
   assert saved["pending"] is None and saved["last_run"]["outcome"] == "turned_off"
   assert ("restart",) not in calls and not any(call[0] == "notify" for call in calls)
+
+
+def test_a_schedule_saved_during_a_run_is_not_lost(world, monkeypatch):
+  state, calls = world
+  record.write_state({"schedule": AutoUpdateSchedule(enabled=True), "last_handled": None})
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+
+  async def apply_while_owner_turns_off(db, **plan):
+    # The owner switches automatic updates off while the apply is running.
+    record.save_schedule(AutoUpdateSchedule(enabled=False))
+    return {"state": "restart_needed"}
+
+  monkeypatch.setattr(runner.platform_update, "apply_platform_update", apply_while_owner_turns_off)
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  # The off switch survives the run's final write, and the restart the run
+  # would have waited for is handed back to the owner instead of going ahead.
+  assert saved["schedule"].enabled is False
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "turned_off"
+  assert ("restart",) not in calls
 
 
 def test_a_prepared_update_is_finished_at_the_next_run_not_skipped(world):

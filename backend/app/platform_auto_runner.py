@@ -21,8 +21,8 @@ from app import (
 )
 from app.platform_auto_schedule import AutoUpdateSchedule, due_slot
 from app.platform_auto_update import (
-  OUTCOMES, PendingStep, iso, now, parse_time, pending_step, read_state,
-  record_run, write_state,
+  OUTCOMES, PendingStep, claim_slot, now, parse_time, pending_step, read_state,
+  record_run, update_state,
 )
 from app.run_state import running_chat_ids
 
@@ -67,22 +67,35 @@ async def tick(session_factory) -> None:
     slot = due_slot(state["schedule"], now(), parse_time(state.get("last_handled")))
     if slot is None:
       return
-    state["last_handled"] = iso(slot)
-    await asyncio.to_thread(write_state, state)
+    await asyncio.to_thread(claim_slot, slot)
     result = await run_update(session_factory, state["schedule"], state.get("owed_restart"))
   await _settle(session_factory, state, result)
 
 
-async def _settle(session_factory, state: dict, result: RunResult) -> None:
+async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
   # Later ticks keep watching a started restart; only the move into it starts one.
-  was_restarting = (state.get("pending") or {}).get("stage") == "restarting"
-  state["pending"] = result.pending
-  # A postponed restart stays owed to its release until the next run retries it.
-  state["owed_restart"] = result.target_sha if result.outcome == "restart_postponed" else None
-  if result.outcome is not None:
-    record_run(state, result.outcome, target_sha=result.target_sha,
-               chat_id=result.chat_id, detail=result.detail)
-  await asyncio.to_thread(write_state, state)
+  was_restarting = (snapshot.get("pending") or {}).get("stage") == "restarting"
+  applied: dict = {}
+
+  def commit(state: dict) -> None:
+    # The run read the record minutes ago; keep whatever the owner saved since
+    # (schedule, last_handled) and write back only the fields the run owns.
+    res = result
+    if (res.pending and res.pending["stage"] in ("restart", "agent")
+        and not state["schedule"].enabled):
+      # The owner turned the schedule off during the run: hand the waiting
+      # step back, so Settings' own Restart and Finish controls take over.
+      res = RunResult("turned_off", res.pending["target_sha"], res.pending["chat_id"])
+    state["pending"] = res.pending
+    # A postponed restart stays owed to its release until the next run retries it.
+    state["owed_restart"] = res.target_sha if res.outcome == "restart_postponed" else None
+    if res.outcome is not None:
+      record_run(state, res.outcome, target_sha=res.target_sha,
+                 chat_id=res.chat_id, detail=res.detail)
+    applied["result"] = res
+
+  state = await asyncio.to_thread(update_state, commit)
+  result = applied["result"]
   if result.outcome is not None and OUTCOMES[result.outcome].title:
     await _notify(session_factory, state["last_run"])
   if result.pending and result.pending["stage"] == "restarting" and not was_restarting:
