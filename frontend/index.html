@@ -46,11 +46,9 @@
     <!-- No font preloads: the default --font is the platform's own UI font,
          which needs no download. The @font-face rules above stay for owner
          themes that name Inter or JetBrains Mono; those load on demand. -->
-    <!-- KaTeX CSS is self-hosted under the stable /vendor/katex/ alias (built
-         into the image by the Dockerfile), so a KaTeX bump never edits this
-         file. Its JS is an on-demand application chunk, loaded only when a
-         chat actually contains mathematical content. -->
-    <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+    <!-- KaTeX's stylesheet and script both load on demand with the first
+         mathematical content (src/components/ChatView/markdown/math.js), so
+         a chat without math never blocks first paint on them. -->
     <title>Möbius</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <!-- The exact embedded-chat route is intentionally frameable below an

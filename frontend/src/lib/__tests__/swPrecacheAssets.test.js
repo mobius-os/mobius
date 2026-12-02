@@ -9,6 +9,7 @@ import {
   RETAINED_RUNTIME_ASSETS,
   retainedAssetPrecacheUrl,
 } from '../../sw-precache-assets.js'
+import { KATEX_STYLESHEET } from '../../components/ChatView/markdown/math.js'
 
 const packageJson = JSON.parse(readFileSync(
   new URL('../../../package.json', import.meta.url),
@@ -91,6 +92,11 @@ test('precache versions match the package graph and the shell has one bitmap log
 test('the shell loads KaTeX CSS through the stable alias, never a pinned version', () => {
   // The image ships only the current versioned folder plus the alias, so a
   // version literal here would 404 after the next KaTeX bump.
-  assert.match(shellHtml, /href="\/vendor\/katex\/katex\.min\.css"/)
+  assert.equal(KATEX_STYLESHEET, '/vendor/katex/katex.min.css')
   assert.doesNotMatch(shellHtml, /vendor\/katex@/)
+})
+
+test('KaTeX CSS is not render-blocking in the shell document', () => {
+  // Loaded with the KaTeX chunk on the first mathematical content instead.
+  assert.doesNotMatch(shellHtml, /<link[^>]+katex/i)
 })
