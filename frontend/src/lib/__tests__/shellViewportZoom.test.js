@@ -30,18 +30,35 @@ function viewportContent(html) {
   return html.match(/<meta name="viewport" content="([^"]+)"/)?.[1] || ''
 }
 
-test('desktop density belongs to the shell and never scales standalone apps', () => {
-  assert.match(shellCss, /@media \(min-width: 1024px\)[\s\S]*:root\s*\{[\s\S]*zoom:\s*0\.9/)
+test('desktop density comes from whole-pixel build output, never a document zoom', async () => {
+  assert.doesNotMatch(shellCss, /:root\s*\{[^}]*zoom:/)
   assert.doesNotMatch(indexCss, /:root\s*\{[^}]*zoom:/)
+  const { scalePx } = await import('../../../scripts/postcss-desktop-density.mjs')
+  assert.equal(scalePx('14px'), '13px')
+  assert.equal(scalePx('1rem'), '14px')
+  assert.equal(scalePx('1px solid'), '1px solid')
+  assert.equal(scalePx('0.5px 0'), '0.5px 0')
+  assert.equal(scalePx('calc(2.5rem + 1px)'), 'calc(36px + 1px)')
+  assert.equal(scalePx('-10px'), '-9px')
+  // Even box sizes stay even so a centred glyph never lands on a half pixel.
+  assert.equal(scalePx('28px', 0.9, { even: true }), '26px')
+  assert.equal(scalePx('40px', 0.9, { even: true }), '36px')
+  assert.equal(scalePx('15px', 0.9, { even: true }), '14px')
 })
 
-test('WebKit pane-filling app frames cancel the desktop density so apps fill their pane', () => {
-  const rule = shellCss.match(
-    /@supports \(hanging-punctuation: first\)\s*\{([\s\S]*?zoom:\s*calc\(1 \/ 0\.9\);)/,
-  )?.[1] || ''
-  for (const frame of ['iframe.canvas', '.artifact-preview__frame', '.shared-app__frame']) {
-    assert.ok(rule.includes(frame), `missing WebKit counter-zoom for ${frame}`)
-  }
+test('desktop density copies follow their rule and skip phone-only and keyframe rules', async () => {
+  const { default: postcss } = await import('postcss')
+  const { default: desktopDensity } = await import('../../../scripts/postcss-desktop-density.mjs')
+  const css = [
+    '.a { padding: 10px; color: red } .b { padding: 20px }',
+    '@media (max-width: 767px) { .phone { margin: 10px } }',
+    '@keyframes k { from { left: 10px } }',
+  ].join('\n')
+  const out = (await postcss([desktopDensity()]).process(css, { from: undefined })).css
+  assert.match(out, /\.a \{ padding: 10px; color: red \}\s*@media \(min-width: 1024px\) \{\s*\.a \{ padding: 9px \}/)
+  assert.ok(out.indexOf('padding: 18px') < out.indexOf('.phone'), 'each copy sits right after its rule')
+  assert.doesNotMatch(out, /margin: 9px/)
+  assert.doesNotMatch(out, /left: 9px/)
 })
 
 test('browser pinch cannot scale the shell chrome and active app together', () => {

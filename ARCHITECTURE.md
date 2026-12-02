@@ -465,30 +465,23 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 
 ### Desktop density and coordinate spaces
 
-Desktop web (the `min-width: 1024px` shell) intentionally uses document-level
-`zoom: 0.9`; narrower layouts stay at `1`. Scaling the whole interface is both
-more complete and easier to maintain than hundreds of component-specific font,
-spacing, hit-area, and pane overrides.
+Desktop web (the `min-width: 1024px` shell) is denser than phones: every
+length reads at 0.9 of its phone size. That density is generated at build time,
+not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
+follows each CSS rule that sets px or rem lengths with a `min-width: 1024px`
+copy whose lengths are scaled by 0.9 and rounded to whole pixels (box sizes to
+even pixels so centred glyphs stay centred; hairlines never drop below 1px).
+Text and edges therefore land on whole pixels and render as crisply as other
+desktop apps, where the old `zoom: 0.9` painted fractional sizes. Rules that
+can never match desktop (max-width below 1024px, touch-only) and keyframes are
+left alone. The few desktop sizes owned by JavaScript follow the same factor:
+the sidebar widths in `useDesktopSidebar.js` and the pane tier thresholds in
+`paneModel.js`.
 
-Author zoom creates one boundary. Painted pointer/touch coordinates, DOMRects,
-and VisualViewport measurements are in **client space**; element client/offset/
-scroll dimensions and CSS lengths are in unscaled **layout space**. Custom JavaScript
-that crosses this boundary uses `frontend/src/lib/layoutSpace.js`: capture the
-owning space once, convert layout geometry once, then keep models and writes in
-layout space. Gesture slop, swipe, and dismiss thresholds intentionally remain
-physical client pixels so density does not change how far a finger must travel.
-
-Do not replace the root zoom with `transform: scale(...)`: transforms do not
-relayout the viewport and reintroduce gutters, clipping, and hit-test problems.
-Do not pass shell density into mini-app frames; the browser maps a scaled host
-frame into each app's native document. WebKit is the exception: it paints that
-document at the host zoom without enlarging the frame's viewport, so an app
-covers only 90% of its pane. Pane-filling app and project-preview frames cancel
-the density under a WebKit-only `@supports` in `Shell.css`. `currentCSSZoom` is
-preferred, with the document root's computed zoom as the older-browser
-fallback. The document root uses offset geometry because its client dimensions
-can remain painted-size under author zoom. Layout-space unit tests and the
-desktop-density browser test protect this policy.
+Mini-app frames are not scaled: apps render at their own native size.
+`frontend/src/lib/layoutSpace.js` still converts client and layout space when a
+document zoom is present (browser or embedder zoom), so custom geometry code
+keeps using it rather than assuming the two spaces match.
 
 ### Top-level components (`frontend/src/components/`)
 

@@ -1485,9 +1485,17 @@ function layoutPair(aId, bId, dir, ratio, box, withDivider, splitId) {
 
 // The mode a content box of {w, h} affords. Both dimensions must clear a
 // threshold; otherwise it falls to the phone stack (design §4).
+// The tiers were tuned in the desktop shell's old zoomed layout space; at
+// whole-pixel desktop density (from 1024px) the same tiers sit at 0.9 of
+// those values on screen, so desktop switches where it always did.
+function tierScale() {
+  return typeof window !== 'undefined' && window.matchMedia?.('(min-width: 1024px)').matches ? 0.9 : 1
+}
+
 export function modeForRect({ w, h } = {}) {
-  const width = Number(w) || 0
-  const height = Number(h) || 0
+  const scale = tierScale()
+  const width = (Number(w) || 0) / scale
+  const height = (Number(h) || 0) / scale
   if (width >= WIDE_MIN_W && height >= WIDE_MIN_H) return 'wide'
   if (width >= COMPACT_MIN_W && height >= COMPACT_MIN_H) return 'compact'
   return 'phone'

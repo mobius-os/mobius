@@ -1879,7 +1879,7 @@ test.describe('Desktop sidebar navigation', () => {
     ])
   })
 
-  test('desktop web keeps 90% density while tablet and phone stay native', async ({ page }) => {
+  test('desktop web, tablet and phone render without a document zoom (desktop density is built in)', async ({ page }) => {
     await setupDesktop(page)
 
     const readDensity = () => page.evaluate(() => {
@@ -1899,7 +1899,7 @@ test.describe('Desktop sidebar navigation', () => {
     })
 
     for (const { label, size, ratio } of [
-      { label: 'desktop boundary', size: { width: 1024, height: 800 }, ratio: 0.9 },
+      { label: 'desktop boundary', size: { width: 1024, height: 800 }, ratio: 1 },
       { label: 'below desktop', size: { width: 1023, height: 800 }, ratio: 1 },
       { label: 'phone', size: { width: 390, height: 844 }, ratio: 1 },
     ]) {
@@ -3162,7 +3162,7 @@ test.describe('Drawer close paths converge through handleBack', () => {
     await expect(drawer).not.toHaveClass(/drawer--resizing/)
     const settledWidth = await drawer.evaluate(element => ({
       client: element.getBoundingClientRect().width,
-      stored: Number(localStorage.getItem('mobius:desktop-sidebar-width:v1')),
+      stored: Number(localStorage.getItem('mobius:desktop-sidebar-width:v2')),
     }))
     const paintScale = startWidth.client / startWidth.layout
     expect(settledWidth.client).toBeCloseTo(startWidth.client + 48, 0)
