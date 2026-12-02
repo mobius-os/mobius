@@ -12,9 +12,11 @@ owner-scoped surface = define a sub-router in this file and
 import functools
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -166,17 +168,53 @@ router = APIRouter()
 settings_router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
+# A CLI reports a different version only when its executable changes, so a
+# probe's answer is kept for that exact executable: its PATH entry, resolved
+# file, inode, size and mtime. An in-place upgrade replaces or rewrites that
+# file (or moves the link), so the next read probes again. Failed probes are
+# not kept. The lock lets concurrent Settings reads share one probe.
+_cli_versions: dict[str, tuple[tuple, str]] = {}
+_cli_versions_lock = threading.Lock()
+
+
+def _cli_executable_identity(path: str) -> tuple | None:
+  try:
+    resolved = os.path.realpath(path)
+    current = os.stat(resolved)
+  except OSError:
+    return None
+  return (
+    path, resolved, current.st_dev, current.st_ino, current.st_size,
+    current.st_mtime_ns,
+  )
+
+
 def _cli_version(cmd: str) -> str | None:
   """Best-effort installed version of a CLI, or None if unavailable.
 
   Resolves the binary on PATH first so we never shell out blind, then
-  runs `<cmd> --version` under a short timeout. Every failure mode — the
-  binary missing, a non-zero exit, a hang, or any OS error — degrades to
-  None so the settings request can't break on a flaky CLI. Returns the
-  trimmed first line of stdout (the CLIs print one line).
+  reuses the version probed for that exact executable or probes it.
   """
-  if shutil.which(cmd) is None:
+  path = shutil.which(cmd)
+  if path is None:
     return None
+  identity = _cli_executable_identity(path)
+  with _cli_versions_lock:
+    known = _cli_versions.get(cmd)
+    if identity is not None and known is not None and known[0] == identity:
+      return known[1]
+    version = _probe_cli_version(cmd)
+    if version is not None and identity is not None:
+      _cli_versions[cmd] = (identity, version)
+    return version
+
+
+def _probe_cli_version(cmd: str) -> str | None:
+  """Run `<cmd> --version` under a short timeout. Every failure mode — a
+  non-zero exit, a hang, or any OS error — degrades to None so the settings
+  request can't break on a flaky CLI. Returns the trimmed first line of
+  stdout (the CLIs print one line).
+  """
   try:
     result = subprocess.run(
       [cmd, "--version"],
@@ -203,9 +241,10 @@ def get_settings_view(
 ) -> dict:
   """Returns which optional integrations are configured.
 
-  `claude_version` / `codex_version` are probed live on each request
-  (the CLIs can be upgraded in place), and are None when the CLI isn't
-  installed or doesn't respond — the UI renders those read-only.
+  `claude_version` / `codex_version` are probed once per installed
+  executable (an in-place upgrade changes it and is probed again, see
+  `_cli_version`), and are None when the CLI isn't installed or doesn't
+  respond — the UI renders those read-only.
   """
   data_dir = get_app_settings().data_dir
   codex_creds = Path(data_dir) / "cli-auth" / "codex" / "auth.json"

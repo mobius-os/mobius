@@ -348,6 +348,68 @@ def test_railway_status_and_check_use_latest_verified_ghcr_target(
   ]
 
 
+def test_railway_passive_status_reuses_the_release_but_check_asks_live(
+  client, auth, monkeypatch,
+):
+  """Settings visits reuse a just-verified release; the owner's explicit
+  "Check for updates" always asks the account service, and the status read
+  after it shows what that check found."""
+  lookups = []
+  releases = iter(["4" * 40, "5" * 40])
+
+  def managed_request(method, suffix, *_args):
+    lookups.append(suffix)
+    sha = next(releases)
+    return {
+      "build_sha": sha, "image_digest": "sha256:" + "e" * 64,
+      "image_ref": "immutable",
+    }
+
+  targets = []
+
+  def status(*, target_sha):
+    targets.append(target_sha)
+    return {
+      "state": "available", "available": True, "needs_restart": False,
+      "activation": classify_activation([]),
+      "current_build_sha": None, "served_sha": None, "image_build_applied": None,
+      "update_contains_image_release": False, "checked_target_sha": target_sha,
+      "installed_release_sha": None, "recorded_upstream_sha": None,
+      "contained_upstream_sha": None, "contained_upstream_committed_at": None,
+      "current_build_committed_at": None, "upstream_checked_at": None,
+      "seed_required": False, "conflict_paths": [], "conflict_chat_id": None,
+      "newer_updates_available": False,
+      "rollback_target_sha": None, "rollback_error": None,
+      "unfinished_update": None,
+    }
+
+  monkeypatch.setattr(
+    "app.routes.platform.platform_activation.deployment_kind", lambda: "railway",
+  )
+  monkeypatch.setattr(deployment_control, "_managed_request", managed_request)
+  monkeypatch.setattr("app.routes.platform.platform_update.platform_status", status)
+  monkeypatch.setattr(
+    "app.routes.platform.platform_update.check_for_updates", status,
+  )
+  monkeypatch.setattr(
+    "app.routes.platform.platform_update.with_update_stall",
+    lambda _db, body: body,
+  )
+
+  assert client.get("/api/platform/status", headers=auth).status_code == 200
+  assert client.get("/api/platform/status", headers=auth).status_code == 200
+  assert client.post("/api/platform/check", headers=auth).status_code == 200
+  assert client.get("/api/platform/status", headers=auth).status_code == 200
+
+  assert lookups == ["release", "release"]
+  assert targets == ["4" * 40, "4" * 40, "5" * 40, "5" * 40]
+
+
+def test_platform_status_requires_owner(client):
+  assert client.get("/api/platform/status").status_code == 401
+  assert client.post("/api/platform/check").status_code in {401, 403}
+
+
 def test_railway_status_does_not_call_unknown_release_current(
   client, auth, monkeypatch,
 ):

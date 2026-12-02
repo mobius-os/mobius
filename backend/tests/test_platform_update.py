@@ -2437,6 +2437,129 @@ def test_status_up_to_date_on_fresh_clone(clone_env):
   assert status["state"] == pu.PlatformUpdateState.UP_TO_DATE.value
 
 
+# --- status read cost: refs once per read, exact-commit facts reused ---------
+
+def _counting_platform_git(monkeypatch) -> list[tuple[str, ...]]:
+  calls: list[tuple[str, ...]] = []
+  real = pu._git
+
+  def counting(*args, **kwargs):
+    calls.append(args)
+    return real(*args, **kwargs)
+
+  monkeypatch.setattr(pu, "_git", counting)
+  return calls
+
+
+def test_one_status_read_resolves_each_ref_once(clone_env, monkeypatch):
+  origin, platform = clone_env
+  calls = _counting_platform_git(monkeypatch)
+
+  pu.platform_status(platform)
+
+  revs = [args for args in calls if args[:3] == ("rev-parse", "--verify", "--quiet")]
+  assert revs, "status reads refs"
+  assert len(revs) == len(set(revs))
+
+
+def test_repeated_status_reads_reuse_commit_facts_but_never_hide_a_restart(
+  clone_env, monkeypatch,
+):
+  """A Settings poll repeats no ancestry or timestamp question about the same
+  exact commits, yet refs are read afresh: an edit loaded after boot still
+  reports the restart it needs on the very next read."""
+  origin, platform = clone_env
+  served = _served_sha(platform)
+  pu.SERVING_SOURCE_FILE.write_text("platform\n")
+  pu.SERVING_SHA_FILE.write_text(served + "\n")
+  calls = _counting_platform_git(monkeypatch)
+
+  first = pu.platform_status(platform)
+  first_calls = len(calls)
+  calls.clear()
+  again = pu.platform_status(platform)
+
+  assert again == first
+  assert first["needs_restart"] is False
+  assert not [args for args in calls if args[:2] == ("merge-base", "--is-ancestor")]
+  # This clone's image id ("test-sha") is no exact commit, so only it is asked.
+  assert [args[-1] for args in calls if args[:2] == ("show", "-s")] == ["test-sha"]
+  assert len(calls) < first_calls
+
+  head = _local_commit(platform, edits={"backend/app/main.py":
+    _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'AFTER_BOOT'")})
+  after = pu.platform_status(platform)
+
+  assert after["state"] == pu.PlatformUpdateState.RESTART_NEEDED.value
+  assert after["needs_restart"] is True
+  assert _served_sha(platform) == head
+
+
+def test_status_sees_a_release_fetched_between_reads(clone_env):
+  origin, platform = clone_env
+  assert pu.platform_status(platform)["available"] is False
+
+  _advance_origin(origin, edits={"backend/app/main.py":
+    _MAIN_PY.replace("LINE_C = 3", "LINE_C = 7")})
+  _git(platform, "fetch", "-q", "origin")
+
+  assert pu.platform_status(platform)["available"] is True
+
+
+def test_ancestry_answers_for_missing_commits_are_asked_again(clone_env, monkeypatch):
+  origin, platform = clone_env
+  base = _git(platform, "rev-parse", "HEAD").stdout.strip()
+  release = _advance_origin(origin, edits={"backend/app/main.py":
+    _MAIN_PY.replace("LINE_C = 3", "LINE_C = 7")})
+
+  assert pu._is_ancestor(platform, base, release) is False  # not fetched yet
+  _git(platform, "fetch", "-q", "origin")
+  assert pu._is_ancestor(platform, base, release) is True
+
+  calls = _counting_platform_git(monkeypatch)
+  assert pu._is_ancestor(platform, base, release) is True
+  assert calls == []
+
+
+def test_ancestry_no_is_asked_again_once_shallow_history_deepens(
+  tmp_path, clone_env,
+):
+  """A shallow clone cannot see ancestry beyond its boundary; once deepened
+  the same exact commits can become related, so a remembered "no" ends with
+  the boundary that produced it."""
+  origin, platform = clone_env
+  base = _git(platform, "rev-parse", "HEAD").stdout.strip()
+  middle = _advance_origin(origin, edits={"backend/app/foo.py": "X = 1\n"})
+  release = _advance_origin(origin, edits={"backend/app/foo.py": "X = 2\n"})
+  seed = _shallow_seed_at(tmp_path, origin, release)
+  _git(seed, "fetch", "-q", "--depth", "1", f"file://{origin}", base)
+
+  assert pu._is_ancestor(seed, base, release) is False
+  assert pu._is_ancestor(seed, base, release) is False
+  _git(seed, "fetch", "-q", "--unshallow", f"file://{origin}", "main")
+
+  assert pu._is_ancestor(seed, base, release) is True
+  assert pu._is_ancestor(seed, middle, release) is True
+
+
+def test_commit_timestamps_of_exact_commits_are_reused(clone_env, monkeypatch):
+  origin, platform = clone_env
+  head = _git(platform, "rev-parse", "HEAD").stdout.strip()
+  calls = _counting_platform_git(monkeypatch)
+
+  first = pu._commit_timestamp(platform, head)
+  assert pu._commit_timestamp(platform, head) == first
+  assert pu._commit_timestamp(platform, "0" * 40) is None
+  assert pu._commit_timestamp(platform, "0" * 40) is None
+
+  shows = [args for args in calls if args[:2] == ("show", "-s")]
+  assert shows == [
+    ("show", "-s", "--format=%cI", head),
+    ("show", "-s", "--format=%cI", "0" * 40),
+    ("show", "-s", "--format=%cI", "0" * 40),
+  ]
+
+
 # --- check_for_updates: the on-demand fetch behind "Check for updates" -------
 
 def test_check_for_updates_fetches_then_reports_available(clone_env):

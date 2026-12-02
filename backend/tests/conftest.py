@@ -147,6 +147,19 @@ def _fresh_update_discovery():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_status_reuse():
+  """Settings reads reuse a recent release lookup, probed CLI versions and
+  facts fixed by exact commit ids. Tests stub each of those sources
+  differently, so each test starts without an earlier test's answers."""
+  from app import deployment_control, platform_update
+  from app.routes import settings as settings_routes
+  deployment_control._reset_release_cache_for_tests()
+  platform_update._ancestry_cache.clear()
+  platform_update._commit_timestamps.clear()
+  settings_routes._cli_versions.clear()
+
+
+@pytest.fixture(autouse=True)
 def real_end_orphaned_hosts(monkeypatch):
   """Keep the app lifespan's boot sweep from ending processes outside the test.
 
