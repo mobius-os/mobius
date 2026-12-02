@@ -6401,10 +6401,11 @@ def _prepared_finish_plan_id(
   repo: Path, record: PreparedUpdate, episode: str, current_sha: str,
 ) -> str:
   evidence = app_git.overlay_evidence_fingerprint(repo)
-  return _update_plan_id(
-    current_sha, record["target"], record["image_digest"],
-    evidence=f"{evidence}\0prepared-finish\0{episode}",
-  )
+  if record["requires_image"]:
+    evidence += f"\0prepared-finish\0{episode}"
+  # Restart-only reviews still use the ordinary Apply-plan contract;
+  # only replacement dispatch consumes a prepared publication identity.
+  return _update_plan_id(current_sha, record["target"], record["image_digest"], evidence=evidence)
 
 
 def reviewed_prepared_replacement(
@@ -6705,6 +6706,7 @@ async def apply_platform_update(
   repo: Path = PLATFORM_REPO,
   allow_image_activation: bool = False,
   verify_admission: Callable[[], Awaitable[None]] | None = None,
+  verify_local_admission: Callable[[], None] | None = None,
 ) -> PlatformApplyResult:
   """Complete an admitted Apply transaction even if its HTTP client leaves.
 
@@ -6723,6 +6725,7 @@ async def apply_platform_update(
     repo=repo,
     allow_image_activation=allow_image_activation,
     verify_admission=verify_admission,
+    verify_local_admission=verify_local_admission,
     started=started,
   ))
   try:
@@ -6760,6 +6763,7 @@ async def _apply_platform_update_guarded(
   repo: Path = PLATFORM_REPO,
   allow_image_activation: bool = False,
   verify_admission: Callable[[], Awaitable[None]] | None = None,
+  verify_local_admission: Callable[[], None] | None = None,
   started: asyncio.Event,
 ) -> PlatformApplyResult:
   """Owner-triggered reconcile with an explicit activation remainder.
@@ -6782,6 +6786,7 @@ async def _apply_platform_update_guarded(
       repo=repo,
       allow_image_activation=allow_image_activation,
       require_no_replacement=verify_admission is not None,
+      verify_local_admission=verify_local_admission,
     )
 
 
@@ -6794,6 +6799,7 @@ def _apply_platform_update_sync(
   repo: Path,
   allow_image_activation: bool,
   require_no_replacement: bool = False,
+  verify_local_admission: Callable[[], None] | None = None,
 ) -> PlatformApplyResult:
   """Own reconcile through terminal progress under one cross-process lock."""
   with _reconcile_flock():
@@ -6803,6 +6809,8 @@ def _apply_platform_update_sync(
         # A reviewed cutover binds under this same lock before it dispatches.
         # Cover the window between reading its status and taking this lock.
         raise PlatformUpdateError("update_operation_bound")
+    if verify_local_admission is not None:
+      verify_local_admission()
     _set_update_progress(
       PlatformUpdatePhase.PREPARING,
       plan_id=plan_id,

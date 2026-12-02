@@ -859,9 +859,7 @@ async def _replacement_state_for_source_write() -> str:
   return status.get("state", "idle")
 
 
-async def ensure_source_apply_allowed() -> None:
-  """Check deployment state at Apply admission, not when the review opens."""
-  state = await _replacement_state_for_source_write()
+def _require_source_apply_idle(state: str) -> None:
   if state in (_ACTIVE_STATES | _UNRESOLVED_STATES):
     raise DeploymentControlError(
       "recovery_required" if state in _UNRESOLVED_STATES else "already_running",
@@ -870,6 +868,19 @@ async def ensure_source_apply_allowed() -> None:
       "Wait for the container replacement to finish before applying a source update.",
       status_code=409,
     )
+
+
+async def ensure_source_apply_allowed() -> None:
+  """Check deployment state at Apply admission, not when the review opens."""
+  _require_source_apply_idle(await _replacement_state_for_source_write())
+
+
+def ensure_local_source_apply_allowed() -> None:
+  """Called with the source lock held, shared with the host's queue writer."""
+  if platform_activation.deployment_kind() != "self_hosted":
+    return
+  if _status_path().is_file() or (_inbox_dir() / "request.json").exists():
+    _require_source_apply_idle(_read_host_status().get("state", "idle"))
 
 
 async def ended_operation_for_cancel(episode: str | None = None) -> dict | None:

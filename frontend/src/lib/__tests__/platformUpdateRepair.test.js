@@ -113,6 +113,7 @@ test('repair handoff carries evidence and preserves review, skill ownership and 
   assert.match(prompt, /update-preview\?intent=finish/)
   assert.match(prompt, /never offers a newer one/i)
   assert.match(prompt, /\/api\/platform\/rebuild/)
+  assert.match(prompt, /restart-only `operation: finish` preview, use the restart card directly; do not POST it to Apply/)
   assert.match(prompt, /Never use a plain restart in place of the rebuild/)
   assert.match(prompt, /existing update controller/i)
   assert.ok(prompt.includes('    "error":'))

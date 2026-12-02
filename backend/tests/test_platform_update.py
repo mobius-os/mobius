@@ -2933,6 +2933,17 @@ async def test_apply_conflict_waits_for_owner_before_opening_chat(
   assert flag["paths"] == ["backend/app/main.py"]
 
 
+def test_prepared_restart_review_keeps_the_ordinary_plan_contract(clone_env):
+  origin, platform = clone_env
+  _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert not pu.read_prepared_update()["requires_image"]
+  review = pu.prepared_update_preview(platform)
+  assert review["operation"] == "finish" and review["target_sha"] == target
+  plan = {key: review[key] for key in ("plan_id", "current_sha", "target_sha", "image_digest")}
+  pu._validate_update_plan(platform, **plan)
+
+
 def test_prepared_finish_review_does_not_match_an_identical_republication(clone_env):
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)

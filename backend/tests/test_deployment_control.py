@@ -2394,6 +2394,37 @@ async def test_stranded_railway_cancel_never_guesses_when_old_binding_has_no_pro
 
 
 @pytest.mark.asyncio
+async def test_apply_rechecks_the_host_inbox_after_acquiring_the_source_lock(tmp_path, monkeypatch):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  updater = dc.platform_update
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(updater, "RECONCILE_LOCK", tmp_path / "reconcile.lock")
+  monkeypatch.setattr(updater, "UPDATE_PROGRESS_PATH", tmp_path / "progress.json")
+  monkeypatch.setattr(updater, "PREPARED_UPDATE_PATH", tmp_path / "no-prepared-record")
+  monkeypatch.setattr(updater, "_set_update_progress",
+                      lambda *_args, **_kw: pytest.fail("Apply must not start writing progress"))
+
+  def publish_unbound_request():
+    # The host bridge takes the same lock but does not bind a prepared update.
+    with updater._reconcile_flock():
+      (inbox / "request.json").write_text(json.dumps({
+        "version": 1, "expected_sha": "a" * 40, "nonce": "e" * 32,
+      }), encoding="utf-8")
+
+  async def first_status_read():
+    await dc.ensure_source_apply_allowed()
+    await asyncio.to_thread(publish_unbound_request)
+
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await updater.apply_platform_update(
+      None, plan_id="a" * 64, current_sha="1" * 40, target_sha="2" * 40, repo=tmp_path,
+      verify_admission=first_status_read, verify_local_admission=dc.ensure_local_source_apply_allowed,
+    )
+  assert exc.value.code == "already_running"
+  assert (inbox / "request.json").exists()
+
+
+@pytest.mark.asyncio
 async def test_apply_refuses_a_legacy_request_claimed_during_status_read(tmp_path, monkeypatch):
   from pathlib import Path
 

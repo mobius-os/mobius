@@ -295,6 +295,7 @@ async def apply_platform_update(
       target_sha=request.target_sha,
       image_digest=request.image_digest,
       verify_admission=deployment_control.ensure_source_apply_allowed,
+      verify_local_admission=deployment_control.ensure_local_source_apply_allowed,
     )
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(

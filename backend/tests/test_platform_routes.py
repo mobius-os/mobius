@@ -101,6 +101,7 @@ def test_apply_forwards_exact_reviewed_plan(client, auth, monkeypatch):
 
   assert res.status_code == 200
   assert captured.pop("verify_admission") is deployment_control.ensure_source_apply_allowed
+  assert captured.pop("verify_local_admission") is deployment_control.ensure_local_source_apply_allowed
   assert captured == {**body, "image_digest": None}
   assert res.json()["upstream_commit"] == body["target_sha"]
 
