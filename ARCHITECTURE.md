@@ -1754,7 +1754,10 @@ and each settlement that reaches the agent is one hidden continuation whose
 `owner_answers` (each with the request as asked and the option ids chosen)
 the transcript draws as the answered block, greyed, where it was asked. Only
 the owner settles
-an approval, restart or secret.
+an approval, restart or secret. On an approval and a one-choice question a
+picked option is the whole answer (a pick sent with text or files is refused),
+and a pressed restart reads as restarted once the activation check sees its
+restart happen.
 
 Only `pending_question_id` bars: a key card, a card saved by an earlier
 release, a native provider question; every admission and recovery guard reads

@@ -197,11 +197,13 @@ open.
   read-only in its row, sent files as read-only chips), and the turn the
   answer starts writes below the asking message. That answer's hidden
   continuation is the record: the block's own components draw it read-only in
-  the same place and size (its Submit shown disabled as "Submitted"), with the
-  entries not answered there folded into one "N more asked, not answered
-  here" line in the tool-call style. An answer sent while a run was writing
-  below the block keeps its record where the block was then
-  (`answered_during_run`).
+  the same place and size (its Submit's place holding a quiet "Submitted"),
+  with the entries not answered there folded into one "N more asked, not
+  answered here" line in the tool-call style. An answer sent while a run was
+  writing below the block keeps its record where the block was then
+  (`answered_during_run`). Submitting moves nothing: the asking message's
+  footer keeps its line until the started turn's Thinking row takes its place
+  in the same frame (`replyFooters`, `thinkingShown`).
 - **A chat message instead, or a turn the owner did not start.** When the
   owner sends a chat message (from the composer, queued or steering) while the
   block is offered, or a turn starts that is not the owner's answer on it (a
@@ -216,23 +218,52 @@ open.
   block in the new last message, with the picks, typed text and files of
   entries that were already drafted; the line or record stays where the
   earlier block was. Requests the agent resolved or withdrew are simply not in
-  it. Drafts are kept per request id and revision.
+  it. Drafts are kept per request id and revision. While a run is in progress
+  in a view, its block draws only the requests that were open when that run
+  began there (`ownerRequestsDrawn`); one the turn's end shows just before its
+  `done` arrives is first drawn at the end of the reply that asked it, never
+  where the block held its place during the run. A view places nothing before
+  it has read the conversation, so a chat opened mid-turn draws the block by
+  its own rows.
 - **Draft rescue.** An entry with typed text or attached files that closes by
   anything other than this view's own submit (another tab or participant, the
   agent resolving or withdrawing it) moves that text, after what is already
   there, and the files into the chat's message box once a second read of the
   list confirms it closed; focus follows only from the entry the owner was in.
   An answer whose response was lost is never moved.
-- **Look.** Inside one thin rounded outline, each option is a numbered row
-  between hairlines; a chosen row's label turns bold and its number fills with
-  the text colour, never the accent. An agent's trailing "(Recommended)" is
-  shown as a quiet tag after the label (display only: the stored label and the
-  answer sent keep it). The owner's own reply is the last numbered row
-  ("Something else…", or alone for a free-text question), with the paperclip
-  at its end. One neutral Submit button sits at the bottom right and says what
-  it sends ("Submit 2 of 4 answers"). An approval's kind label is neutral, a
-  restart is one option row, Restart now. A tapped choice takes focus itself,
-  so it never raises a phone keyboard the owner had put away.
+- **Look.** Inside one thin rounded outline, raised a little above the page
+  while it is open (an opaque edge brighter than the page, a faint wash in
+  dark mode, a soft shadow; the record stays flat), each option is a numbered
+  row between hairlines. The number sits in a chip of its question's shape:
+  round for one choice (approvals and restarts included), square for several,
+  where a chosen chip shows a tick and the entry says "Select all that apply".
+  A chosen row's label turns bold and its chip fills with the text colour,
+  never the accent. An agent's trailing "(Recommended)" is shown as a quiet
+  tag after the label (display only: the stored label and the answer sent
+  keep it). The owner's own reply is the last numbered row ("Something
+  else…", or alone for a free-text question), with the paperclip at its end;
+  sent with no file, the paperclip keeps its box but is not drawn. One
+  neutral Submit button, 36px tall (a 44px target on touch screens), sits at
+  the bottom right and says what it sends ("Submit 2 of 4 answers"). An
+  approval's kind label is neutral, a restart is one option row, Restart now.
+  A tapped choice takes focus itself, so it never raises a phone keyboard the
+  owner had put away.
+- **Pick or type.** On an approval, a restart and a one-choice question the
+  answer is one picked option or the owner's reply (typed text and files),
+  never both: typing or attaching clears the pick, and a pick sets a reply
+  with content aside on one line, muted and struck, unsent ("Not sent: an
+  option is picked. Type here to send this reply instead."); once the pick is
+  sent or Restart now pressed, a reply set aside moves to the message box. A
+  several-choice question takes picks and a reply together.
+- **Files.** Each question and approval entry's paperclip is a `<label>` of
+  one file input the chat view owns (`ownerAnswerFiles.jsx`), so the browser
+  opens the chooser by its own activation, and a file chosen while the block
+  moved, stepped aside or was drawn again (a phone's chooser puts the page in
+  the background) lands on its entry by request id and revision, or in the
+  message box when that entry can no longer take it. An open chooser holds
+  the block. A chooser the browser closes by itself at once (within 300 ms,
+  the window never losing focus: Chrome with a file dialog already pending
+  out of sight) is said on its entry, with what still works.
 - **Scroll.** While the owner works in an entry (a press or focus on it) the
   chat holds their place on that entry, so a reply streamed nearby, a helper
   result, or an entry added or settled around it never moves it on screen.
@@ -328,7 +359,18 @@ the shared Submit sends a picked Restart now as a press, never as an answer.
 dispatches only on that commit; a repeat finds the recorded press. Written
 text settles it without restarting and withdraws the wait; so does a
 withdrawal. A later ready boot settles an open restart request; a Stop
-cancels an unpressed wait and the request stays offered.
+cancels an unpressed wait and the request stays offered. A press records the
+answer record it is shown in (`recorded_in`: the record of answers sent from
+the same block just before, while that is still the latest input and lists
+the restart as not answered; otherwise none), and the chat detail draws it
+there (`project_restart_records`), or on the activation continuation when it
+was pressed alone, as "requested" until the restart happened. The activation
+check settles a pressed request in the commit that marks its wait met or
+failed (`stage_activation_settled`), so the press then reads as restarted
+everywhere (`activated` or `activation_uncertain`, `pressed: true`), and a
+repeat press after the restart still never dispatches. When a planned-restart
+recovery already resumed the interrupted turn, the activation result is
+queued ahead of later input and steered into that turn rather than dropped.
 
 **Secret.** The turn end that shows it creates its one private receipt
 (`SavedSecureInput`, keyed by the request id). Values go only to
@@ -356,6 +398,8 @@ one table, `owner_input_requests`; no existing column changes.
 | Two requests are told apart even with one prompt | answers keyed by request id | `test_duplicate_prompts_from_concurrent_edits_answer_by_id` |
 | An approval is granted only by an explicit option | option ids and text apart; one id of its own options | `test_an_approved_action_completes_only_after_the_owner_chose`, `test_text_typed_beside_picks_is_kept_apart_from_them` |
 | A restart is dispatched at most once | the wait's approval commits with the answer; a repeat finds it | `test_restart_now_dispatches_once_and_settles_the_request`, `test_restart_dispatches_once`, `test_a_press_whose_commit_never_landed_can_be_pressed_again_once` |
+| A reply never grants an approval | on an approval and a one-choice question a pick is the whole answer; a pick with text or files is `answer_invalid` | `test_a_pick_sent_with_a_reply_is_refused_where_one_excludes_the_other`, `test_a_restart_reply_never_carries_a_pick` |
+| A pressed restart reads as restarted once it happened | the activation check settles the press in the wait's commit | `test_the_ready_boot_a_press_caused_reads_it_as_restarted`, `test_a_press_after_answers_from_its_block_is_shown_in_their_record`, `test_attached_activation_is_steered_into_the_running_recovery` |
 | One activation wait per restart request | wait id is the request id | `test_a_restart_request_binds_its_one_wait_to_the_boot_current_when_shown` |
 | Sealed values delivered once, never recorded | one receipt per request, claimed once | `test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_runs_once`, `test_secret_value_stays_only_in_consumer`, `test_a_secret_is_never_answered_in_plain_text` |
 | The owner is pushed once per new revision | `shown_revision` compared at turn end | `test_turn_end_notifies_only_new_revisions`, `test_an_unchanged_republish_does_not_push_again_but_a_revision_does` |
@@ -375,12 +419,13 @@ one table, `owner_input_requests`; no existing column changes.
   reconcile signal and their next runtime read, not the chat stream. A
   secret's sealed submit and Cancel accept any participant that can read the
   chat, as legacy sealed cards did (so an agent can submit a value it holds).
-  A restart press leaves no answered record:
-  it starts no turn, and the activation continuation after the ready boot
-  reports it. The file input lives inside the block, so a file chosen while
-  the block steps aside or is redrawn (the chooser open across a turn's start
-  or end) can be lost. Rolling back across this change while secret requests are
-  open is unsupported.
+  A restart press starts no turn: it is drawn in the record of the
+  answers sent with it or on the activation continuation, so a tab opened
+  between a lone press and its restart shows nothing about the press until
+  that continuation. A file dropped onto a question entry is not taken by it
+  (a drop on the chat goes to the message box); the paperclip and paste are
+  the ways to attach. Rolling back across this change while secret requests
+  are open is unsupported.
 - **Covered.** Answers while a run is active; concurrent adds of one key; a
   lost `add` response retried; a turn end's commit failing (the next turn end
   shows them); a submission naming a revised request; caps on open requests
