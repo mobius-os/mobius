@@ -817,6 +817,8 @@ def test_full_access_gate_sits_on_exactly_these_routes():
 
   found = set()
   for route in api_routes():
+    if not getattr(route, "methods", None):
+      continue  # a WebSocket route: the gate guards HTTP methods only
     if uses(route.dependant) or "require_owner_or_full_access_control(" in inspect.getsource(route.endpoint):
       found |= {(method, route.path) for method in route.methods}
   assert found == {

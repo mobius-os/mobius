@@ -543,3 +543,14 @@
   color: var(--muted);
 }
 .qcard .settings-keys__paste { margin-top: 8px; }
+
+/* The Unlock card's note that Möbius, not the agent, drew it (KeyUnlockDetails.jsx). */
+.qcard__unlock-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.qcard__unlock-note svg {
+  flex: none;
+  margin-top: 3px;
+}

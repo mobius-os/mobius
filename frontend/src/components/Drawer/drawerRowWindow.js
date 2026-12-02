@@ -1,6 +1,11 @@
 /* Constant-size drawer windowing for the mixed Recent list. */
 
+import { dpx } from '../../lib/desktopDensity.js'
+
 export const DRAWER_ROW_HEIGHT = 40
+// The on-screen row height: the CSS row is 40px, or its whole-pixel desktop
+// density copy (36px) inside the dense shell. Spacers must match it exactly.
+export const drawerRowHeight = () => dpx(DRAWER_ROW_HEIGHT, { even: true })
 export const DRAWER_ROW_OVERSCAN = 8
 export const DRAWER_INITIAL_WINDOW_ROWS = 48
 
@@ -44,9 +49,9 @@ export function drawerRowWindow({
   const count = boundedTotal(total)
   if (count === 0) return { start: 0, end: 0 }
   const localTop = Math.max(0, (Number(scrollTop) || 0) - (Number(sectionTop) || 0))
-  const visibleStart = Math.floor(localTop / DRAWER_ROW_HEIGHT)
+  const visibleStart = Math.floor(localTop / drawerRowHeight())
   const viewportRows = Math.ceil(
-    Math.max(DRAWER_ROW_HEIGHT, Number(viewportHeight) || 0) / DRAWER_ROW_HEIGHT,
+    Math.max(drawerRowHeight(), Number(viewportHeight) || 0) / drawerRowHeight(),
   )
   // Move the React window in overscan-sized buckets instead of replacing one
   // row at every 40px boundary. The bucket still retains a full overscan band
@@ -90,8 +95,8 @@ export function drawerRowWindowForIndex(current, total, rowIndex) {
 export function drawerRowSpacerHeights(window, total) {
   const bounded = clampDrawerRowWindow(window, total)
   return {
-    before: bounded.start * DRAWER_ROW_HEIGHT,
-    after: Math.max(0, boundedTotal(total) - bounded.end) * DRAWER_ROW_HEIGHT,
+    before: bounded.start * drawerRowHeight(),
+    after: Math.max(0, boundedTotal(total) - bounded.end) * drawerRowHeight(),
   }
 }
 
