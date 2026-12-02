@@ -1943,6 +1943,9 @@ def revoke_project_member(
   member.revoked_at = now_naive_utc()
   member.token_epoch += 1
   db.commit()
+  # Their open change streams check access when woken, and close now.
+  from app import project_feed
+  project_feed.wake(project_id)
   # The project may have just become private. It stays confined until the
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
@@ -2451,9 +2454,17 @@ def list_project_changes(
 
   Omitting ``after`` establishes a baseline without replaying project history.
   A cursor older than the bounded log receives the retained tail; clients treat
-  a project-wide or truncated result as a full workspace refresh.
+  a project-wide or truncated result as a full workspace refresh. The change
+  stream (``project_change_stream``) pushes the same pages as they happen.
   """
   project = _project_for(db, project_id, principal, "viewer")
+  return change_page(db, project, after)
+
+
+def change_page(db: Session, project: models.Project, after: int | None) -> dict[str, Any]:
+  """The changes after a cursor, as the polling route and the change stream
+  both serve them: at most 100, with the cursor to continue from and whether
+  the client missed a pruned stretch."""
   latest = db.query(models.ProjectChange.id).filter(
     models.ProjectChange.project_id == project.id,
   ).order_by(models.ProjectChange.id.desc()).limit(1).scalar() or 0

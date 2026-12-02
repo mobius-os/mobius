@@ -31,8 +31,8 @@
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
    ║        - Same background: the page colour at 60%           ║
    ║          (--composer-backdrop-color).                      ║
-   ║        - Same backdrop-filter: blur(16px), 6px with a      ║
-   ║          desktop pointer (--composer-backdrop-blur).       ║
+   ║        - Same backdrop-filter: blur(16px), none from       ║
+   ║          1024px (the zoomed desktop layout; tint only).    ║
    ║          Write only the standard property: the build       ║
    ║          adds the -webkit- form, and a hand-written one    ║
    ║          after it would replace the standard one (Chrome   ║
@@ -41,9 +41,8 @@
    ║        - Same hairline border-color.                       ║
    ║      Touching one without the other breaks the visual      ║
    ║      pairing — they read as one composer surface.          ║
-   ║      While the field is focused or holds a draft it is     ║
-   ║      solid page colour (no blur hides a solid shape        ║
-   ║      behind typed words); the + button stays frosted.      ║
+   ║      The material is the same for an empty field, a        ║
+   ║      draft and an expanded multi-line draft.               ║
    ║                                                            ║
    ║   5. Active `+` (popover open) is PURPLE FROSTED GLASS:    ║
    ║      `color-mix(srgb, --accent 75%, transparent)` — not    ║
@@ -2840,32 +2839,28 @@
 /* The pill: a frosted surface over the chat. ~48px tall to match a
    WhatsApp-style composer; send/mic buttons live INSIDE at 32×32. */
 /* One material for the field and Brain button: the page colour at 60% over a
-   16px blur, in both themes (the field turns solid while written in; see
-   below). The blur must be strong enough to dissolve the chat text behind into an even
+   16px blur, in both themes, the same when the field is empty and while typing.
+   The blur must be strong enough to dissolve the chat text behind into an even
    wash: a light blur leaves that text as a smeared ghost that makes the Brain
    glyph, the placeholder and typed words look blurred themselves. */
 .chat__input-row {
   --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
   --composer-backdrop-blur: 16px;
 }
-/* A wide desktop pane has more open space around the field, where the strong
-   phone blur reads as an opaque slab; a pointer device gets a lighter frost. */
-@media (hover: hover) and (pointer: fine) {
-  .chat__input-row { --composer-backdrop-blur: 6px; }
-}
 .chat__pill,
 .chat__plus {
   background-color: var(--composer-backdrop-color);
   backdrop-filter: blur(var(--composer-backdrop-blur));
 }
-/* While someone writes (focused, or holding a draft) the field is solid page
-   colour: no blur dissolves a solid shape behind it, so inline code chips,
-   images and cards under the field showed through as grey blocks over the
-   typed words. The idle, empty field keeps the frosted material. */
-.chat__pill:focus-within,
-.chat__pill:not(:has(.cm-placeholder)) {
-  background-color: var(--bg);
-  backdrop-filter: none;
+/* The zoomed desktop layout (the shell's 0.9 root zoom from 1024px): the
+   see-through tint only, no backdrop blur. Under that zoom Chrome painted
+   blurred ghost copies of the Brain and send/stop buttons over the field at
+   unzoomed page positions whenever these carried a backdrop filter; before the
+   blur reached production Chrome the field was this plain tint and showed
+   none. Declared after the shared rule above so it wins. */
+@media (min-width: 1024px) {
+  .chat__pill,
+  .chat__plus { backdrop-filter: none; }
 }
 
 .chat__pill {
@@ -2897,8 +2892,8 @@
 }
 
 /* Multi-line: pill grows downward and the send/mic anchor to the
-   bottom-right so the action stays near the cursor. A draft of any length
-   is on the solid writing surface above. */
+   bottom-right so the action stays near the cursor. An expanded draft keeps
+   the shared see-through material. */
 [data-composer-tall] { align-items: flex-end; }
 [data-composer-tall] .chat__send,
 [data-composer-tall] .chat__stop,

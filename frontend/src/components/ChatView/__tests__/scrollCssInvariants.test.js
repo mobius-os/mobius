@@ -153,18 +153,22 @@ test('the handoff stack respects measured keyboard room and owns the only helper
   assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
 })
 
-test('the idle field and Brain share one frosted backdrop', () => {
+test('the field and Brain share one see-through frost while empty and while typing', () => {
   const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
+  assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/, 'typing keeps the see-through field')
+  assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/, 'an expanded multi-line draft keeps the same material')
+  assert.doesNotMatch(css, /\.chat__pill::before/, 'the field border and focus line stay on top')
   assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
   assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
   // Strong enough to dissolve chat text behind into a wash; a light blur leaves
   // a smeared ghost that makes the glyph and typed words look blurred.
   const blur = Number(css.match(/--composer-backdrop-blur: (\d+(?:\.\d+)?)px;/)?.[1])
   assert.ok(blur >= 12, `composer blur ${blur}px is too light`)
-  // A wide desktop pane takes a lighter frost (the strong one reads as an
-  // opaque slab there), still well above the near-zero blur that ghosted text.
-  const desktop = Number(css.match(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__input-row \{ --composer-backdrop-blur: (\d+(?:\.\d+)?)px; \}/)?.[1])
-  assert.ok(desktop >= 4 && desktop < blur, `desktop composer blur ${desktop}px`)
+  // Desktop pointers carry the tint only: under the shell zoom Chrome drew
+  // ghost copies of nearby buttons with a backdrop filter on.
+  const sharedAt = css.indexOf('.chat__pill,\n.chat__plus {\n  background-color: var(--composer-backdrop-color);')
+  const desktopAt = css.search(/@media \(min-width: 1024px\) \{\s*\.chat__pill,\s*\.chat__plus \{ backdrop-filter: none; \}\s*\}/)
+  assert.ok(sharedAt >= 0 && desktopAt > sharedAt, 'the zoomed-desktop override follows the shared rule, so it wins')
   assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
   assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
   assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
@@ -227,10 +231,4 @@ test('every blurred surface keeps the standard backdrop-filter after minificatio
     return standard === prefixed ? [] : [`${relative(src, path)}: ${standard} standard, ${prefixed} prefixed`]
   })
   assert.deepEqual(lost, [], 'write only backdrop-filter; the build adds the -webkit- form')
-})
-
-test('a field being written in is solid, so nothing behind it shows through the words', () => {
-  const rule = css.match(/\n\.chat__pill:focus-within,\n\.chat__pill:not\(:has\(\.cm-placeholder\)\) \{([^}]*)\}/)?.[1] || ''
-  assert.match(rule, /background-color: var\(--bg\);/)
-  assert.match(rule, /backdrop-filter: none;/)
 })
