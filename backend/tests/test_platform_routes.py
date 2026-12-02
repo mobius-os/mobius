@@ -8,7 +8,9 @@ an apparently successful empty review or up-to-date status.
 
 from pathlib import Path
 
-from app import deployment_control
+import pytest
+
+from app import deployment_control, platform_update
 from app.config import get_settings
 from app.platform_activation import classify_activation
 
@@ -98,8 +100,46 @@ def test_apply_forwards_exact_reviewed_plan(client, auth, monkeypatch):
   res = client.post("/api/platform/apply", headers=auth, json=body)
 
   assert res.status_code == 200
+  assert captured.pop("verify_admission") is deployment_control.ensure_source_apply_allowed
   assert captured == {**body, "image_digest": None}
   assert res.json()["upstream_commit"] == body["target_sha"]
+
+
+@pytest.mark.parametrize(("state", "expected"), [
+  ("needs_recovery", "recovery_required"), ("replacing", "already_running"),
+])
+def test_apply_refuses_to_mutate_while_replacement_owns_the_update(
+  client, auth, monkeypatch, state, expected,
+):
+  async def status():
+    return {"supported": True, "state": state}
+
+  monkeypatch.setattr(deployment_control, "read_rebuild_status", status)
+  executions = []
+  monkeypatch.setattr(
+    platform_update, "_apply_platform_update_sync",
+    lambda **kwargs: executions.append(kwargs),
+  )
+  response = client.post("/api/platform/apply", headers=auth, json={
+    "plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40,
+  })
+
+  assert response.status_code == 409
+  assert response.json()["detail"]["code"] == expected
+  assert executions == []
+
+
+def test_unpinned_cancel_never_consults_or_mutates_the_pending_update(
+  client, auth, monkeypatch,
+):
+  async def unexpected():
+    pytest.fail("An unpinned Cancel must not consult the replacement controller.")
+
+  monkeypatch.setattr(deployment_control, "ended_operation_for_cancel", unexpected)
+  response = client.delete("/api/platform/unfinished-update", headers=auth)
+
+  assert response.status_code == 409
+  assert response.json()["detail"]["code"] == "update_candidate_changed"
 
 
 def test_reviewed_rebuild_forwards_exact_sha_and_digest(

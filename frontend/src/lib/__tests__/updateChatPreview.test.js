@@ -154,6 +154,12 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       }
       return reply(resolverFixtureStatus(platform))
     }
+    if (path.startsWith('/platform/unfinished-update?cancel_episode=')) {
+      assert.equal(options.method, 'DELETE')
+      assert.equal(path.split('=')[1], platform.unfinished_update.cancel_episode)
+      platform = { state: 'up_to_date' }
+      return reply({}, 204)
+    }
     if (path.startsWith('/platform/unfinished-update?legacy_episode=')) {
       assert.equal(options.method, 'DELETE')
       assert.equal(path.split('=')[1], platform.clearable_legacy_episode)
@@ -337,6 +343,25 @@ test('a status read started before Park cannot discard its confirmed resolver', 
   assert.equal(calls.filter(path => path === '/platform/conflict-resolver-chat').length, 1)
   await act(async () => { stale({ state: 'available', available: true, checked_target_sha: reviewedTarget }); confirm('repair-1') })
   await find(view, 'Update repair repair-1')
+})
+
+test('Cancel uses the displayed candidate episode and does not retarget a stale selection', async () => {
+  const old = '1'.repeat(64)
+  const current = '2'.repeat(64)
+  const status = episode => ({ state: 'conflict', unfinished_update: {
+    stage: 'resolve', action: 'replace', target_sha: reviewedTarget,
+    cancellable: true, cancel_episode: episode,
+  } })
+  const { button, calls, setPlatform, update } = controllerFixture(status(old))
+  await act(async () => {})
+  setPlatform(status(current))
+  await act(async () => { await update().refreshUpdateStatus() })
+  await act(async () => { assert.equal(await update().cancel(old), false) })
+  assert.ok(!calls.some(path => path.startsWith('/platform/unfinished-update?')))
+  click(button('Cancel update'))
+  await act(async () => {})
+  assert.deepEqual(calls.filter(path => path.startsWith('/platform/unfinished-update?')),
+    [`/platform/unfinished-update?cancel_episode=${current}`])
 })
 
 test('a legacy conflict offers explicit marker recovery rather than starting an agent', async () => {

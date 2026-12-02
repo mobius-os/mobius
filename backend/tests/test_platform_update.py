@@ -752,7 +752,7 @@ def test_a_prepared_update_can_be_cancelled_until_it_is_swapped_in(clone_env):
   assert json.loads(marker.read_text())["chat_id"] == "resolver-chat"
   assert pu.unfinished_update(platform)["cancellable"] is True
 
-  pu.cancel_unfinished_update(platform)
+  pu.cancel_unfinished_update(platform, cancel_episode=pu.unfinished_update(platform)["cancel_episode"])
   assert not marker.exists()
   assert pu.unfinished_update(platform) is None
   assert _served_sha(platform) == served
@@ -774,7 +774,7 @@ def test_a_cancel_racing_the_shutdown_swap_keeps_the_live_source(
   def cancel_before_locking(*args, **kwargs):
     if not cancelled:
       cancelled.append(True)
-      pu.cancel_unfinished_update(platform)
+      pu.cancel_unfinished_update(platform, cancel_episode=pu.unfinished_update(platform)["cancel_episode"])
     with real_lock(*args, **kwargs):
       yield
 
@@ -792,7 +792,7 @@ def test_a_parked_resolution_can_be_cancelled_before_its_swap(clone_env):
   assert pu.unfinished_update(platform)["stage"] == "resolve"
   assert pu.unfinished_update(platform)["cancellable"] is True
 
-  pu.cancel_unfinished_update(platform)
+  pu.cancel_unfinished_update(platform, cancel_episode=pu.unfinished_update(platform)["cancel_episode"])
 
   assert pu.unfinished_update(platform) is None
   assert not pu.CONFLICT_FLAG.exists()
@@ -6236,6 +6236,7 @@ def test_a_parked_update_is_the_only_one_until_it_finishes(clone_env):
     "target_sha": pinned, "stage": "resolve", "action": "replace",
     "cancellable": True, "resolver_target_sha": pinned,
     "resolver_episode": parked["resolver_episode"],
+    "cancel_episode": parked["cancel_episode"],
   }
   assert len(parked["resolver_episode"]) == 64
   assert pu.platform_status(platform)["unfinished_update"] == parked
@@ -7129,17 +7130,67 @@ def test_a_second_finish_cannot_rebind_an_update_already_bound(clone_env):
   assert pu.read_prepared_update()["operation"] == second
 
 
-def test_a_bound_update_cannot_be_cancelled_until_its_binding_is_released(clone_env):
+def test_a_bound_update_can_only_be_cancelled_with_proof_it_ended(clone_env):
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   operation = {"controller": "railway", "id": "replace_1"}
   pu.bind_update_operation(record["target"], operation, repo=platform)
+  episode = pu.unfinished_update(platform)["cancel_episode"]
 
   with pytest.raises(pu.PlatformUpdateError, match="update_operation_bound"):
-    pu.cancel_unfinished_update(platform)
-  pu.unbind_update_operation(record["target"], operation, repo=platform)
-  pu.cancel_unfinished_update(platform)
+    pu.cancel_unfinished_update(platform, cancel_episode=episode)
+  pu.cancel_unfinished_update(platform, cancel_episode=episode, ended_operation=operation)
   assert pu.read_prepared_update() is None
+
+
+@pytest.mark.asyncio
+async def test_apply_cannot_overtake_a_replacement_bound_during_admission(clone_env):
+  origin, platform = clone_env
+  prepared = _prepare_package_update(platform, origin)
+  operation = {"controller": "railway", "id": "replace_1"}
+  current = _served_sha(platform)
+  plan = _apply_plan(current, prepared["target"], platform)
+
+  async def verify_admission():
+    # The controller read idle, but another request bound the replacement
+    # before Apply acquired the source lock.
+    pu.bind_update_operation(prepared["target"], operation, repo=platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_operation_bound"):
+    await pu.apply_platform_update(None, **plan, verify_admission=verify_admission)
+  assert pu.read_prepared_update()["operation"] == operation
+  assert _served_sha(platform) == current
+
+
+def test_a_stale_cancel_does_not_discard_a_reparked_resolution_at_the_same_release(clone_env):
+  origin, platform = clone_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  episode = pu.unfinished_update(platform)["cancel_episode"]
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], flag["chat_id"], flag["overlay"])
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_candidate_changed"):
+    pu.cancel_unfinished_update(platform, cancel_episode=episode)
+  assert pu.unfinished_update(platform)["target_sha"] == target
+  assert pu.unfinished_update(platform)["cancel_episode"] != episode
+  assert worktree.exists()
+  assert _served_sha(platform) == served
+
+
+def test_a_stale_cancel_preserves_a_republished_prepared_candidate_and_its_binding(clone_env):
+  origin, platform = clone_env
+  prepared = _prepare_package_update(platform, origin)
+  operation = {"controller": "railway", "id": "replace_1"}
+  pu.bind_update_operation(prepared["target"], operation, repo=platform)
+  episode = pu.unfinished_update(platform)["cancel_episode"]
+  record = pu.read_prepared_update()
+  # Even a new atomic publication with identical contents is a new candidate.
+  pu._write_prepared_update(record)
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_candidate_changed"):
+    pu.cancel_unfinished_update(platform, cancel_episode=episode, ended_operation=operation)
+  assert pu.unfinished_update(platform)["cancel_episode"] != episode
+  assert pu.read_prepared_update() == record
 
 
 def _bound_late_conflict(platform: Path, origin: Path, *, uncommitted: bool) -> tuple[dict, Path]:

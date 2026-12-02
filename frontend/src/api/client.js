@@ -1882,7 +1882,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(plan),
     }),
-    cancelUnfinishedUpdate: () => apiFetch('/platform/unfinished-update', { method: 'DELETE' }),
+    cancelUnfinishedUpdate: episode => apiFetch(`/platform/unfinished-update?cancel_episode=${encodeURIComponent(episode)}`, { method: 'DELETE' }),
     keepSettlingUpdate: () => apiFetch('/platform/unfinished-update/keep', { method: 'POST' }),
     parkForAgent: (plan) => apiFetch('/platform/park-for-agent', {
       method: 'POST',

@@ -147,7 +147,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }
   // Drops the in-flight update, then reviews the latest release from scratch.
   async function retry() {
-    if (await update.cancel()) openReview()
+    if (await update.cancel(platform?.unfinished_update?.cancel_episode)) openReview()
   }
   async function check() {
     await update.check()
@@ -236,7 +236,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           </button>
         )}
         {platform?.unfinished_update?.cancellable && !busy && !recoveryRequired && (
-          <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.cancel}>Cancel update</button>
+          <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={() => update.cancel(platform.unfinished_update.cancel_episode)}>Cancel update</button>
         )}
       </div>
       {newerBehind && !stall && !repairReason && !busy && !recoveryRequired && (

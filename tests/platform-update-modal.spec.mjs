@@ -633,12 +633,13 @@ for (const failure of ['http', 'network']) test(`agent handoff reports ${failure
 })
 
 test('an update waiting for its resolver can be cancelled from Settings', async ({ page }) => {
-  const waiting = parkedResolver()
+  const waiting = { ...parkedResolver(), cancel_episode: '9'.repeat(64) }
   const state = { current: 'conflict', overrides: { unfinished_update: waiting } }
   await mockPlatform(page, state)
   let cancelled = false
-  await page.route('**/api/platform/unfinished-update', route => {
+  await page.route(/\/api\/platform\/unfinished-update\?/, route => {
     cancelled = route.request().method() === 'DELETE'
+      && new URL(route.request().url()).searchParams.get('cancel_episode') === waiting.cancel_episode
     state.current = 'available'
     state.overrides = {}
     return route.fulfill({ status: 204 })

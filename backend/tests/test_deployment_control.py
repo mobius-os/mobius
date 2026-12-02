@@ -2086,11 +2086,13 @@ async def test_unresolved_host_recovery_keeps_exact_binding_and_status_even_with
   assert status["operation_id"] == "original"
   assert dc._host_request_ended(nonce) is False
   with pytest.raises(dc.DeploymentControlError, match="unresolved container replacement") as exc:
-    await dc.release_ended_binding()
+    await dc.ended_operation_for_cancel()
   assert exc.value.code == "recovery_required"
   assert bound_operations == []
   with pytest.raises(dc.platform_update.PlatformUpdateError, match="update_operation_bound"):
-    dc.platform_update.cancel_unfinished_update(repo=tmp_path)
+    dc.platform_update.cancel_unfinished_update(
+      repo=tmp_path, cancel_episode=dc.platform_update.unfinished_update(tmp_path)["cancel_episode"],
+    )
   for action in (
     lambda: dc._request_self_hosted_rebuild(expected_sha=target, final_check=lambda: None),
     dc.withdraw_unclaimed_host_request,
@@ -2116,13 +2118,13 @@ async def test_recovery_refuses_cancel_even_without_a_prepared_binding(
   }), encoding="utf-8")
   monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc.release_ended_binding()
+    await dc.ended_operation_for_cancel()
   assert exc.value.code == "recovery_required"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["failed", "rolled_back", "no_change"])
-async def test_safe_terminal_host_status_releases_binding_and_allows_retry(
+async def test_safe_terminal_host_status_proves_binding_ended_and_allows_retry(
   tmp_path, monkeypatch, bound_operations, state,
 ):
   control, _inbox = _install_control(tmp_path, monkeypatch)
@@ -2138,8 +2140,8 @@ async def test_safe_terminal_host_status_releases_binding_and_allows_retry(
     "handoff": "external-cutover-v1", "request_versions": [1, 2],
     "helper_protocol": dc._required_helper_protocol(),
   }), encoding="utf-8")
-  await dc.release_ended_binding()
-  assert bound_operations == [("unbind", target, old)]
+  assert await dc.ended_operation_for_cancel() == old
+  assert bound_operations == []
   outcome = await dc._request_self_hosted_rebuild(
     expected_sha=target, final_check=lambda: None,
   )
@@ -2185,7 +2187,7 @@ async def test_the_owner_cannot_keep_an_update_during_its_confirmation_window(
 
 
 @pytest.mark.asyncio
-async def test_cancel_releases_a_binding_only_when_no_replacement_runs(
+async def test_cancel_proves_a_binding_ended_only_when_no_replacement_runs(
   monkeypatch, bound_operations,
 ):
   operation = {"controller": "railway", "id": "replace_1"}
@@ -2198,15 +2200,15 @@ async def test_cancel_releases_a_binding_only_when_no_replacement_runs(
     return {"supported": True, "state": "replacing"}
 
   monkeypatch.setattr(dc, "read_rebuild_status", active)
-  await dc.release_ended_binding()
+  assert await dc.ended_operation_for_cancel() is None
   assert bound_operations == []
 
   async def idle():
     return {"supported": True, "state": "failed"}
 
   monkeypatch.setattr(dc, "read_rebuild_status", idle)
-  await dc.release_ended_binding()
-  assert bound_operations == [("unbind", "c" * 40, operation)]
+  assert await dc.ended_operation_for_cancel() == operation
+  assert bound_operations == []
 
 
 @pytest.mark.parametrize(("queued", "status", "ended"), [
@@ -2268,6 +2270,5 @@ async def test_seeing_nothing_running_does_not_release_a_host_binding(
     json.dumps({"state": "preparing", "request_nonce": nonce}), encoding="utf-8",
   )
 
-  await dc.release_ended_binding()
-
+  assert await dc.ended_operation_for_cancel() is None
   assert bound_operations == []

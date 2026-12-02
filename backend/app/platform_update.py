@@ -65,7 +65,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Literal, NotRequired, TypedDict
+from typing import Awaitable, Callable, Literal, NotRequired, TypedDict
 
 from sqlalchemy.orm import Session
 
@@ -295,6 +295,8 @@ class UnfinishedUpdate(TypedDict):
   action: Literal["replace", "restart", "none"]
   # Prepared but not yet in place: dropping it changes nothing live.
   cancellable: bool
+  # Exact candidate generation selected for Cancel, not a release SHA.
+  cancel_episode: NotRequired[str]
   # Set by ``with_update_stall`` when nothing has moved it for a while.
   stalled: NotRequired[StalledUpdate]
   resolver_episode: NotRequired[str]
@@ -1528,21 +1530,25 @@ def _parked_at(target: str) -> str:
   return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _read_atomic_publication(path: Path) -> tuple[str, str]:
+  """Return the bytes and exact generation from the same atomic publication."""
+  with path.open(encoding="utf-8") as handle:
+    stat = os.fstat(handle.fileno())
+    content = handle.read()
+  return content, hashlib.sha256(
+    f"{stat.st_dev}:{stat.st_ino}:{stat.st_ctime_ns}:{content}".encode()
+  ).hexdigest()
+
+
 def _read_conflict_flag() -> dict | None:
   """Parse the conflict target, chat, parked tree merge and paths, or None.
 
   ``upstream`` is the target sha (named for backward compatibility with the
   status field, not the ``upstream`` branch)."""
   try:
-    # Read the bytes and generation from the same atomic flag publication.
-    with CONFLICT_FLAG.open() as handle:
-      stat = os.fstat(handle.fileno())
-      content = handle.read()
+    content, episode = _read_atomic_publication(CONFLICT_FLAG)
   except FileNotFoundError:
     return None
-  episode = hashlib.sha256(
-    f"{stat.st_dev}:{stat.st_ino}:{stat.st_ctime_ns}:{content}".encode()
-  ).hexdigest()
   lines = content.splitlines()
   target = lines[0].strip() if lines else ""
   chat_id: str | None = None
@@ -3619,14 +3625,20 @@ class PreparedUpdate(TypedDict):
 
 
 def read_prepared_update() -> PreparedUpdate | None:
+  record, _ = _read_prepared_publication()
+  return record
+
+
+def _read_prepared_publication() -> tuple[PreparedUpdate | None, str | None]:
   try:
-    record = json.loads(PREPARED_UPDATE_PATH.read_text(encoding="utf-8"))
+    content, episode = _read_atomic_publication(PREPARED_UPDATE_PATH)
+    record = json.loads(content)
   except (OSError, ValueError):
-    return None
+    return None, None
   if not isinstance(record, dict) or record.get("state") not in {
     "prepared", "swapped", "reverted",
   }:
-    return None
+    return None, None
   return PreparedUpdate(
     state=record["state"],
     snapshot=str(record.get("snapshot") or ""),
@@ -3643,7 +3655,7 @@ def read_prepared_update() -> PreparedUpdate | None:
     protocol=record.get("protocol") if isinstance(record.get("protocol"), int) else 0,
     restore=record.get("restore") if isinstance(record.get("restore"), dict) else None,
     booted_tree=record.get("booted_tree") or None,
-  )
+  ), episode
 
 
 def _valid_operation(value: object) -> dict | None:
@@ -4024,9 +4036,12 @@ def _clearable_legacy_episode(repo: Path, flag: dict) -> str | None:
 
 
 def cancel_unfinished_update(
-  repo: Path = PLATFORM_REPO, *, legacy_episode: str | None = None,
+  repo: Path = PLATFORM_REPO, *,
+  cancel_episode: str | None = None,
+  legacy_episode: str | None = None,
+  ended_operation: dict | None = None,
 ) -> None:
-  """Drop an update that has not been swapped in yet.
+  """Drop the selected update that has not been swapped in yet.
 
   Until the swap the live checkout is untouched, whether the update is parked
   for its resolver or prepared, so dropping it is always safe and is the
@@ -4042,13 +4057,17 @@ def cancel_unfinished_update(
       return
     pending = unfinished_update(repo)
     if pending is None:
-      return
+      raise PlatformUpdateError("update_candidate_changed")
     if not pending["cancellable"]:
       raise PlatformUpdateError("prepared_update_swapped")
+    if not cancel_episode or pending.get("cancel_episode") != cancel_episode:
+      raise PlatformUpdateError("update_candidate_changed")
     record = read_prepared_update()
-    if record is not None and record["operation"] is not None:
-      # Its replacement may still start; the controller releases it first.
+    if (record is not None and record["operation"] is not None
+        and record["operation"] != ended_operation):
       raise PlatformUpdateError("update_operation_bound")
+    # Discard the candidate and its binding together; never unbind a different
+    # candidate on the strength of a stale controller observation.
     if CONFLICT_FLAG.exists():
       _drop_parked_resolution(repo)
     _clear_prepared_update(repo)
@@ -5592,21 +5611,34 @@ def boot_guard_sync() -> str:
     return boot_guard_clean_served_tree(PLATFORM_REPO)
 
 
-def _unfinished_conflict(flag: dict, prepared: PreparedUpdate | None) -> UnfinishedUpdate:
+def _cancel_episode(flag: dict | None, prepared_episode: str | None) -> str:
+  # Both publications can point at work that Cancel would remove. Include
+  # even a legacy flag alongside a prepared update, so it cannot change
+  # underneath the selection without invalidating the episode.
+  conflict_episode = flag["resolver_episode"] if flag else ""
+  return hashlib.sha256(f"{conflict_episode}:{prepared_episode or ''}".encode()).hexdigest()
+
+
+def _unfinished_conflict(
+  flag: dict, prepared: PreparedUpdate | None, prepared_episode: str | None,
+) -> UnfinishedUpdate:
   # The resolver can be bound to late edits beneath a prepared update.
-  return UnfinishedUpdate(
+  pending = UnfinishedUpdate(
     target_sha=prepared["target"] if prepared else str(flag["upstream"]), stage="resolve", action="replace",
     cancellable=prepared is None or prepared["state"] == "prepared",
     resolver_episode=flag["resolver_episode"], resolver_target_sha=str(flag["upstream"]),
   )
+  if pending["cancellable"]:
+    pending["cancel_episode"] = _cancel_episode(flag, prepared_episode)
+  return pending
 
 
 def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
   """The update that must finish before another starts, if any."""
-  prepared = read_prepared_update()
+  prepared, prepared_episode = _read_prepared_publication()
   flag = _read_conflict_flag()
   if flag and flag.get("upstream"):
-    return _unfinished_conflict(flag, prepared)
+    return _unfinished_conflict(flag, prepared, prepared_episode)
   if prepared and prepared["state"] == "swapped" and prepared["operation"]:
     return UnfinishedUpdate(
       target_sha=prepared["target"], stage="settling", action="none",
@@ -5619,11 +5651,14 @@ def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
       prepared["requires_image"]
       and frozen_image_sha() != prepared["target"]
     )
-    return UnfinishedUpdate(
+    pending = UnfinishedUpdate(
       target_sha=prepared["target"], stage="finish",
       action="replace" if replace else "restart",
       cancellable=prepared["state"] == "prepared",
     )
+    if pending["cancellable"] and prepared_episode:
+      pending["cancel_episode"] = _cancel_episode(flag, prepared_episode)
+    return pending
   marker = _read_activation_marker()
   if marker and marker["upstream_sha"] and any(
     platform_activation.classify_activation([path])["level"]
@@ -6078,7 +6113,8 @@ def platform_status(
 
   if conflict:
     flag = _read_conflict_flag() or {}
-    pending = _unfinished_conflict(flag, read_prepared_update()) if flag.get("upstream") else None
+    prepared, prepared_episode = _read_prepared_publication()
+    pending = _unfinished_conflict(flag, prepared, prepared_episode) if flag.get("upstream") else None
     paths = flag.get("paths") or _unmerged_paths(repo)
     return PlatformStatus(
       state=PlatformUpdateState.CONFLICT.value, available=False,
@@ -6535,6 +6571,7 @@ async def apply_platform_update(
   image_digest: str | None = None,
   repo: Path = PLATFORM_REPO,
   allow_image_activation: bool = False,
+  verify_admission: Callable[[], Awaitable[None]] | None = None,
 ) -> PlatformApplyResult:
   """Complete an admitted Apply transaction even if its HTTP client leaves.
 
@@ -6552,6 +6589,7 @@ async def apply_platform_update(
     image_digest=image_digest,
     repo=repo,
     allow_image_activation=allow_image_activation,
+    verify_admission=verify_admission,
     started=started,
   ))
   try:
@@ -6588,6 +6626,7 @@ async def _apply_platform_update_guarded(
   image_digest: str | None = None,
   repo: Path = PLATFORM_REPO,
   allow_image_activation: bool = False,
+  verify_admission: Callable[[], Awaitable[None]] | None = None,
   started: asyncio.Event,
 ) -> PlatformApplyResult:
   """Owner-triggered reconcile with an explicit activation remainder.
@@ -6598,6 +6637,8 @@ async def _apply_platform_update_guarded(
   plane.
   """
   async with _APPLY_LOCK:
+    if verify_admission is not None:
+      await verify_admission()
     started.set()
     return await asyncio.to_thread(
       _apply_platform_update_sync,
@@ -6607,6 +6648,7 @@ async def _apply_platform_update_guarded(
       image_digest=image_digest,
       repo=repo,
       allow_image_activation=allow_image_activation,
+      require_no_replacement=verify_admission is not None,
     )
 
 
@@ -6618,9 +6660,16 @@ def _apply_platform_update_sync(
   image_digest: str | None,
   repo: Path,
   allow_image_activation: bool,
+  require_no_replacement: bool = False,
 ) -> PlatformApplyResult:
   """Own reconcile through terminal progress under one cross-process lock."""
   with _reconcile_flock():
+    if require_no_replacement:
+      prepared = read_prepared_update()
+      if prepared is not None and prepared["operation"] is not None:
+        # A reviewed cutover binds under this same lock before it dispatches.
+        # Cover the window between reading its status and taking this lock.
+        raise PlatformUpdateError("update_operation_bound")
     _set_update_progress(
       PlatformUpdatePhase.PREPARING,
       plan_id=plan_id,

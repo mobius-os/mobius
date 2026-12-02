@@ -820,12 +820,29 @@ async def bound_replacement_may_run() -> bool:
   return operation is not None and not await _binding_ended(operation)
 
 
-async def release_ended_binding() -> None:
-  """Before cancelling a prepared update, release a binding whose
-  replacement provably ended. Anything short of that proof keeps it, and
-  cancelling then refuses."""
-  # Cancellation must not silently discard an unresolved host transaction
-  # even if an older prepared record lacks the operation binding.
+async def ensure_source_apply_allowed() -> None:
+  """Check deployment state at Apply admission, not when the review opens."""
+  status = await read_rebuild_status()
+  if not status["supported"] and _configured() and status.get("deployment") == "self_hosted":
+    # An obsolete host helper may still own a recovery transaction even
+    # though it cannot accept a new replacement from this version.
+    status = await asyncio.to_thread(_read_host_status)
+  state = status.get("state", "idle")
+  if state in (_ACTIVE_STATES | _UNRESOLVED_STATES):
+    raise DeploymentControlError(
+      "recovery_required" if state in _UNRESOLVED_STATES else "already_running",
+      "Recover the unresolved container replacement before applying a source update."
+      if state in _UNRESOLVED_STATES else
+      "Wait for the container replacement to finish before applying a source update.",
+      status_code=409,
+    )
+
+
+async def ended_operation_for_cancel() -> dict | None:
+  """Prove a binding ended without mutating it. Cancel compares this proof
+  and the selected candidate under the source lock before discarding either."""
+  # Do not discard an unresolved transaction even if its old prepared record
+  # did not yet record an operation binding.
   try:
     status = await read_rebuild_status()
   except DeploymentControlError:
@@ -837,8 +854,7 @@ async def release_ended_binding() -> None:
       status_code=409,
     )
   operation = await asyncio.to_thread(_bound_operation)
-  if operation is not None and await _binding_ended(operation):
-    await _release_binding(operation)
+  return operation if operation is not None and await _binding_ended(operation) else None
 
 
 _settle_window_ends: float | None = None

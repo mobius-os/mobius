@@ -760,18 +760,28 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     }
   }
 
-  // Until an update is swapped in the live source is untouched, so dropping it
-  // is always safe; it is the exit from a resolver that cannot finish.
-  async function cancel() {
+  // Cancel the candidate displayed at the click, not whichever one the
+  // server or a concurrent status refresh sees next.
+  async function cancel(episode) {
     if (pending.current || busy) return false
     pending.current = true
     setPhase('cancelling'); clearError()
     try {
-      await responseBody(await api.platform.cancelUnfinishedUpdate())
-      await refreshPlatform()
+      if (!episode || !sourceVerified()
+        || latestPlatform.current?.unfinished_update?.cancel_episode !== episode
+        || !latestPlatform.current.unfinished_update.cancellable) {
+        setError('The update waiting to finish could not be verified. Check its status before cancelling.')
+        return false
+      }
+      await responseBody(await api.platform.cancelUnfinishedUpdate(episode))
       return true
-    } catch (cause) { setError(cause.message || 'Could not cancel this update.'); return false }
-    finally { pending.current = false; setPhase('idle') }
+    } catch (cause) {
+      setError(cause.message || 'Could not cancel this update.')
+      return false
+    } finally {
+      await refreshPlatform()
+      pending.current = false; setPhase('idle')
+    }
   }
 
   // The owner's decision to keep a new container whose replacement can no

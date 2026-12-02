@@ -84,8 +84,11 @@ _PLAN_ERROR_MESSAGES = {
     "its update action so Möbius can keep the source and running system together."
   ),
   "update_operation_bound": (
-    "A container replacement for this update is still under way. Wait for it "
-    "to finish before cancelling."
+    "A container replacement is still tied to this update. Wait for it to "
+    "finish or recover it first."
+  ),
+  "update_candidate_changed": (
+    "The update waiting to finish has changed. Check its status before cancelling."
   ),
   "replay_conflict_must_finish": (
     "Finish merging your recent edits into this update; dropping them now "
@@ -291,7 +294,12 @@ async def apply_platform_update(
       current_sha=request.current_sha,
       target_sha=request.target_sha,
       image_digest=request.image_digest,
+      verify_admission=deployment_control.ensure_source_apply_allowed,
     )
+  except deployment_control.DeploymentControlError as exc:
+    raise HTTPException(
+      status_code=exc.status_code, detail={"code": exc.code, "message": exc.message},
+    ) from exc
   except PlatformUpdateError as exc:
     # A known, recoverable precondition failure (offline fetch, not a clone) —
     # tell the UI plainly; the instance is untouched.
@@ -373,17 +381,22 @@ async def park_platform_update_for_agent(
   status_code=204,
 )
 async def cancel_unfinished_platform_update(
+  cancel_episode: str | None = None,
   legacy_episode: str | None = None,
   _: models.Owner = Depends(get_current_owner_for_full_access_control),
 ) -> None:
   """Drop an update that has not been swapped in; the live checkout never changed."""
   try:
-    # A replacement that already ended must not keep the update bound.
-    if legacy_episode is None:
-      await deployment_control.release_ended_binding()
-      await asyncio.to_thread(platform_update.cancel_unfinished_update)
-    else:
+    if legacy_episode is not None and cancel_episode is None:
       await asyncio.to_thread(platform_update.cancel_unfinished_update, legacy_episode=legacy_episode)
+    elif legacy_episode is None and cancel_episode:
+      ended_operation = await deployment_control.ended_operation_for_cancel()
+      await asyncio.to_thread(
+        platform_update.cancel_unfinished_update,
+        cancel_episode=cancel_episode, ended_operation=ended_operation,
+      )
+    else:
+      raise PlatformUpdateError("update_candidate_changed")
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code, detail={"code": exc.code, "message": exc.message},
