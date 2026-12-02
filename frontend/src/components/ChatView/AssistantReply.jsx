@@ -7,7 +7,7 @@ import MessageMetaRow from './MessageMetaRow.jsx'
 import { carryDurableBlockState, streamItemsToAssistantPayload } from './streamPromotion.js'
 import { projectSteerContinuationMessage } from './steerContinuity.js'
 import { mergeProjectedActivity } from './peerTimeline.js'
-import { presentAssistantReply, presentAssistantActivity, replyQuestionSuppression } from './assistantReplies.js'
+import { presentAssistantReply, presentAssistantActivity, replyOpening, replyQuestionSuppression } from './assistantReplies.js'
 import { PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
 
@@ -81,6 +81,10 @@ function AssistantReply({
   if (!msg) return null
 
   const lastVisibleRow = rows.findLastIndex(row => !row.message.hidden)
+  // A working answer that has shown only its opening rows (replyOpening):
+  // below the block it takes the slot its footer held, its own footer line
+  // folded until its first text.
+  const opening = footer === 'working' && replyOpening(rows.map(row => row.message))
   const branchThroughId = rows[rows.length - 1].message.id
   const settled = footer === 'settled' && !isStreaming
   const endedAt = presentationRows.at(-1).message.run_ended_ts
@@ -128,7 +132,7 @@ function AssistantReply({
     </li> : null
   }
   return <PeerTimelineContext.Provider value={displayTimeline}><li
-    className={`chat__reply${footerPart === 'apart' ? ' chat__reply--split' : ''}`}
+    className={`chat__reply${footerPart === 'apart' ? ' chat__reply--split' : ''}${opening ? ' chat__reply--opening' : ''}`}
     onClick={reveal}
     // Pointing at or focusing the footer's reply readies what it copies.
     onPointerEnter={settled ? onFooterIntent : undefined}

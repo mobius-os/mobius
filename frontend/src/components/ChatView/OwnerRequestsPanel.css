@@ -494,6 +494,39 @@
   + :is(.chat__reply, .chat__msg--peer, .chat__msg--pending-reply):not(.chat__reply--foot) {
   margin-block-start: calc(8px - var(--chat-list-gap));
 }
+/* One slot below the block, shared by what can be drawn there between the
+   owner's Submit and the turn's first text: the asking message's footer (at
+   rest, then kept empty while the turn starts) and the turn's opening row
+   (its Thinking row, then its first activity line or compaction notice, see
+   replyOpening). Each is at least the slot's height, gap included, so one
+   replaces the other without changing the conversation's height and the
+   block, and everything above it, stays exactly where it is while the reader
+   follows the bottom. The slot holds the tallest single opening line (8px
+   gap and a 36px line); a taller one (a wrapped label, larger text) grows
+   downward as streamed text does. The opening reply's own footer line is
+   folded until its text arrives; then the reply takes its usual gap and
+   footer, as the text itself starts to grow the conversation. */
+.chat__list { --owner-block-slot: 44px; }
+.chat__list > :is(.owner-requests-row, .owner-requests-record) + .chat__reply.chat__reply--foot,
+.chat__list > :is(.owner-requests-row, .owner-requests-record)
+  + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) {
+  box-sizing: border-box;
+  min-height: var(--owner-block-slot);
+}
+.chat__list > :is(.owner-requests-row, .owner-requests-record)
+  + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) {
+  display: flex;
+  flex-direction: column;
+  /* The opening line sits centred in the slot below its gap, so a 32px line
+     replacing the 36px Thinking row keeps its label where it was. */
+  justify-content: center;
+  margin-block-start: calc(0px - var(--chat-list-gap));
+  padding-top: 8px;
+}
+.chat__list > :is(.owner-requests-row, .owner-requests-record)
+  + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) > .chat__msg-meta--start {
+  display: none;
+}
 /* Pointing at the message, the block or what it left reveals the footer
    drawn apart below them, as pointing at a reply reveals its own. */
 @media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
