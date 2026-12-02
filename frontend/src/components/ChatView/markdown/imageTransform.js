@@ -68,14 +68,11 @@ export function zoomImageAround(transform, nextScale, point, baseCenter, metrics
   }, metrics)
 }
 
-/** True when a plain scroll should pan the image: it has pan room on the
- * scroll's dominant axis. A fully visible image, or one with no room that way
- * (a wide image scrolled vertically), falls through to zoom so wheel input is
- * never dead. Only the deltas' relative magnitude matters, so client- or
- * layout-space deltas both work. */
-export function wheelScrollPans(transform, deltaX, deltaY, metrics) {
+/** Plain scroll pans when there is room on its dominant axis, except when
+ * the vertical wheel already owns the zoom. Horizontal panning stays available. */
+export function wheelScrollPans(transform, deltaX, deltaY, metrics, { wheelZooming = false } = {}) {
   const { maxX, maxY } = panLimits(transform.scale, metrics)
-  return Math.abs(deltaY) >= Math.abs(deltaX) ? maxY > 0 : maxX > 0
+  return Math.abs(deltaY) >= Math.abs(deltaX) ? !wheelZooming && maxY > 0 : maxX > 0
 }
 
 /** Double-click target for a fitted image: ordinary images keep the classic
