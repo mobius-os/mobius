@@ -13,6 +13,7 @@ import inspect
 import logging
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, Protocol
@@ -97,12 +98,18 @@ class StartupTask:
   database_failure_reason: str | None = None
 
 
+# Readiness waits for the whole plan, so a task this slow visibly delays every
+# restart; naming it in the log is what makes such a regression noticeable.
+SLOW_STARTUP_TASK_SECONDS = 0.5
+
+
 async def run_startup_tasks(
   context: StartupContext,
   tasks: tuple[StartupTask, ...],
 ) -> None:
   """Run the fixed boot plan in order with explicit failure semantics."""
   for task in tasks:
+    started = time.monotonic()
     try:
       result = task.action(context)
       if inspect.isawaitable(result):
@@ -123,6 +130,12 @@ async def run_startup_tasks(
     else:
       if task.checkpoint:
         record_memory_checkpoint(task.checkpoint)
+    finally:
+      elapsed = time.monotonic() - started
+      if elapsed >= SLOW_STARTUP_TASK_SECONDS:
+        context.logger.info(
+          "startup task %s took %.1fs", task.name, elapsed,
+        )
 
 
 async def run_startup_plan(context: StartupContext) -> DatabaseBootResult:
@@ -369,15 +382,6 @@ def _purge_expired_chats(context: StartupContext) -> None:
       db.commit()
   if purged:
     context.logger.info("purged %s expired chat tombstone(s)", len(purged))
-
-
-def _backfill_session_links(context: StartupContext) -> None:
-  from app.session_links import backfill_current_session_links
-
-  with SessionLocal() as db:
-    count = backfill_current_session_links(db)
-  if count:
-    context.logger.info("backfilled %s historical chat session link(s)", count)
 
 
 def _backfill_prompt_snapshots(context: StartupContext) -> None:
@@ -804,7 +808,6 @@ DATABASE_STARTUP_TASKS = (
     _backfill_active_assistant_identities,
   ),
   StartupTask("purge expired chat tombstones", _purge_expired_chats),
-  StartupTask("backfill session links", _backfill_session_links),
   StartupTask("backfill prompt snapshots", _backfill_prompt_snapshots),
   # A checkout that cannot be placed relative to its update must not resume
   # work (images without the boot transaction reach this path).
