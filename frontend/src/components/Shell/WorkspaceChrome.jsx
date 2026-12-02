@@ -1,7 +1,7 @@
 import { useCallback } from 'react'
 import * as tabModel from './tabModel.js'
 import {
-  projectLayout, STRIP_H,
+  projectLayout, stripH,
 } from './paneModel.js'
 import { ARROW_STEP_RATIO } from '../../lib/splitHelper.js'
 import { PaneStrip } from './PaneStrip.jsx'
@@ -55,9 +55,9 @@ function setRect(el, rect) {
 function contentRectOfPane(paneRect) {
   return {
     x: paneRect.x,
-    y: paneRect.y + STRIP_H,
+    y: paneRect.y + stripH(),
     w: paneRect.w,
-    h: Math.max(0, paneRect.h - STRIP_H),
+    h: Math.max(0, paneRect.h - stripH()),
   }
 }
 
@@ -213,7 +213,7 @@ export default function WorkspaceChrome({
         const els = paneEls.get(paneId)
         if (!rect || !els) continue
         if (els.wrapper) setRect(els.wrapper, contentRectOfPane(rect))
-        if (els.strip) setRect(els.strip, { x: rect.x, y: rect.y, w: rect.w, h: STRIP_H })
+        if (els.strip) setRect(els.strip, { x: rect.x, y: rect.y, w: rect.w, h: stripH() })
       }
       for (const d of proj.dividers) {
         const el = dividerEls.get(d.splitId)

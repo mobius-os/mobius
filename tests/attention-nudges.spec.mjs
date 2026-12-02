@@ -192,7 +192,7 @@ for (const scenario of SCENARIOS) {
 
     // Measure the tail from fractional rects: the distance between the end of
     // the scroller's content and its bottom edge. scrollHeight and clientHeight
-    // are whole numbers, so under the desktop shell's 90% root zoom their
+    // are whole numbers, so under any author zoom their
     // difference can sit more than 1px from the true maximum scrollTop even
     // when the scroller is exactly at its tail.
     await page.waitForFunction(nudgeSelector => {

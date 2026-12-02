@@ -48,7 +48,7 @@ import usePaginationLifecycle, {
   olderPageIsCurrent,
 } from './usePaginationLifecycle.js'
 import {
-  FOLLOW_STICK_BAND_PX,
+  followStickBand,
   isNearPhysicalBottom,
   olderHistoryRetryDelayMs,
   olderHistoryShouldLoad,
@@ -3248,7 +3248,7 @@ export default function ChatView({
   const [awayFromLatest, setAwayFromLatest] = useState(false)
   const updateJumpToLatest = useCallback(() => {
     const el = scrollRef.current
-    const away = !!el && !isNearPhysicalBottom(el, FOLLOW_STICK_BAND_PX)
+    const away = !!el && !isNearPhysicalBottom(el, followStickBand())
     setAwayFromLatest(prev => (prev === away ? prev : away))
   }, [])
 

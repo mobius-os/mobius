@@ -32,7 +32,7 @@
    ║        - Same background: the page colour at 60%           ║
    ║          (--composer-backdrop-color).                      ║
    ║        - Same backdrop-filter: blur(16px), none from       ║
-   ║          1024px (the zoomed desktop layout; tint only).    ║
+   ║          1024px (desktop: tint only).                      ║
    ║          Write only the standard property: the build       ║
    ║          adds the -webkit- form, and a hand-written one    ║
    ║          after it would replace the standard one (Chrome   ║
@@ -1543,7 +1543,13 @@
   height: 14px;
   color: var(--muted); /* CONTRACT: low-contrast structural glyphs */
 }
-.chat__tool-icon--running { color: var(--accent); /* CONTRACT: vivid accent marks the active child step */ }
+/* A running step keeps the muted glyph (no colour accent) and breathes, so
+   live work is visible without a purple mark in the transcript. */
+.chat__tool-icon--running { animation: chat-tool-running 1.6s ease-in-out infinite; }
+@keyframes chat-tool-running { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) {
+  .chat__tool-icon--running { animation: none; }
+}
 
 .chat__tool-detail {
   display: flex;
@@ -2852,12 +2858,11 @@
   background-color: var(--composer-backdrop-color);
   backdrop-filter: blur(var(--composer-backdrop-blur));
 }
-/* The zoomed desktop layout (the shell's 0.9 root zoom from 1024px): the
-   see-through tint only, no backdrop blur. Under that zoom Chrome painted
-   blurred ghost copies of the Brain and send/stop buttons over the field at
-   unzoomed page positions whenever these carried a backdrop filter; before the
-   blur reached production Chrome the field was this plain tint and showed
-   none. Declared after the shared rule above so it wins. */
+/* Desktop (from 1024px): the see-through tint only, no backdrop blur. The
+   owner found the blur too opaque on desktop, and Chrome painted blurred
+   ghost squares around the Brain and send/stop glyphs whenever these carried
+   a backdrop filter (the glyphs' SVG filters, since removed, were the trigger).
+   Declared after the shared rule above so it wins. */
 @media (min-width: 1024px) {
   .chat__pill,
   .chat__plus { backdrop-filter: none; }
@@ -3358,8 +3363,8 @@
   background-image: none;
   border-color: var(--accent);
   color: #fff;
-  /* Keep the .chat__plus backdrop-filter blur — purple frosted
-     glass instead of a flat opaque purple disc. */
+  /* Keep the .chat__plus see-through background (frosted on phones)
+     instead of a flat opaque purple disc. */
   box-shadow: none;
 }
 
