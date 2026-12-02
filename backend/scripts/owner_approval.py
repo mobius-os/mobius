@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -28,23 +29,28 @@ _SAFE_REJECTION_PATH_PARTS = frozenset({
 
 def request_approval(
   question: str, options: list[dict], work_key: str, message: str | None = None,
+  *, env: Mapping[str, str] = os.environ,
 ) -> dict:
   body = {"question": question, "options": options, "work_key": work_key}
-  return save_card("approval", _with_message(body, message))
+  return save_card("approval", _with_message(body, message), env=env)
 
 
-def request_question(questions: list[dict], message: str | None = None) -> dict:
-  return save_card("question", _with_message({"questions": questions}, message))
+def request_question(
+  questions: list[dict], message: str | None = None,
+  *, env: Mapping[str, str] = os.environ,
+) -> dict:
+  return save_card("question", _with_message({"questions": questions}, message), env=env)
 
 
-def request_deletion_confirmation() -> dict:
+def request_deletion_confirmation(*, env: Mapping[str, str] = os.environ) -> dict:
   """Save a card about the removals this chat's agent copy held back."""
-  return save_card("deletion-confirmation", {})
+  return save_card("deletion-confirmation", {}, env=env)
 
 
 def request_key(
   key: str, reason: str, sites: list[dict] | None = None,
   inject: dict | None = None, parts: list[dict] | None = None, message: str | None = None,
+  *, env: Mapping[str, str] = os.environ,
 ) -> dict:
   """Ask to use a key; a card is saved only when the owner must answer."""
   body = {"key": key, "reason": reason, "sites": sites or []}
@@ -52,12 +58,14 @@ def request_key(
     body["inject"] = inject
   if parts is not None:
     body["parts"] = parts
-  return save_card("key-request", _with_message(body, message))
+  return save_card("key-request", _with_message(body, message), env=env)
 
 
-def request_restart(message: str | None = None) -> dict:
+def request_restart(
+  message: str | None = None, *, env: Mapping[str, str] = os.environ,
+) -> dict:
   """Ask the platform to derive and save the exact pending restart action."""
-  return save_card("restart-request", _with_message({}, message))
+  return save_card("restart-request", _with_message({}, message), env=env)
 
 
 def _with_message(body: dict, message: str | None) -> dict:
@@ -99,10 +107,10 @@ def _format_rejection_detail(candidate: object) -> str:
   return ""
 
 
-def save_card(kind: str, body: dict) -> dict:
+def save_card(kind: str, body: dict, *, env: Mapping[str, str] = os.environ) -> dict:
   """Save safe prompts, returning only a receipt, never a human answer."""
   names = ("API_BASE_URL", "AGENT_TOKEN", "CHAT_ID", "MOBIUS_RUN_TOKEN")
-  values = [os.environ.get(name, "") for name in names]
+  values = [env.get(name, "") for name in names]
   if not all(values):
     raise SystemExit("owner input needs the current agent-run environment")
   base, token, chat_id, _run_id = values

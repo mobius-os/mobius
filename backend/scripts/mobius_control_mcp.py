@@ -9,11 +9,11 @@ substantially more memory than this small control surface needs.
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
-import contextlib
+from collections import ChainMap
+from collections.abc import Mapping
+import contextvars
 import hashlib
 import importlib.util
-import io
 import subprocess
 import http.client
 import json
@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from html.parser import HTMLParser
 from types import ModuleType
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -247,7 +247,7 @@ _CONTEXT_BUDGET = _helper_module("../app/context_budget.py", "mobius_context_bud
 
 def _promote_goal(objective: str) -> dict:
   try:
-    payload = _GOALS.promote_goal(objective)
+    payload = _GOALS.promote_goal(objective, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
   return {
@@ -278,6 +278,7 @@ def _declare_wait(
       interval_secs=interval_secs,
       deadline_secs=deadline_secs,
       github_checks=github_checks,
+      env=_run_environ(),
     )
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
@@ -285,14 +286,14 @@ def _declare_wait(
 
 def _cancel_wait(wait_id: str) -> dict:
   try:
-    return _WAITS.cancel_wait(wait_id)
+    return _WAITS.cancel_wait(wait_id, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
 
 
 def _agent_api_settings() -> tuple[str, str]:
-  base = (os.environ.get("API_BASE_URL") or "").rstrip("/")
-  token = os.environ.get("AGENT_TOKEN") or ""
+  base = (_run_environ().get("API_BASE_URL") or "").rstrip("/")
+  token = _run_environ().get("AGENT_TOKEN") or ""
   missing = [
     name for name, value in (
       ("API_BASE_URL", base),
@@ -476,7 +477,7 @@ def _initialize_result(params: Any) -> dict[str, Any]:
 def _app_agent_tools() -> tuple[str, ...] | None:
   """The Möbius tools a confined app agent's app declared, or None for any
   other agent."""
-  names = os.environ.get(_PLATFORM_TOOLS.APP_AGENT_TOOLS_ENV)
+  names = _run_environ().get(_PLATFORM_TOOLS.APP_AGENT_TOOLS_ENV)
   if names is None:
     return None
   return tuple(name for name in names.split(",") if name in _TOOL_DEFINITIONS)
@@ -484,14 +485,14 @@ def _app_agent_tools() -> tuple[str, ...] | None:
 
 def _app_agent_app_tools() -> frozenset[str]:
   """Other apps' tools a confined app agent's app declared."""
-  names = os.environ.get(_PLATFORM_TOOLS.APP_AGENT_APP_TOOLS_ENV) or ""
+  names = _run_environ().get(_PLATFORM_TOOLS.APP_AGENT_APP_TOOLS_ENV) or ""
   return frozenset(name for name in names.split(",") if name)
 
 
 def _available_tool_names() -> tuple[str, ...]:
   return _PLATFORM_TOOLS.expected_control_tool_names(
-    top_level=bool(os.environ.get("MOBIUS_RUN_TOKEN")),
-    coordination_enabled=os.environ.get("MOBIUS_COORDINATION_ENABLED") != "0",
+    top_level=bool(_run_environ().get("MOBIUS_RUN_TOKEN")),
+    coordination_enabled=_run_environ().get("MOBIUS_COORDINATION_ENABLED") != "0",
     app_agent_tools=_app_agent_tools(),
   )
 
@@ -534,8 +535,8 @@ def _validated_app_tool_listings(payload: Any) -> list[dict[str, Any]]:
 
 def _app_tool_listings() -> list[dict[str, Any]]:
   """Discovery only: a shared Claude host has metadata, not a run bearer."""
-  path = os.environ.get(APP_TOOL_CATALOGUE_FILE_ENV)
-  if path and os.environ.get(HELPER_HOST_ENV):
+  path = _run_environ().get(APP_TOOL_CATALOGUE_FILE_ENV)
+  if path and _run_environ().get(HELPER_HOST_ENV):
     try:
       catalogue = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -612,7 +613,7 @@ def _call_promote_goal(arguments: dict[str, Any]) -> dict | str:
 
 
 def _update_goal(arguments: dict[str, Any]) -> str:
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("missing environment: CHAT_ID")
   payload = _agent_api_call(
@@ -692,7 +693,7 @@ def _call_update_goal(arguments: dict[str, Any]) -> str:
 def _call_update_goal_tasks(arguments: dict[str, Any]) -> dict:
   if set(arguments) != {"tasks"}:
     raise ValueError("update_goal_tasks needs only tasks")
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("missing environment: CHAT_ID")
   return _agent_api_call(
@@ -704,7 +705,7 @@ def _call_read_goal(arguments: dict[str, Any]) -> dict | str:
   unknown = set(arguments) - {"task", "field"}
   if unknown:
     raise ValueError(f"read_goal does not take: {', '.join(sorted(unknown))}")
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("missing environment: CHAT_ID")
   query = {key: arguments[key] for key in ("task", "field")
@@ -732,7 +733,7 @@ def _call_request_approval(arguments: dict[str, Any]) -> dict:
       "request_approval needs question, options, and work_key, and may take message"
     )
   try:
-    return _APPROVALS.request_approval(**arguments)
+    return _APPROVALS.request_approval(**arguments, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
 
@@ -741,7 +742,7 @@ def _call_request_question(arguments: dict[str, Any]) -> dict:
   if "questions" not in arguments or not set(arguments).issubset({"questions", "message"}):
     raise ValueError("request_question needs questions and may take message")
   try:
-    return _APPROVALS.request_question(**arguments)
+    return _APPROVALS.request_question(**arguments, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
 
@@ -752,7 +753,7 @@ def _call_request_key(arguments: dict[str, Any]) -> dict:
   ):
     raise ValueError("request_key needs key and reason, and may take sites, inject, parts and message")
   try:
-    return _APPROVALS.request_key(**arguments)
+    return _APPROVALS.request_key(**arguments, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
 
@@ -761,7 +762,7 @@ def _call_request_deletion_confirmation(arguments: dict[str, Any]) -> dict:
   if arguments:
     raise ValueError("request_deletion_confirmation takes no arguments")
   try:
-    return _APPROVALS.request_deletion_confirmation()
+    return _APPROVALS.request_deletion_confirmation(env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
 
@@ -781,7 +782,7 @@ def _call_request_restart(arguments: dict[str, Any]) -> dict:
   if not set(arguments).issubset({"message"}):
     raise ValueError("request_restart takes only message")
   try:
-    return _APPROVALS.request_restart(**arguments)
+    return _APPROVALS.request_restart(**arguments, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
 
@@ -837,7 +838,7 @@ def _call_wait_for_decision(arguments: dict[str, Any]) -> dict:
   ):
     raise ValueError("wait_for_decision needs exact chat_id and question_id strings")
   try:
-    return _WAITS.wait_for_decision(**arguments)
+    return _WAITS.wait_for_decision(**arguments, env=_run_environ())
   except SystemExit as exc:
     raise RuntimeError(str(exc)) from exc
 
@@ -1027,11 +1028,28 @@ def _load_caller_env_file() -> None:
 _load_caller_env_file()
 
 
+# The environment of the agent run a request serves. Requests run
+# concurrently in this one process, so a helper turn's identity is bound to
+# its own request here and never written into os.environ. Every read of run
+# identity goes through _run_environ(); helper libraries receive it as env.
+_RUN_ENVIRON: contextvars.ContextVar[Mapping[str, str]] = contextvars.ContextVar(
+  "mobius_run_environ", default=os.environ,
+)
+
+
+def _run_environ() -> Mapping[str, str]:
+  """This request's run environment: the process's, overlaid by its caller's."""
+  return _RUN_ENVIRON.get()
+
+
 class _CallerEnv:
   """Claude host: one server serves every helper, so identity is per call.
 
   The host's hook stamps the calling helper's env file into the arguments
-  (the model never supplies it). Honored only inside a helper host.
+  (the model never supplies it). Honored only inside a helper host. A shared
+  host's own environment holds no turn identity (helper_hosts.split_env), so
+  a read that missed this binding fails closed instead of borrowing another
+  helper's.
   """
 
   def __init__(self, arguments: dict[str, Any]):
@@ -1040,19 +1058,14 @@ class _CallerEnv:
       _parse_env_file(path)
       if isinstance(path, str) and os.environ.get(HELPER_HOST_ENV) else {}
     )
-    self._saved: dict[str, str | None] = {}
 
   def __enter__(self) -> None:
-    for name, value in self._values.items():
-      self._saved[name] = os.environ.get(name)
-      os.environ[name] = value
+    self._token = _RUN_ENVIRON.set(
+      ChainMap(self._values, os.environ) if self._values else os.environ,
+    )
 
   def __exit__(self, *_exc: Any) -> None:
-    for name, value in self._saved.items():
-      if value is None:
-        os.environ.pop(name, None)
-      else:
-        os.environ[name] = value
+    _RUN_ENVIRON.reset(self._token)
 
 
 _RETIRED_MODELS = {
@@ -1067,7 +1080,7 @@ _RETIRED_MODELS = {
 def _helper_selection(arguments: dict[str, Any]) -> tuple[str, str | None, str | None]:
   """Resolve one helper from this turn, optional owner prefs, and live registry."""
   capability = _agent_api_call("GET", "/api/delegations/capabilities")
-  provider = arguments.get("provider") or os.environ.get("MOBIUS_AGENT_PROVIDER")
+  provider = arguments.get("provider") or _run_environ().get("MOBIUS_AGENT_PROVIDER")
   if not isinstance(provider, str) or not provider:
     raise RuntimeError("Calling agent provider is unavailable; choose a provider explicitly.")
   connections = capability.get("connections") or {}
@@ -1090,11 +1103,11 @@ def _helper_selection(arguments: dict[str, Any]) -> tuple[str, str | None, str |
       f"{provider.title()} helpers are paused in the Subagents app; pass "
       "a provider explicitly if the owner asked for it."
     )
-  same_provider = provider == os.environ.get("MOBIUS_AGENT_PROVIDER")
+  same_provider = provider == _run_environ().get("MOBIUS_AGENT_PROVIDER")
   legacy_model = config.get("default") if provider == "codex" and not isinstance(prefs, dict) else None
   wanted = (
     arguments.get("model") or pref.get("default_model") or legacy_model
-    or (os.environ.get("MOBIUS_AGENT_MODEL") if same_provider else None)
+    or (_run_environ().get("MOBIUS_AGENT_MODEL") if same_provider else None)
     or (capability.get("defaults") or {}).get(provider)
   )
   if isinstance(wanted, str):
@@ -1122,13 +1135,13 @@ def _helper_selection(arguments: dict[str, Any]) -> tuple[str, str | None, str |
       raise ValueError(f"Model {wanted!r} is not in the current {provider} registry. Available: {available}.")
   effort = (
     arguments.get("effort") or pref.get("default_effort")
-    or (os.environ.get("MOBIUS_AGENT_EFFORT") if same_provider else None)
+    or (_run_environ().get("MOBIUS_AGENT_EFFORT") if same_provider else None)
   )
   return provider, wanted, effort
 
 
 def _this_chat() -> str:
-  chat_id = (os.environ.get("CHAT_ID") or "").strip()
+  chat_id = (_run_environ().get("CHAT_ID") or "").strip()
   if not chat_id:
     raise RuntimeError("This run is not attached to a chat.")
   return chat_id
@@ -1273,7 +1286,7 @@ def _call_ask_parent(arguments: dict[str, Any]) -> dict:
   options = arguments.get("options", [])
   if not isinstance(options, list) or not all(isinstance(item, str) for item in options):
     raise ValueError("options must be a list of strings")
-  delegation_id = (os.environ.get("MOBIUS_DELEGATION_ID") or "").strip()
+  delegation_id = (_run_environ().get("MOBIUS_DELEGATION_ID") or "").strip()
   if not delegation_id:
     raise RuntimeError("This run is not a delegated helper.")
   result = _agent_api_call(
@@ -1321,7 +1334,7 @@ def _call_checkpoint_chat(arguments: dict[str, Any]) -> str:
 
 
 def _chat_id() -> str:
-  chat_id = os.environ.get("CHAT_ID") or ""
+  chat_id = _run_environ().get("CHAT_ID") or ""
   if not chat_id:
     raise RuntimeError("missing environment: CHAT_ID")
   return chat_id
@@ -1493,7 +1506,7 @@ def _call_request_secret(arguments: dict[str, Any]) -> dict:
     cwd = arguments.get("cwd") or "/data"
     if not cwd.startswith("/"):
       raise ValueError("cwd must be an absolute path")
-  return secure._request_saved(spec, command, action, cwd=cwd)
+  return secure._request_saved(spec, command, action, cwd=cwd, env=_run_environ())
 
 
 def _call_list_apps(arguments: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1524,7 +1537,7 @@ def _call_apply_app(arguments: dict[str, Any]) -> dict[str, Any]:
   if not source.is_absolute() or not source.is_dir():
     raise ValueError("source_dir must be an existing absolute directory")
   payload: dict[str, Any] = {
-    "source_dir": str(source.resolve()), "chat_id": os.environ.get("CHAT_ID") or None,
+    "source_dir": str(source.resolve()), "chat_id": _run_environ().get("CHAT_ID") or None,
   }
   if arguments.get("accept_local_package"):
     payload["accept_local_package"] = True
@@ -1577,7 +1590,7 @@ def _call_screenshot(arguments: dict[str, Any]) -> ToolContent:
     done = subprocess.run(
       command, capture_output=True, text=True, timeout=SCREENSHOT_TIMEOUT_SECONDS,
       env={
-        **os.environ,
+        **_run_environ(),
         "MOBIUS_SCREENSHOT_BUDGET_SECONDS": str(SCREENSHOT_CAPTURE_BUDGET_SECONDS),
       },
     )
@@ -1615,10 +1628,10 @@ def _call_app_screenshot(arguments: dict[str, Any]) -> ToolContent:
   viewport: dict[str, Any] = {
     key: int(value)
     for key, name in (("width", "VIEWPORT_WIDTH"), ("height", "VIEWPORT_HEIGHT"))
-    if (value := os.environ.get(name, "")).isdigit()
+    if (value := _run_environ().get(name, "")).isdigit()
   }
   try:
-    viewport["pixelRatio"] = float(os.environ["VIEWPORT_PIXEL_RATIO"])
+    viewport["pixelRatio"] = float(_run_environ()["VIEWPORT_PIXEL_RATIO"])
   except (KeyError, ValueError):
     pass
   shot = _agent_api_call(
@@ -2747,108 +2760,154 @@ def _write_message(stream: TextIO, message: dict[str, Any]) -> None:
 
 
 MAX_IN_FLIGHT_REQUESTS = 8
-WORKER_TIMEOUT_SECONDS = 620
+# Slightly above the longest transport deadline a tool sets (an app tool's
+# 615 s), so a tool's own timeout error is what normally arrives.
+REQUEST_TIMEOUT_SECONDS = 620
+REQUEST_TIMED_OUT_MESSAGE = (
+  "Request timed out; outcome is unknown. Check state before retrying."
+)
+REQUEST_FAILED_MESSAGE = (
+  "Request failed; outcome is unknown. Check state before retrying."
+)
 
 
-def _dispatch_in_child(message: Any) -> dict[str, Any] | None:
-  """Run a request with its own process environment, including _CallerEnv."""
+def _answer_request(message: Any) -> dict[str, Any] | None:
+  """Answer one request in this process; nothing it raises ends the server.
+
+  Tool failures are already tool results. An exception reaching here is a
+  defect, answered without its text. A helper library's SystemExit ends only
+  this request, whose outcome is then unknown.
+  """
   message_id = message.get("id") if isinstance(message, dict) else None
   try:
-    completed = subprocess.run(
-      [sys.executable, str(Path(__file__).resolve()), "--dispatch-message"],
-      input=json.dumps(message, ensure_ascii=False), text=True,
-      capture_output=True, check=False, timeout=WORKER_TIMEOUT_SECONDS,
-    )
-    if completed.returncode != 0:
-      raise RuntimeError("request worker exited unsuccessfully")
-    response = json.loads(completed.stdout)
-    if (
-      not isinstance(response, dict)
-      or response.get("jsonrpc") != "2.0"
-      or response.get("id") != message_id
-      or ("result" in response) == ("error" in response)
-    ):
-      raise ValueError("request worker returned an invalid response")
-    return response
-  except subprocess.TimeoutExpired:
-    return _error(
-      message_id, -32603,
-      "Request worker timed out; outcome is unknown. Check state before retrying.",
-    )
-  except (OSError, ValueError, RuntimeError):
-    return _error(
-      message_id, -32603,
-      "Request worker failed; outcome is unknown. Check state before retrying.",
-    )
-
-
-def _dispatch_message_cli() -> int:
-  """Private one-request worker; keep handler stdout off the protocol pipe."""
-  message: Any = None
-  try:
-    message = json.loads(sys.stdin.read())
-    with contextlib.redirect_stdout(io.StringIO()):
-      response = _dispatch_message(message)
+    return _dispatch_message(message)
   except Exception:
-    message_id = message.get("id") if isinstance(message, dict) else None
-    response = _error(message_id, -32603, "Internal error")
-  print(json.dumps(response, ensure_ascii=False, separators=(",", ":")))
-  return 0
+    return _error(message_id, -32603, "Internal error")
+  except BaseException:
+    return _error(message_id, -32603, REQUEST_FAILED_MESSAGE)
+
+
+class _AcceptedRequest:
+  """One request running on its own thread, answered exactly once.
+
+  Its handler's response or, at REQUEST_TIMEOUT_SECONDS, an outcome-unknown
+  error is sent, whichever comes first. A thread cannot be killed, so a
+  request past its deadline keeps its in-flight slot until the handler
+  returns; its late response is dropped.
+  """
+
+  def __init__(
+    self, message: Any,
+    send: Callable[[dict[str, Any] | None], None],
+    release_slot: Callable[[], None],
+  ):
+    self._message = message
+    self._send = send
+    self._release_slot = release_slot
+    self._claim = threading.Lock()
+    self._claimed = False
+    self.answered = threading.Event()
+
+  def start(self) -> None:
+    threading.Thread(target=self._run, name="mobius-control-request", daemon=True).start()
+
+  def _run(self) -> None:
+    message_id = self._message.get("id") if isinstance(self._message, dict) else None
+    deadline = threading.Timer(
+      REQUEST_TIMEOUT_SECONDS, self._answer,
+      (_error(message_id, -32603, REQUEST_TIMED_OUT_MESSAGE),),
+    )
+    deadline.daemon = True
+    try:
+      deadline.start()
+      response = _answer_request(self._message)
+    except RuntimeError:  # No thread for the deadline: never run unbounded.
+      response = _error(message_id, -32603, "Internal error")
+    finally:
+      deadline.cancel()
+      self._release_slot()
+    self._answer(response)
+
+  def _answer(self, response: dict[str, Any] | None) -> None:
+    with self._claim:
+      if self._claimed:
+        return
+      self._claimed = True
+    try:
+      self._send(response)
+    finally:
+      self.answered.set()
 
 
 def serve(input_stream: TextIO, output_stream: TextIO) -> None:
-  """Serve newline-delimited JSON-RPC until the provider closes stdin."""
+  """Serve newline-delimited JSON-RPC until the provider closes stdin.
+
+  Requests run concurrently on threads of this process: each one binds its
+  caller's identity per request (_CallerEnv), and stdout is the protocol
+  stream alone (_claim_protocol_streams). EOF drains accepted requests.
+  """
   write_lock = threading.Lock()
   slots = threading.BoundedSemaphore(MAX_IN_FLIGHT_REQUESTS)
+  accepted: list[_AcceptedRequest] = []
 
   def send(response: dict[str, Any] | None) -> None:
     if response is not None:
       with write_lock:
         _write_message(output_stream, response)
 
-  def finish(future: Any, message_id: Any) -> None:
+  # The reader stays responsive while requests wait on slow tools.
+  for raw_line in input_stream:
+    if not raw_line.strip():
+      continue
     try:
-      try:
-        response = future.result()
-      except Exception:
-        response = _error(message_id, -32603, "Internal error")
-      send(response)
-    finally:
+      message = json.loads(raw_line)
+    except json.JSONDecodeError:
+      send(_error(None, -32700, "Parse error"))
+      continue
+    # Notifications have no response and no local state to update.
+    if isinstance(message, dict) and "id" not in message and message.get("jsonrpc") == "2.0" and isinstance(message.get("method"), str):
+      continue
+    if isinstance(message, dict) and message.get("jsonrpc") == "2.0" and message.get("method") in ("initialize", "ping"):
+      send(_answer_request(message))
+      continue
+    message_id = message.get("id") if isinstance(message, dict) else None
+    if not slots.acquire(blocking=False):
+      send(_error(message_id, -32000, "Server busy; request was not executed."))
+      continue
+    request = _AcceptedRequest(message, send, slots.release)
+    try:
+      request.start()
+    except Exception:
       slots.release()
+      send(_error(message_id, -32603, "Internal error"))
+      continue
+    accepted = [item for item in accepted if not item.answered.is_set()]
+    accepted.append(request)
+  for request in accepted:
+    request.answered.wait()
 
-  # The reader stays responsive while workers wait on slow tools; EOF drains
-  # accepted requests before returning. Each worker gets a separate process,
-  # because _CallerEnv changes os.environ and cannot be shared across threads.
-  with ThreadPoolExecutor(max_workers=MAX_IN_FLIGHT_REQUESTS) as workers:
-    for raw_line in input_stream:
-      if not raw_line.strip():
-        continue
-      try:
-        message = json.loads(raw_line)
-      except json.JSONDecodeError:
-        send(_error(None, -32700, "Parse error"))
-        continue
-      # Notifications have no response and no local state to update.
-      if isinstance(message, dict) and "id" not in message and message.get("jsonrpc") == "2.0" and isinstance(message.get("method"), str):
-        continue
-      if isinstance(message, dict) and message.get("jsonrpc") == "2.0" and message.get("method") in ("initialize", "ping"):
-        try:
-          response = _dispatch_message(message)
-        except Exception:
-          response = _error(message.get("id"), -32603, "Internal error")
-        send(response)
-        continue
-      message_id = message.get("id") if isinstance(message, dict) else None
-      if not slots.acquire(blocking=False):
-        send(_error(message_id, -32000, "Server busy; request was not executed."))
-        continue
-      try:
-        workers.submit(_dispatch_in_child, message).add_done_callback(
-          lambda future, message_id=message_id: finish(future, message_id)
-        )
-      except Exception:
-        slots.release()
-        send(_error(message_id, -32603, "Internal error"))
+
+def _claim_protocol_streams() -> tuple[TextIO, TextIO]:
+  """The JSON-RPC input and output, private to the protocol.
+
+  Requests run in this process, so a stray print() or a subprocess inheriting
+  the standard streams must neither write into nor read from the protocol
+  pipes: descriptors 0 and 1 are pointed at /dev/null once the protocol holds
+  its own copies.
+  """
+  sys.stdout.flush()
+  return _private_stream(sys.stdin, "r"), _private_stream(sys.stdout, "w")
+
+
+def _private_stream(stream: TextIO, mode: str) -> TextIO:
+  descriptor = stream.fileno()
+  private = os.fdopen(
+    os.dup(descriptor), mode, encoding=stream.encoding, errors=stream.errors,
+  )
+  devnull = os.open(os.devnull, os.O_RDONLY if mode == "r" else os.O_WRONLY)
+  os.dup2(devnull, descriptor)
+  os.close(devnull)
+  return private
 
 
 def _cli_call(argv: list[str]) -> int:
@@ -2897,8 +2956,6 @@ if __name__ == "__main__":
   # Stdio server mode is intentionally argument-free. Any argument means a
   # human/provider invoked the CLI seam and must receive bounded validation;
   # a typo must not silently become a server waiting forever on stdin.
-  if sys.argv[1:] == ["--dispatch-message"]:
-    raise SystemExit(_dispatch_message_cli())
   if len(sys.argv) > 1:
     raise SystemExit(_cli_call(sys.argv[1:]))
-  serve(sys.stdin, sys.stdout)
+  serve(*_claim_protocol_streams())

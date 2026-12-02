@@ -10,16 +10,17 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
-def _settings() -> tuple[str, str, str, str]:
-  base = (os.environ.get("API_BASE_URL") or "").rstrip("/")
-  token = os.environ.get("AGENT_TOKEN") or ""
-  chat_id = os.environ.get("CHAT_ID") or ""
-  run_id = os.environ.get("MOBIUS_RUN_TOKEN") or ""
+def _settings(env: Mapping[str, str]) -> tuple[str, str, str, str]:
+  base = (env.get("API_BASE_URL") or "").rstrip("/")
+  token = env.get("AGENT_TOKEN") or ""
+  chat_id = env.get("CHAT_ID") or ""
+  run_id = env.get("MOBIUS_RUN_TOKEN") or ""
   missing = [
     name for name, value in (
       ("API_BASE_URL", base),
@@ -33,12 +34,12 @@ def _settings() -> tuple[str, str, str, str]:
   return base, token, chat_id, run_id
 
 
-def promote_goal(objective: str) -> dict:
+def promote_goal(objective: str, *, env: Mapping[str, str] = os.environ) -> dict:
   objective = objective.strip()
   if not objective:
     raise SystemExit("goal promotion failed: objective is empty")
 
-  base, token, chat_id, run_id = _settings()
+  base, token, chat_id, run_id = _settings(env)
   request = Request(
     f"{base}/api/chats/{quote(chat_id)}/goal",
     data=json.dumps({"objective": objective}).encode("utf-8"),
