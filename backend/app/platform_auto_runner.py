@@ -11,6 +11,7 @@ every outcome except "no update", through one notification per run.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import timedelta
 import logging
 
@@ -20,7 +21,7 @@ from app import (
 )
 from app.platform_auto_schedule import AutoUpdateSchedule, due_slot
 from app.platform_auto_update import (
-  Outcome, PendingStep, iso, now, parse_time, pending_step, read_state,
+  OUTCOMES, PendingStep, iso, now, parse_time, pending_step, read_state,
   record_run, write_state,
 )
 from app.run_state import running_chat_ids
@@ -34,62 +35,33 @@ QUIET_RESTART_WAIT = timedelta(hours=2)
 # reported instead of being watched forever.
 PENDING_LIMIT = timedelta(hours=24)
 
-_NOTICES: dict[str, tuple[str, str]] = {
-  "updated": ("Möbius updated", "The automatic update finished. Your local changes are kept."),
-  "agent_fixing": (
-    "An agent is finishing the update",
-    "The update overlaps your local changes. An agent is merging them on a copy; "
-    "your Möbius is unchanged until it finishes.",
-  ),
-  "stopped_overlap": (
-    "Update waiting for you",
-    "The update overlaps your local changes. Nothing changed. Open Settings to "
-    "finish it with an agent.",
-  ),
-  "checks_failed": (
-    "Update not applied",
-    "The update did not pass its checks with your local changes. Nothing changed.",
-  ),
-  "needs_help": ("Update needs help", "Open Settings to see what the update needs."),
-  "container_ready": (
-    "Update ready to finish",
-    "It needs a new container. Open Settings and choose Finish update.",
-  ),
-  "restart_postponed": (
-    "Update waiting for a restart",
-    "Chats were busy for 2 hours. Möbius tries again at the next scheduled time, "
-    "or restart from Settings.",
-  ),
-  "skipped_unfinished": (
-    "Automatic update skipped",
-    "Another update is not finished yet. Open Settings to finish it.",
-  ),
-  "failed": ("Automatic update failed", "Nothing changed. Open Settings to check for updates."),
-}
-
 _restart_task: asyncio.Task | None = None
 # A restart this run started is judged only by a later process: until the
 # drain ends this one, the update is still owed by design.
 _PROCESS_STARTED = now()
 
 
+@dataclass(frozen=True)
 class RunResult:
-  """One run's outcome, and the step it still waits on, if any."""
+  """One run's outcome (a key of OUTCOMES), and the step it still waits on."""
 
-  def __init__(self, outcome: Outcome | None, *, target_sha=None, chat_id=None,
-               detail=None, pending=None) -> None:
-    self.outcome = outcome
-    self.target_sha = target_sha
-    self.chat_id = chat_id
-    self.detail = detail
-    self.pending = pending
+  outcome: str | None
+  target_sha: str | None = None
+  chat_id: str | None = None
+  detail: str | None = None
+  pending: PendingStep | None = None
 
 
 # ── the minute tick ───────────────────────────────────────────────────────
 
 async def tick(session_factory) -> None:
   state = await asyncio.to_thread(read_state)
-  if state.get("pending"):
+  pending = state.get("pending")
+  if pending and not state["schedule"].enabled and pending["stage"] in ("restart", "agent"):
+    # Turning the schedule off hands a waiting update back to the owner:
+    # Settings' own Restart and Finish controls take over from here.
+    result = RunResult("turned_off", pending["target_sha"], pending["chat_id"])
+  elif pending:
     result = await advance_pending(session_factory, state)
   else:
     slot = due_slot(state["schedule"], now(), parse_time(state.get("last_handled")))
@@ -97,7 +69,7 @@ async def tick(session_factory) -> None:
       return
     state["last_handled"] = iso(slot)
     await asyncio.to_thread(write_state, state)
-    result = await run_update(session_factory, state["schedule"])
+    result = await run_update(session_factory, state["schedule"], state.get("owed_restart"))
   await _settle(session_factory, state, result)
 
 
@@ -105,27 +77,28 @@ async def _settle(session_factory, state: dict, result: RunResult) -> None:
   # Later ticks keep watching a started restart; only the move into it starts one.
   was_restarting = (state.get("pending") or {}).get("stage") == "restarting"
   state["pending"] = result.pending
+  # A postponed restart stays owed to its release until the next run retries it.
+  state["owed_restart"] = result.target_sha if result.outcome == "restart_postponed" else None
   if result.outcome is not None:
     record_run(state, result.outcome, target_sha=result.target_sha,
                chat_id=result.chat_id, detail=result.detail)
   await asyncio.to_thread(write_state, state)
-  if result.outcome in _NOTICES:
+  if result.outcome is not None and OUTCOMES[result.outcome].title:
     await _notify(session_factory, state["last_run"])
   if result.pending and result.pending["stage"] == "restarting" and not was_restarting:
     _start_restart()
 
 
 async def _notify(session_factory, run: dict) -> None:
-  title, body = _NOTICES[run["outcome"]]
-  if run["outcome"] == "failed" and run.get("detail"):
-    body = f"{body} ({run['detail']})"
+  words = OUTCOMES[run["outcome"]]
+  body = f"{words.text} ({run['detail']})" if run.get("detail") else words.text
   chat_id = run.get("chat_id")
   with session_factory() as db:
     owner = db.query(models.Owner.id).first()
     if owner is None:
       return
     await push.notify_owner_async(
-      db, owner[0], title=title, body=body, source_type="platform_auto_update",
+      db, owner[0], title=words.title, body=body, source_type="platform_auto_update",
       notification_id=f"platform-auto-update-{run['at']}",
       target=f"/shell/?chat={chat_id}" if chat_id else "/shell/?settings",
     )
@@ -153,10 +126,12 @@ def _plan(preview: dict) -> dict:
   return {key: preview[key] for key in ("plan_id", "current_sha", "target_sha", "image_digest")}
 
 
-async def run_update(session_factory, schedule: AutoUpdateSchedule) -> RunResult:
+async def run_update(
+  session_factory, schedule: AutoUpdateSchedule, owed_restart: str | None = None,
+) -> RunResult:
   """Check for an update and take it as far as the owner's choices allow."""
   try:
-    return await _run_update(session_factory, schedule)
+    return await _run_update(session_factory, schedule, owed_restart)
   except (platform_update.PlatformUpdateError, deployment_control.DeploymentControlError) as exc:
     log.warning("automatic update stopped: %s", exc)
     return RunResult("failed", detail=str(exc))
@@ -165,30 +140,44 @@ async def run_update(session_factory, schedule: AutoUpdateSchedule) -> RunResult
     return RunResult("failed")
 
 
-async def _run_update(session_factory, schedule: AutoUpdateSchedule) -> RunResult:
+async def _run_update(session_factory, schedule: AutoUpdateSchedule, owed_restart: str | None) -> RunResult:
   target, digest = await _release_target()
   status = await asyncio.to_thread(platform_update.check_for_updates, target_sha=target)
-  if status["unfinished_update"] or status["state"] == "conflict":
+  unfinished = status["unfinished_update"]
+  if unfinished and unfinished["stage"] == "finish":
+    return _finish_prepared(unfinished)
+  if unfinished or status["state"] == "conflict":
     return RunResult("skipped_unfinished")
   preview = await asyncio.to_thread(
     platform_update.platform_update_preview, target_sha=target, image_digest=digest,
   )
   if not preview["available"]:
-    # An update prepared earlier may still owe its restart.
-    if status["needs_restart"]:
-      return RunResult(None, pending=pending_step("restart", status["checked_target_sha"]))
+    # Only a restart this schedule owes for an installed release is retried.
+    # Other pending work (an agent's committed edits) keeps its own restart card.
+    if status["needs_restart"] and owed_restart and owed_restart == status["installed_release_sha"]:
+      return RunResult(None, pending=pending_step("restart", owed_restart))
     return RunResult("no_update")
   plan = _plan(preview)
   if preview["conflict_paths"]:
     return await _hand_overlap(session_factory, schedule, plan, park=True)
   activation = preview["activation"]
   if platform_activation.requires_agent_activation(activation):
-    return RunResult("needs_help", target_sha=plan["target_sha"])
+    return RunResult("needs_help", plan["target_sha"])
   if "image_rebuild" in activation["required_actions"]:
     return await _hand_container(session_factory, schedule, plan)
   with session_factory() as db:
     result = await platform_update.apply_platform_update(db, **plan)
   return await _after_apply(session_factory, schedule, plan, result)
+
+
+def _finish_prepared(unfinished: dict, chat_id: str | None = None) -> RunResult:
+  """An update already prepared (by an update agent, or before a postponed
+  restart) is finished instead of skipped: its restart when quiet, or a
+  container replacement the owner finishes from Settings."""
+  target = unfinished["target_sha"]
+  if unfinished["action"] == "restart":
+    return RunResult(None, pending=pending_step("restart", target, chat_id))
+  return RunResult("container_ready", target, chat_id)
 
 
 async def _after_apply(session_factory, schedule, plan: dict, result: dict) -> RunResult:
@@ -197,13 +186,13 @@ async def _after_apply(session_factory, schedule, plan: dict, result: dict) -> R
     case "restart_needed":
       return RunResult(None, pending=pending_step("restart", target))
     case "up_to_date":
-      return RunResult("updated", target_sha=target)
+      return RunResult("updated", target)
     case "conflict":
       return await _hand_overlap(session_factory, schedule, plan, park=False)
     case "rolled_back":
-      return RunResult("checks_failed", target_sha=target, detail=result.get("error"))
+      return RunResult("checks_failed", target, detail=result.get("error"))
     case _:
-      return RunResult("needs_help", target_sha=target)
+      return RunResult("needs_help", target)
 
 
 async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) -> RunResult:
@@ -211,21 +200,21 @@ async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) ->
   exactly as Fix with an agent does, or the run stops for the owner."""
   target = plan["target_sha"]
   if schedule.on_conflict == "stop":
-    return RunResult("stopped_overlap", target_sha=target)
+    return RunResult("stopped_overlap", target)
   if park:
     await asyncio.to_thread(platform_update.park_update_for_agent, **plan)
   with session_factory() as db:
     chat = await platform_update.create_platform_conflict_resolver_chat(db, agent=schedule.agent)
   chat_id = chat["chat_id"]
-  return RunResult("agent_fixing", target_sha=target, chat_id=chat_id,
-                   pending=pending_step("agent", target, chat_id))
+  return RunResult("agent_fixing", target, chat_id, pending=pending_step("agent", target, chat_id))
 
 
 async def _hand_container(session_factory, schedule, plan: dict) -> RunResult:
-  """A new container is needed. By default the owner presses Finish update."""
+  """A new container is needed. By default the update waits for the owner's
+  review: nothing is prepared, so Settings offers Review update."""
   target = plan["target_sha"]
   if schedule.container == "ask":
-    return RunResult("container_ready", target_sha=target)
+    return RunResult("needs_review", target)
   with session_factory() as db:
     owner = db.query(models.Owner).first()
     # The Host controller drains with this token; refresh it as the route does.
@@ -253,58 +242,69 @@ async def advance_pending(session_factory, state: dict) -> RunResult:
   return _await_boot(pending, status)
 
 
-def _update_is_live(status: dict) -> bool:
-  return not status["needs_restart"] and status["unfinished_update"] is None
+def _installed(status: dict, target: str | None) -> bool:
+  """This exact release is installed and nothing is owed for it."""
+  return (
+    status["installed_release_sha"] == target
+    and not status["needs_restart"] and status["unfinished_update"] is None
+  )
+
+
+def _ended(pending: PendingStep, status: dict) -> RunResult:
+  """The outcome once nothing more is happening for this update."""
+  target, chat_id = pending["target_sha"], pending["chat_id"]
+  if _installed(status, target):
+    return RunResult("updated", target, chat_id)
+  if status["state"] == "rolled_back":
+    return RunResult("checks_failed", target, chat_id, detail=status.get("rollback_error"))
+  return RunResult("needs_help", target, chat_id)
 
 
 async def _await_quiet(session_factory, schedule, pending: PendingStep, status: dict) -> RunResult:
-  target = pending["target_sha"]
-  if _update_is_live(status):
-    return RunResult("updated", target_sha=target)
+  target, chat_id = pending["target_sha"], pending["chat_id"]
+  if not status["needs_restart"] and status["unfinished_update"] is None:
+    return _ended(pending, status)
   with session_factory() as db:
     busy = bool(running_chat_ids(db))
-  waited = now() - parse_time(pending["since"])
   if schedule.restart == "when_idle" and busy:
-    if waited > QUIET_RESTART_WAIT:
-      return RunResult("restart_postponed", target_sha=target)
+    if now() - parse_time(pending["since"]) > QUIET_RESTART_WAIT:
+      return RunResult("restart_postponed", target, chat_id)
     return RunResult(None, pending=pending)
   try:
     await asyncio.to_thread(restart_util.validate_restart_source)
   except restart_util.RestartSourceInvalid as exc:
-    return RunResult("needs_help", target_sha=target, detail=str(exc))
-  return RunResult(None, pending={**pending_step("restarting", target), "chat_id": pending["chat_id"]})
+    return RunResult("needs_help", target, chat_id, detail=str(exc))
+  return RunResult(None, pending=pending_step("restarting", target, chat_id))
 
 
 def _await_agent(pending: PendingStep, status: dict) -> RunResult:
   """The agent prepares the update; this run then restarts it when quiet."""
+  target, chat_id = pending["target_sha"], pending["chat_id"]
   unfinished = status["unfinished_update"]
   if unfinished and unfinished["stage"] == "finish":
-    if unfinished["action"] == "replace":
-      return RunResult("container_ready", target_sha=pending["target_sha"], chat_id=pending["chat_id"])
-    return RunResult(None, pending={**pending_step("restart", pending["target_sha"]), "chat_id": pending["chat_id"]})
+    return _finish_prepared(unfinished, chat_id)
   if unfinished or status["state"] == "conflict":
     return _until_limit(pending)
-  if status["needs_restart"]:
-    return RunResult(None, pending={**pending_step("restart", pending["target_sha"]), "chat_id": pending["chat_id"]})
-  # Swapped in by the agent's own restart, or cancelled from Settings.
-  outcome = "updated" if status["state"] != "available" else "stopped_overlap"
-  return RunResult(outcome, target_sha=pending["target_sha"], chat_id=pending["chat_id"])
+  if status["needs_restart"] and status["installed_release_sha"] == target:
+    return RunResult(None, pending=pending_step("restart", target, chat_id))
+  if status["state"] == "available":
+    # Cancelled from Settings: the update is offered again.
+    return RunResult("stopped_overlap", target, chat_id)
+  return _ended(pending, status)
 
 
 def _await_boot(pending: PendingStep, status: dict) -> RunResult:
   """After the restart or container replacement this run started."""
   if pending["stage"] == "restarting" and parse_time(pending["since"]) >= _PROCESS_STARTED:
     return _until_limit(pending)
-  if _update_is_live(status):
-    return RunResult("updated", target_sha=pending["target_sha"], chat_id=pending["chat_id"])
-  if pending["stage"] == "restarting":
-    return RunResult("needs_help", target_sha=pending["target_sha"], chat_id=pending["chat_id"])
+  if _installed(status, pending["target_sha"]) or pending["stage"] == "restarting":
+    return _ended(pending, status)
   return _until_limit(pending)
 
 
 def _until_limit(pending: PendingStep) -> RunResult:
   if now() - parse_time(pending["since"]) > PENDING_LIMIT:
-    return RunResult("needs_help", target_sha=pending["target_sha"], chat_id=pending["chat_id"])
+    return RunResult("needs_help", pending["target_sha"], pending["chat_id"])
   return RunResult(None, pending=pending)
 
 

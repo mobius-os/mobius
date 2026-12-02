@@ -1,7 +1,6 @@
 /** Plain-words labels for the automatic update row in Settings › Updates. */
 
-const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
-export const DAY_SHORT = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+export const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 
 function joinNames(names) {
   if (names.length < 2) return names.join('')
@@ -26,37 +25,21 @@ export function runTimeLabel(iso, timeZone) {
   return `${part({ weekday: 'short' })} ${part({ day: 'numeric', month: 'short' })} at ${part({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}`
 }
 
-const OUTCOMES = {
-  no_update: { tone: '', text: 'No update was available.' },
-  updated: { tone: 'ok', text: 'Updated. Your local changes are kept.' },
-  agent_fixing: { tone: 'warn', text: 'The update overlaps your changes. An agent is merging them.' },
-  stopped_overlap: { tone: 'warn', text: 'Stopped: the update overlaps your changes. Nothing changed.' },
-  checks_failed: { tone: 'warn', text: 'Stopped: the update did not pass its checks. Nothing changed.' },
-  needs_help: { tone: 'warn', text: 'Stopped: the update needs help. Nothing changed.' },
-  container_ready: { tone: 'warn', text: 'Ready. It needs a new container: choose Finish update.' },
-  container_started: { tone: '', text: 'Replacing the container.' },
-  restart_postponed: { tone: 'warn', text: 'Ready. Chats were busy, so the restart waits for the next run.' },
-  skipped_unfinished: { tone: 'warn', text: 'Skipped: another update is not finished yet.' },
-  failed: { tone: 'warn', text: 'Failed. Nothing changed.' },
-}
-
-const PENDING = {
-  restart: 'Ready. Restarts when no chat is working.',
-  restarting: 'Restarting to finish the update.',
-  agent: 'An agent is merging your changes into the update.',
-  container: 'Replacing the container.',
-}
-
-/** The "Last run" line: a tone for its dot and one sentence. */
+/** The "Last run" line: a tone for its dot and one sentence. The server words
+    every outcome once, for this line and for its notification. */
 export function lastRunSummary(view) {
-  const timeZone = view?.schedule?.timezone
-  if (view?.pending) {
-    return { tone: '', when: runTimeLabel(view.pending.since, timeZone), text: PENDING[view.pending.stage] || '' }
-  }
-  const run = view?.last_run
-  if (!run) return null
-  const outcome = OUTCOMES[run.outcome] || OUTCOMES.failed
-  return { tone: outcome.tone, when: runTimeLabel(run.at, timeZone), text: outcome.text }
+  const step = view?.pending || view?.last_run
+  if (!step) return null
+  return { tone: step.tone || '', when: runTimeLabel(step.since || step.at, view.schedule?.timezone), text: step.text || '' }
+}
+
+/** One sentence for the closed More settings: what happens on overlap, restart and container. */
+export function moreSummary(schedule) {
+  return [
+    schedule.on_conflict === 'agent' ? 'An agent fixes overlaps' : 'Overlaps stop the update',
+    schedule.restart === 'when_idle' ? 'restarts when no chat is working' : 'restarts at the set time',
+    schedule.container === 'ask' ? 'container updates wait for you' : 'container updates run too',
+  ].join(', ') + '.'
 }
 
 /** The hour with the longest run of quiet hours around it, for "Use my quietest hour". */

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { lastRunSummary, quietestHour, runTimeLabel, scheduleRule } from '../platformAutoUpdate.js'
+import { lastRunSummary, moreSummary, quietestHour, runTimeLabel, scheduleRule } from '../platformAutoUpdate.js'
 
 const weekly = { enabled: true, frequency: 'weekly', weekdays: [6], day_of_month: 1, time: '03:00', timezone: 'Europe/Berlin' }
 
@@ -18,17 +18,23 @@ test('run times show in the schedule time zone, not the viewer clock', () => {
   assert.equal(runTimeLabel(null, 'UTC'), '')
 })
 
-test('last run says what happened, with a tone for its dot', () => {
-  const view = { schedule: weekly, last_run: { at: '2026-12-06T02:12:00+00:00', outcome: 'updated' } }
+test('last run shows the server wording with a tone for its dot', () => {
+  const view = { schedule: weekly, last_run: { at: '2026-12-06T02:12:00+00:00', outcome: 'updated', tone: 'ok', text: 'Updated. Your local changes are kept.' } }
   assert.deepEqual(lastRunSummary(view), { tone: 'ok', when: 'Sun 6 Dec at 03:12', text: 'Updated. Your local changes are kept.' })
-  assert.equal(lastRunSummary({ ...view, last_run: { ...view.last_run, outcome: 'stopped_overlap' } }).tone, 'warn')
   assert.equal(lastRunSummary({ schedule: weekly }), null)
 })
 
 test('a waiting step is shown instead of the previous run', () => {
-  const view = { schedule: weekly, last_run: { at: '2026-11-29T02:00:00+00:00', outcome: 'no_update' },
-    pending: { stage: 'restart', since: '2026-12-06T02:05:00+00:00' } }
+  const view = { schedule: weekly, last_run: { at: '2026-11-29T02:00:00+00:00', outcome: 'no_update', text: 'No update was available.' },
+    pending: { stage: 'restart', since: '2026-12-06T02:05:00+00:00', text: 'Ready. Restarts when no chat is working.' } }
   assert.equal(lastRunSummary(view).text, 'Ready. Restarts when no chat is working.')
+})
+
+test('closed More settings sums up the three choices in one sentence', () => {
+  assert.equal(moreSummary({ on_conflict: 'agent', restart: 'when_idle', container: 'ask' }),
+    'An agent fixes overlaps, restarts when no chat is working, container updates wait for you.')
+  assert.equal(moreSummary({ on_conflict: 'stop', restart: 'at_time', container: 'automatic' }),
+    'Overlaps stop the update, restarts at the set time, container updates run too.')
 })
 
 test('quietest hour is the middle of the longest quiet stretch, across midnight', () => {

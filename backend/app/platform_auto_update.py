@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
@@ -36,16 +36,62 @@ STATE_PATH = Path("/data/.platform-auto-update.json")
 # Settings shows chat activity by hour from this many recent chats.
 ACTIVITY_SAMPLE = 500
 
-Outcome = Literal[
-  "no_update", "updated", "agent_fixing", "stopped_overlap", "checks_failed",
-  "needs_help", "container_ready", "container_started", "restart_postponed",
-  "skipped_unfinished", "failed",
-]
+
+class OutcomeText(NamedTuple):
+  """How one run outcome reads: the dot's tone and the "Last run" sentence in
+  Settings, and the notification title (None: no notification)."""
+
+  tone: Literal["", "ok", "warn"]
+  text: str
+  title: str | None
+
+
+# The one place that words each outcome; Settings and notifications both read it.
+OUTCOMES: dict[str, OutcomeText] = {
+  "no_update": OutcomeText("", "No update was available.", None),
+  "updated": OutcomeText("ok", "Updated. Your local changes are kept.", "Möbius updated"),
+  "agent_fixing": OutcomeText(
+    "warn", "The update overlaps your changes. An agent is merging them on a copy.",
+    "An agent is finishing the update",
+  ),
+  "stopped_overlap": OutcomeText(
+    "warn", "Stopped: the update overlaps your changes. Nothing changed.", "Update waiting for you",
+  ),
+  "checks_failed": OutcomeText(
+    "warn", "Stopped: the update did not pass its checks. Nothing changed.", "Update not applied",
+  ),
+  "needs_help": OutcomeText(
+    "warn", "Stopped: the update needs help. Open Settings to see what it needs.", "Update needs help",
+  ),
+  "needs_review": OutcomeText(
+    "warn", "Waiting for your review: it needs a new container. Choose Review update.",
+    "Update waiting for your review",
+  ),
+  "container_ready": OutcomeText(
+    "warn", "Ready: it needs a new container. Choose Finish update.", "Update ready to finish",
+  ),
+  "restart_postponed": OutcomeText(
+    "warn", "Ready. Chats were busy, so the restart waits for the next run.",
+    "Update waiting for a restart",
+  ),
+  "skipped_unfinished": OutcomeText(
+    "warn", "Skipped: another update is not finished yet.", "Automatic update skipped",
+  ),
+  "turned_off": OutcomeText("", "Turned off while waiting. The update waits for you in Settings.", None),
+  "failed": OutcomeText("warn", "Failed. Nothing changed.", "Automatic update failed"),
+}
+
+PENDING_TEXT = {
+  "restart": "Ready. Restarts when no chat is working.",
+  "restarting": "Restarting to finish the update.",
+  "agent": "An agent is merging your changes into the update.",
+  "container": "Replacing the container.",
+}
 
 
 class RunRecord(TypedDict):
   at: str
-  outcome: Outcome
+  outcome: str  # a key of OUTCOMES
   target_sha: str | None
   chat_id: str | None
   detail: str | None
@@ -64,8 +110,9 @@ class PendingStep(TypedDict):
 class AutoUpdateView(TypedDict):
   schedule: dict
   next_run: str | None
-  last_run: RunRecord | None
-  pending: PendingStep | None
+  # Each carries its Settings wording ("tone", "text") from OUTCOMES.
+  last_run: dict | None
+  pending: dict | None
   activity_by_hour: list[int]
 
 
@@ -117,7 +164,7 @@ def save_schedule(schedule: AutoUpdateSchedule, path: Path | None = None) -> dic
   return state
 
 
-def record_run(state: dict, outcome: Outcome, *, target_sha=None, chat_id=None, detail=None) -> RunRecord:
+def record_run(state: dict, outcome: str, *, target_sha=None, chat_id=None, detail=None) -> RunRecord:
   run = RunRecord(
     at=iso(now()), outcome=outcome, target_sha=target_sha,
     chat_id=chat_id, detail=detail,
@@ -147,13 +194,24 @@ def chat_activity_by_hour(db, timezone: str) -> list[int]:
   return [hours.get(hour, 0) for hour in range(24)]
 
 
+def _with_text(run: RunRecord | None) -> dict | None:
+  if not run:
+    return None
+  words = OUTCOMES.get(run["outcome"], OUTCOMES["failed"])
+  return {**run, "tone": words.tone, "text": words.text}
+
+
+def _pending_with_text(pending: PendingStep | None) -> dict | None:
+  return {**pending, "text": PENDING_TEXT.get(pending["stage"], "")} if pending else None
+
+
 def view(db, path: Path | None = None) -> AutoUpdateView:
   state = read_state(path)
   schedule: AutoUpdateSchedule = state["schedule"]
   return AutoUpdateView(
     schedule=schedule.model_dump(mode="json"),
     next_run=iso(next_slot(schedule, now())),
-    last_run=state.get("last_run"),
-    pending=state.get("pending"),
+    last_run=_with_text(state.get("last_run")),
+    pending=_pending_with_text(state.get("pending")),
     activity_by_hour=chat_activity_by_hour(db, schedule.timezone),
   )

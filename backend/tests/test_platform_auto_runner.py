@@ -21,7 +21,8 @@ PLAN = {"plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40, "i
 
 def _status(**fields) -> dict:
   return {"state": "up_to_date", "needs_restart": False, "unfinished_update": None,
-          "checked_target_sha": "2" * 40, **fields}
+          "checked_target_sha": "2" * 40, "installed_release_sha": "2" * 40,
+          "rollback_error": None, **fields}
 
 
 def _preview(**fields) -> dict:
@@ -139,14 +140,16 @@ def test_failed_checks_are_reported_and_nothing_waits(world):
   assert result.outcome == "checks_failed" and result.pending is None
 
 
-def test_container_update_waits_for_the_owner_by_default(world):
+def test_container_update_waits_for_the_owners_review_by_default(world):
   state, calls = world
   state["preview"] = _preview(activation={"required_actions": ["image_rebuild"], "level": "image_rebuild"})
 
   result = _run()
 
   assert calls == []
-  assert result.outcome == "container_ready"
+  # Nothing is prepared, so the owner's next step is Review update, not Finish.
+  assert result.outcome == "needs_review"
+  assert "Review update" in record.OUTCOMES["needs_review"].text
 
 
 def test_another_unfinished_update_is_never_touched(world):
@@ -214,7 +217,7 @@ def test_restart_is_judged_only_after_the_new_boot(world, monkeypatch):
 
 def test_agent_prepared_update_then_restarts_when_quiet(world):
   state, _ = world
-  state["status"] = _status(unfinished_update={"stage": "finish", "action": "restart"})
+  state["status"] = _status(unfinished_update={"stage": "finish", "action": "restart", "target_sha": "2" * 40})
 
   result = _advance(record.pending_step("agent", "2" * 40, "resolver-chat"))
 
@@ -255,3 +258,73 @@ def test_a_started_restart_is_never_started_again_while_waiting(world):
   asyncio.run(runner._settle(_Session, saved, runner.RunResult(None, pending=saved["pending"])))
 
   assert calls.count(("restart",)) == 1
+
+
+def test_local_edits_waiting_for_their_restart_card_are_never_restarted(world):
+  state, calls = world
+  state["preview"] = _preview(available=False)
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+
+  result = _run()
+
+  assert result.outcome == "no_update" and result.pending is None
+
+
+def test_a_rolled_back_agent_merge_is_not_reported_as_updated(world):
+  state, _ = world
+  state["status"] = _status(state="rolled_back", installed_release_sha="1" * 40,
+                            rollback_error="import probe failed")
+
+  result = _advance(record.pending_step("agent", "2" * 40, "resolver-chat"))
+
+  assert result.outcome == "checks_failed"
+
+
+def test_updated_only_when_the_target_release_is_installed(world, monkeypatch):
+  state, _ = world
+  monkeypatch.setattr(runner, "_PROCESS_STARTED", record.now() + timedelta(seconds=1))
+  state["status"] = _status(installed_release_sha="1" * 40)
+
+  assert _advance(record.pending_step("restarting", "2" * 40)).outcome == "needs_help"
+
+
+def test_turning_the_schedule_off_hands_a_waiting_restart_back(world):
+  state, calls = world
+  state["status"] = _status(needs_restart=True)
+  record.write_state({"schedule": AutoUpdateSchedule(enabled=False),
+                      "pending": record.pending_step("restart", "2" * 40)})
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "turned_off"
+  assert ("restart",) not in calls and not any(call[0] == "notify" for call in calls)
+
+
+def test_a_prepared_update_is_finished_at_the_next_run_not_skipped(world):
+  state, _ = world
+  state["status"] = _status(unfinished_update={"stage": "finish", "action": "restart", "target_sha": "2" * 40})
+
+  result = _run()
+
+  assert result.outcome is None and result.pending["stage"] == "restart"
+
+
+def test_a_postponed_in_place_restart_is_retried_at_the_next_run(world):
+  state, _ = world
+  state["preview"] = _preview(available=False)
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+
+  result = asyncio.run(runner.run_update(_Session, AutoUpdateSchedule(enabled=True), "2" * 40))
+
+  assert result.pending["stage"] == "restart"
+
+
+def test_settings_reads_each_outcome_in_words(world):
+  record.write_state({"schedule": AutoUpdateSchedule(enabled=True),
+                      "last_run": {"at": record.iso(record.now()), "outcome": "updated",
+                                   "target_sha": None, "chat_id": None, "detail": None}})
+
+  last = record._with_text(record.read_state()["last_run"])
+
+  assert last["tone"] == "ok" and last["text"] == "Updated. Your local changes are kept."
