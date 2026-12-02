@@ -94,6 +94,10 @@ test('a record saved before answers kept their request shows its picks and text 
   assert.match(html, />After the review<\/textarea>/)
   assert.match(html, /Secure input[\s\S]*Mail key[\s\S]*Connected\./)
   assert.doesNotMatch(html, /not answered here/)
+  // It was never this block greyed in place, so it holds no size: no empty
+  // foot with a lone "Submitted" under one reply.
+  assert.match(html, /owner-requests--record-bare/)
+  assert.doesNotMatch(html, /owner-requests__foot|Submitted/)
 })
 
 test('an answer another participant gave is not credited to the owner', () => {

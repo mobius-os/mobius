@@ -522,3 +522,12 @@
   font-weight: 500;
   opacity: .8;
 }
+
+/* A record from before answers carried their question: just the question
+   and the reply, close together, with no empty foot beneath. */
+.qcard.owner-requests.owner-requests--record-bare {
+  padding-bottom: 14px;
+}
+.qcard.owner-requests.owner-requests--record-bare .qcard__q + .qcard__q {
+  margin-top: 14px;
+}

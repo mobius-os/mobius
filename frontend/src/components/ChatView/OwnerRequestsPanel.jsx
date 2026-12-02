@@ -608,8 +608,12 @@ export function AnsweredBlock({ answers, unanswered = [], attachments = [], chat
   const baseId = useId()
   const selectionRef = useRef(null)
   const view = answeredBlockView(answers, unanswered, attachments)
+  // A record saved before answers carried the question as it was asked has
+  // no option rows and was never this block greyed in place: it is drawn
+  // compactly, the question and the reply, with no foot to hold a size.
+  const bare = !(Array.isArray(answers) ? answers : []).some(item => item && typeof item.asked === 'object' && item.asked)
   return (
-    <section className="qcard qcard--grouped owner-requests owner-requests--record" aria-label="Your answers">
+    <section className={`qcard qcard--grouped owner-requests owner-requests--record${bare ? ' owner-requests--record-bare' : ''}`} aria-label="Your answers">
       {view.byParticipant && <div className="owner-requests__by">An agent or app answered</div>}
       <div className="qcard__questions">
         {view.entries.map(entry => (
@@ -642,9 +646,11 @@ export function AnsweredBlock({ answers, unanswered = [], attachments = [], chat
       {view.unanswered.length > 0 && <UnansweredTrace asked={view.unanswered} onInternalNav={onInternalNav} />}
       {/* The block's own foot as it was once sent, so the record is the
           block greyed, at the same size. */}
-      <div className="owner-requests__foot">
-        <button type="button" className="qcard__submit" disabled>Submitted</button>
-      </div>
+      {!bare && (
+        <div className="owner-requests__foot">
+          <button type="button" className="qcard__submit" disabled>Submitted</button>
+        </div>
+      )}
     </section>
   )
 }
