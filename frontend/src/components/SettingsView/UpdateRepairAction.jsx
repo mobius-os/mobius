@@ -2,7 +2,7 @@
 import useAgentRepair from '../../hooks/useAgentRepair.js'
 import { errorRecoveryFingerprint } from '../../lib/errorRecovery.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
-import { replacementRepairIdentity, updateRepairStage } from './usePlatformUpdates.js'
+import { observedTarget, replacementRepairIdentity, updateRepairStage } from './usePlatformUpdates.js'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 import { reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 
@@ -32,15 +32,17 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
       installedBlocker, actions: [...platform.activation.required_actions].sort(),
     })) : legacyFingerprint
   const reviewOnly = selectedRepairStage !== undefined
+  const operation = rollbackTarget ? 'rollback'
+    : replacement ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation
+  const targetSha = rollbackTarget || installedBlocker || replacement?.targetSha || review?.target_sha
+    || restartTarget || observedTarget(observedPlatform, rebuild, operation)
   const context = {
     stage: reviewOnly ? selectedRepairStage : updateRepairStage(observedPlatform),
     reviewOnly,
     // A transient error is only the blocker when there is no independently
     // actionable rollback, activation requirement, or replacement failure.
     failure: !rollbackTarget && !installedBlocker && !replacement && (error || errorCode) ? failure : null,
-    preview: review, replacementRecovery, replacement, targetSha: rollbackTarget || installedBlocker || review?.target_sha || replacement?.targetSha || restartTarget,
-    operation: rollbackTarget ? 'rollback'
-      : replacement ? 'replacement' : installedBlocker ? 'activation' : restartTarget ? 'finish' : review?.operation,
+    preview: review, replacementRecovery, replacement, targetSha, operation,
     kind: restartTarget ? 'restart'
       : !rollbackTarget && !installedBlocker && (reviewedUpdateUsesContainerRebuild(review) || replacement) ? 'rebuild' : 'apply',
   }
@@ -54,7 +56,7 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
     surfaceKey: `platform-update:${fingerprint}`, legacySurfaceKey: 'platform-update',
     legacyFingerprint: compatibleLegacy ? legacyFingerprint : null, fingerprint, admissionPending,
     prompt: buildPlatformUpdateRepairPrompt(rollbackTarget ? { ...evidence, rollback_target: rollbackTarget }
-      : installedBlocker ? { ...evidence, installed_release: installedBlocker, replacement: null } : evidence),
+      : installedBlocker ? { ...evidence, installed_release: installedBlocker, replacement: null } : evidence, targetSha ?? null),
   })
   const previousChatId = confirmedRepair?.fingerprint === fingerprint ? confirmedRepair.chatId
     : attempt?.phase === 'agent-directed' ? attempt.chatId : null

@@ -113,7 +113,7 @@ function sameReplacement(rebuild, selected) {
   return !!(!rebuild?.status_unavailable && selected && current && current.targetSha === selected.targetSha && current.key === selected.key)
 }
 
-function observedTarget(platform, rebuild, operation) {
+export function observedTarget(platform, rebuild, operation) {
   if (operation === 'replacement') return replacementRepairIdentity(rebuild)?.targetSha
   if (platform?.status_unavailable) return null
   if (operation === 'activation') return installedActivationTarget(platform)

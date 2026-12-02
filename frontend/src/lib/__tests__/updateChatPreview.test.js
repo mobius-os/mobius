@@ -1140,6 +1140,22 @@ test('a blocked replacement cannot retarget the repair from a different open rev
   assert.ok(!prompts[0].includes(reviewedTarget))
 })
 
+test('a failed source update cannot send its repair to the earlier installed release', async () => {
+  const installed = 'a'.repeat(40)
+  const { view, button, prompts } = controllerFixture({
+    state: 'rolled_back', available: true, contained_upstream_sha: installed,
+    rollback_target_sha: reviewedTarget, checked_target_sha: reviewedTarget,
+  })
+  await act(async () => {})
+  click(button('Ask Möbius'))
+  await find(view, 'Update repair agent-1')
+  assert.equal(prompts.length, 1)
+  assert.ok(prompts[0].includes(`Authorized release for update actions: ${reviewedTarget}.`))
+  assert.ok(!prompts[0].includes(`Authorized release for update actions: ${installed}.`))
+  assert.ok(prompts[0].includes('update-preview?intent=update'))
+  assert.match(prompts[0], /If no fresh review matches, stop and explain the mismatch/)
+})
+
 test('a blocked replacement uses its own release, not a different release’s failed Apply', async () => {
   const replacementTarget = 'a'.repeat(40)
   const { view, settings, update, button, setRebuild, sentRepairs, prompts } = controllerFixture({

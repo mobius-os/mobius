@@ -89,7 +89,8 @@ export function platformUpdateRepairFingerprint(evidence) {
   }))
 }
 
-export function buildPlatformUpdateRepairPrompt(evidence) {
+export function buildPlatformUpdateRepairPrompt(evidence, selectedTarget = null) {
+  const target = typeof selectedTarget === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(selectedTarget) ? selectedTarget : null
   const diagnostic = redactDiagnosticText(JSON.stringify(evidence, null, 2))
     .split('\n').map(line => `    ${line}`).join('\n')
   return [
@@ -99,8 +100,16 @@ export function buildPlatformUpdateRepairPrompt(evidence) {
     'Read the platform-maintenance and relevant owning skills. Compare the reviewed release, current source, working edits, installed dependencies and active runtime as needed. Diagnose at the owning layer; do not bypass preservation checks or automatically discard local changes.',
     'Do not install image-dependent source separately. Keep source and system replacement as one reviewed operation until the replacement executor can prove the new source with the new environment.',
     'Local changes to image-owned files (`local_image_paths`) never block an update: they stay in the source, and the official image does not run them. Do not hold the update for them; after it finishes, restore what they did through a live install or the owning skill or app, or an upstream contribution.',
-    'Implement a targeted non-destructive repair when supported by the evidence and test it. Ask before destructive migrations, host-authority changes or paid external operations. This request covers finishing this exact update, including its container replacement; it is not permission to publish, push, or move to a newer release.',
-    'When the blocker is resolved, finish this same update yourself through the existing update controller. Read `mapi \'/api/platform/update-preview?intent=finish\'`: it stays on this release and never offers a newer one. If `activation.required_actions` includes `image_rebuild`, POST its `plan_id`, `current_sha`, `target_sha` and `image_digest` to `/api/platform/rebuild`; that installs the source and replaces the container with the matching image in one step, restarting Möbius once, and this chat resumes afterwards to confirm the new version is running. For a restart-only `operation: finish` preview, use the restart card directly; do not POST it to Apply. Only POST an ordinary reviewed source update (`operation: update`, with no outstanding external activation requirement) to `/api/platform/apply`, then use the restart card if `server_restart` remains. Never use a plain restart in place of the rebuild. A stale plan or an uncertain earlier attempt must be re-read, never retried blindly.',
+    'Implement a targeted non-destructive repair when supported by the evidence and test it. Ask before destructive migrations, host-authority changes or paid external operations. This is not permission to publish, push, or move to a newer release.',
+    ...(target ? [
+      'When the blocker is resolved, finish this same update yourself through the existing update controller. This request covers that exact update, including its container replacement.',
+      `Authorized release for update actions: ${target}. Every fresh review must return this exact target_sha before you Apply, Restart, or Rebuild.`,
+      'For a prepared or already-applied release, read `mapi \'/api/platform/update-preview?intent=finish\'`. Finish never offers a newer one, but it can describe a different prepared or installed release. Do not act on a different target_sha.',
+      'For an unapplied or rolled-back release, request a fresh Update review with `mapi \'/api/platform/update-preview?intent=update\'`. Use it only when its target_sha matches the authorized release and it is actionable. If no fresh review matches, stop and explain the mismatch; do not substitute the installed or newest release.',
+      'On a matching actionable review, if `activation.required_actions` includes `image_rebuild`, POST its `plan_id`, `current_sha`, `target_sha` and `image_digest` to `/api/platform/rebuild`. For a restart-only `operation: finish` preview, use the restart card directly; do not POST it to Apply. Only POST an ordinary reviewed source update (`operation: update`, with no outstanding external activation requirement) to `/api/platform/apply`, then use the restart card if `server_restart` remains. Never use a plain restart in place of the rebuild. Confirm the same release after boot. Re-read a stale plan or an uncertain attempt; never retry it blindly.',
+    ] : [
+      'No exact release was confirmed when this repair was requested. Diagnose only; do not Apply, Restart, or Rebuild without the owner confirming a fresh, exact review.',
+    ]),
     'If it still cannot be finished safely, explain the concrete remaining step.',
   ].join('\n\n')
 }
