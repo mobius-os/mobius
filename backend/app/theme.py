@@ -133,18 +133,32 @@ def get_theme_css(data_dir: str) -> str:
   un-augmented override is still available verbatim at
   /api/storage/shared/theme.css for editors that want the source.
   """
-  theme_path = Path(data_dir) / "shared" / "theme.css"
-  if theme_path.exists():
-    try:
-      content = theme_path.read_text(encoding="utf-8").strip()
-    except UnicodeDecodeError:
-      # Raw-bytes writes and shell edits can store a non-UTF-8 file. Serving
-      # the default keeps the shell (and `?reset-theme=1`) reachable.
-      _log.warning("theme.css is not valid UTF-8; serving the default theme")
-      return DEFAULT_THEME
-    if content:
-      return _ensure_core_vars(content)
-  return DEFAULT_THEME
+  return _effective_css(_owner_theme_css(data_dir))
+
+
+def _effective_css(owner_css: str) -> str:
+  return _ensure_core_vars(owner_css) if owner_css else DEFAULT_THEME
+
+
+def _read_theme_css(data_dir: str) -> str:
+  """The saved theme.css, stripped; "" when there is none.  Raw-bytes writes
+  and shell edits can store a file that is not UTF-8, which raises
+  `UnicodeDecodeError`."""
+  try:
+    return (Path(data_dir) / "shared" / "theme.css").read_text(encoding="utf-8").strip()
+  except FileNotFoundError:
+    return ""
+
+
+def _owner_theme_css(data_dir: str) -> str:
+  """The owner's theme.css as served, or "" when DEFAULT_THEME paints
+  instead: no file, an empty one, or one that is not UTF-8.  Serving the
+  default for the last keeps the shell (and `?reset-theme=1`) reachable."""
+  try:
+    return _read_theme_css(data_dir)
+  except UnicodeDecodeError:
+    _log.warning("theme.css is not valid UTF-8; serving the default theme")
+    return ""
 
 
 def _served_theme(owner_css: str) -> dict:
@@ -161,18 +175,25 @@ def get_bg_color(data_dir: str) -> str:
 def get_theme_mode(data_dir: str) -> str:
   """Returns the active theme mode ("dark" or "light").
 
-  Sourced from `/data/shared/theme-mode` (a JSON-encoded string),
-  written by `set_theme_mode` on every light/dark switch. Falls
-  back to "dark" — the historical default — when the file is
-  missing, unreadable, or contains an unrecognized value. The dark
-  fallback is intentional and CORRECT: DEFAULT_THEME (served when
-  theme.css is also absent) is the dark palette, so an absent
-  theme-mode yields a dark theme AND a dark injected color-scheme —
-  they agree. Returning "light" here would mismatch the dark default
-  palette. Used by any server-rendered
-  surface that needs to mirror the SPA's theme without re-parsing the
-  CSS.
+  Used by any server-rendered surface that needs to mirror the SPA's theme
+  without re-parsing the CSS.  See `_theme_mode_for`.
   """
+  return _theme_mode_for(data_dir, _owner_theme_css(data_dir))
+
+
+def _theme_mode_for(data_dir: str, owner_css: str) -> str:
+  """The mode of the theme served for `owner_css` (`_owner_theme_css`).
+
+  While DEFAULT_THEME paints (no usable theme.css) it is "dark", the mode
+  of that palette, whatever an earlier switch saved: a reset, a removed or
+  emptied file, or one that is not UTF-8 must not label the dark default
+  light.  Otherwise it is `/data/shared/theme-mode` (a JSON-encoded string),
+  written by `set_theme_mode` on every light/dark switch, falling back to
+  "dark" -- the historical default -- when that file is missing, unreadable,
+  or holds an unrecognized value.
+  """
+  if not owner_css:
+    return "dark"
   path = Path(data_dir) / "shared" / "theme-mode"
   if not path.exists():
     return "dark"
@@ -362,7 +383,7 @@ def migrate_retired_default_palette(data_dir: str) -> bool:
   with THEME_CSS_LOCK:
     try:
       content = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
       return False
     for retired, current in _RETIRED_PAGE_PALETTES:
       found = {name: _hex_declaration_re(name).findall(content) for name in retired}
@@ -395,20 +416,7 @@ def reset_theme_override(data_dir: str) -> dict:
       return {"reset": False, "reason": "no override"}
     dst = src.with_name(f"theme.css.reset-bak-{int(time.time())}")
     src.rename(dst)
-    reset_theme_mode(data_dir)
   return {"reset": True, "backup": str(dst)}
-
-
-def reset_theme_mode(data_dir: str) -> None:
-  """Save the dark mode that DEFAULT_THEME paints, once theme.css is gone, so
-  a reset after a light switch does not serve the dark palette as light.  The
-  caller holds `THEME_CSS_LOCK`; a failed write leaves the theme reset."""
-  from app.storage_io import atomic_write
-
-  try:
-    atomic_write(Path(data_dir) / "shared" / "theme-mode", json.dumps("dark"))
-  except OSError as exc:
-    _log.warning("theme-mode reset failed: %s", exc)
 
 
 # =============================================================
@@ -1211,10 +1219,18 @@ def set_theme_mode(data_dir: str, mode: str) -> bool:
   from app.storage_io import atomic_write
 
   with THEME_CSS_LOCK:
-    old_mode = get_theme_mode(data_dir)
+    try:
+      owner_css = _read_theme_css(data_dir)
+    except UnicodeDecodeError:
+      # The shell serves the default for it, but rewriting from that default
+      # would replace the owner's file.
+      raise UnreadableThemeCss(
+        "theme.css is not UTF-8 text, so the light/dark switch cannot "
+        "rewrite it. Fix the file, then switch again.") from None
+    old_mode = _theme_mode_for(data_dir, owner_css)
     if mode == old_mode:
       return False
-    _write_theme_css(data_dir, toggled_theme_css(get_theme_css(data_dir), old_mode, mode))
+    _write_theme_css(data_dir, toggled_theme_css(_effective_css(owner_css), old_mode, mode))
     atomic_write(Path(data_dir) / "shared" / "theme-mode", json.dumps(mode))
     return True
 
@@ -1299,9 +1315,10 @@ def load_effective_theme(data_dir: str) -> EffectiveTheme:
   if cached is not None and cached[0] == key:
     return cached[1]
 
-  css = get_theme_css(data_dir)
+  owner_css = _owner_theme_css(data_dir)
+  css = _effective_css(owner_css)
   bg = _theme_bg(css)
-  mode = get_theme_mode(data_dir)
+  mode = _theme_mode_for(data_dir, owner_css)
   rev = (
     hashlib.sha256(frame_path.read_bytes()).hexdigest()[:16]
     if frame_path else ""

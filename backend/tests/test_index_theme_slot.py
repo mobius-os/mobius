@@ -167,10 +167,11 @@ def test_index_slot_escapes_script_breakout(client, static_index):
 
 def test_non_utf8_theme_css_falls_back_to_the_default(client, auth, static_index):
   """A theme.css that is not UTF-8 (the raw-bytes PUT accepts one) serves the
-  default theme instead of 500ing the shell, /api/theme and the switch."""
+  default theme instead of 500ing the shell and /api/theme, and the switch
+  refuses it rather than writing a rewritten default over the owner's file."""
   data_dir = get_settings().data_dir
   _reset_theme(data_dir)
-  latin1 = b"/* \xa9 2026 */\n:root { --bg: #ffffff; --text: #111111; }\n"
+  latin1 = b"/* \xa9 2026 */\n:root { --bg: #ffffff; --accent: #ff0066; }\n"
   put = client.put(
     "/api/storage/shared/theme.css", content=latin1,
     headers={**auth, "Content-Type": "application/octet-stream"},
@@ -178,8 +179,11 @@ def test_non_utf8_theme_css_falls_back_to_the_default(client, auth, static_index
   assert put.status_code == 204
   res = client.get("/")
   assert res.status_code == 200
-  assert json.loads(_extract_slot(res.text))["bg"] == "#0d0d0d"
+  assert json.loads(_extract_slot(res.text))["bg"] == "#000000"
   theme = client.get("/api/theme", headers=auth)
   assert theme.status_code == 200
   assert theme.json()["css"].startswith(":root {")
-  assert client.post("/api/theme/mode", headers=auth, json={"mode": "light"}).status_code == 200
+  switch = client.post("/api/theme/mode", headers=auth, json={"mode": "light"})
+  assert switch.status_code == 409
+  assert "not UTF-8" in switch.json()["detail"]
+  assert (Path(data_dir) / "shared" / "theme.css").read_bytes() == latin1

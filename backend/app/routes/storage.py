@@ -53,7 +53,7 @@ from app.config import get_settings
 from app.database import get_db
 from app import storage_io
 from app.storage_response import StorageFileResponse
-from app.theme import THEME_CSS_LOCK, reset_theme_mode, save_theme_css
+from app.theme import THEME_CSS_LOCK, save_theme_css
 from app.storage_io import (
   app_dir_usage,
   atomic_write,
@@ -1139,7 +1139,6 @@ def delete_shared_file(
   if file_path == base.resolve() / "theme.css":
     with THEME_CSS_LOCK:  # so the light/dark switch cannot write it back
       file_path.unlink()
-      reset_theme_mode(get_settings().data_dir)
   else:
     file_path.unlink()
   if activity.should_emit_storage_write(0, path):
