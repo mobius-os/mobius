@@ -19,8 +19,9 @@
  *   its button stays centred: 28 in 40 becomes 26 in 36, not 25 in 36), and
  *   anything of at least 1px stays at least 1px. rem stays rem-relative, so
  *   the reader's browser font size still applies, rounded with CSS round().
- * - Rules desktop never matches (max-width below 1024px, touch-only) and
- *   keyframes, @font-face and the like are left alone.
+ * - Rules desktop never matches (max-width below 1024px) and keyframes,
+ *   @font-face and the like are left alone. Touch-only rules are scaled too:
+ *   a landscape iPad is 1024px wide and the old zoom covered it whole.
  */
 import {
   DESKTOP_DENSITY,
@@ -43,12 +44,17 @@ function trim(n) {
   return String(Number(n.toFixed(4)))
 }
 
-export function scalePx(value, factor = DESKTOP_DENSITY, { even = false } = {}) {
+export function scalePx(value, factor = DESKTOP_DENSITY, { even = false, custom = false } = {}) {
   return value.replace(LENGTH, (whole, raw, unit) => {
     const n = Number(raw)
     if (!Number.isFinite(n) || n === 0) return whole
     if (unit === 'rem') {
-      // Whole pixels at the reader's own root size.
+      // Custom properties are building blocks (Tailwind's --spacing is
+      // multiplied before use) and must stay valid where round() is unknown:
+      // they scale unrounded. Plain declarations round to whole pixels at the
+      // reader's own root size; a browser without round() drops the copy and
+      // keeps the phone size.
+      if (custom) return `${trim(n * factor)}rem`
       const step = even && Math.abs(n * 16) % 2 === 0 ? '2px' : '1px'
       return `round(${trim(n * factor)}rem, ${step})`
     }
@@ -81,9 +87,8 @@ function neverDesktop(node) {
   for (let parent = node.parent; parent; parent = parent.parent) {
     if (parent.type !== 'atrule' || parent.name.toLowerCase() !== 'media') continue
     if (/,/.test(parent.params)) continue
-    const max = /max-width:\s*(\d+(?:\.\d+)?)px/.exec(parent.params)
-    if (max && Number(max[1]) < 1024) return true
-    if (/\(\s*hover:\s*none\s*\)|pointer:\s*coarse/.test(parent.params)) return true
+    const max = /max-width:\s*(\d+(?:\.\d+)?)(px|rem|em)/.exec(parent.params)
+    if (max && Number(max[1]) * (max[2] === 'px' ? 1 : 16) < 1024) return true
   }
   return false
 }
@@ -108,7 +113,10 @@ export default function desktopDensity({ factor = DESKTOP_DENSITY } = {}) {
         for (const decl of decls.slice(first)) {
           const value = SKIP_PROPS.has(decl.prop)
             ? decl.value
-            : scalePx(decl.value, factor, { even: EVEN_PROPS.has(decl.prop) })
+            : scalePx(decl.value, factor, {
+              even: EVEN_PROPS.has(decl.prop),
+              custom: decl.prop.startsWith('--'),
+            })
           copy.append(decl.clone({ value }))
         }
         media.append(copy)

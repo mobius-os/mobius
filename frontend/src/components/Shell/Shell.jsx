@@ -289,7 +289,10 @@ const incomingProjectCopy = (() => {
 
 export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null }) {
   // Desktop density (whole-pixel 0.9 sizes from 1024px) belongs to the shell
-  // window only; login, embedded chats and standalone pages stay native.
+  // window only; login, embedded chats and standalone pages stay native. The
+  // class is set during the first render (idempotent) so children that
+  // measure in their own layout effects already see the shell's density.
+  if (typeof document !== 'undefined') document.documentElement.classList.add(DESKTOP_DENSITY_CLASS)
   useLayoutEffect(() => {
     const root = document.documentElement
     root.classList.add(DESKTOP_DENSITY_CLASS)

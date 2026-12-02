@@ -41,6 +41,8 @@ test('desktop density comes from whole-pixel build output, never a document zoom
   assert.equal(scalePx('0.5px 0'), '0.5px 0')
   assert.equal(scalePx('calc(2.5rem + 1px)'), 'calc(round(2.25rem, 1px) + 1px)')
   assert.equal(scalePx('-10px'), '-9px')
+  // Custom properties stay valid without round() (Tailwind multiplies --spacing).
+  assert.equal(scalePx('0.25rem', 0.9, { custom: true }), '0.225rem')
   // Even box sizes stay even so a centred glyph never lands on a half pixel.
   assert.equal(scalePx('28px', 0.9, { even: true }), '26px')
   assert.equal(scalePx('40px', 0.9, { even: true }), '36px')
@@ -56,11 +58,13 @@ test('desktop density copies follow their rule, keep later refinements, and stay
     '.num { font: 12px/1.4 sans-serif; font-variant-numeric: tabular-nums }',
     ':root { --rail: 58px } html.dark .c { margin: 10px }',
     '@media (max-width: 767px) { .phone { margin: 10px } }',
+    '@media (max-width: 30rem) { .phone-rem { margin: 10px } }',
+    '@media (pointer: coarse) { .touch { margin: 20px } }',
     '@keyframes k { from { left: 10px } }',
   ].join('\n')
   const out = (await postcss([desktopDensity()]).process(css, { from: undefined })).css
   const gate = ':where(html.mobius-desktop-density)'
-  assert.ok(out.includes(`@media (min-width: 1024px) {\n    ${gate} .a { padding: 9px }`) || out.includes(`${gate} .a { padding: 9px }`))
+  assert.ok(out.includes(`${gate} .a { padding: 9px }`))
   assert.ok(out.indexOf('padding: 18px') < out.indexOf('.tick'), 'each copy sits right after its rule')
   // A later declaration that refines an earlier one is repeated after it.
   assert.ok(out.includes(`${gate} .tick::after { border: 1px solid red; border-top: 0; border-left: 0 }`))
@@ -69,6 +73,8 @@ test('desktop density copies follow their rule, keep later refinements, and stay
   assert.ok(out.includes(':root:where(.mobius-desktop-density) { --rail: 52px }'))
   assert.ok(out.includes('html:where(.mobius-desktop-density).dark .c { margin: 9px }'))
   assert.doesNotMatch(out, /\.phone \{ margin: 9px/)
+  assert.doesNotMatch(out, /\.phone-rem \{ margin: 9px/)
+  assert.ok(out.includes(`${gate} .touch { margin: 18px }`), 'a landscape iPad scales touch rules too')
   assert.doesNotMatch(out, /left: 9px/)
 })
 

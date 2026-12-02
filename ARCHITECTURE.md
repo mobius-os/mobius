@@ -476,7 +476,10 @@ stay centred; hairlines never drop below 1px) and rem kept rem-relative through
 CSS `round()`, so the reader's browser font size still applies. Text and edges
 land on whole pixels and render as crisply as other desktop apps, where the old
 `zoom: 0.9` painted fractional sizes. Rules desktop never matches (max-width
-below 1024px, touch-only) and keyframes are left alone.
+below 1024px) and keyframes are left alone; touch-only rules are scaled too, so
+a landscape iPad matches the old zoom. rem custom properties scale unrounded
+(Tailwind multiplies `--spacing` before use, and `round()` would break them in
+older browsers).
 
 The copies are gated on the `mobius-desktop-density` class on `<html>` through
 a zero-specificity `:where()`, and only the shell sets that class, so login,

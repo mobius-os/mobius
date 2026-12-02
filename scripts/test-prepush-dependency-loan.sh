@@ -69,7 +69,7 @@ for path in \
     scripts/wt-npm.sh scripts/frontend-deps.sh scripts/check-frontend-deps.mjs \
     frontend/package-lock.json frontend/vite.config.js \
     frontend/scripts/precache-policy.mjs frontend/scripts/check-js-syntax.mjs \
-    frontend/scripts/postcss-desktop-density.mjs \
+    frontend/scripts/postcss-desktop-density.mjs frontend/src/lib/desktopDensity.js \
     frontend/src/lib/speech/speechWorkerAsset.js \
     frontend/src/lib/speech/speechPitchAsset.js \
     frontend/src/lib/__tests__/ssrRenderServer.mjs; do
