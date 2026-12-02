@@ -396,6 +396,22 @@ for (const action of ['resolve', 'resume']) {
   })
 }
 
+test('a targetless legacy record leaves the actual prepared update actionable', async () => {
+  const { button, calls } = controllerFixture({
+    state: 'conflict', legacy_conflict: true, unfinished_update: {
+      stage: 'finish', action: 'replace', target_sha: reviewedTarget,
+      cancellable: true, cancel_episode: 'e'.repeat(64),
+    },
+  })
+  await act(async () => {})
+  assert.equal(button('Clear old update record'), undefined)
+  assert.ok(button('Cancel update'))
+  click(button('Finish update'))
+  await act(async () => {})
+  assert.ok(calls.some(path => path.startsWith('/platform/update-preview?') && path.includes('intent=finish')))
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+})
+
 test('a legacy conflict offers explicit marker recovery rather than starting an agent', async () => {
   const { button, calls } = controllerFixture({
     state: 'conflict', legacy_conflict: true, clearable_legacy_episode: 'e'.repeat(64),

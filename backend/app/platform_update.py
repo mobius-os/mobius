@@ -5697,6 +5697,12 @@ def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
   """The update that must finish before another starts, if any."""
   prepared, prepared_episode = _read_prepared_publication()
   flag = _read_conflict_flag()
+  return _describe_unfinished_update(prepared, prepared_episode, flag)
+
+
+def _describe_unfinished_update(
+  prepared: PreparedUpdate | None, prepared_episode: str | None, flag: dict | None,
+) -> UnfinishedUpdate | None:
   if flag and flag.get("upstream"):
     return _unfinished_conflict(flag, prepared, prepared_episode)
   if prepared and prepared["state"] == "swapped" and prepared["operation"]:
@@ -6161,9 +6167,11 @@ def platform_status(
   blocker = restart_blocker(repo)
   # Newer releases stacked up behind the update in flight wait until it
   # finishes or is cancelled; ``target`` is the last-fetched selected release.
-  pending = unfinished_update(repo)
+  flag = _read_conflict_flag()
+  prepared, prepared_episode = _read_prepared_publication()
+  pending = _describe_unfinished_update(prepared, prepared_episode, flag)
   if (pending is None and not activation["required_actions"]
-      and read_prepared_update() is None and upstream_sha):
+      and prepared is None and upstream_sha):
     _archive_confirmed_update_resolver(repo, upstream_sha)
   pinned = pending["target_sha"] if pending else None
   newer_available = bool(
@@ -6172,9 +6180,7 @@ def platform_status(
   )
 
   if conflict:
-    flag = _read_conflict_flag() or {}
-    prepared, prepared_episode = _read_prepared_publication()
-    pending = _unfinished_conflict(flag, prepared, prepared_episode) if flag.get("upstream") else None
+    flag = flag or {}
     paths = flag.get("paths") or _unmerged_paths(repo)
     return PlatformStatus(
       state=PlatformUpdateState.CONFLICT.value, available=False,

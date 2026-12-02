@@ -92,6 +92,7 @@ _UNCLAIMED_REQUEST_BOUND_S = 120
 _HANDOFF_VERSION = "external-cutover-v1"
 _HOST_REQUEST_VERSION = 2
 _managed_recovery_tasks: set[asyncio.Task[None]] = set()
+_managed_dispatch_lock = asyncio.Lock()
 # The Railway handoff this process can still start or cancel. Its nonce lives
 # only in that request, and the account service never expires a prepared
 # handoff, so ``awaiting_handoff`` for any other operation is abandoned: nothing
@@ -819,11 +820,13 @@ async def _binding_disposition(operation: dict) -> Literal["blocked", "ended", "
     return "blocked"
   if operation["id"] == _managed_handoff:
     return "blocked"
-  if raw.get("state") == "awaiting_handoff" and status["operation_id"] == operation["id"]:
-    return "conditional_cancel"
-  if status["state"] in (_ACTIVE_STATES | _UNRESOLVED_STATES):
+  if status["operation_id"] != operation["id"]:
     return "blocked"
-  return "ended"
+  if raw.get("state") == "awaiting_handoff":
+    return "conditional_cancel"
+  # Idle, missing fields, and a report about a different operation do
+  # not prove that the selected replacement can no longer start.
+  return "ended" if raw.get("state") in {"failed", "rolled_back", "no_change", "succeeded"} else "blocked"
 
 
 async def _binding_ended(operation: dict) -> bool:
@@ -848,9 +851,10 @@ async def cancel_blocked_by_replacement(episode: str | None = None) -> bool:
   return disposition != "ended" and not (disposition == "conditional_cancel" and nonce)
 async def _replacement_state_for_source_write() -> str:
   status = await read_rebuild_status()
-  if not status["supported"] and _configured() and status.get("deployment") == "self_hosted":
-    # An obsolete host helper may still own a recovery transaction even
-    # though it cannot accept a new replacement from this version.
+  if (not status["supported"] and status.get("deployment") == "self_hosted"
+      and await asyncio.to_thread(_status_path().is_file)):
+    # Read an existing transaction even when the helper is obsolete or the
+    # app has lost write access to its request inbox.
     status = await asyncio.to_thread(_read_host_status)
   return status.get("state", "idle")
 
@@ -1242,6 +1246,23 @@ async def _request_managed_rebuild(
   *,
   final_check: Callable[[], None] | None = None,
 ) -> RebuildStatus:
+  # Reject a second local attempt before it can send Prepare, even while
+  # the first awaits an operation ID. Cross-worker admission belongs to
+  # the provider, not to this process-local lock.
+  if _managed_dispatch_lock.locked() or _managed_handoff is not None:
+    raise DeploymentControlError(
+      "already_running", "A managed container handoff is already under way.", status_code=409,
+    )
+  async with _managed_dispatch_lock:
+    return await _run_managed_rebuild(expected_sha, expected_digest, final_check=final_check)
+
+
+async def _run_managed_rebuild(
+  expected_sha: str,
+  expected_digest: str,
+  *,
+  final_check: Callable[[], None] | None = None,
+) -> RebuildStatus:
   global _managed_handoff
   from app import restart_ledger, restart_util
 
@@ -1287,10 +1308,6 @@ async def _request_managed_rebuild(
   operation = {"controller": "railway", "id": operation_id}
   # Claim local handoff ownership before publishing the binding. Keep this
   # reservation until start settles or the exact binding is released.
-  if _managed_handoff is not None:
-    raise DeploymentControlError(
-      "already_running", "A managed container handoff is already under way.", status_code=409,
-    )
   _managed_handoff = operation_id
   bound = False
   drained = False

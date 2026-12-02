@@ -46,7 +46,6 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const restartNeeded = level === 'server_restart'
   const imageNeeded = reviewedUpdateUsesContainerRebuild(platform)
   const resolverId = update.boundResolverId || platform?.conflict_chat_id
-  const conflict = platform?.state === 'conflict' || !!resolverId
   const rolledBack = platform?.state === 'rolled_back'
   // A prepared or installed update must finish (restart, or container
   // replacement) before another is offered.
@@ -54,6 +53,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   // A new container is running the update and its replacement is not yet
   // confirmed; nothing else may start until it is.
   const settling = platform?.unfinished_update?.stage === 'settling'
+  const preparedBehindLegacy = platform?.legacy_conflict && (unfinished || settling)
+  const conflict = !preparedBehindLegacy && (platform?.state === 'conflict' || !!resolverId)
   const stall = platformUpdateStall(platform, rebuild)
   const packageWarning = platformPackageWarning(platform, rebuild)
   const available = platform?.available
@@ -167,7 +168,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     update.restart()
   }
 
-  const legacyRecovery = platform?.legacy_conflict && !resolverId
+  const legacyRecovery = platform?.legacy_conflict && !resolverId && !preparedBehindLegacy
   const primary = conflict
     ? legacyRecovery && platform.clearable_legacy_episode && !update.resolverStatusUnverified
       ? { label: 'Clear old update record', act: () => update.clearLegacyConflict(platform.clearable_legacy_episode) }

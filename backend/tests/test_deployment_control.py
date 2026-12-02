@@ -2207,6 +2207,84 @@ async def test_stranded_railway_cancel_requires_the_exact_provider_confirmation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider_status", [
+  {}, {"state": "idle", "operation_id": "replace_12345678"},
+  {"state": "failed", "operation_id": "replace_other"},
+])
+async def test_railway_cancel_requires_terminal_evidence_for_its_bound_operation(
+  tmp_path, monkeypatch, provider_status,
+):
+  target = "a" * 40
+  operation = {"controller": "railway", "id": "replace_12345678"}
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  updater.bind_update_operation(target, operation, railway_cancel_nonce="synthetic-handoff")
+  episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+
+  def managed_request(method, suffix):
+    assert (method, suffix) == ("GET", "status")
+    return provider_status
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  assert await dc.cancel_blocked_by_replacement(episode)
+  assert await dc.ended_operation_for_cancel(episode) is None
+  assert updater.read_prepared_update()["operation"] == operation
+
+
+@pytest.mark.asyncio
+async def test_a_second_railway_finish_is_refused_before_sending_prepare(monkeypatch):
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  preparing = threading.Event()
+  allow_prepare_to_return = threading.Event()
+  calls = []
+
+  def managed_request(method, suffix, _payload):
+    calls.append((method, suffix))
+    if len(calls) == 1:
+      preparing.set()
+      if not allow_prepare_to_return.wait(5):
+        raise AssertionError("test did not release Railway Prepare")
+    raise dc.DeploymentControlError("controller_unavailable", "Prepare did not complete.")
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  first = asyncio.create_task(dc._request_managed_rebuild("a" * 40, _TEST_DIGEST))
+  try:
+    assert await asyncio.to_thread(preparing.wait, 3)
+    with pytest.raises(dc.DeploymentControlError) as second:
+      await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    assert second.value.code == "already_running"
+    assert calls == [("POST", "prepare")]
+  finally:
+    allow_prepare_to_return.set()
+    with pytest.raises(dc.DeploymentControlError) as original:
+      await first
+    assert original.value.code == "controller_unavailable"
+  assert not dc._managed_dispatch_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_source_writes_see_host_recovery_without_inbox_write_access(tmp_path, monkeypatch):
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  real_access = dc.os.access
+  monkeypatch.setattr(
+    dc.os, "access", lambda path, mode: False if path == inbox else real_access(path, mode),
+  )
+  (control / "status.json").write_text(json.dumps({
+    "state": "needs_recovery", "handoff": "external-cutover-v1", "request_versions": [1, 2],
+  }), encoding="utf-8")
+  assert not (await dc.read_rebuild_status())["supported"]
+  for action in (dc.ensure_source_apply_allowed, dc.ended_operation_for_cancel):
+    with pytest.raises(dc.DeploymentControlError) as exc:
+      await action()
+    assert exc.value.code == "recovery_required"
+
+
+@pytest.mark.asyncio
 async def test_stranded_railway_cancel_never_guesses_when_old_binding_has_no_proof(tmp_path, monkeypatch):
   target = "a" * 40
   operation = {"controller": "railway", "id": "replace_12345678"}

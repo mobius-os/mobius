@@ -2933,6 +2933,21 @@ async def test_apply_conflict_waits_for_owner_before_opening_chat(
   assert flag["paths"] == ["backend/app/main.py"]
 
 
+def test_a_targetless_legacy_flag_does_not_hide_the_prepared_update(clone_env):
+  origin, platform = clone_env
+  prepared = _prepare_package_update(platform, origin)
+  pu.CONFLICT_FLAG.write_text("\nlegacy.py\n", encoding="utf-8")
+
+  observed = pu.platform_status(platform)
+  assert observed["legacy_conflict"] is True
+  assert observed["clearable_legacy_episode"] is None
+  pending = observed["unfinished_update"]
+  assert pending == pu.unfinished_update(platform)
+  assert pending["target_sha"] == prepared["target"]
+  assert pending["stage"] == "finish" and pending["cancellable"]
+  assert len(pending["cancel_episode"]) == 64
+
+
 def test_only_the_observed_orphan_legacy_conflict_can_be_cleared(clone_env):
   _origin, platform = clone_env
   served = _served_sha(platform)
