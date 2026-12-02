@@ -586,6 +586,33 @@ def test_a_press_made_alone_is_shown_on_the_continuation_that_reports_it(chat, d
   assert "owner_answers" not in projected[1]
 
 
+def test_a_press_whose_restart_was_not_confirmed_never_reads_as_restarted(chat, db):
+  """The bounded self-heal settles a press without a ready boot: the agent and
+  the owner read that the restart was not confirmed."""
+  from app.timeutil import now_naive_utc
+
+  now = now_naive_utc()
+  row = models.OwnerInputRequest(
+    id="unconfirmed", chat_id=chat.id, key="unconfirmed", revision=1,
+    spec_json={"kind": "restart", "prompt": requests.RESTART_PROMPT}, blocks_json={},
+    status="answered", answered_revision=1, answer_json=requests.press_answer(None),
+    created_at=now, updated_at=now,
+  )
+  wait = models.ChatWait(
+    id=requests.restart_wait_id("unconfirmed"), chat_id=chat.id, description="d",
+    kind="platform_activation", interval_secs=60, deadline_at=now, status="failed",
+    next_check_at=now, checks_count=0, created_at=now, linked_question_id="unconfirmed",
+    action_approved_at=now,
+  )
+  db.add_all([row, wait])
+  db.commit()
+  assert requests.stage_activation_settled(db, wait) is True
+  db.commit()
+  db.expire_all()
+  assert db.get(models.OwnerInputRequest, "unconfirmed").answer_json == {
+    "text": "Restart not confirmed", "status": "activation_uncertain", "pressed": True, "recorded_in": None}
+
+
 # ---- Secret -----------------------------------------------------------------
 
 @pytest.mark.asyncio

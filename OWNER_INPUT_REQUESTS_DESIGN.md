@@ -367,7 +367,7 @@ there (`project_restart_records`), or on the activation continuation when it
 was pressed alone, as "requested" until the restart happened. The activation
 check settles a pressed request in the commit that marks its wait met or
 failed (`stage_activation_settled`), so the press then reads as restarted
-everywhere (`activated` or `activation_uncertain`, `pressed: true`), and a
+everywhere (`activated`, or `activation_uncertain` read as "Restart not confirmed" when no ready boot was seen; `pressed: true`), and a
 repeat press after the restart still never dispatches. When a planned-restart
 recovery already resumed the interrupted turn, the activation result is
 queued ahead of later input and steered into that turn rather than dropped.
@@ -399,7 +399,7 @@ one table, `owner_input_requests`; no existing column changes.
 | An approval is granted only by an explicit option | option ids and text apart; one id of its own options | `test_an_approved_action_completes_only_after_the_owner_chose`, `test_text_typed_beside_picks_is_kept_apart_from_them` |
 | A restart is dispatched at most once | the wait's approval commits with the answer; a repeat finds it | `test_restart_now_dispatches_once_and_settles_the_request`, `test_restart_dispatches_once`, `test_a_press_whose_commit_never_landed_can_be_pressed_again_once` |
 | A reply never grants an approval | on an approval and a one-choice question a pick is the whole answer; a pick with text or files is `answer_invalid` | `test_a_pick_sent_with_a_reply_is_refused_where_one_excludes_the_other` |
-| A pressed restart reads as restarted once it happened | the activation check settles the press in the wait's commit | `test_the_ready_boot_a_press_caused_reads_it_as_restarted`, `test_a_press_after_answers_from_its_block_is_shown_in_their_record`, `test_attached_activation_is_steered_into_the_running_recovery`, `test_an_activation_carrier_that_was_not_queued_leaves_the_wait_owed` |
+| A pressed restart reads as restarted once it happened (a press after Stop excepted; see Limits) | the activation check settles the press in the wait's commit | `test_the_ready_boot_a_press_caused_reads_it_as_restarted`, `test_a_press_after_answers_from_its_block_is_shown_in_their_record`, `test_attached_activation_is_steered_into_the_running_recovery`, `test_an_activation_carrier_that_was_not_queued_leaves_the_wait_owed` |
 | One activation wait per restart request | wait id is the request id | `test_a_restart_request_binds_its_one_wait_to_the_boot_current_when_shown` |
 | Sealed values delivered once, never recorded | one receipt per request, claimed once | `test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_runs_once`, `test_secret_value_stays_only_in_consumer`, `test_a_secret_is_never_answered_in_plain_text` |
 | The owner is pushed once per new revision | `shown_revision` compared at turn end | `test_turn_end_notifies_only_new_revisions`, `test_an_unchanged_republish_does_not_push_again_but_a_revision_does` |

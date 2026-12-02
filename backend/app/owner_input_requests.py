@@ -1408,7 +1408,9 @@ def restart_answer(status: str, *, press: dict[str, Any] | None = None) -> dict[
   """A restart request's answer once a ready boot (or the bounded self-heal)
   settled it. Settling a press (its answer ``press``) keeps that the owner
   asked for this restart and where the press is shown (`press_record_cid`)."""
-  return {"text": "Möbius restarted", "status": status, **({
+  # Uncertain: the bounded self-heal gave up without seeing a ready boot.
+  text = "Möbius restarted" if status == "activated" else "Restart not confirmed"
+  return {"text": text, "status": status, **({
     "pressed": True, **({"recorded_in": press["recorded_in"]} if "recorded_in" in press else {}),
   } if press is not None else {})}
 
