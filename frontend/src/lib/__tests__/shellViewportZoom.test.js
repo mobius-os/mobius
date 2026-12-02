@@ -87,6 +87,12 @@ test('desktop density gates html-anchored selectors, leaves url() alone, and sca
   assert.equal(gateSelector('[data-theme=light] .ctx'), `[data-theme=light]${on} .ctx`)
   assert.equal(gateSelector('.b:hover > .c'), `.b:hover${on} > .c`)
   assert.equal(scalePx('url(icon-10px.svg) 10px'), 'url(icon-10px.svg) 9px')
+  // Never lengths: custom-property names, quoted text, quoted data URLs.
+  assert.equal(scalePx('var(--gap-10px) 10px'), 'var(--gap-10px) 9px')
+  assert.equal(scalePx('"10px" 20px'), '"10px" 18px')
+  assert.equal(scalePx('url("data:a(1)10px") 10px'), 'url("data:a(1)10px") 9px')
+  // An escaped character is part of the class name, not a pseudo-element.
+  assert.equal(gateSelector('.md\\:after .x'), `.md\\:after${on} .x`)
   const out = (await postcss([desktopDensity()]).process(
     '@container (max-width: 620px) { .s { gap: 20px } }', { from: undefined },
   )).css

@@ -46,9 +46,12 @@ function trim(n) {
   return String(Number(n.toFixed(4)))
 }
 
+// Value pieces that are never lengths: url(...) (quoted or not), quoted
+// strings, and custom-property names such as var(--gap-10px).
+const NOT_A_LENGTH = /(url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|--[\w-]+)/
+
 export function scalePx(value, factor = DESKTOP_DENSITY, options = {}) {
-  // url(...) contents are never lengths.
-  return value.split(/(url\([^)]*\))/).map((part, i) => (i % 2
+  return value.split(NOT_A_LENGTH).map((part, i) => (i % 2
     ? part
     : scaleLengths(part, factor, options))).join('')
 }
@@ -80,6 +83,7 @@ function firstCompoundInsertAt(selector) {
     const ch = selector[i]
     if (ch === '(' || ch === '[') depth += 1
     else if (ch === ')' || ch === ']') depth -= 1
+    else if (ch === '\\') i += 1 // an escaped character belongs to the name
     else if (depth === 0) {
       if (/[\s>+~]/.test(ch)) return i
       if (ch === ':' && (selector[i + 1] === ':'
