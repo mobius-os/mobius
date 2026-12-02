@@ -1138,16 +1138,15 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, 48px);
   grid-auto-rows: 48px;
-  /* Fixed grid: same spacing at every sidebar width. */
-  gap: 10px;
-  justify-content: start;
+  /* Keep the tap targets whole and spread complete rows across the drawer. */
+  gap: 8px;
+  justify-content: space-between;
   padding: 0 4px;
 }
 
 /* Collapsed: one sideways-scrolling row of every app. */
 .drawer__apps-card-grid--row {
   display: flex;
-  gap: 10px;
   justify-content: flex-start;
   overflow-x: auto;
   overflow-y: hidden;

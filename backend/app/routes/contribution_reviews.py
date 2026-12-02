@@ -9,7 +9,7 @@ import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Literal
 
@@ -647,7 +647,8 @@ def list_reviews(app_id: int | None, db: Session = Depends(get_db),
   unfinished = _unfinished_runs(db, scope, principal.owner.id)
   page, next_cursor = _finished_page(scope, {row.id for row in unfinished}, max(1, min(limit, LIST_PAGE)), after)
   rows = sorted([*([] if after else unfinished), *page], key=lambda row: (row.created_at, row.id), reverse=True)
-  answer = {"runs": [_list_run_view(db, row, app_id, view) for row in rows],
+  handoff_for = _listed_chat_handoffs(db, {row.chat_id for row in rows})
+  answer = {"runs": [_list_run_view(db, row, app_id, view, handoff_for=handoff_for) for row in rows],
             "respond_chats": _respond_chats(db, app_id) if app_id is not None and after is None else [],
             "has_more": next_cursor is not None, "next_cursor": next_cursor}
   if view == "summary":
@@ -655,9 +656,9 @@ def list_reviews(app_id: int | None, db: Session = Depends(get_db),
   return answer
 
 
-def _list_run_view(db, row, app_id, view="full"):
+def _list_run_view(db, row, app_id, view="full", *, handoff_for=None):
   """A run as the list shows it: one the asking app owns whole (or as its summary), a core run it reads through always minimized."""
-  value = _run_view(db, row, context_app_id=app_id, settle=True)
+  value = _run_view(db, row, context_app_id=app_id, settle=True, handoff_for=handoff_for)
   if app_id is None or row.app_id == app_id:
     return _summary_with_lifecycle(value) if view == "summary" else value
   value["items"] = [list_view.navigation_item(item) for item in value["items"]]
@@ -973,10 +974,11 @@ STALLED_SUMMARY = ("This review did not report back: its conversation ended, or 
 
 
 def _last_run(db, row):
-  return db.query(models.ChatRun).filter_by(chat_id=row.chat_id).order_by(models.ChatRun.started_at.desc()).first()
+  run = models.ChatRun
+  return db.query(run.status, run.ended_at).filter_by(chat_id=row.chat_id).order_by(run.started_at.desc()).first()
 
 
-def _chat_standing(db, row, chat, last) -> tuple[bool, bool]:
+def _chat_standing(row, chat, last, has_next_move) -> tuple[bool, bool]:
   """(ended, working): the run's conversation can no longer report, or something will still move it.
 
   Ended: never started, stopped, failed, or quiet with no next move. Working: a live run, or a finished
@@ -998,31 +1000,32 @@ def _chat_standing(db, row, chat, last) -> tuple[bool, bool]:
     return False, True
   if last.status != "completed":
     return False, False
-  moves = _has_next_move(db, chat)
+  moves = has_next_move()
   return quiet(last.ended_at) and not moves, moves
 
 
-def _chat_facts(db, row, chat, last) -> dict:
+def _chat_facts(row, chat, last, has_next_move) -> dict:
   """What the run's conversation tells the review's machine: Stop pressed, a question open, the chat over or working."""
   asking = bool(chat and chat.pending_question_id)
-  ended, working = (False, False) if asking else _chat_standing(db, row, chat, last)
+  ended, working = (False, False) if asking else _chat_standing(row, chat, last, has_next_move)
   return {"stopped": _review_stop_requested(row), "asking": asking, "ended": ended, "working": working}
 
 
 def sweep_review_lifecycles(db) -> int:
   """The periodic tick for runs with no screen open (see `contribution_review_settle.sweep`)."""
   def facts_of(row):
-    return _chat_facts(db, row, db.get(models.Chat, row.chat_id), _last_run(db, row))
+    chat = db.get(models.Chat, row.chat_id)
+    return _chat_facts(row, chat, _last_run(db, row), lambda: _has_next_move(db, chat))
   return review_settle.sweep(db, facts_of)
 
 
-def _settled_vectors(db, row, chat, last, settle) -> dict[str, dict]:
+def _settled_vectors(db, row, chat, last, settle, has_next_move) -> dict[str, dict]:
   """Each item's review vector, after writing what the clock and the chat moved when `settle`.
 
   The write comes first, so the view built next already shows it.
   """
   at = review_settle.now()
-  facts = _chat_facts(db, row, chat, last) if review_settle.has_live(row, at) else {}
+  facts = _chat_facts(row, chat, last, has_next_move) if review_settle.has_live(row, at) else {}
   if settle:
     review_settle.settle_safely(db, row, facts, at)
   return review_settle.run_vectors(row, facts, at)
@@ -1037,7 +1040,7 @@ def _decorate_items(row, value, vectors) -> None:
     item[ITEM_POST_FINDINGS] = {**post_findings.offer(kept), **held.mark(kept, _proposes_verdict(row))}
 
 
-def _conversation_overlay(db, value, chat, last) -> None:
+def _conversation_overlay(value, chat, last, has_next_move) -> None:
   """What the owning conversation says about a run that is not complete: a question, a stop, a stall, or running."""
   if value["state"] != "complete" and chat and chat.pending_question_id:
     # An open owner card is the conversation's real state, however its last
@@ -1049,7 +1052,7 @@ def _conversation_overlay(db, value, chat, last) -> None:
     value.update(state="needs_you", execution_state=last.status, summary=(
       f"The review conversation stopped: {reason}" if reason
       else "The review conversation stopped. Open it to continue the remaining work."))
-  elif value["state"] == "reviewing" and last and last.status == "completed" and not _has_next_move(db, chat):
+  elif value["state"] == "reviewing" and last and last.status == "completed" and not has_next_move():
     value.update(state="needs_you", execution_state="interrupted", summary=(
       "Nothing is working on this review any more: its reviewer stopped before it reported, "
       "for example when Möbius restarted. Open the review conversation to continue it, or start the review again."))
@@ -1060,10 +1063,16 @@ def _conversation_overlay(db, value, chat, last) -> None:
     value["execution_state"] = last.status
 
 
-def _run_view(db, row, *, context_app_id=None, settle=False):
+def _run_view(db, row, *, context_app_id=None, settle=False, handoff_for=None):
   chat = db.get(models.Chat, row.chat_id)
   last = _last_run(db, row)
-  vectors = _settled_vectors(db, row, chat, last, settle)
+
+  @cache
+  def has_next_move():
+    return (handoff_for(chat)["kind"] != "none" if handoff_for is not None
+            else _has_next_move(db, chat))
+
+  vectors = _settled_vectors(db, row, chat, last, settle, has_next_move)
   value = reviews.view(row)
   _decorate_items(row, value, vectors)
   if (row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY):
@@ -1075,7 +1084,7 @@ def _run_view(db, row, *, context_app_id=None, settle=False):
   frozen = row.options_json or {}
   if value["state"] != "complete" and not _frozen_model_matches(frozen, chat):
     value.update(state="needs_you", summary="The owning chat model choice no longer matches this frozen workflow.")
-  _conversation_overlay(db, value, chat, last)
+  _conversation_overlay(value, chat, last, has_next_move)
   if value["state"] != "complete" and _review_stop_requested(row):
     value.update(state="needs_you", execution_state="stopped",
                  summary="This review was stopped. No new evidence or public action is admitted.")
@@ -1231,24 +1240,67 @@ def _has_next_move(db, chat) -> bool:
   return _chat_handoff(db, chat)["kind"] != "none"
 
 
+def _listed_chat_handoffs(db, chat_ids):
+  """Skip handoff work for old, quiet chats on the list's potentially long first page.
+
+  Like the drawer, take a superset from the small live-state tables once and
+  resolve an exact handoff only for a candidate. Detail and admission still
+  use the exact current projection, not a list snapshot.
+  """
+  from app import secure_inputs
+  from app.chat import is_chat_running
+  from app.chat_waits import outstanding_wait_chat_ids
+  from app.delegations import background_helper_chat_ids
+  from app.goal_plans import presented_deferred_goals, presented_dependency_goals
+
+  parked = db.query(models.ChatRun.chat_id).filter(
+    models.ChatRun.chat_id.in_(chat_ids),
+    models.ChatRun.status.in_(models.CONTINUATION_RUN_STATUSES),
+  ).distinct()
+  candidates = (
+    secure_inputs.pending_chat_ids()
+    | outstanding_wait_chat_ids(db) | background_helper_chat_ids(db, chat_ids)
+    | {r.chat_id for r in parked}
+    | set(presented_deferred_goals(db, chat_ids))
+    | set(presented_dependency_goals(db, chat_ids))
+  ) & chat_ids
+
+  @cache
+  def handoff_for(chat):
+    if chat and (chat.id in candidates or chat.pending_question_id or is_chat_running(chat.id)):
+      return _chat_handoff(db, chat)
+    return {"kind": "none", "reason": None}
+
+  return handoff_for
+
+
 def _chat_handoff(db, chat) -> dict:
   """The chat list's handoff projection for one chat: kind "none" when nothing will move it again."""
   from app import secure_inputs
   from app.chat import continuation_handoff_for_chat, is_chat_running
   from app.chat_handoffs import project_handoff
   from app.chat_waits import outstanding_waits_for_chat, serialize_wait
-  from app.delegations import serialize_background_helpers
-  from app.goal_plans import presented_goal
+  from app.delegations import background_helper_chat_ids
+  from app.goal_plans import presented_deferred_goals, presented_dependency_goals
   if chat is None:
     return {"kind": "none", "reason": None}
-  return project_handoff(
+  chat_ids = [chat.id]
+  running = is_chat_running(chat.id)
+  live = project_handoff(
     owner_input=bool(chat.pending_question_id) or chat.id in secure_inputs.pending_chat_ids(),
-    running=is_chat_running(chat.id),
+    running=running,
     waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],
-    helper_count=serialize_background_helpers(db, chat.id)["count"],
+    helper_count=bool(background_helper_chat_ids(db, chat_ids)),
     park=continuation_handoff_for_chat(db, chat.id),
-    goal=presented_goal(db, chat.id),
   )
+  if live["kind"] != "none":
+    return live
+  # The drawer and review list both need the status of a handoff, not an
+  # entire Goal plan and all its helper transcripts just to see if one exists.
+  goal = (presented_deferred_goals(db, chat_ids).get(chat.id)
+          or presented_dependency_goals(db, chat_ids).get(chat.id))
+  return project_handoff(owner_input=False, running=False, waits=[],
+    helper_count=0, park=live, goal=goal)
 
 
 def _parent(db, row, principal):

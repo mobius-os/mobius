@@ -262,6 +262,7 @@ export function modeForInlineEditorReveal({
   visibleTop,
   visibleBottom,
   gap = 8,
+  beforeTypingScrollTop = null,
 }) {
   if (!scrollEl || !editor
       || !Number.isFinite(visibleTop)
@@ -274,6 +275,22 @@ export function modeForInlineEditorReveal({
   const topLimit = visibleTop + gap
   const bottomLimit = visibleBottom - gap
   const usableHeight = Math.max(0, bottomLimit - topLimit)
+  const maxScrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+  const space = captureLayoutSpace(scrollEl)
+  // A native caret scroll is not a request to move the card. If the editor
+  // still fits at the pre-keystroke position, keep that position. Focus and
+  // keyboard-driven viewport changes do not supply a pre-keystroke position.
+  if (Number.isFinite(beforeTypingScrollTop) && beforeTypingScrollTop <= maxScrollTop) {
+    const shift = (scrollEl.scrollTop - beforeTypingScrollTop) * space.zoom
+    if (rect.top + shift >= topLimit && rect.bottom + shift <= bottomLimit) {
+      return _anchorModeForRow(
+        scrollEl,
+        _topmostVisibleMsg(scrollEl, beforeTypingScrollTop),
+        beforeTypingScrollTop,
+      )
+    }
+  }
+
   const editorHeight = rect.bottom - rect.top
   let clientDelta = 0
   if (rect.bottom > bottomLimit) {
@@ -283,15 +300,8 @@ export function modeForInlineEditorReveal({
   }
   if (Math.abs(clientDelta) <= 0.5) return null
 
-  const layoutDelta = clientLengthToLayout(
-    clientDelta,
-    captureLayoutSpace(scrollEl),
-  )
+  const layoutDelta = clientLengthToLayout(clientDelta, space)
   if (!Number.isFinite(layoutDelta)) return null
-  const maxScrollTop = Math.max(
-    0,
-    scrollEl.scrollHeight - scrollEl.clientHeight,
-  )
   const targetScrollTop = Math.min(
     maxScrollTop,
     Math.max(0, scrollEl.scrollTop + layoutDelta),
@@ -302,6 +312,19 @@ export function modeForInlineEditorReveal({
     _topmostVisibleMsg(scrollEl, targetScrollTop),
     targetScrollTop,
   )
+}
+
+
+/** When opening the keyboard from the physical tail, keep the Submit end of
+ * the card in reach if the focused editor still fits there. Do not follow new
+ * output or scroll away from an earlier entry in a tall panel. */
+export function modeForInlineEditorTailResize({ scrollEl, editor, visibleTop, visibleBottom }) {
+  const rect = editor.getBoundingClientRect?.()
+  if (!Number.isFinite(rect?.top) || !Number.isFinite(rect?.bottom)) return null
+  const scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
+  const shift = (scrollEl.scrollTop - scrollTop) * captureLayoutSpace(scrollEl).zoom
+  if (rect.top + shift < visibleTop || rect.bottom + shift > visibleBottom) return null
+  return physicalBottomAnchorModeFromScroll(scrollEl)
 }
 
 
@@ -631,7 +654,7 @@ export function modeForQuestionEditingViewportChange(mode, caretAnchor = null) {
   if (mode?.kind !== 'ANCHOR_AT'
       || isQuestionSubmissionMode(mode)
       || !caretAnchor) return mode
-  if (mode.key === caretAnchor.key
+  if (mode.key === caretAnchor.key && mode.targetKey === caretAnchor.targetKey
       && Math.abs(mode.offset - caretAnchor.offset) <= 0.5) return mode
   return caretAnchor
 }

@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   modeForInlineEditorGrowth,
+  modeForInlineEditorReveal,
+  modeForInlineEditorTailResize,
   modeForQuestionEditingViewportChange,
 } from '../scroll/geometry.js'
 
@@ -53,6 +55,7 @@ function bottomCardTranscript({
     getBoundingClientRect: () => ({ top: 2000 - scrollEl.scrollTop, height: 1200 }),
   }
   scrollEl.querySelectorAll = () => [row]
+  scrollEl.querySelector = () => row
   const card = {
     getBoundingClientRect: () => ({ top: cardBottom - 300, bottom: cardBottom }),
   }
@@ -167,4 +170,43 @@ test('a card taller than the view grows down when answered from its top', () => 
   assert.equal(modeForInlineEditorGrowth({
     ...tall, editorBottomBefore: 100, ...bottomViewport,
   }), null)
+})
+
+
+test('typing keeps the card in place if the focused field was already visible', () => {
+  // Native caret handling has moved the transcript down by 18px even
+  // though the keyboard and the editor still occupy exactly the same space.
+  const { scrollEl, editor } = bottomCardTranscript({
+    scrollTop: 1482, cardBottom: 723, editorBottom: 678,
+  })
+  const hold = modeForInlineEditorReveal({
+    scrollEl, editor, beforeTypingScrollTop: 1500, ...bottomViewport,
+  })
+  assert.equal(hold.offset, 2000 - 1500)
+})
+
+test('typing can still reveal an editor that would be covered at the old position', () => {
+  const { scrollEl, editor } = bottomCardTranscript({
+    scrollTop: 1525, cardBottom: 760, editorBottom: 730,
+  })
+  assert.equal(modeForInlineEditorReveal({
+    scrollEl, editor, beforeTypingScrollTop: 1500, ...bottomViewport,
+  }), null, 'the native reveal was needed and already fits')
+})
+
+
+test('opening the keyboard from the bottom keeps the Q&A tail in view', () => {
+  const { scrollEl, editor } = bottomCardTranscript({
+    scrollTop: 3110, cardBottom: 780, editorBottom: 750,
+  })
+  const hold = modeForInlineEditorTailResize({ scrollEl, editor, ...bottomViewport })
+  assert.equal(hold.kind, 'ANCHOR_AT', 'do not resume following new output')
+  assert.equal(hold.offset, 2000 - 3200)
+})
+
+test('the tail does not hide an answer much higher in a tall question', () => {
+  const { scrollEl, editor } = bottomCardTranscript({
+    scrollTop: 2500, cardBottom: 1240, editorBottom: 510,
+  })
+  assert.equal(modeForInlineEditorTailResize({ scrollEl, editor, ...bottomViewport }), null)
 })

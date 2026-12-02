@@ -3333,12 +3333,10 @@ export default function ChatView({
       freezeQueuedSubmission()
     }
 
-    // Keep the mobile keyboard open for queue-only sends so another follow-up
-    // can be typed immediately. Fresh sends and explicit queue+steer submits
-    // dismiss it; desktop retains its existing cursor-ready behaviour.
+    // Ordinary Send leaves the composer focused for the next message.
+    // Only an explicit steer dismisses the touch keyboard.
     if (fromComposer && shouldDismissComposerKeyboardOnSubmit({
       isTouchPrimary: isTouchPrimary(),
-      queuesBehindActiveTurn,
       directSteer,
     })) {
       inputRef.current?.blur()

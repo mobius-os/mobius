@@ -75,6 +75,7 @@
 
 
 import { useState, useRef, useLayoutEffect, useCallback } from 'react'
+import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import { BEFORE_SHELL_RELOAD_EVENT } from '../../lib/shellReloadEvents.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import {
@@ -92,6 +93,7 @@ import {
   isQuestionSubmissionMode,
   modeForInlineEditorGrowth,
   modeForInlineEditorReveal,
+  modeForInlineEditorTailResize,
   modeForQuestionEditingViewportChange,
   nextPinViewportHeight,
   physicalBottomAnchorModeFromScroll,
@@ -100,6 +102,7 @@ import {
 import {
   FOLLOW_STICK_BAND_PX,
   composerTailIntentRequestsFollow,
+  isNearPhysicalBottom,
   delayedSendWillPin,
   gestureLayoutRetryDelay,
   handoffNeedsPhysicalFreeze,
@@ -1192,6 +1195,17 @@ export default function useScrollMode({
       }
     }
 
+    // A mobile focus at the physical tail owns only the keyboard's resize,
+    // not future output. Keep the evidence across staged shrinks, unless
+    // a newer reading or writing action takes over.
+    let questionTailFocus = null
+    function captureQuestionTailFocus(editor) {
+      return isQuestionEditor(editor) && isTouchPrimary() && isNearPhysicalBottom(scrollEl)
+        ? { editor, height: scrollEl.clientHeight, width: scrollEl.clientWidth,
+            sequence: gestureSequenceRef.current, authority: readerIntentVersionRef.current }
+        : null
+    }
+
     const listEl = scrollEl.querySelector('.chat__list')
     if (!listEl) return
 
@@ -1387,6 +1401,7 @@ export default function useScrollMode({
       nativePositionAlreadyApplied = false,
       authorityVersion = currentAuthority(),
       editorBottomBefore = null,
+      beforeTypingScrollTop = null,
     } = {}) {
       if (!editor
           || focusedQuestionEditor() !== editor
@@ -1411,13 +1426,19 @@ export default function useScrollMode({
         editor,
         visibleTop,
         visibleBottom,
+        beforeTypingScrollTop,
       })
       const nextMode = modeForQuestionEditingViewportChange(
         modeRef.current,
         revealAnchor || anchorModeFromScroll(scrollEl),
       )
       if (nextMode === modeRef.current) {
-        if (nativePositionAlreadyApplied
+        // The native scroll may have moved away from an otherwise unchanged
+        // hold; that is exactly the position the keystroke is meant to keep.
+        if (revealAnchor && beforeTypingScrollTop != null
+            && nextMode.kind === 'ANCHOR_AT' && !isQuestionSubmissionMode(nextMode)) {
+          applyLayoutMode(event, authorityVersion)
+        } else if (nativePositionAlreadyApplied
             && modeRef.current?.kind === 'ANCHOR_AT'
             && !isQuestionSubmissionMode(modeRef.current)) {
           rememberAppliedMode(scrollEl)
@@ -1433,6 +1454,31 @@ export default function useScrollMode({
         rememberAppliedMode(scrollEl)
       }
       return true
+    }
+
+    function questionFocusTailMode(authorityVersion) {
+      const intent = questionTailFocus
+      if (!intent) return null
+      const height = scrollEl.clientHeight
+      if (focusedQuestionEditor() !== intent.editor
+          || intent.sequence !== gestureSequenceRef.current
+          || intent.authority !== authorityVersion
+          || intent.width !== scrollEl.clientWidth
+          || height > intent.height) {
+        questionTailFocus = null
+        return null
+      }
+      if (height === intent.height) return null
+      intent.height = height
+      const mode = modeRef.current
+      if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
+      const rect = scrollEl.getBoundingClientRect()
+      return modeForInlineEditorTailResize({
+        scrollEl,
+        editor: intent.editor,
+        visibleTop: rect.top,
+        visibleBottom: Math.min(rect.bottom, footRef.current?.getBoundingClientRect().top ?? Infinity),
+      })
     }
 
     function applyLayoutMode(event, authorityVersion) {
@@ -1484,7 +1530,12 @@ export default function useScrollMode({
         return false
       }
       sizeSpacer(authorityVersion)
-      if (viewportChange) {
+      const focusTailMode = questionFocusTailMode(authorityVersion)
+      if (focusTailMode) {
+        const event = 'layout:question-focus-tail'
+        transitionMode(focusTailMode, event)
+        applyLayoutMode(event, authorityVersion)
+      } else if (viewportChange) {
         if (!isQuestionSubmissionMode(modeRef.current)) {
           revealFocusedQuestionEditor('layout:question-edit-viewport', {
             nativePositionAlreadyApplied: true,
@@ -1525,6 +1576,7 @@ export default function useScrollMode({
     // The signal distinguishes a deliberate workspace reflow from a transient
     // visual-viewport change; the committed DOM is the geometry authority.
     function runPaneResize() {
+      questionTailFocus = null
       const authorityVersion = currentAuthority()
       // This committed pane change has its own explicit owner. Adopt the DOM's
       // resulting scroll-box height now so the ResizeObserver delivery that
@@ -1664,6 +1716,7 @@ export default function useScrollMode({
 
     const captureInlineEditorInput = (event) => {
       if (!isQuestionEditor(event.target)) return
+      questionTailFocus = null
       observeQuestionEditor(event.target)
       // Typing supersedes an unfinished gesture settlement, but is not itself
       // reader scroll intent. Several edits can land before one layout pass;
@@ -1677,6 +1730,8 @@ export default function useScrollMode({
         editor: event.target,
         scrollTop: scrollEl.scrollTop,
         editorBottom: event.target.getBoundingClientRect?.().bottom,
+        viewportHeight: observedScrollViewportRef.current.height,
+        viewportWidth: observedScrollViewportRef.current.width,
         authorityVersion,
       }
     }
@@ -1693,18 +1748,39 @@ export default function useScrollMode({
           inlineEditorRaf = 0
           // Any layout pass this edit caused has run; an edit that did not
           // resize the field must not lend its position to a later resize.
-          if (pendingInlineEditorInput === plan) pendingInlineEditorInput = null
+          const sameEditorSize = pendingInlineEditorInput === plan
+          if (sameEditorSize) pendingInlineEditorInput = null
           if (Math.abs(scrollEl.scrollTop - plan.scrollTop) <= 0.5) return
+          const viewport = observedScrollViewportRef.current
+          const sameViewport = viewport.height === plan.viewportHeight && viewport.width === plan.viewportWidth
           revealFocusedQuestionEditor('reader:inline-editor-caret', {
             editor: plan.editor,
             nativePositionAlreadyApplied: true,
             authorityVersion: plan.authorityVersion,
+            beforeTypingScrollTop: sameEditorSize && sameViewport ? plan.scrollTop : null,
           })
         })
       })
     }
-    const onInlineEditorFocus = (event) => observeQuestionEditor(event.target)
-    const onInlineEditorBlur = (event) => stopObservingQuestionEditor(event.target)
+    const onInlineEditorFocus = (event) => {
+      const editor = event.target
+      observeQuestionEditor(editor)
+      const intent = questionTailFocus?.editor === editor
+        && questionTailFocus.sequence === gestureSequenceRef.current
+        && questionTailFocus.authority === currentAuthority()
+        ? questionTailFocus : captureQuestionTailFocus(editor)
+      if (intent) {
+        // Native caret reveal is part of this focus, not a reader scroll.
+        // Physical contact still owns the glass until the finger lifts.
+        supersedePendingReaderGesture()
+        intent.sequence = gestureSequenceRef.current
+      }
+      questionTailFocus = intent
+    }
+    const onInlineEditorBlur = (event) => {
+      questionTailFocus = null
+      stopObservingQuestionEditor(event.target)
+    }
 
     // ResizeObserver — re-runs spacer sizing on content size changes.
     // Re-applies content-tracking modes:
@@ -2116,6 +2192,7 @@ export default function useScrollMode({
         gesture.touchEndChecked = false
       }
       onUserInput(event)
+      questionTailFocus = event.button === 0 ? captureQuestionTailFocus(event.target) : null
     }
     // Pointerdown already owns an ordinary gesture. Client-coordinate math is
     // the only per-move work. Once per touch, a meaningful swipe toward the end
@@ -2136,6 +2213,7 @@ export default function useScrollMode({
         scrollEl,
         direction: touchDirection,
       })) return
+      if (touchDirection) questionTailFocus = null
       if (!gesture.touchEndChecked
           && !gesture.dirty
           && gesture.touchStartY != null

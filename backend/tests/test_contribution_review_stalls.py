@@ -349,6 +349,21 @@ def test_a_chat_that_has_a_next_move_but_no_live_run_is_working_too(setup, monke
   assert review_state(run["items"][0]) == "REVIEWING"
 
 
+def test_list_checks_handoff_without_loading_the_goal_plan(setup, monkeypatch):
+  from app import goal_plans
+
+  db, row, principal = setup
+  end_chat(db, "completed", ended_minutes_ago=10)
+  monkeypatch.setattr(goal_plans, "presented_goal", lambda *a, **k: pytest.fail(
+    "A review row needs the chat's handoff, not its full Goal plan."))
+  monkeypatch.setattr(goal_plans, "presented_dependency_goals", lambda db, ids: {
+    row.chat_id: {"id": "goal", "dependencies": [{"id": "dependency"}],
+                  "handoff": {"kind": "automatic", "reason": "dependency"}}
+  })
+  run = routes.list_reviews(1, db, principal, view="summary")["runs"][0]
+  assert (run["state"], run["execution_state"]) == ("reviewing", "completed")
+
+
 def test_a_long_review_with_a_helper_still_working_is_not_stalled_by_the_hour(setup, monkeypatch):
   db, row, _ = setup
   aged(db, row, 600)
