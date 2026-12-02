@@ -963,6 +963,8 @@ def _chat_detail_response(
 
   from app.platform_restart import project_restart_observations
   page = project_restart_observations(db, chat.id, page)
+  from app.owner_input_requests import project_restart_records
+  page = project_restart_records(db, chat.id, page)
 
   settings_obj = _coerce_agent_settings(chat.agent_settings_json) or None
   # The picker's current model must match what a message would actually use. A

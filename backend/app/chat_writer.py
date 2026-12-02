@@ -5067,10 +5067,14 @@ class ChatWriterActor:
         or requests.request_kind(row) != requests.RESTART):
       raise RestartCardStateChanged("Restart request: not in this chat")
     wait = db.get(models.ChatWait, requests.restart_wait_id(row.id))
+    answer = row.answer_json if isinstance(row.answer_json, dict) else {}
     if (row.status == "answered" and row.answered_revision == cmd.revision
-        and (row.answer_json or {}).get("status") == "restart_requested"):
+        and (answer.get("status") == requests.RESTART_PRESSED
+             or (answer.get("status") in requests.RESTARTED and answer.get("pressed")))):
+      # This press, repeated (a lost response, a second tab): never a second
+      # restart, before or after the one it asked for.
       db.rollback()
-      return {"status": "restart_requested", "dispatch": False}
+      return {"status": answer["status"], "dispatch": False}
     if not requests.offered(row, chat, cmd.revision):
       raise RestartCardStateChanged("Restart request: no longer offered at this revision")
     if (wait is None or wait.chat_id != chat.id or wait.kind != requests.RESTART_WAIT_KIND
@@ -5089,7 +5093,8 @@ class ChatWriterActor:
     now = now_naive_utc()
     wait.action_approved_at = now
     if not requests.stage_answered(
-      db, row, {"text": "Restart now", "status": "restart_requested"}, revision=cmd.revision,
+      db, row, requests.press_answer(requests.press_record_cid(db, chat, row.id)),
+      revision=cmd.revision,
     ):
       # Reworded or withdrawn after the read above: the writer rolls back.
       raise RestartCardStateChanged("Restart request: changed while it was pressed")
@@ -8334,8 +8339,9 @@ def _settle_activation_request(db, chat, activation_wait) -> bool:
   """A later ready boot settles the restart request its wait was made for.
 
   Whoever restarted, the restart this request asked for happened: an open
-  request is answered with the activation outcome (one Restart now already
-  answered keeps that answer). False when the wait belongs to a legacy card.
+  request is answered with the activation outcome, and one the owner pressed
+  moves from the press to that outcome (the check that saw the ready boot
+  normally did so already). False when the wait belongs to a legacy card.
   """
   from app import owner_input_requests as requests
 
@@ -8343,9 +8349,11 @@ def _settle_activation_request(db, chat, activation_wait) -> bool:
   if (row is None or row.chat_id != chat.id
       or activation_wait.id != requests.restart_wait_id(row.id)):
     return False
+  status = requests.restart_outcome(activation_wait)
   if row.status == "open":
-    status = "activated" if activation_wait.status == "met" else "activation_uncertain"
-    requests.stage_answered(db, row, {"text": "Möbius restarted", "status": status})
+    requests.stage_answered(db, row, requests.restart_answer(status))
+  else:
+    requests.stage_restart_outcome(db, row, status)
   return True
 
 

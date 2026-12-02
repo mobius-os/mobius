@@ -1502,6 +1502,11 @@ async def _check_one(row_id: str) -> bool:
       if kind != "platform_activation" and deadline_at is not None:
         next_check = min(next_check, deadline_at)
       row.next_check_at = next_check
+    if row.status in ("met", "failed") and kind == "platform_activation":
+      # The restart a pressed request asked for happened (or the self-heal
+      # gave up on confirming it): the press reads as restarted from now.
+      from app.owner_input_requests import stage_activation_settled
+      stage_activation_settled(db, row)
     chat_id = row.chat_id
     ready_to_deliver = row.status != "armed"
     db.commit()
