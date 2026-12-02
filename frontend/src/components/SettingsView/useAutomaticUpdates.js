@@ -1,6 +1,8 @@
-/** Loads and saves the automatic update schedule; the newest save always wins. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+/** Reads the cached automatic update schedule and saves changes; the newest save always wins. */
+import { useCallback, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
+import { platformAutoUpdateQueries } from '../../hooks/queries.js'
 import { deviceTimeZone } from '../../lib/platformAutoUpdate.js'
 
 async function readBody(response) {
@@ -12,43 +14,36 @@ async function readBody(response) {
 }
 
 export default function useAutomaticUpdates({ active }) {
-  const [view, setView] = useState(null)
+  const queryClient = useQueryClient()
+  const query = platformAutoUpdateQueries.current.useQuery({ enabled: active })
+  const view = query.data || null
   const [error, setError] = useState('')
   const [savedAt, setSavedAt] = useState(0)
   const latest = useRef(0)
-  const viewRef = useRef(null)
-  viewRef.current = view
-
-  const load = useCallback(async () => {
-    try {
-      setView(await readBody(await api.platform.autoUpdate()))
-      setError('')
-    } catch (cause) { setError(cause.message) }
-  }, [])
-
-  useEffect(() => { if (active) load() }, [active, load])
+  const key = platformAutoUpdateQueries.current.key
 
   // Each change saves at once. A slower earlier reply must not undo a later
   // choice, so only the newest request may replace the shown schedule.
   const save = useCallback(async patch => {
-    const current = viewRef.current
+    const current = queryClient.getQueryData(key)
     if (!current) return
     const schedule = { ...current.schedule, ...patch, timezone: deviceTimeZone() }
     const request = latest.current + 1
     latest.current = request
-    setView({ ...current, schedule })
+    queryClient.setQueryData(key, { ...current, schedule })
     try {
       const body = await readBody(await api.platform.saveAutoUpdate(schedule))
       if (request !== latest.current) return
-      setView(body)
+      queryClient.setQueryData(key, body)
       setError('')
       setSavedAt(Date.now())
     } catch (cause) {
       if (request !== latest.current) return
       setError(cause.message)
-      load()
+      queryClient.invalidateQueries({ queryKey: key })
     }
-  }, [load])
+  }, [queryClient, key])
 
-  return { view, error, savedAt, save }
+  const loadError = !view && query.isError ? 'Could not load the schedule. Open Settings again to retry.' : ''
+  return { view, error: error || loadError, savedAt, save }
 }

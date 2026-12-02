@@ -7,13 +7,14 @@ import { catalogProviders } from '../../lib/modelCatalog.js'
 import { DAY_NAMES, deviceTimeZone, moreSummary, quietestHour } from '../../lib/platformAutoUpdate.js'
 
 const FREQUENCIES = [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]
-const CHOICES = [
-  { key: 'on_conflict', label: 'If the update overlaps your changes', options: [['agent', 'Agent fixes it'], ['stop', 'Stop']],
-    hints: { stop: 'The update waits in Settings for you.' } },
-  { key: 'restart', label: 'Restart', options: [['at_time', 'At the set time'], ['when_idle', 'When chats are idle']],
-    hints: { when_idle: 'Waits up to 2 hours for quiet chats, then tries at the next run.', at_time: 'Running chats pause for about a minute.' } },
-  { key: 'container', label: 'New container needed', options: [['automatic', 'Do it automatically'], ['ask', 'Wait for me']],
-    hints: { ask: 'The update waits for you to review it in Settings.', automatic: 'If your server cannot replace its container, the update waits for your review.' } },
+// Each choice is a yes/no switch. Its line always says what happens now.
+const SWITCHES = [
+  { key: 'on_conflict', on: 'agent', off: 'stop', title: 'Let an agent fix overlaps',
+    when: { agent: 'It merges your changes into the update on a copy.', stop: 'Off: the update stops and waits for you.' } },
+  { key: 'restart', on: 'when_idle', off: 'at_time', title: 'Wait until no chat is working',
+    when: { when_idle: 'Restarts when chats are idle, waiting up to 2 hours.', at_time: 'Off: restarts at the set time. Chats pause for about a minute.' } },
+  { key: 'container', on: 'automatic', off: 'ask', title: 'Replace the container automatically',
+    when: { automatic: 'Used when an update needs a new container. If your server cannot, the update waits for your review.', ask: 'Off: the update waits for your review.' } },
 ]
 const pad = hour => String(hour).padStart(2, '0')
 // Choosing here saves the agent for later runs; nothing starts now.
@@ -22,7 +23,7 @@ const SET_AGENT = {
   notice: 'This agent fixes overlaps during automatic updates.',
 }
 
-// One small control for every one-of-a-few choice in this row.
+// One small control for the one-of-three frequency choice.
 function Segmented({ label, name, value, options, onChange }) {
   return (
     <div className="auto-update__segments" role="radiogroup" aria-label={label}>
@@ -130,12 +131,17 @@ function MoreSettings({ schedule, save, chooseAgent }) {
         <span><span className="settings-field__label">More settings</span><small>{moreSummary(schedule)}</small></span>
         <ChevronDown className="settings-item__chevron" width={18} height={18} aria-hidden="true" />
       </button>
-      {open && <div className="auto-update__choices" id="auto-update-more">
-        {CHOICES.map(({ key, label, options, hints }) => (
-          <div key={key} className="auto-update__choice">
-            <span className="settings-field__label">{label}</span>
-            <Segmented label={label} name={`auto-update-${key}`} value={schedule[key]} options={options} onChange={value => save({ [key]: value })} />
-            {hints[schedule[key]] && <p className="auto-update__hint">{hints[schedule[key]]}</p>}
+      {open && <div className="auto-update__switches" id="auto-update-more">
+        {SWITCHES.map(({ key, on, off, title, when }) => (
+          <div key={key} className="auto-update__switch">
+            <div className="settings-switch-row">
+              <label htmlFor={`auto-update-${key}`}>
+                <span className="settings-switch-row__title">{title}</span>
+                <span className="settings-switch-row__sub">{when[schedule[key]]}</span>
+              </label>
+              <Switch className="settings-switch" id={`auto-update-${key}`} checked={schedule[key] === on}
+                onCheckedChange={checked => save({ [key]: checked ? on : off })} />
+            </div>
             {key === 'on_conflict' && schedule.on_conflict === 'agent' && <Agent agent={schedule.agent} save={save} chooseAgent={chooseAgent} />}
           </div>
         ))}
