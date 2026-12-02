@@ -27,23 +27,38 @@ function latitudeToTile(value, zoom) {
   return (1 - Math.asinh(Math.tan(radians)) / Math.PI) / 2 * (2 ** zoom)
 }
 
-function useNearViewport() {
+function usePreviewViewport(artifact) {
   const ref = useRef(null)
   const [near, setNear] = useState(false)
+  const [visible, setVisible] = useState(false)
   useEffect(() => {
     const node = ref.current
     if (!node) return undefined
     if (typeof IntersectionObserver === 'undefined') {
       setNear(true)
+      setVisible(true)
       return undefined
     }
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) setNear(true)
-    }, { rootMargin: '240px' })
-    observer.observe(node)
-    return () => observer.disconnect()
-  }, [])
-  return [ref, near]
+    function onFirstIntersection(options, enter) {
+      const observer = new IntersectionObserver(entries => {
+        if (!entries.some(entry => entry.isIntersecting)) return
+        observer.disconnect()
+        enter()
+      }, options)
+      observer.observe(node)
+      return observer
+    }
+    // A window margin cannot extend through the transcript's overflow clip.
+    // Fetch ahead of the transcript, but keep the iframe out until entry.
+    const root = artifact ? node.closest('.chat__scroll') : null
+    const prefetch = onFirstIntersection({ root, rootMargin: artifact ? '240px 0px' : '240px' }, () => setNear(true))
+    const reveal = artifact ? onFirstIntersection({ root }, () => setVisible(true)) : null
+    return () => {
+      prefetch.disconnect()
+      reveal?.disconnect()
+    }
+  }, [artifact])
+  return [ref, near || visible, visible]
 }
 
 async function responseJson(path, signal) {
@@ -110,7 +125,7 @@ function PreviewFallback({ icon }) {
 
 const getServerPreviewCache = () => null
 
-function ArtifactPreview({ appId, itemId, near, fallbackIcon }) {
+function ArtifactPreview({ appId, itemId, near, visible, fallbackIcon }) {
   const cache = useSyncExternalStore(subscribeToPreviewSession, getArtifactPreviewCache, getServerPreviewCache)
   const [request, setRequest] = useState(null)
   const [painted, setPainted] = useState(null)
@@ -141,6 +156,7 @@ function ArtifactPreview({ appId, itemId, near, fallbackIcon }) {
     return () => controller.abort()
   }, [appId, itemId, near, cache])
 
+  if (!visible) return null
   const active = request?.cache === cache ? request : null
   if (active?.failed) return <PreviewFallback icon={fallbackIcon} />
   const current = painted?.cache === cache ? painted.preview : null
@@ -200,11 +216,12 @@ function MapPreview({ appId, itemId, near, fallbackIcon }) {
 }
 
 export default function AppLinkPreview({ appId, card, fallbackIcon }) {
-  const [hostRef, near] = useNearViewport()
-  const Preview = card.kindKey === 'artifact' ? ArtifactPreview : MapPreview
+  const artifact = card.kindKey === 'artifact'
+  const [hostRef, near, visible] = usePreviewViewport(artifact)
+  const Preview = artifact ? ArtifactPreview : MapPreview
   return (
     <span ref={hostRef} className={`md-app-card__visual md-app-card__visual--${card.app}`} aria-hidden="true">
-      <Preview key={`${appId}:${card.itemId}`} {...{ appId, itemId: card.itemId, near, fallbackIcon }} />
+      <Preview key={`${appId}:${card.itemId}`} {...{ appId, itemId: card.itemId, near, visible, fallbackIcon }} />
     </span>
   )
 }

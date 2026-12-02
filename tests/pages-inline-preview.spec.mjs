@@ -19,7 +19,7 @@ test('inline Pages previews skip the app-icon flash and reuse the last page whil
   const divider = ('\n\n' + 'Long transcript content to keep previews outside one another’s visible area. '.repeat(16)).repeat(4)
   const messages = [{
     role: 'assistant', id: 'preview-fixture', ts: 1700000000000, blocks: [],
-    content: [link('After removal'), link('Updated visit'), link('Warm visit'), link('Cold visit')].join(divider + '\n\n'),
+    content: [link('After removal'), link('Updated visit'), link('Warm visit'), link('Cold visit'), 'End of transcript'].join(divider + '\n\n'),
   }]
   await page.route(url => url.pathname.startsWith(`/api/chats/${chatId}`), route => {
     const suffix = new URL(route.request().url()).pathname.split(chatId)[1]
@@ -57,23 +57,30 @@ test('inline Pages previews skip the app-icon flash and reuse the last page whil
     await page.goto(`${base}/shell/?chat=${chatId}`, { waitUntil: 'domcontentloaded' })
     const visual = label => page.locator('[data-chat-surface=painted] .md-app-card')
       .filter({ hasText: label }).locator('.md-app-card__visual')
-    const view = async label => {
+    const view = async (label, below = null) => {
       const area = visual(label)
-      await area.evaluate(element => {
+      await area.evaluate((element, below) => {
         const transcript = element.closest('.chat__scroll')
-        const delta = element.getBoundingClientRect().top - transcript.getBoundingClientRect().top - 100
+        const pane = transcript.getBoundingClientRect()
+        const delta = element.getBoundingClientRect().top - (below === null ? pane.top + 100 : pane.bottom + below)
         transcript.dispatchEvent(new WheelEvent('wheel', { deltaY: delta, bubbles: true }))
         transcript.scrollTop += delta
-      })
+      }, below)
       return area
     }
     const ready = area => area.frameLocator('iframe:not(.md-app-card__preview-staging)').getByRole('heading')
-    const cold = await view('Cold visit')
+    const cold = await view('Cold visit', 120)
     await expect.poll(() => checks).toBe(1)
+    expect(await cold.evaluate(el => el.getBoundingClientRect().top - el.closest('.chat__scroll').getBoundingClientRect().bottom))
+      .toBeGreaterThan(0)
     const height = await cold.evaluate(el => el.offsetHeight)
     await expect(cold.locator('.md-app-card__preview-fallback')).toHaveCount(0)
     await expect(cold.locator('iframe')).toHaveCount(0)
+    const prefetched = page.waitForResponse('**/api/storage/apps/432/versions/fixture-page/v1.html')
     resumeRecord()
+    await prefetched
+    await expect(cold.locator('iframe')).toHaveCount(0)
+    await view('Cold visit')
     await expect(ready(cold)).toHaveText('Preview version 1')
     expect(await cold.evaluate(el => el.offsetHeight)).toBe(height)
     await expect(cold.locator('iframe')).toHaveAttribute('sandbox', '')
