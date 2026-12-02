@@ -60,6 +60,7 @@ export function CustomAnswerArea({
   onSubmitShortcut,
   onPasteFiles,
   questionTextId,
+  description,
   value,
 }) {
   const id = useId()
@@ -131,6 +132,7 @@ export function CustomAnswerArea({
       id={id}
       aria-label="Custom answer for:"
       aria-labelledby={`${id} ${questionTextId}`}
+      aria-description={description}
       placeholder={answered ? 'No custom answer' : (placeholder || 'Or type your own answer…')}
       autoComplete="off"
       rows={1}

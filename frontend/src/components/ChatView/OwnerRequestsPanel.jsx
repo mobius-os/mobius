@@ -15,8 +15,8 @@ import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmissi
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENT,
-  UPDATED, answerAttachments, answerItems, answeredBlockView, heldAnswerCids, initialOwnerRequestsLocal, isEditable,
-  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, shownOptionLabel, takesFiles, withLingering,
+  UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, heldAnswerCids, initialOwnerRequestsLocal, isEditable,
+  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles, withLingering,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -296,10 +296,15 @@ export default function OwnerRequestsPanel({
       await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid })
       // Sent files now belong to their answers; the panel holds no chip of
       // them. A failed upload was not sent and keeps its chip.
-      const sent = new Set(sending.flatMap(entry => entry.files.filter(file => file.status === 'done').map(file => file.id)))
+      const sent = new Set(sending.flatMap(entry => sentPart(entry).files.filter(file => file.status === 'done').map(file => file.id)))
+      // A reply set aside by a pick was not sent; it moves to the message
+      // box rather than being lost with the entry.
+      const aside = sending.map(asideReply).filter(Boolean)
+      const moved = new Set(aside.flatMap(reply => reply.files.map(file => file.id)))
       releaseFiles(filesRef.current.filter(file => sent.has(file.id)))
-      restoreFiles(filesRef.current.filter(file => !sent.has(file.id)))
+      restoreFiles(filesRef.current.filter(file => !sent.has(file.id) && !moved.has(file.id)))
       dispatch({ type: 'submit_ok' })
+      moveAside(aside)
       return true
     } catch (error) {
       dispatch({ type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids })
@@ -307,11 +312,18 @@ export default function OwnerRequestsPanel({
     }
   }
 
+  function moveAside(aside) {
+    const text = aside.map(reply => reply.text).filter(Boolean).join('\n\n')
+    const files = aside.flatMap(reply => reply.files)
+    if (text || files.length) onRescue?.({ text, files, focus: false })
+  }
+
   async function pressRestart(entry) {
     dispatch({ type: 'press', entry })
     try {
       await onPressRestart(entry)
       dispatch({ type: 'press_ok', id: entry.id })
+      moveAside([asideReply(entry)].filter(Boolean))
     } catch (error) {
       dispatch({ type: 'press_failed', id: entry.id, outcome: error?.pressOutcome || 'offered' })
     }
@@ -387,6 +399,8 @@ function entryHead(entry) {
   )
 }
 
+const ASIDE_NOTE = 'Not sent: an option is picked. Type here to send this reply instead.'
+
 /**
  * A question, approval or restart: its options (a restart's is Restart now)
  * as numbered rows (round chips for one choice, square ones for several),
@@ -411,6 +425,8 @@ function answerEntry({
   const options = request.kind === 'restart' ? [restartOption] : (request.options || [])
   const role = request.kind === 'question' && request.multiple ? 'checkbox' : 'radio'
   const spent = state === SENT && !(files?.length)
+  const aside = Boolean(entry.replyAside) && editable
+  const replyOn = Boolean(answer?.text) && !aside
   return (
     <>
       {entryHead(entry)}
@@ -447,9 +463,12 @@ function answerEntry({
       {request.kind === 'restart' && entry.note && (
         <div className="qcard__action-status" role="status">{PRESS_NOTES[entry.note]}</div>
       )}
-      <div className={`qcard__answer-row owner-requests__own${answer?.text ? ' owner-requests__own--on' : ''}`}>
-        {options.length > 0 && numberMark({ number: options.length + 1, role, active: !!answer?.text })}
-        <div className={`qcard__composer${answer?.text ? ' qcard__composer--active' : ''}`}>
+      {/* Where a pick and the reply exclude each other, a pick sets the
+          reply aside: it stays, muted and struck, and is not sent. */}
+      <div className={`qcard__answer-row owner-requests__own${replyOn ? ' owner-requests__own--on' : ''}${aside ? ' owner-requests__own--aside' : ''}`}
+        title={aside ? ASIDE_NOTE : undefined}>
+        {options.length > 0 && numberMark({ number: options.length + 1, role, active: replyOn })}
+        <div className={`qcard__composer${replyOn ? ' qcard__composer--active' : ''}`}>
           {withFiles && (
             <div className="qcard__answer-files" role="group" aria-label="Files for this answer">
               {/* Sent, the same cards without their remove, so nothing moves. */}
@@ -468,6 +487,7 @@ function answerEntry({
             onPasteFiles={withFiles && editable && !locked ? onPasteFiles : undefined}
             onSubmitShortcut={onSubmitShortcut}
             questionTextId={textId}
+            description={aside ? ASIDE_NOTE : undefined}
             value={answer?.text || ''}
           />
         </div>

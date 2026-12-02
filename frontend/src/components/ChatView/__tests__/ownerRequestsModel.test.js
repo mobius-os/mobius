@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  answerItems, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
+  answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome,
 } from '../ownerRequests.js'
 
@@ -183,9 +183,14 @@ test('answer items carry option ids and typed text, never labels, and a restart 
 
 test('Restart now and a reply instead are alternatives, and only the reply is an answer item', () => {
   const picked = run([{ type: 'type', request: restart, text: 'Tonight' }, { type: 'pick', request: restart, optionId: 'restart' }])
-  assert.deepEqual(picked.drafts[restart.id], { selected: ['restart'], text: '', revision: 1 })
+  // The reply is set aside, not destroyed: kept in the draft, never sent.
+  assert.deepEqual(picked.drafts[restart.id], { selected: ['restart'], text: 'Tonight', revision: 1 })
   const entry = view(all, picked).entries.find(item => item.id === restart.id)
   assert.equal(isRestartPress(entry), true, 'sent as a press, through its own endpoint')
+  assert.equal(entry.replyAside, true)
+  assert.deepEqual(asideReply(entry), { text: 'Tonight', files: [] })
+  const held = reduce(picked, { type: 'press', entry }).held[restart.id]
+  assert.deepEqual(held.answer, { selected: ['restart'], text: '', revision: 1 }, 'shown pressed without the reply')
   const typed = reduce(picked, { type: 'type', request: restart, text: 'Tomorrow' })
   assert.deepEqual(typed.drafts[restart.id].selected, [])
   assert.equal(isRestartPress(view(all, typed).entries.find(item => item.id === restart.id)), false)
@@ -221,4 +226,79 @@ test('a failed press is judged by the chat read once after it', () => {
   assert.equal(restartPressOutcome([restart], restart, error), 'unavailable')
   assert.equal(restartPressOutcome([{ ...restart, revision: 2 }], restart, {}), 'gone')
   assert.equal(restartPressOutcome([restart], restart, { status: 403 }), 'forbidden', 'a refusal by permission is final')
+})
+
+// A pick and the owner's reply: on an approval, a restart and a one-choice
+// question one of them is the answer; with several choices, both are.
+const tier = {
+  id: 'r-tier', key: 'tier', kind: 'question', revision: 1, prompt: 'Which tier?',
+  options: [{ id: 'a', label: 'Basic' }, { id: 'b', label: 'Pro' }],
+}
+const both = [tier, regions, publish, restart]
+const done = (group, name) => ({ id: `f-${name}`, name, size: 1, mime_type: 'text/plain', status: 'done', group })
+
+for (const request of [publish, tier]) {
+  test(`${request.kind === 'approval' ? 'an approval' : 'a one-choice question'}: picking sets the reply aside, typing takes it back`, () => {
+    const option = request.options[0].id
+    let local = run([{ type: 'type', request, text: 'what does this mean?' }, { type: 'pick', request, optionId: option }])
+    local = reduce(local, { type: 'files', files: [done(request.id, 'notes.txt')] })
+    let entry = entryOf(both, local, request.id)
+    assert.equal(entry.state, 'drafted')
+    assert.equal(entry.replyAside, true, 'the pick is the answer')
+    assert.deepEqual(local.drafts[request.id].text, 'what does this mean?', 'the typed text is kept')
+    assert.deepEqual(answerItems([entry]), [{ request_id: request.id, revision: 1, selected: [option] }], 'only the pick is sent')
+    assert.deepEqual(answerAttachments([entry]), [], 'files belong to the reply set aside')
+    assert.deepEqual(asideReply(entry), { text: 'what does this mean?', files: [done(request.id, 'notes.txt')] })
+    const held = reduce(local, { type: 'submit', cid: 'c', entries: [entry] }).held[request.id]
+    assert.equal(held.answer.text, '', 'shown as sent without the reply set aside')
+    assert.deepEqual(held.files, [])
+
+    // Typing again makes the reply the answer and clears the pick.
+    local = reduce(local, { type: 'type', request, text: 'what does this mean? eli5' })
+    entry = entryOf(both, local, request.id)
+    assert.deepEqual(local.drafts[request.id].selected, [])
+    assert.equal(entry.replyAside, false)
+    assert.deepEqual(answerItems([entry]), [{ request_id: request.id, revision: 1, text: 'what does this mean? eli5' }])
+    assert.equal(answerAttachments([entry]).length, 1)
+
+    // Picking again sets it aside again; unpicking takes it back.
+    local = reduce(local, { type: 'pick', request, optionId: option })
+    assert.equal(entryOf(both, local, request.id).replyAside, true)
+    local = reduce(local, { type: 'pick', request, optionId: option })
+    assert.equal(entryOf(both, local, request.id).replyAside, false)
+    assert.equal(local.drafts[request.id].text, 'what does this mean? eli5')
+
+    // Attaching a file is replying: it clears the pick too.
+    local = reduce(reduce(local, { type: 'pick', request, optionId: option }), { type: 'attach', request })
+    assert.deepEqual(local.drafts[request.id].selected, [])
+
+    // Clearing the text does not take a pick away.
+    local = reduce(reduce(local, { type: 'pick', request, optionId: option }), { type: 'type', request, text: '' })
+    assert.deepEqual(local.drafts[request.id].selected, [option])
+  })
+}
+
+test('a restart reply typed after Restart now was picked clears the pick', () => {
+  const local = run([{ type: 'pick', request: restart, optionId: 'restart' }, { type: 'type', request: restart, text: 'Tomorrow' }])
+  const entry = entryOf(both, local, restart.id)
+  assert.equal(isRestartPress(entry), false)
+  assert.deepEqual(answerItems([entry]), [{ request_id: restart.id, revision: 1, text: 'Tomorrow' }])
+})
+
+test('several choices: picks and a typed reply together are the answer', () => {
+  let local = run([{ type: 'pick', request: regions, optionId: '0' }, { type: 'type', request: regions, text: 'and APAC' }])
+  local = reduce(local, { type: 'pick', request: regions, optionId: '1' })
+  local = reduce(local, { type: 'files', files: [done(regions.id, 'map.png')] })
+  const entry = entryOf(both, local, regions.id)
+  assert.equal(entry.replyAside, false)
+  assert.equal(asideReply(entry), null)
+  assert.deepEqual(answerItems([entry]), [{ request_id: regions.id, revision: 1, selected: ['0', '1'], text: 'and APAC' }])
+  assert.equal(answerAttachments([entry]).length, 1)
+})
+
+test('a reworded one-choice entry drops its pick, so its reply is the answer again', () => {
+  const local = run([{ type: 'type', request: publish, text: 'why?' }, { type: 'pick', request: publish, optionId: '0' }])
+  const entry = entryOf([{ ...publish, revision: 2 }], local, publish.id)
+  assert.equal(entry.state, 'updated')
+  assert.equal(entry.replyAside, false)
 })

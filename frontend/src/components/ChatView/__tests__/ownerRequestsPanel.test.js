@@ -129,6 +129,99 @@ test('a reply typed on an approval is sent as text and never picks an option', a
   } finally { view.panel.unmount() }
 })
 
+// A pick and the owner's reply exclude each other on an approval, a restart
+// and a one-choice question: a reply typed beside a pick never travels with
+// it (on an approval it would grant it), and is never lost either.
+const replyRow = (view, id) => byClass(entryNode(view, id), 'qcard__answer-row')[0]
+const replyMark = (view, id) => byClass(replyRow(view, id), 'qcard__mark--num')[0]
+
+test('on an approval, typing clears the pick, picking sets the reply aside, and only the pick is sent', async () => {
+  const server = uploadServer()
+  server.release()
+  const view = mount([publish])
+  try {
+    click(option(view.tree(), 'Publish'))
+    type(view, 'Publish the notes?', 'what does this mean?')
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], false, 'typing a reply clears the pick')
+    assert.ok(replyRow(view, 'r-publish').props.className.includes('owner-requests__own--on'))
+    editor(view.tree(), 'Publish the notes?').props.onPasteFiles([new File(['abc'], 'notes.txt', { type: 'text/plain' })])
+    await tick(); await tick()
+    click(option(view.tree(), 'Publish'))
+    assert.equal(option(view.tree(), 'Publish').props['aria-checked'], true)
+    const row = replyRow(view, 'r-publish')
+    assert.ok(row.props.className.includes('owner-requests__own--aside'), 'the reply is set aside, shown muted')
+    assert.ok(!row.props.className.includes('owner-requests__own--on'))
+    assert.ok(!replyMark(view, 'r-publish').props.className.includes('active'), 'only the pick is marked as the answer')
+    assert.equal(editor(view.tree(), 'Publish the notes?').props.value, 'what does this mean?', 'kept, not cleared')
+    assert.match(editor(view.tree(), 'Publish the notes?').props.description, /Not sent/)
+    assert.equal(submit(view.tree()).props.disabled, false)
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-publish', revision: 1, selected: ['0'] }])
+    assert.deepEqual(view.sent[0].attachments, [], 'the reply\'s files were not sent with the pick')
+    assert.deepEqual(view.rescued, [{ text: 'what does this mean?', files: ['notes.txt'], focus: false }],
+      'the reply set aside moves to the message box')
+    assert.equal(editor(view.tree(), 'Publish the notes?').props.value, '', 'shown sent as what was sent')
+    assert.deepEqual(filesOf(view, 'r-publish').props.files, [])
+  } finally { view.panel.unmount(); server.restore() }
+})
+
+test('on a one-choice question a pick and a reply exclude each other; with several choices both are sent', async () => {
+  const tier = {
+    id: 'r-tier', key: 'tier', kind: 'question', revision: 1, prompt: 'Which tier?',
+    options: [{ id: 'a', label: 'Basic' }, { id: 'b', label: 'Pro' }],
+  }
+  const view = mount([tier, regions])
+  try {
+    type(view, 'Which tier?', 'Enterprise')
+    click(option(view.tree(), 'Pro'))
+    assert.ok(replyRow(view, 'r-tier').props.className.includes('owner-requests__own--aside'))
+    click(option(view.tree(), 'Pro'))
+    assert.ok(replyRow(view, 'r-tier').props.className.includes('owner-requests__own--on'), 'unpicking takes the reply back')
+    click(option(view.tree(), 'Basic'))
+    type(view, 'Which tier?', 'Enterprise, please')
+    assert.equal(option(view.tree(), 'Basic').props['aria-checked'], false, 'typing takes the answer back')
+    click(option(view.tree(), 'EU'))
+    type(view, 'Which regions?', 'and APAC')
+    assert.equal(option(view.tree(), 'EU').props['aria-checked'], true, 'several choices keep their picks beside the reply')
+    assert.ok(!replyRow(view, 'r-regions').props.className.includes('owner-requests__own--aside'))
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [
+      { request_id: 'r-tier', revision: 1, text: 'Enterprise, please' },
+      { request_id: 'r-regions', revision: 1, selected: ['0'], text: 'and APAC' },
+    ])
+    assert.deepEqual(view.rescued, [])
+  } finally { view.panel.unmount() }
+})
+
+test('a reply set aside by a pick is still set aside after the panel goes away and comes back', () => {
+  let view = mount([publish])
+  try {
+    type(view, 'Publish the notes?', 'why now?')
+    click(option(view.tree(), 'Not now'))
+    view.panel.unmount()
+    view = mount([publish])
+    assert.equal(option(view.tree(), 'Not now').props['aria-checked'], true)
+    assert.equal(editor(view.tree(), 'Publish the notes?').props.value, 'why now?')
+    assert.ok(replyRow(view, 'r-publish').props.className.includes('owner-requests__own--aside'))
+  } finally { view.panel.unmount() }
+})
+
+test('Restart now picked beside a typed reply presses the restart alone; the reply moves to the message box', async () => {
+  const view = mount([restart])
+  try {
+    type(view, 'Restart Möbius now?', 'after lunch?')
+    click(restartOption(view))
+    assert.ok(replyRow(view, 'r-restart').props.className.includes('owner-requests__own--aside'))
+    click(submit(view.tree()))
+    await tick(); await tick()
+    assert.deepEqual(view.presses, ['r-restart'])
+    assert.deepEqual(view.sent, [], 'nothing is sent as an answer')
+    assert.deepEqual(view.rescued, [{ text: 'after lunch?', files: [], focus: false }])
+  } finally { view.panel.unmount() }
+})
+
 test('a refusal as changed keeps every draft and says which question changed', async () => {
   const refused = Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-publish'] } })
   const view = mount([tone, publish], { answer: () => { throw refused } })
@@ -443,7 +536,6 @@ test('a tap on the paperclip opens the chooser for that entry, and the chosen fi
     await tick(); await tick()
     assert.deepEqual(filesOf(view, 'r-publish').props.files.map(file => file.name), ['shot.png'])
     assert.deepEqual(filesOf(view, 'r-tone').props.files, [])
-    click(option(view.tree(), 'Publish'))
     click(submit(view.tree()))
     await tick(); await tick()
     assert.deepEqual(view.sent[0].attachments, [{ name: 'shot.png', size: 3, mime_type: 'image/png', request_id: 'r-publish' }])

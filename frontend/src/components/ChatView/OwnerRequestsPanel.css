@@ -252,6 +252,15 @@
 .qcard.owner-requests .owner-requests__own--on .qcard__input {
   font-weight: 600;
 }
+/* A reply a pick set aside stays where it was, muted and struck: it is not
+   sent while the option is picked. */
+.qcard.owner-requests .owner-requests__own--aside .qcard__input {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.qcard.owner-requests .owner-requests__own--aside .qcard__answer-files {
+  opacity: .5;
+}
 .qcard.owner-requests .qcard__input::placeholder {
   color: var(--muted);
   font-weight: 400;

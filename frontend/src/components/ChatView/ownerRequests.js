@@ -36,6 +36,22 @@ export const isRestartPress = entry => entry.request.kind === 'restart' && (entr
 export const takesFiles = request => request.kind === 'question' || request.kind === 'approval'
 
 /**
+ * Whether a picked option and the owner's own reply exclude each other: on
+ * an approval, a restart and a one-choice question the answer is either one
+ * option or the reply (typed text and files), never both, so typed text never
+ * rides along with an approval or a restart. Several choices take both.
+ */
+export const pickOrReply = request => request.kind === 'approval' || request.kind === 'restart'
+  || (request.kind === 'question' && !request.multiple)
+
+/**
+ * Whether the entry's reply is set aside: an option is picked where a pick
+ * and a reply exclude each other. The reply stays in its row, muted, and is
+ * not sent; typing in it or unpicking makes it the answer again.
+ */
+export const replySetAside = (request, answer) => pickOrReply(request) && (answer?.selected || []).length > 0
+
+/**
  * An option's label as the block shows it: an agent's trailing
  * "(Recommended)" becomes a tag beside the label rather than part of its
  * wording. Display only: the stored label, the answer sent and the matching
@@ -83,7 +99,7 @@ export function ownerRequestsView(requests, local) {
       shown.add(request.id)
       return { id: request.id, request: held.request, state: held.status, answer: held.answer, files: held.files || [], secretStatus: held.secretStatus }
     }
-    return {
+    const entry = {
       id: request.id,
       request,
       state: openState(request, local),
@@ -91,6 +107,9 @@ export function ownerRequestsView(requests, local) {
       files: ownFiles(local, request),
       note: local.notes[request.id] || '',
     }
+    // A draft for an older wording shows no picks, so its reply is the answer.
+    entry.replyAside = entry.state !== UPDATED && replySetAside(request, entry.answer)
+    return entry
   })
   const away = Object.values(local.held)
     .filter(held => !shown.has(held.request.id) && !open.some(request => request.id === held.request.id))
@@ -126,10 +145,29 @@ export function ownerRequestsView(requests, local) {
   }
 }
 
+/** What an entry sends: its draft without a reply set aside, and the files
+ * of its reply when that reply is the answer. */
+export function sentPart(entry) {
+  if (!entry.replyAside) return { answer: entry.answer, files: entry.files }
+  return { answer: { ...entry.answer, text: '' }, files: [] }
+}
+
+/** The reply an entry set aside: its typed text and its uploaded files, which
+ * the panel moves to the message box once the pick was sent, so nothing typed
+ * is lost. Null when nothing is set aside. */
+export function asideReply(entry) {
+  if (!entry.replyAside) return null
+  const text = String(entry.answer?.text || '').trim()
+  const files = (entry.files || []).filter(file => file.status === 'done')
+  return text || files.length ? { text, files } : null
+}
+
 /** The answers endpoint's items for the entries a submission carries (a
  * restart's press is not one). */
 export function answerItems(entries) {
-  return entries.map(({ request, answer }) => {
+  return entries.map(entry => {
+    const { request } = entry
+    const { answer } = sentPart(entry)
     const text = String(answer?.text || '')
     const selected = request.kind === 'restart' ? [] : (answer?.selected || [])
     return {
@@ -144,7 +182,7 @@ export function answerItems(entries) {
 /** The answers endpoint's `attachments`: each uploaded file of the entries a
  * submission carries, tagged with the request it answers. */
 export function answerAttachments(entries) {
-  return entries.flatMap(({ request, files }) => files
+  return entries.map(entry => ({ request: entry.request, files: sentPart(entry).files })).flatMap(({ request, files }) => files
     .filter(file => file.status === 'done')
     .map(({ name, size, mime_type }) => ({ name, size, mime_type, request_id: request.id })))
 }
@@ -179,20 +217,20 @@ export function ownerRequestsReducer(state, action) {
       const { request, optionId } = action
       return edited(state, request, draft => {
         const on = draft.selected.includes(optionId)
-        // Restart now or a reply instead: picking it clears the reply.
-        if (request.kind === 'restart') return { selected: on ? [] : [optionId], text: '' }
-        if (request.kind === 'question' && request.multiple) {
-          return { selected: on ? draft.selected.filter(id => id !== optionId) : [...draft.selected, optionId] }
-        }
-        return { selected: on ? [] : [optionId] }
+        // Where a pick and a reply exclude each other, a pick sets the reply
+        // aside (replySetAside) without clearing it.
+        if (pickOrReply(request)) return { selected: on ? [] : [optionId] }
+        return { selected: on ? draft.selected.filter(id => id !== optionId) : [...draft.selected, optionId] }
       })
     }
     case 'type':
+      // Typing a reply makes it the answer: it clears an excluding pick.
       return edited(state, action.request, () => ({
-        text: action.text, ...(action.request.kind === 'restart' ? { selected: [] } : {}),
+        text: action.text, ...(pickOrReply(action.request) && action.text.trim() ? { selected: [] } : {}),
       }))
     case 'attach':
-      return edited(state, action.request, () => ({}))
+      // A file is part of the reply, so attaching one does too.
+      return edited(state, action.request, () => (pickOrReply(action.request) ? { selected: [] } : {}))
     case 'closed': {
       // Requests that left the open list (not merely hidden): their drafts go.
       const drafts = { ...state.drafts }
@@ -205,9 +243,11 @@ export function ownerRequestsReducer(state, action) {
     case 'submit': {
       const held = { ...state.held }
       for (const entry of action.entries) {
+        // Shown as sent: what was sent, never a reply set aside.
+        const sent = sentPart(entry)
         held[entry.id] = {
-          request: entry.request, index: entry.index, status: SENDING, answer: entry.answer,
-          files: entry.files.filter(file => file.status === 'done'), turnSeen: state.turnActive, cid: action.cid,
+          request: entry.request, index: entry.index, status: SENDING, answer: sent.answer,
+          files: sent.files.filter(file => file.status === 'done'), turnSeen: state.turnActive, cid: action.cid,
         }
       }
       return { ...state, held, submitting: true, error: '', cid: action.cid }
@@ -247,7 +287,7 @@ export function ownerRequestsReducer(state, action) {
       return {
         ...state,
         notes,
-        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, answer: action.entry.answer, turnSeen: state.turnActive } },
+        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, answer: sentPart(action.entry).answer, turnSeen: state.turnActive } },
       }
     }
     case 'press_ok': {
