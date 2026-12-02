@@ -48,10 +48,17 @@ const idbStorage = {
   removeItem: (key) => del(key),
 }
 
+// A background save holds the snapshot taken when it started, then waits for
+// quiet. A reload hand-off flush written meanwhile is newer, so that save is
+// dropped rather than overwriting it while the old page is still navigating.
+let reloadFlushes = 0
+
 const backgroundSaveStorage = {
   ...idbStorage,
   setItem: async (key, value) => {
+    const flushesBefore = reloadFlushes
     await waitForQuietIdle()
+    if (reloadFlushes !== flushesBefore) return undefined
     return idbStorage.setItem(key, value)
   },
 }
@@ -207,6 +214,7 @@ export function shouldPersistQuery(query) {
  * handoff snapshots the same allowlisted cache without changing steady-state
  * throttling. */
 export async function flushPersistedQueryCache(client = queryClient) {
+  reloadFlushes += 1
   const persistedClient = {
     buster: QUERY_CACHE_BUSTER,
     timestamp: Date.now(),

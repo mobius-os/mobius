@@ -234,6 +234,26 @@ test('the background save still writes after usage readings are reset while Sett
   assert.deepEqual(persisted?.clientState.queries.map(q => q.queryKey), [['chats']])
 })
 
+test('a background save still waiting for quiet never overwrites a reload hand-off flush', async t => {
+  const previousIndexedDb = globalThis.indexedDB
+  globalThis.indexedDB = indexedDB
+  t.after(() => { globalThis.indexedDB = previousIndexedDb })
+  // Let an earlier test's throttled save interval lapse, so this save starts at once.
+  await new Promise(resolve => setTimeout(resolve, 1_100))
+  await del('mobius-query-cache')
+  const client = new QueryClient()
+  client.setQueryData(['chat-messages', 'chat-1'], { offset: 0, messages: [{ content: 'partial' }] })
+  // A streamed frame starts a background save, which waits for the cache to go quiet.
+  void persistQueryClientSave({ queryClient: client, ...persistOptions })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  // The turn finishes and the shell reloads before that save wakes.
+  client.setQueryData(['chat-messages', 'chat-1'], { offset: 0, messages: [{ content: 'final reply' }] })
+  await flushPersistedQueryCache(client)
+  await new Promise(resolve => setTimeout(resolve, 600))
+  const persisted = await get('mobius-query-cache')
+  assert.equal(persisted.clientState.queries[0].state.data.messages[0].content, 'final reply')
+})
+
 test('persisted cache restore accepts both structured and legacy JSON values', () => {
   const persisted = {
     buster: 'v1',
