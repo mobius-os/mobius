@@ -81,12 +81,18 @@ def world(tmp_path, monkeypatch):
   return state, calls
 
 
+# Path tests pin the quiet-restart, wait-for-review choices; the defaults
+# themselves are pinned in test_platform_auto_schedule.py.
+def _schedule(**fields) -> AutoUpdateSchedule:
+  return AutoUpdateSchedule(**{"enabled": True, "restart": "when_idle", "container": "ask", **fields})
+
+
 def _run(schedule=None):
-  return asyncio.run(runner.run_update(_Session, schedule or AutoUpdateSchedule(enabled=True)))
+  return asyncio.run(runner.run_update(_Session, schedule or _schedule()))
 
 
 def _advance(pending, schedule=None):
-  state = {"schedule": schedule or AutoUpdateSchedule(enabled=True), "pending": pending}
+  state = {"schedule": schedule or _schedule(), "pending": pending}
   return asyncio.run(runner.advance_pending(_Session, state))
 
 
@@ -125,7 +131,7 @@ def test_overlap_with_stop_choice_changes_nothing(world):
   state, calls = world
   state["preview"] = _preview(conflict_paths=["backend/app/main.py"])
 
-  result = _run(AutoUpdateSchedule(enabled=True, on_conflict="stop"))
+  result = _run(_schedule(on_conflict="stop"))
 
   assert calls == []
   assert result.outcome == "stopped_overlap" and result.pending is None
@@ -198,7 +204,7 @@ def test_at_set_time_restarts_even_while_chats_work(world):
   state["running"] = {"busy-chat"}
 
   result = _advance(record.pending_step("restart", "2" * 40),
-                    AutoUpdateSchedule(enabled=True, restart="at_time"))
+                    _schedule(restart="at_time"))
 
   assert result.pending["stage"] == "restarting"
 
@@ -328,3 +334,23 @@ def test_settings_reads_each_outcome_in_words(world):
   last = record._with_text(record.read_state()["last_run"])
 
   assert last["tone"] == "ok" and last["text"] == "Updated. Your local changes are kept."
+
+
+class _OwnerSession(_Session):
+  def first(self):
+    return type("Owner", (), {"username": "owner", "token_epoch": 1})()
+
+
+def test_automatic_container_update_falls_back_to_review_when_the_server_cannot_replace(world, monkeypatch):
+  state, _ = world
+  state["preview"] = _preview(activation={"required_actions": ["image_rebuild"], "level": "image_rebuild"})
+
+  async def unsupported(**_):
+    raise runner.deployment_control.DeploymentControlError("rebuild_unsupported", "This server cannot replace its container.")
+
+  monkeypatch.setattr(runner.auth, "write_service_token", lambda *_: None)
+  monkeypatch.setattr(runner.deployment_control, "request_reviewed_rebuild", unsupported)
+
+  result = asyncio.run(runner.run_update(_OwnerSession, _schedule(container="automatic")))
+
+  assert result.outcome == "needs_review" and result.pending is None

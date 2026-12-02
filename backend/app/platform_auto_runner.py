@@ -215,11 +215,15 @@ async def _hand_container(session_factory, schedule, plan: dict) -> RunResult:
   target = plan["target_sha"]
   if schedule.container == "ask":
     return RunResult("needs_review", target)
-  with session_factory() as db:
-    owner = db.query(models.Owner).first()
-    # The Host controller drains with this token; refresh it as the route does.
-    await asyncio.to_thread(auth.write_service_token, owner.username, owner.token_epoch)
-    result = await deployment_control.request_reviewed_rebuild(db=db, **plan)
+  try:
+    with session_factory() as db:
+      owner = db.query(models.Owner).first()
+      # The Host controller drains with this token; refresh it as the route does.
+      await asyncio.to_thread(auth.write_service_token, owner.username, owner.token_epoch)
+      result = await deployment_control.request_reviewed_rebuild(db=db, **plan)
+  except deployment_control.DeploymentControlError as exc:
+    # This server cannot replace its own container: the update waits for review.
+    return RunResult("needs_review", target, detail=exc.message)
   if result.get("state") in ("conflict", "rolled_back"):
     return await _after_apply(session_factory, schedule, plan, result)
   return RunResult(None, pending=pending_step("container", target))

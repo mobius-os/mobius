@@ -9,13 +9,18 @@ import { DAY_NAMES, deviceTimeZone, moreSummary, quietestHour } from '../../lib/
 const FREQUENCIES = [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]
 const CHOICES = [
   { key: 'on_conflict', label: 'If the update overlaps your changes', options: [['agent', 'Agent fixes it'], ['stop', 'Stop']],
-    hints: { agent: 'It merges them on a copy. Nothing changes if it cannot.', stop: 'The update waits in Settings for you.' } },
-  { key: 'restart', label: 'Restart', options: [['when_idle', 'When chats are idle'], ['at_time', 'At the set time']],
+    hints: { stop: 'The update waits in Settings for you.' } },
+  { key: 'restart', label: 'Restart', options: [['at_time', 'At the set time'], ['when_idle', 'When chats are idle']],
     hints: { when_idle: 'Waits up to 2 hours for quiet chats, then tries at the next run.', at_time: 'Running chats pause for about a minute.' } },
-  { key: 'container', label: 'New container needed', options: [['ask', 'Wait for me'], ['automatic', 'Do it automatically']],
-    hints: { ask: 'The update waits for you to review it in Settings.', automatic: 'Only if your server can replace its container.' } },
+  { key: 'container', label: 'New container needed', options: [['automatic', 'Do it automatically'], ['ask', 'Wait for me']],
+    hints: { ask: 'The update waits for you to review it in Settings.', automatic: 'If your server cannot replace its container, the update waits for your review.' } },
 ]
 const pad = hour => String(hour).padStart(2, '0')
+// Choosing here saves the agent for later runs; nothing starts now.
+const SET_AGENT = {
+  confirmLabel: 'Set update agent',
+  notice: 'This agent fixes overlaps during automatic updates.',
+}
 
 // One small control for every one-of-a-few choice in this row.
 function Segmented({ label, name, value, options, onChange }) {
@@ -106,7 +111,7 @@ function Agent({ agent, save, chooseAgent }) {
   const registry = modelQueries.registry.useQuery().data
   const model = agent && catalogProviders(registry)[agent.provider]?.find(entry => entry.id === agent.model)
   async function change() {
-    const choice = await chooseAgent()
+    const choice = await chooseAgent(SET_AGENT)
     if (choice) save({ agent: choice })
   }
   return (
@@ -130,7 +135,7 @@ function MoreSettings({ schedule, save, chooseAgent }) {
           <div key={key} className="auto-update__choice">
             <span className="settings-field__label">{label}</span>
             <Segmented label={label} name={`auto-update-${key}`} value={schedule[key]} options={options} onChange={value => save({ [key]: value })} />
-            <p className="auto-update__hint">{hints[schedule[key]]}</p>
+            {hints[schedule[key]] && <p className="auto-update__hint">{hints[schedule[key]]}</p>}
             {key === 'on_conflict' && schedule.on_conflict === 'agent' && <Agent agent={schedule.agent} save={save} chooseAgent={chooseAgent} />}
           </div>
         ))}

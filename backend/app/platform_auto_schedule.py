@@ -41,8 +41,8 @@ class AutoUpdateSchedule(BaseModel):
   on_conflict: Literal["agent", "stop"] = "agent"
   # None uses the background agent, as an update agent does by default.
   agent: UpdateAgentChoice | None = None
-  restart: Literal["when_idle", "at_time"] = "when_idle"
-  container: Literal["ask", "automatic"] = "ask"
+  restart: Literal["when_idle", "at_time"] = "at_time"
+  container: Literal["ask", "automatic"] = "automatic"
 
   @field_validator("weekdays")
   @classmethod
