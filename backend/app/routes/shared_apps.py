@@ -381,6 +381,19 @@ def recover_shared_app(
     ).first()
     if row is None:
       raise HTTPException(404, "Shared app not found or recovery expired.")
+    # A Project and its shared apps are one recovery unit: recovering one alone
+    # would leave a live instance for the project's TTL purge to destroy.
+    project = db.query(models.Project).filter(
+      models.Project.id == row.project_id,
+    ).first()
+    if project is None:
+      raise HTTPException(409, "The source project is no longer available.")
+    if project.deleted_at is not None:
+      raise HTTPException(409, detail={
+        "code": "project_deleted",
+        "message": "Recover this shared app through its project.",
+        "project_id": project.id,
+      })
     active = db.query(models.SharedAppInstance.id).filter(
       models.SharedAppInstance.project_id == row.project_id,
       models.SharedAppInstance.artifact_id == row.artifact_id,
