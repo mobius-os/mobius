@@ -425,7 +425,8 @@ function answerEntry({
   const options = request.kind === 'restart' ? [restartOption] : (request.options || [])
   const role = request.kind === 'question' && request.multiple ? 'checkbox' : 'radio'
   const spent = state === SENT && !(files?.length)
-  const aside = Boolean(entry.replyAside) && editable
+  // A reply set aside, when there is one: typed text or files beside a pick.
+  const aside = Boolean(entry.replyAside) && editable && Boolean(answer?.text || files?.length)
   const replyOn = Boolean(answer?.text) && !aside
   return (
     <>

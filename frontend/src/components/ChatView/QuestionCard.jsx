@@ -76,7 +76,8 @@ export function CustomAnswerArea({
     if (caret !== null) {
       try { textarea?.setSelectionRange(caret, caret) } catch { /* detached */ }
     }
-  }, [value])
+    // A description marks a reply set aside, drawn on one line: re-measured.
+  }, [value, description])
 
   // Paste behaves as in the message composer: files attach, copied Möbius
   // text keeps its Markdown (plain with Cmd/Ctrl+Shift+V), and the insertion
