@@ -102,6 +102,10 @@ _SOURCE_FILES_MANAGED_EXACT = frozenset((
   "index.jsx", ".gitignore", "init-cron.sh", ".mobius-static-assets.json",
 ))
 _CRON_FIELD_OK = re.compile(r"[0-9\*/,\- ]+", re.ASCII)
+# Debian cron's get_number reads each number into a MAX_TEMPSTR (1000) buffer
+# and refuses the whole crontab install at 1000 digits; shorter zero-padded
+# numbers such as `005` install fine.
+_CRON_NUMBER_MAX_DIGITS = 999
 _SKILL_FILENAME_OK = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$")
 # A folder skill is `<id>/`: `<id>/SKILL.md` plus sibling markdown the entry
 # links to relatively, mirroring installed ecosystem skills so progressive
@@ -344,7 +348,10 @@ def validate_cron_expr(expr: str) -> None:
         _fail(f"schedule.default has an empty {label} item: {expr!r}")
       base, separator, step_text = item.partition("/")
       if separator:
-        if "/" in step_text or not step_text.isdigit() or len(step_text) > 2:
+        if (
+          "/" in step_text or not step_text.isdigit()
+          or len(step_text) > _CRON_NUMBER_MAX_DIGITS
+        ):
           _fail(f"schedule.default has an invalid {label} step: {expr!r}")
         # Debian cron accepts a step only after `*` or `a-b`; `5/15` makes
         # it refuse the whole crontab install.
@@ -364,9 +371,9 @@ def validate_cron_expr(expr: str) -> None:
       start_text, dash, end_text = base.partition("-")
       if (
         not start_text.isdigit() or (dash and not end_text.isdigit())
-        or "-" in end_text or len(start_text) > 2 or len(end_text) > 2
+        or "-" in end_text or len(start_text) > _CRON_NUMBER_MAX_DIGITS
+        or len(end_text) > _CRON_NUMBER_MAX_DIGITS
       ):
-        # No field needs more than two digits; cron cannot parse long ones.
         _fail(f"schedule.default has an invalid {label} value: {expr!r}")
       try:
         start = int(start_text)

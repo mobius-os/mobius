@@ -899,9 +899,9 @@ def test_invalid_zone_cadence_does_not_suppress_healthy_app_cron(
     # Debian cron refuses a step after a single number and the whole crontab
     # install fails with it, which keeps cron off for every app at boot.
     "5/15 * * * *", "0 9/2 * * *", "0 0 * * 1/2", "1,5/10 * * * *",
-    # Digit-padded tokens: no field needs more than two digits, and cron's
-    # number parser refuses long ones.
-    f"{'0' * 200}5 * * * *", "*/015 * * * *", "0 0 * * 001-005",
+    # Debian cron refuses any number of 1000 or more digits, even zero-padded.
+    f"{'0' * 999}5 * * * *", f"*/{'0' * 999}5 * * * *",
+    f"0 0 * * 1-{'0' * 999}5",
   ],
 )
 def test_cron_contract_rejects_values_the_scaffold_cannot_install(cron):
@@ -914,9 +914,13 @@ def test_cron_contract_rejects_values_the_scaffold_cannot_install(cron):
   [
     "*/15 * * * *", "5-59/15 * * * *", "0 9-17/2 * * 1-5", "00 09 * * *",
     "0,30 * 1-31/2 */3 0-7",
+    # Zero-padded numbers below cron's 1000-digit limit install fine, so
+    # existing schedules using them must keep validating after an upgrade.
+    "005 * * * *", "*/015 * * * *", "0 0 * * 001-005",
+    f"{'0' * 998}5 * * * *",
   ],
 )
-def test_cron_contract_accepts_steps_over_star_or_range(cron):
+def test_cron_contract_accepts_values_debian_cron_installs(cron):
   validate_cron_expr(cron)
 
 
