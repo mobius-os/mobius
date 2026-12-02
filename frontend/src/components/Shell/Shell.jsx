@@ -241,6 +241,7 @@ import { isSharedBrowserRoute, sharedBrowserRoutePath, sharedBrowserStorageForGr
 import { KEYS_QUERY, useKeys } from '../SettingsView/keysQueries.js'
 import { appsWaitingForKeys } from '../../lib/keyRequestPlaces.js'
 import { hostEdgeSwipeBack } from '../../utils/installPlatform.js'
+import { DESKTOP_DENSITY_CLASS } from '../../lib/desktopDensity.js'
 
 const EMPTY_LIST = Object.freeze([])
 // Reconnect list reads order durable state ahead of buffered system events, so
@@ -287,6 +288,13 @@ const incomingProjectCopy = (() => {
 })()
 
 export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null }) {
+  // Desktop density (whole-pixel 0.9 sizes from 1024px) belongs to the shell
+  // window only; login, embedded chats and standalone pages stay native.
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    root.classList.add(DESKTOP_DENSITY_CLASS)
+    return () => root.classList.remove(DESKTOP_DENSITY_CLASS)
+  }, [])
   const sharedGrantId = sharedBrowserAccess?.grant.id
   const isSharedBrowserAccess = Boolean(sharedBrowserAccess)
   const sharedWorkspaceStorage = useMemo(() => sharedGrantId

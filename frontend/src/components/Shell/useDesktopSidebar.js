@@ -1,3 +1,4 @@
+import { DESKTOP_DENSITY } from '../../lib/desktopDensity.js'
 import { useCallback, useEffect, useState } from 'react'
 
 export const DESKTOP_SIDEBAR_QUERY = '(min-width: 1024px)'
@@ -7,7 +8,6 @@ export const DESKTOP_SIDEBAR_STORAGE_KEY = 'mobius:desktop-sidebar-open:v1'
 // zoomed layout space, so a v1 value is read once at its on-screen size.
 export const DESKTOP_SIDEBAR_WIDTH_STORAGE_KEY = 'mobius:desktop-sidebar-width:v2'
 const LEGACY_ZOOMED_WIDTH_STORAGE_KEY = 'mobius:desktop-sidebar-width:v1'
-const LEGACY_ZOOM = 0.9
 export const DESKTOP_SIDEBAR_DEFAULT_WIDTH = 324
 export const DESKTOP_SIDEBAR_MIN_WIDTH = 216
 export const DESKTOP_SIDEBAR_MAX_WIDTH = 504
@@ -69,7 +69,7 @@ export function readDesktopSidebarWidth(storage) {
     if (stored != null && stored !== '') return clampDesktopSidebarWidth(stored)
     const legacy = Number(storage?.getItem(LEGACY_ZOOMED_WIDTH_STORAGE_KEY))
     if (legacy > 0) {
-      const width = clampDesktopSidebarWidth(legacy * LEGACY_ZOOM)
+      const width = clampDesktopSidebarWidth(legacy * DESKTOP_DENSITY)
       writeDesktopSidebarWidth(storage, width)
       storage?.removeItem?.(LEGACY_ZOOMED_WIDTH_STORAGE_KEY)
       return width

@@ -13,6 +13,7 @@
 // NEW normalized workspace, or the SAME reference when it changes nothing (the
 // workspacePlacement convention, so React can bail on an unchanged tree).
 
+import { desktopDensityScale } from '../../lib/desktopDensity.js'
 import * as tabModel from './tabModel.js'
 // The render-time px clamp is shared with the divider drag state machine
 // (splitHelper.makeSplit uses the same function). projectLayout below clamps
@@ -56,6 +57,9 @@ export const STRIP_H = 34
 // §6.2). projectLayout clamps ratios against the same minimums at render time.
 export const MIN_PANE_W = 280
 export const MIN_PANE_H = 200
+// On-screen minimums: the same desktop density as the tiers below.
+const minPaneW = () => MIN_PANE_W * desktopDensityScale()
+const minPaneH = () => MIN_PANE_H * desktopDensityScale()
 
 // localStorage key for the sole serialized workspace state. The workspace must
 // survive a fully closed/relaunched PWA, not only an in-tab reload.
@@ -1399,9 +1403,9 @@ function withRatioOverride(node, override) {
 // between them; a cross-axis split needs the larger child. Dragging an ANCESTOR
 // divider must reserve each child SUBTREE's aggregate minimum, not a single leaf
 // minimum — otherwise row(row(p1,p2),p3) dragged toward a clamp projects the
-// inner leaves far below MIN_PANE_W (finding E-i).
+// inner leaves far below minPaneW() (finding E-i).
 function subtreeMinExtent(node, axis) {
-  if (!isSplit(node)) return axis === 'w' ? MIN_PANE_W : MIN_PANE_H
+  if (!isSplit(node)) return axis === 'w' ? minPaneW() : minPaneH()
   const a = subtreeMinExtent(node.a, axis)
   const b = subtreeMinExtent(node.b, axis)
   const sameAxis = (node.dir === 'row' && axis === 'w') || (node.dir === 'col' && axis === 'h')
@@ -1461,7 +1465,7 @@ function layoutPair(aId, bId, dir, ratio, box, withDivider, splitId) {
   const rects = {}
   if (dir === 'row') {
     const usable = box.w - PANE_GAP
-    const r = clampRatioPx(ratio, usable, MIN_PANE_W, MIN_PANE_W)
+    const r = clampRatioPx(ratio, usable, minPaneW(), minPaneW())
     const wA = Math.round(usable * r)
     rects[aId] = { x: box.x, y: box.y, w: wA, h: box.h }
     rects[bId] = { x: box.x + wA + PANE_GAP, y: box.y, w: usable - wA, h: box.h }
@@ -1472,7 +1476,7 @@ function layoutPair(aId, bId, dir, ratio, box, withDivider, splitId) {
     return { rects, divider }
   }
   const usable = box.h - PANE_GAP
-  const r = clampRatioPx(ratio, usable, MIN_PANE_H, MIN_PANE_H)
+  const r = clampRatioPx(ratio, usable, minPaneH(), minPaneH())
   const hA = Math.round(usable * r)
   rects[aId] = { x: box.x, y: box.y, w: box.w, h: hA }
   rects[bId] = { x: box.x, y: box.y + hA + PANE_GAP, w: box.w, h: usable - hA }
@@ -1486,14 +1490,10 @@ function layoutPair(aId, bId, dir, ratio, box, withDivider, splitId) {
 // The mode a content box of {w, h} affords. Both dimensions must clear a
 // threshold; otherwise it falls to the phone stack (design §4).
 // The tiers were tuned in the desktop shell's old zoomed layout space; at
-// whole-pixel desktop density (from 1024px) the same tiers sit at 0.9 of
-// those values on screen, so desktop switches where it always did.
-function tierScale() {
-  return typeof window !== 'undefined' && window.matchMedia?.('(min-width: 1024px)').matches ? 0.9 : 1
-}
-
+// whole-pixel desktop density the same tiers sit at that factor on screen, so
+// desktop switches where it always did. Outside the shell the factor is 1.
 export function modeForRect({ w, h } = {}) {
-  const scale = tierScale()
+  const scale = desktopDensityScale()
   const width = (Number(w) || 0) / scale
   const height = (Number(h) || 0) / scale
   if (width >= WIDE_MIN_W && height >= WIDE_MIN_H) return 'wide'
@@ -1595,7 +1595,7 @@ export function projectLayout(ws, mode, contentRect, ratioOverride = null) {
 // canSplit(ws, paneId, edge, mode, contentRect) — the shared feasibility
 // predicate (design §6.2). True iff a split of paneId on edge is allowed:
 // within MAX_PANES / MAX_DEPTH, permitted by the mode (phone → top/bottom
-// only), and each resulting child clears MIN_PANE_W × MIN_PANE_H inside the
+// only), and each resulting child clears minPaneW() × minPaneH() inside the
 // pane's CURRENT projected rect. The menu greys out and the resolver degrades
 // on false — a cap or minimum is felt as "no target", never an error.
 export function canSplit(ws, paneId, edge, mode, contentRect) {
@@ -1614,10 +1614,10 @@ export function canSplit(ws, paneId, edge, mode, contentRect) {
   const row = edge === 'left' || edge === 'right'
   if (row) {
     const childW = (rect.w - PANE_GAP) / 2
-    return childW >= MIN_PANE_W && rect.h >= MIN_PANE_H
+    return childW >= minPaneW() && rect.h >= minPaneH()
   }
   const childH = (rect.h - PANE_GAP) / 2
-  return rect.w >= MIN_PANE_W && childH >= MIN_PANE_H
+  return rect.w >= minPaneW() && childH >= minPaneH()
 }
 
 // canRootSplit(ws, edge, mode, contentRect) — the whole-workspace-split sibling
@@ -1625,7 +1625,7 @@ export function canSplit(ws, paneId, edge, mode, contentRect) {
 // whole tree in a new split on `edge` is allowed: within MAX_PANES / MAX_DEPTH
 // (a root split adds ONE level above every existing leaf, so it needs
 // depthOf(layout) + 1 ≤ MAX_DEPTH), permitted by the mode (phone → top/bottom
-// only), and each half of the full content box clears MIN_PANE_W × MIN_PANE_H.
+// only), and each half of the full content box clears minPaneW() × minPaneH().
 // The drag layer greys the zone out on false — a cap or minimum is felt as "no
 // target", never an error, exactly like canSplit.
 export function canRootSplit(ws, edge, mode, contentRect) {
@@ -1639,10 +1639,10 @@ export function canRootSplit(ws, edge, mode, contentRect) {
   const row = edge === 'left' || edge === 'right'
   if (row) {
     const childW = (box.w - PANE_GAP) / 2
-    return childW >= MIN_PANE_W && box.h >= MIN_PANE_H
+    return childW >= minPaneW() && box.h >= minPaneH()
   }
   const childH = (box.h - PANE_GAP) / 2
-  return box.w >= MIN_PANE_W && childH >= MIN_PANE_H
+  return box.w >= minPaneW() && childH >= minPaneH()
 }
 
 // Recursively validate the layout tree's SHAPE: every node is a leaf string or a

@@ -468,15 +468,24 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 Desktop web (the `min-width: 1024px` shell) is denser than phones: every
 length reads at 0.9 of its phone size. That density is generated at build time,
 not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
-follows each CSS rule that sets px or rem lengths with a `min-width: 1024px`
-copy whose lengths are scaled by 0.9 and rounded to whole pixels (box sizes to
-even pixels so centred glyphs stay centred; hairlines never drop below 1px).
-Text and edges therefore land on whole pixels and render as crisply as other
-desktop apps, where the old `zoom: 0.9` painted fractional sizes. Rules that
-can never match desktop (max-width below 1024px, touch-only) and keyframes are
-left alone. The few desktop sizes owned by JavaScript follow the same factor:
-the sidebar widths in `useDesktopSidebar.js` and the pane tier thresholds in
-`paneModel.js`.
+follows each CSS rule that sets px or rem lengths with a desktop copy: the
+rule's declarations from the first scaled one onwards, in order (so a later
+refinement such as `border-top: 0` after `border:` still wins), with px scaled
+by 0.9 and rounded to whole pixels (box sizes to even pixels so centred glyphs
+stay centred; hairlines never drop below 1px) and rem kept rem-relative through
+CSS `round()`, so the reader's browser font size still applies. Text and edges
+land on whole pixels and render as crisply as other desktop apps, where the old
+`zoom: 0.9` painted fractional sizes. Rules desktop never matches (max-width
+below 1024px, touch-only) and keyframes are left alone.
+
+The copies are gated on the `mobius-desktop-density` class on `<html>` through
+a zero-specificity `:where()`, and only the shell sets that class, so login,
+setup, embedded chats and standalone or shared pages keep native sizes, as
+they did when the zoom lived in `Shell.css`. The factor, breakpoint and class
+live in `frontend/src/lib/desktopDensity.js`; the few desktop sizes owned by
+JavaScript use it too (sidebar widths in `useDesktopSidebar.js`, pane tiers and
+minimum pane sizes in `paneModel.js`). Icon sizes given as JSX attributes are
+not scaled.
 
 Mini-app frames are not scaled: apps render at their own native size.
 `frontend/src/lib/layoutSpace.js` still converts client and layout space when a

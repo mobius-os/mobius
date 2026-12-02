@@ -1913,6 +1913,13 @@ test.describe('Desktop sidebar navigation', () => {
         expect(density.shell.bottom).toBeCloseTo(density.viewport.height, 1)
       })
     }
+
+    // Desktop density is built in: whole-pixel 0.9 sizes inside the shell.
+    await page.setViewportSize({ width: 1024, height: 800 })
+    await expect.poll(() => page.evaluate(() => ({
+      gated: document.documentElement.classList.contains('mobius-desktop-density'),
+      rail: getComputedStyle(document.querySelector('.shell')).getPropertyValue('--desktop-rail-width').trim(),
+    }))).toEqual({ gated: true, rail: '52px' })
   })
 
   test('rename stays focused after the action menu leaves browser history', async ({ page }) => {

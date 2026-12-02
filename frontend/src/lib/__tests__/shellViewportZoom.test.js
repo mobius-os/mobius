@@ -35,10 +35,11 @@ test('desktop density comes from whole-pixel build output, never a document zoom
   assert.doesNotMatch(indexCss, /:root\s*\{[^}]*zoom:/)
   const { scalePx } = await import('../../../scripts/postcss-desktop-density.mjs')
   assert.equal(scalePx('14px'), '13px')
-  assert.equal(scalePx('1rem'), '14px')
+  // rem stays relative to the reader's root size, rounded to whole pixels.
+  assert.equal(scalePx('1rem'), 'round(0.9rem, 1px)')
   assert.equal(scalePx('1px solid'), '1px solid')
   assert.equal(scalePx('0.5px 0'), '0.5px 0')
-  assert.equal(scalePx('calc(2.5rem + 1px)'), 'calc(36px + 1px)')
+  assert.equal(scalePx('calc(2.5rem + 1px)'), 'calc(round(2.25rem, 1px) + 1px)')
   assert.equal(scalePx('-10px'), '-9px')
   // Even box sizes stay even so a centred glyph never lands on a half pixel.
   assert.equal(scalePx('28px', 0.9, { even: true }), '26px')
@@ -46,19 +47,41 @@ test('desktop density comes from whole-pixel build output, never a document zoom
   assert.equal(scalePx('15px', 0.9, { even: true }), '14px')
 })
 
-test('desktop density copies follow their rule and skip phone-only and keyframe rules', async () => {
+test('desktop density copies follow their rule, keep later refinements, and stay inside the shell', async () => {
   const { default: postcss } = await import('postcss')
   const { default: desktopDensity } = await import('../../../scripts/postcss-desktop-density.mjs')
   const css = [
-    '.a { padding: 10px; color: red } .b { padding: 20px }',
+    '.a { color: red; padding: 10px } .b { padding: 20px }',
+    '.tick::after { border: 1.5px solid red; border-top: 0; border-left: 0 }',
+    '.num { font: 12px/1.4 sans-serif; font-variant-numeric: tabular-nums }',
+    ':root { --rail: 58px } html.dark .c { margin: 10px }',
     '@media (max-width: 767px) { .phone { margin: 10px } }',
     '@keyframes k { from { left: 10px } }',
   ].join('\n')
   const out = (await postcss([desktopDensity()]).process(css, { from: undefined })).css
-  assert.match(out, /\.a \{ padding: 10px; color: red \}\s*@media \(min-width: 1024px\) \{\s*\.a \{ padding: 9px \}/)
-  assert.ok(out.indexOf('padding: 18px') < out.indexOf('.phone'), 'each copy sits right after its rule')
-  assert.doesNotMatch(out, /margin: 9px/)
+  const gate = ':where(html.mobius-desktop-density)'
+  assert.ok(out.includes(`@media (min-width: 1024px) {\n    ${gate} .a { padding: 9px }`) || out.includes(`${gate} .a { padding: 9px }`))
+  assert.ok(out.indexOf('padding: 18px') < out.indexOf('.tick'), 'each copy sits right after its rule')
+  // A later declaration that refines an earlier one is repeated after it.
+  assert.ok(out.includes(`${gate} .tick::after { border: 1px solid red; border-top: 0; border-left: 0 }`))
+  assert.ok(out.includes(`${gate} .num { font: 11px/1.4 sans-serif; font-variant-numeric: tabular-nums }`))
+  // The shell gate keeps specificity and handles root selectors.
+  assert.ok(out.includes(':root:where(.mobius-desktop-density) { --rail: 52px }'))
+  assert.ok(out.includes('html:where(.mobius-desktop-density).dark .c { margin: 9px }'))
+  assert.doesNotMatch(out, /\.phone \{ margin: 9px/)
   assert.doesNotMatch(out, /left: 9px/)
+})
+
+test('only the shell window turns desktop density on', async () => {
+  const { desktopDensityScale, DESKTOP_DENSITY_CLASS } = await import('../desktopDensity.js')
+  const win = (classes, wide) => ({
+    document: { documentElement: { classList: { contains: c => classes.includes(c) } } },
+    matchMedia: () => ({ matches: wide }),
+  })
+  assert.equal(desktopDensityScale(win([DESKTOP_DENSITY_CLASS], true)), 0.9)
+  assert.equal(desktopDensityScale(win([DESKTOP_DENSITY_CLASS], false)), 1)
+  assert.equal(desktopDensityScale(win([], true)), 1, 'login, embeds and standalone pages stay native')
+  assert.equal(desktopDensityScale(null), 1)
 })
 
 test('browser pinch cannot scale the shell chrome and active app together', () => {
