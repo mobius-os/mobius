@@ -75,42 +75,69 @@ test('project HTML preview keeps JavaScript replacement tokens literal', async (
   assert.match(result, /window\.previewReady = true/)
 })
 
-test('project HTML preview keeps module and defer scripts running after parsing', async () => {
+test('project HTML preview keeps module and defer scripts running after parsing, in order', async () => {
   const files = new Map([
-    ['mod.js', 'export const ready = true'],
-    ['first.js', 'window.order = ["first"]'],
-    ['app.js', 'document.getElementById("app").textContent = "hi"'],
+    ['mod.js', 'window.lib = "ready"'],
+    ['use.js', 'var used = window.lib'],
+    ['app.js', 'document.getElementById("app").textContent = "</script>"'],
     ['now.js', 'window.now = true'],
     ['late.js', 'window.late = true'],
   ])
   const result = await assembleProjectHtmlPreview(
     '<!doctype html><html><head>'
     + '<script type="module" src="mod.js"></script>'
-    + '<script defer src="first.js"></script>'
+    + '<script defer src="use.js"></script>'
     + '<script src="app.js" defer></script>'
     + '<script type="Text/JavaScript" defer src="late.js"></script>'
     + '<script src="now.js"></script>'
-    + '</head><body><div id="app"></div></BODY></html>',
+    + '</head><body><div id="app"></div></body></html>',
     'index.html',
     async path => files.get(path),
   )
   const page = result.slice(result.indexOf('<!doctype html>'))
+  const deferred = (path, source) => `<script type="module" data-project-file="${path}">`
+    + `{const s=document.createElement('script');s.textContent=${source};document.body.append(s)}</script>`
 
   // An inline module script is deferred by the browser, so keeping its type is
-  // enough. An inline classic script ignores defer, so it moves to the end of
-  // the body, after the content it reads, keeping the authored order. A
-  // JavaScript MIME type still marks a classic script, and keeps its type.
+  // enough. An inline classic script ignores defer, so a deferred one becomes
+  // an inline module in its place: it runs after parsing, in document order
+  // with the real modules, and appends the classic script it carries.
   assert.equal(
     page,
     '<!doctype html><html><head>'
-    + '<script type="module" data-project-file="mod.js">export const ready = true</script>'
+    + '<script type="module" data-project-file="mod.js">window.lib = "ready"</script>'
+    + deferred('use.js', '"var used = window.lib"')
+    + deferred('app.js', '"document.getElementById(\\"app\\").textContent = \\"<\\/script>\\""')
+    + deferred('late.js', '"window.late = true"')
     + '<script data-project-file="now.js">window.now = true</script>'
-    + '</head><body><div id="app"></div>'
-    + '<script data-project-file="first.js">window.order = ["first"]</script>'
-    + '<script data-project-file="app.js">document.getElementById("app").textContent = "hi"</script>'
-    + '<script type="Text/JavaScript" data-project-file="late.js">window.late = true</script>'
-    + '</BODY></html>',
+    + '</head><body><div id="app"></div></body></html>',
   )
+  // The carried classic script is the file's exact source.
+  const wrapper = /data-project-file="app\.js">([\s\S]*?)<\/script>/.exec(page)[1]
+  const appended = []
+  new Function('document', wrapper)({
+    createElement: () => ({}),
+    body: { append: element => appended.push(element) },
+  })
+  assert.equal(appended[0].textContent, files.get('app.js'))
+})
+
+test('project HTML preview runs only one script of a module/nomodule pair', async () => {
+  const files = new Map([
+    ['app.js', 'window.ran = "module"'],
+    ['app-legacy.js', 'window.ran = "legacy"'],
+  ])
+  const result = await assembleProjectHtmlPreview(
+    '<script type="module" src="app.js"></script>'
+    + '<script nomodule defer src="app-legacy.js"></script>',
+    'index.html',
+    async path => files.get(path),
+  )
+
+  // A browser that runs modules skips an inline nomodule script, so the legacy
+  // bundle keeps that attribute and is never turned into a deferred module.
+  assert.match(result, /<script type="module" data-project-file="app\.js">window\.ran = "module"<\/script>/)
+  assert.match(result, /<script nomodule data-project-file="app-legacy\.js">window\.ran = "legacy"<\/script>/)
 })
 
 test('project HTML preview leaves remote dependencies blocked by CSP', async () => {
