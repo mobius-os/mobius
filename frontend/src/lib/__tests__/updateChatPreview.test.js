@@ -373,6 +373,26 @@ test('Cancel uses the displayed candidate episode and does not retarget a stale 
     [`/platform/unfinished-update?cancel_episode=${current}`])
 })
 
+for (const action of ['resolve', 'resume']) {
+  test(`an old card’s ${action} cannot act on a newly read episode for the same release`, async () => {
+    const status = (episode, chatId) => ({
+      state: 'conflict', conflict_chat_id: chatId, unfinished_update: {
+        stage: 'resolve', action: 'replace', target_sha: reviewedTarget,
+        resolver_target_sha: reviewedTarget, resolver_episode: episode,
+      },
+    })
+    const { update, calls, setPlatform } = controllerFixture(status('a'.repeat(64), action === 'resume' ? 'repair-1' : null))
+    await act(async () => {})
+    const oldAction = update()[action]
+    setPlatform(status('d'.repeat(64), action === 'resume' ? 'repair-2' : null))
+    await act(async () => {
+      await update().refreshUpdateStatus()
+      assert.equal(await oldAction(), null)
+    })
+    assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
+  })
+}
+
 test('a legacy conflict offers explicit marker recovery rather than starting an agent', async () => {
   const { button, calls } = controllerFixture({
     state: 'conflict', legacy_conflict: true, clearable_legacy_episode: 'e'.repeat(64),

@@ -706,24 +706,30 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       }
     }
     const selected = latestPlatform.current
-    const expected = resolverEpisode(selected)
-    const pinned = expectedResolver !== undefined
-    if (pinned && (!sourceVerified() || !sameResolverEpisode(expectedResolver, expected))) return null
-    // A pinned dialog must read its chat from the same observation as the
-    // episode check, not from a possibly older render's card binding.
-    const chatId = parked ? parkedResolverId : pinned ? selected.conflict_chat_id : boundResolverId
+    const fromCard = !parked && expectedResolver === undefined
+    // A card click refers to the episode and chat from its render, even when
+    // a status read has already published a different conflict to the ref.
+    // Park uses its confirmed transition; an Apply dialog supplies its own pin.
+    const expected = parked ? resolverEpisode(selected)
+      : fromCard ? resolverEpisode(platform) : expectedResolver
+    if (!fromCard && !parked
+      && (!sourceVerified() || !sameResolverEpisode(expected, resolverEpisode(selected)))) return null
+    const chatId = parked ? parkedResolverId : fromCard ? boundResolverId : selected.conflict_chat_id
     const previousId = chatId === unavailableChatId ? chatId : null
     const existing = !previousId && chatId
     if (existing && !resume) return existing
-    const canWrite = () => scope === activeScope.current && sourceVerified() && deploymentVerified()
-      && canContinueReview() && !rebuildIsActive(latestRebuild.current)
-    if (!canWrite() || !expected) return null
+    const canWrite = () => {
+      const current = latestPlatform.current
+      return scope === activeScope.current && sourceVerified() && deploymentVerified()
+        && canContinueReview() && !rebuildIsActive(latestRebuild.current)
+        && sameResolverEpisode(expected, resolverEpisode(current))
+        && (chatId ?? null) === (current?.conflict_chat_id ?? null)
+    }
+    if (!canWrite()) return null
     pending.current = true
     try {
       const agent = existing ? null : selectedAgent?.model ? selectedAgent : await chooseAgent()
-      if ((!existing && !agent) || !canWrite()
-        || resolverEpisode(latestPlatform.current)?.resolver_episode !== expected.resolver_episode
-        || !resolverIsCurrent(selected, latestPlatform.current, existing, previousId)) return null
+      if ((!existing && !agent) || !canWrite()) return null
       setPhase('resolving'); clearError()
       try {
         const body = await responseBody(await api.platform.conflictResolverChat({
