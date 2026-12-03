@@ -5432,8 +5432,9 @@ async def run_chat(
             parked_until=parked_until,
             park_reason=park_reason,
           ))
-          await _await_ack(ack)
-          recovered = True
+          # False without raising: the writer found the run no longer
+          # current and closed only its own row, so nothing was parked.
+          recovered = bool(await _await_ack(ack))
         except Exception as recovery_error:
           # A timed-out ack does not mean the park failed: the writer may still
           # commit it, ahead of the fallback below in its FIFO queue.

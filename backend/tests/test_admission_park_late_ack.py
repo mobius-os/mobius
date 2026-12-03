@@ -188,10 +188,10 @@ def _add_successor(cid, successor):
     db.commit()
 
 
-def _assert_successor_untouched_then_idle(cid, old, successor):
+def _assert_successor_untouched_then_idle(cid, old, successor, closed='failed'):
   """The predecessor row is closed exactly; the successor keeps the chat,
   and once it finishes nothing is left to keep the chat busy."""
-  assert _run(old)[0] == 'failed'
+  assert _run(old)[0] == closed
   assert _run(successor)[0] == 'running'
   with SessionLocal() as db:
     assert db.get(models.Chat, cid).active_assistant_message_id == successor
@@ -239,6 +239,47 @@ def test_park_that_really_failed_behind_a_successor_leaves_chat_idle(monkeypatch
   monkeypatch.setattr(chat_mod, 'get_writer', lambda: SuccessorThenRefusePark())
   asyncio.run(_turn(cid))
   _assert_successor_untouched_then_idle(cid, old, successor)
+  _assert_no_recheck_promised(errors)
+
+
+def test_park_saved_promises_its_recheck(monkeypatch):
+  """The writer acknowledges the park as True: the run is parked and the live
+  card promises the recheck it scheduled."""
+  cid = 'admission-park-saved'
+  _seed(cid)
+  errors = _defer_admission(monkeypatch, cid)
+  asyncio.run(_turn(cid))
+  status, reason, due = _run(f'rt-{cid}')
+  assert status == 'parked' and reason == 'storage' and due is not None
+  assert len(errors) == 1
+  assert errors[0]['pause']['check_at'] == due.replace(tzinfo=UTC).isoformat()
+  assert 'continue automatically' in errors[0]['message']
+
+
+def test_park_refused_without_raising_promises_no_recheck(monkeypatch):
+  """A successor took the chat before the park reached the writer. The real
+  writer acknowledges RecoverWedgedRun as False without raising: it closes
+  only the predecessor row as interrupted and parks nothing, so the turn
+  must not promise a recheck and the successor keeps the chat."""
+  cid = 'admission-park-refused-false'
+  old, successor = f'rt-{cid}', f'new-{cid}'
+  _seed(cid)
+  errors = _defer_admission(monkeypatch, cid)
+  writer = get_writer()
+  park_acks = []
+
+  class SuccessorBeforePark:
+    def submit(self, command):
+      if isinstance(command, RecoverWedgedRun):
+        _add_successor(cid, successor)
+        ack = writer.submit(command)
+        park_acks.append(ack)
+        return ack
+      return writer.submit(command)
+  monkeypatch.setattr(chat_mod, 'get_writer', lambda: SuccessorBeforePark())
+  asyncio.run(_turn(cid))
+  assert len(park_acks) == 1 and park_acks[0].result(timeout=5) is False
+  _assert_successor_untouched_then_idle(cid, old, successor, 'interrupted')
   _assert_no_recheck_promised(errors)
 
 
