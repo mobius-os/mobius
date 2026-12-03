@@ -124,6 +124,7 @@
     "0111_project_trust_and_repository": "91cdbf5621238fd4dda31c63762c6ec1617371952f5da21318637a92352ee1af",
     "0112_project_change_base_revision": "58042dd622b0744a0b46e6ffc50dbdd574fc2a26b14079d154347e04df6c1b1c",
     "0113_live_copy_columns": "38605a17daa14c8348e1dc217e5d49948f5a6ea295ae6c85c6e6653e79ecac0e",
-    "0114_autopilot_owner_choices": "ddec10a248141d3a1dc91b1cdf79ba59663933216dce2a13f2efdc23209dbae0"
+    "0114_autopilot_owner_choices": "ddec10a248141d3a1dc91b1cdf79ba59663933216dce2a13f2efdc23209dbae0",
+    "0115_owner_block_projection": "9291b92e4a463e643d5f2a14cec96d7ac248f769e3a0f9f200b8da9e9f030da9"
   }
 }
