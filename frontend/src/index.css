@@ -297,6 +297,15 @@ body {
   font-feature-settings: 'cv01', 'ss01';
 }
 
+/* The SDK's grayscale smoothing thins light-on-dark text. Use native
+   desktop rendering for dark prose; keep the existing phone treatment. */
+@media (min-width: 1024px) {
+  :root[data-theme="dark"] body {
+    -webkit-font-smoothing: auto;
+    -moz-osx-font-smoothing: auto;
+  }
+}
+
 button {
   cursor: pointer;
   font-family: inherit;

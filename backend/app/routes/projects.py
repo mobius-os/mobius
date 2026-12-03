@@ -461,10 +461,20 @@ def _project_agent_response(db: Session, chat: models.Chat) -> dict[str, Any]:
   }
 
 
+def _owner_project_chats(db: Session):
+  """Live project chats as the owner sees them: a member's chats are theirs
+  alone (``project_guest_chats``), so to her they do not exist. Every
+  owner-facing project-chat query starts here."""
+  from app import project_guest_chats
+  return project_guest_chats.exclude(
+    db.query(models.Chat).filter(models.Chat.deleted_at.is_(None))
+  )
+
+
 def _live_project_chat_rows(db: Session, project_id: str) -> list[models.Chat]:
-  return db.query(models.Chat).filter(
+  """The owner's own chats of the project, newest activity first."""
+  return _owner_project_chats(db).filter(
     models.Chat.project_id == project_id,
-    models.Chat.deleted_at.is_(None),
   ).order_by(
     models.Chat.activity_at.desc(),
     models.Chat.updated_at.desc(),
@@ -1237,9 +1247,8 @@ def list_projects(
     project_id: [] for project_id in project_ids
   }
   if project_ids:
-    chat_rows = db.query(models.Chat).filter(
+    chat_rows = _owner_project_chats(db).filter(
       models.Chat.project_id.in_(project_ids),
-      models.Chat.deleted_at.is_(None),
     ).order_by(
       models.Chat.activity_at.desc(),
       models.Chat.updated_at.desc(),
@@ -1725,10 +1734,9 @@ def put_project_work_claim(
   if body.chat_id is not None:
     if not principal.is_owner:
       raise HTTPException(403, "Only the owner can claim work for an agent.")
-    chat = db.query(models.Chat).filter(
+    chat = _owner_project_chats(db).filter(
       models.Chat.id == body.chat_id,
       models.Chat.project_id == project.id,
-      models.Chat.deleted_at.is_(None),
     ).first()
     if chat is None:
       raise HTTPException(404, "Project agent not found.")
@@ -1925,7 +1933,34 @@ def update_project_member(
     raise HTTPException(404, "Project member not found.")
   member.role = body.role
   db.commit()
+  if body.role == "viewer":
+    # A viewer's chats stop and turn read-only (project_guest_chats).
+    _retire_member_chats(member_id, removed=False)
   return {"id": member.id, "display_name": member.display_name, "role": member.role}
+
+
+def _retire_member_chats(member_id: str, *, removed: bool) -> None:
+  """From a synchronous route: stop a member's running chats, whose agents
+  edit the project. A removed member's private chats are deleted (nobody
+  can reach them any more); the ones they shared stay readable."""
+  from anyio import from_thread
+  from app import project_guest_chats
+  from app.database import SessionLocal
+  from app.routes.chats import soft_delete_chat
+
+  async def retire() -> None:
+    with SessionLocal() as db:
+      owner = db.query(models.Owner).first()
+      for row in project_guest_chats.chats_of(db, member_id):
+        if removed and row.shared_at is None:
+          await soft_delete_chat(row.chat_id, owner, db)
+        elif is_chat_running(row.chat_id):
+          await stop_chat_for(row.chat_id)
+
+  try:
+    from_thread.run(retire)
+  except Exception:
+    log.exception("retiring member %s's chats failed", member_id)
 
 
 @router.delete(
@@ -1952,6 +1987,8 @@ def revoke_project_member(
   # Their open change streams check access when woken, and close now.
   from app import project_feed
   project_feed.wake(project_id)
+  # Their open chats end with their membership (deps.chat_embed_embedder_live).
+  _retire_member_chats(member_id, removed=True)
   # The project may have just become private. It stays confined until the
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
@@ -2013,10 +2050,9 @@ def list_project_agent_messages(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  chat = db.query(models.Chat).filter(
+  chat = _owner_project_chats(db).filter(
     models.Chat.id == chat_id,
     models.Chat.project_id == project.id,
-    models.Chat.deleted_at.is_(None),
   ).first()
   if chat is None:
     raise HTTPException(404, "Project chat not found.")
@@ -2432,7 +2468,9 @@ async def recover_project(
       "projectId": str(project.id),
       "chatIds": [str(chat.id) for chat in chats],
     })
-    response = _project_response(project, chats)
+    # Members' chats come back with the project, but the owner is told only
+    # of her own (the system stream leaves theirs out of the events too).
+    response = _project_response(project, _live_project_chat_rows(db, project.id))
     if completed_at is not None:
       response["completed_at"] = completed_at
     return response
@@ -2920,6 +2958,8 @@ async def apply_project_changeset(
     raise HTTPException(status_code=409, detail={
       "code": "move_blocked", "message": f"{exc.path} already exists. Nothing was changed.", "path": exc.path,
     }) from None
+  except project_mutations.AuthorMayNotWrite:
+    raise HTTPException(403, "You can no longer edit this project. Nothing was changed.") from None
   _publish_landed(db, project.id, outcomes)
   return {"txn_id": txn_id, "outcomes": [{
     "path": o.path, "result": o.result, "revision": o.revision,

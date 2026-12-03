@@ -1331,6 +1331,11 @@ def notify_after_reconcile(db: Session, reconciled: list[str]) -> str | None:
   (the resumable note is already durable in the transcript regardless). Returns
   the notification id, or None when there was nothing to notify.
   """
+  # A project member's own chat is theirs to resume, not the owner's.
+  member_chats = {chat_id for (chat_id,) in db.query(models.ProjectGuestChat.chat_id).filter(
+    models.ProjectGuestChat.chat_id.in_(reconciled),
+  )} if reconciled else set()
+  reconciled = [chat_id for chat_id in reconciled if chat_id not in member_chats]
   if not reconciled:
     return None
   owner = db.query(models.Owner).first()
@@ -2972,6 +2977,8 @@ async def sweep_reset_parks(
       ) -> None:
         try:
           with SessionLocal() as notification_db:
+            if notification_db.get(models.ProjectGuestChat, chat_id) is not None:
+              return  # a project member's own chat; not the owner's to resume
             await push.notify_owner_async(
               notification_db,
               owner_id,
@@ -6589,6 +6596,16 @@ async def _run_chat_impl_with_db(
   run_browser = BrowserLineage.of(run_lineage.browser_grant_id)
   require_live(db, run_browser, owner.id)
 
+  from app import project_guest_chats
+  may_start, room_member = project_guest_chats.turn_author(
+    db, chat_id, confined=room_role is not None,
+  )
+  if not may_start:
+    return await _end_turn_before_start(
+      bc, chat_id, run_token, run_gen, db,
+      error_message="This chat can no longer run: its author no longer works in this project.",
+    )
+
   if run_policy is not None and room_role is None:
     # A shared project's agents run in its room (project_agent_access),
     # which cannot start helpers. A helper started while the project was
@@ -6817,6 +6834,7 @@ async def _run_chat_impl_with_db(
       system_prompt = project_agent_access.system_prompt(
         room_role, project_name=room_project.name, room=app_room,
         context=app_context_block, custom=custom_prompt,
+        member=room_member.display_name if room_member is not None else None,
       )
     elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner
