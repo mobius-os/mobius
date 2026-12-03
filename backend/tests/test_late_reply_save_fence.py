@@ -6,8 +6,13 @@ owner sent again. The save still writes the old run's own reply row. The
 chat's live reply, active assistant identity, open question and helper
 results belong to the newer run and must stay as they were.
 
+A reply saved for the first time that late belongs where its run began, so a
+reload shows each owner message followed by its own reply.
+
 These cases drive the writer alone, with real commands.
 """
+import time
+
 from app import models
 from app.database import SessionLocal
 from tests.test_terminal_completion import _drain_actor, _load, _seed_chat
@@ -19,9 +24,13 @@ def _submit(command):
   return get_writer().submit(command).result(timeout=5)
 
 
-def _start(cid, token, text, ts):
+def _start(cid, token, text, ts=None):
+  """Start `token` with an owner message stamped as a send stamps it now."""
   from app.chat_writer import StartTurn
 
+  if ts is None:
+    time.sleep(0.003)  # Keep this send's ms after the previous run's start.
+    ts = int(time.time() * 1000)
   _submit(StartTurn(
     chat_id=cid, run_token=token, owner_input=True,
     user_msg={"role": "user", "content": text, "cid": f"{token}-cid", "ts": ts},
@@ -41,13 +50,24 @@ def _surface(cid):
     return chat.live_assistant, chat.active_assistant_message_id
 
 
+def _text(message):
+  return message.get("content") or "".join(
+    block.get("content", "") for block in message.get("blocks") or []
+  )
+
+
 def _transcript(cid):
-  return [
-    (message.get("role"), message.get("content") or "".join(
-      block.get("content", "") for block in message.get("blocks") or []
-    ))
-    for message in _load(cid)["messages"]
-  ]
+  return [(message.get("role"), _text(message)) for message in _load(cid)["messages"]]
+
+
+def _reloaded(client, auth, cid):
+  """The transcript as a reload reads it, with display ts strictly rising."""
+  response = client.get(f"/api/chats/{cid}", headers=auth)
+  assert response.status_code == 200, response.text
+  messages = response.json()["messages"]
+  stamps = [message["ts"] for message in messages]
+  assert stamps == sorted(set(stamps)), stamps
+  return [(message["role"], _text(message)) for message in messages]
 
 
 def _owner_map(cid):
@@ -77,16 +97,19 @@ def _stopped_run_with_its_reply_row(cid, token):
   _submit(FinishRun(chat_id=cid, run_token=token, terminal_status="stopped"))
 
 
-def test_a_save_from_a_superseded_run_leaves_the_running_successor_alone():
-  """A newer run owns the chat when the old run's save arrives. The old reply
-  is written; the newer run's question, live reply, identity and admitted
-  helper results are untouched."""
+def test_a_save_from_a_superseded_run_leaves_the_running_successor_alone(
+  client, auth,
+):
+  """A newer run owns the chat when the old run's first save arrives. The old
+  reply is written after its own owner message, before the newer one; the
+  newer run's question, live reply, identity and admitted helper results are
+  untouched, and its own reply still lands last."""
   from app.chat_writer import Finalize
 
   cid, old, new = "late-save-running", "rt-running-old", "rt-running-new"
   _seed_chat(cid)
-  _start(cid, old, "first", 1)
-  _start(cid, new, "second", 5)
+  _start(cid, old, "first")
+  _start(cid, new, "second")
   delivery = _admit_helper_results(new)
   with SessionLocal() as db:
     db.get(models.Chat, cid).pending_question_id = "question-of-new-turn"
@@ -110,8 +133,45 @@ def test_a_save_from_a_superseded_run_leaves_the_running_successor_alone():
     assert run.status == "running"
     assert run.activity_delivery_json == delivery
   assert _surface(cid) == before
+  assert _reloaded(client, auth, cid) == [
+    ("user", "first"), ("assistant", "old reply"), ("user", "second"),
+  ]
+  live_ts = before[0]["ts"]
+  assert all(m["ts"] < live_ts for m in _load(cid)["messages"])
+
+  _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
+
+  assert _reloaded(client, auth, cid) == [
+    ("user", "first"), ("assistant", "old reply"),
+    ("user", "second"), ("assistant", "new reply"),
+  ]
+  assert _surface(cid) == (None, new)
+
+
+def test_a_first_late_save_goes_before_a_finished_successors_turn(client, auth):
+  """Run A is stopped before saving anything. Run B answers and finishes.
+  A's reply, saved only now, sits after A's message and before B's, and B
+  keeps the chat's assistant identity."""
+  from app.chat_writer import Finalize, FinishRun
+
+  cid, old, new = "late-first-save", "rt-first-old", "rt-first-new"
+  _seed_chat(cid)
+  _start(cid, old, "first")
+  _submit(FinishRun(chat_id=cid, run_token=old, terminal_status="stopped"))
+  _start(cid, new, "second")
+  _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
+  _submit(FinishRun(chat_id=cid, run_token=new, terminal_status="completed"))
+  before = _surface(cid)
+
+  _submit(Finalize(chat_id=cid, run_token=old, snapshot=_reply(old, "old reply")))
+
+  assert _reloaded(client, auth, cid) == [
+    ("user", "first"), ("assistant", "old reply"),
+    ("user", "second"), ("assistant", "new reply"),
+  ]
+  assert _surface(cid) == before == (None, new)
   assert [m.get("id") for m in _load(cid)["messages"]
-          if m.get("role") == "assistant"] == [old]
+          if m.get("role") == "assistant"] == [old, new]
 
 
 def test_a_save_from_the_owning_run_still_claims_the_surface():

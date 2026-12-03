@@ -2689,10 +2689,18 @@ class ChatWriterActor:
     # transaction; a failed commit rolls both facts back and keeps the result
     # redeliverable.
     # A superseded save writes only its own row: the chat's live reply and
-    # assistant identity stay with the newer run.
+    # assistant identity stay with the newer run. Its run's first reply, saved
+    # for the first time, goes where that run began, before the newer turns.
+    place_at_ms = None
+    if (superseded and run is not None and run.started_at is not None
+        and terminal_snapshot.get("id") == run_token):
+      started_at = run.started_at
+      if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=UTC)
+      place_at_ms = int(started_at.timestamp() * 1000)
     outcome = finalize_response_outcome(
       db, chat_id, terminal_snapshot, commit=False,
-      claim_surface=not superseded,
+      claim_surface=not superseded, place_at_ms=place_at_ms,
     )
     if outcome is _WriteOutcome.NOOP:
       # The sink only submits Finalize with non-empty blocks, so a NOOP here
@@ -7945,9 +7953,43 @@ def _ensure_unique_row_ts(db, chat, message: dict, pending: list | None = None) 
     message["ts"] = max_ts + 1
 
 
+def _insert_at_time(db, chat, message: dict, at_ms: int) -> bool:
+  """Insert `message` before the first row stamped after `at_ms`.
+
+  A superseded run's reply saved for the first time belongs where that run
+  began, before the turns that followed it, not after them. Its display ts
+  falls between its new neighbours, so ts-ordered clients agree with the
+  stored order. Returns False, writing nothing, when no row is stamped later
+  (an append is already that position) or no free ts fits there.
+  """
+  def numeric(ts) -> bool:
+    return isinstance(ts, (int, float)) and not isinstance(ts, bool)
+
+  stamps = [row.get("ts") for row in transcript_rows.metadata(db, chat)]
+  index = next(
+    (i for i, ts in enumerate(stamps) if numeric(ts) and ts > at_ms), None,
+  )
+  if index is None:
+    return False
+  taken = {ts for ts in stamps[:index] if numeric(ts)} | {
+    row.get("ts") for row in chat.pending_messages or [] if isinstance(row, dict)
+  }
+  ts = at_ms
+  while ts in taken:
+    ts += 1
+  if ts >= stamps[index]:
+    return False
+  message["ts"] = ts
+  messages = transcript_rows.read_all(db, chat)
+  transcript_rows.replace_all(
+    db, chat, [*messages[:index], message, *messages[index:]],
+  )
+  return True
+
+
 def _apply_last_assistant_message(
   db, chat_id: str, message: dict, *, commit: bool = True,
-  claim_surface: bool = True,
+  claim_surface: bool = True, place_at_ms: int | None = None,
 ):
   """Core assistant-message write, returning a `_WriteOutcome`.
 
@@ -7960,6 +8002,8 @@ def _apply_last_assistant_message(
   By default the written message also claims the chat: its live reply is
   cleared and its identity becomes the active assistant. `claim_surface=False`
   writes the row only, for a superseded run whose chat belongs to a newer run.
+  `place_at_ms` puts a first write at that time in the transcript instead of
+  at its end (see `_insert_at_time`).
   """
   if not chat_id:
     return _WriteOutcome.NOOP
@@ -8008,6 +8052,8 @@ def _apply_last_assistant_message(
       # same ms.
       message["ts"] = _next_row_ts(db, chat, list(chat.pending_messages or []))
     transcript_rows.update_at(db, chat, assistant_index, message)
+  elif place_at_ms is not None and _insert_at_time(db, chat, message, place_at_ms):
+    pass
   else:
     # First write of this turn's assistant message — stamp a ts greater
     # than every persisted AND queued message so the bridge gate and the
@@ -8155,7 +8201,7 @@ def update_live_assistant(
 
 def finalize_response_outcome(
   db, chat_id: str, assistant_message: dict, *, commit: bool = True,
-  claim_surface: bool = True,
+  claim_surface: bool = True, place_at_ms: int | None = None,
 ):
   """End-of-response cleanup, returning a `_WriteOutcome`.
 
@@ -8176,6 +8222,7 @@ def finalize_response_outcome(
   finalize_blocks(assistant_blocks)
   return _apply_last_assistant_message(
     db, chat_id, terminal_message, commit=commit, claim_surface=claim_surface,
+    place_at_ms=place_at_ms,
   )
 
 
