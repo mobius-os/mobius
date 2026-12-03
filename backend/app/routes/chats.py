@@ -3603,6 +3603,9 @@ class AppChatCreate(BaseModel):
   scope_label: str | None = Field(default=None, max_length=_CHAT_SCOPE_LABEL_MAX)
   owner_visible: bool = False
   archive_on_goal_complete: bool = False
+  # Narrower reach for this one chat's agents than the app's own role, fixed
+  # at creation (agent_roles.normalize_chat_access); None keeps the app's.
+  agent_access: dict | None = None
 
   @field_validator("project_id")
   @classmethod
@@ -3786,6 +3789,7 @@ def _app_chat_summary(chat: models.Chat, usage: dict, shows_requests: bool) -> d
       _coerce_agent_settings(chat.agent_settings_json).get("owner_visible"),
     ),
     "created_by_app_id": chat.created_by_app_id,
+    "agent_access": chat.agent_access,
     "created_at": chat.created_at.isoformat() if chat.created_at else None,
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,
     "activity_at": chat.activity_at.isoformat() if chat.activity_at else None,
@@ -3928,7 +3932,35 @@ def create_app_chat(
     "id": chat.id,
     "title": chat.title,
     "created_by_app_id": chat.created_by_app_id,
+    # Echoed so an app can confirm the limit holds before sending a turn: a
+    # Möbius without per-chat access ignores the field and omits this.
+    "agent_access": chat.agent_access,
   }
+
+
+def _app_chat_access(requested: dict | None, app_id: int, db: Session) -> dict | None:
+  """Validate a requested narrower access for one app chat.
+
+  An app may only narrow: the access must be within the role the owner
+  accepted for the app, so a chat can never reach more than its app does.
+  """
+  if requested is None:
+    return None
+  from app.agent_roles import AgentRole, normalize_chat_access, role_from_contract
+  try:
+    access = normalize_chat_access(requested)
+  except ValueError as exc:
+    raise HTTPException(status_code=422, detail=str(exc)) from exc
+  app_role = role_from_contract(
+    getattr(db.get(models.App, app_id), "capability_contract", None)
+  )
+  wanted = AgentRole(access["scope"], tuple(access["allow_tools"]), "")
+  if app_role is not None and not app_role.covers(wanted):
+    raise HTTPException(
+      status_code=422,
+      detail="agent_access can only narrow this app's own agent access.",
+    )
+  return access
 
 
 def _add_app_chat(
@@ -3964,10 +3996,11 @@ def _add_app_chat(
     ) or default_provider
   if provider not in providers.PROVIDERS:
     raise HTTPException(status_code=422, detail=f"unknown provider: {provider}")
-  from app.agent_roles import ROOM_PROVIDERS, confined_role_for_app
+  from app.agent_roles import ROOM_PROVIDERS, chat_access_role
+  agent_access = _app_chat_access(body.agent_access, app_id, db)
   if (
     provider not in ROOM_PROVIDERS
-    and confined_role_for_app(db.get(models.App, app_id))
+    and chat_access_role(db.get(models.App, app_id), agent_access)
   ):
     raise HTTPException(
       status_code=422,
@@ -4005,6 +4038,7 @@ def _add_app_chat(
     provider=provider,
     agent_settings_json=agent_settings,
     created_by_app_id=app_id,
+    agent_access=agent_access,
   )
   _merge_app_chat_settings(
     chat,
@@ -4084,6 +4118,43 @@ def _resolve_scoped_start(
   return "started", binding, chat
 
 
+def _require_same_access(
+  chat: models.Chat, requested: dict | None, app_id: int, db: Session,
+) -> None:
+  """A reused scope keeps the access its chat was created with, so a start
+  asking for different access is refused rather than silently answered by a
+  chat that reaches more (or less) than the app asked for.
+
+  The same access is compared before it is checked against the app's current
+  role: an app narrowed since the chat was created can still reuse its scope,
+  because every run is intersected with the app's current role anyway."""
+  from app.agent_roles import normalize_chat_access
+  try:
+    same = chat.agent_access == (
+      None if requested is None else normalize_chat_access(requested)
+    )
+  except ValueError:
+    same = False
+  if same:
+    return
+  if chat.agent_access != _app_chat_access(requested, app_id, db):
+    raise HTTPException(status_code=409, detail={
+      "code": "access_mismatch",
+      "chat_id": chat.id,
+      "message": "This scope's chat was started with different agent access; "
+                 "use a new scope for the new access.",
+    })
+
+
+def _scoped_start_reply(chat_id: str, outcome: str, agent_access: dict | None) -> dict:
+  return {
+    "chat_id": chat_id,
+    "outcome": outcome,
+    "response": None,
+    "agent_access": agent_access,
+  }
+
+
 def _scope_cancelled(chat_id: str | None) -> HTTPException:
   return HTTPException(status_code=409, detail={
     "code": "scope_cancelled",
@@ -4123,6 +4194,9 @@ async def start_scoped_app_chat(
 
   app_id = principal.app_id
   chat_id: str | None = None
+  # Echoed like POST /api/app-chats, so the app can see the limit its chat
+  # runs under; an older Möbius omits it (and ignores agent_access).
+  agent_access: dict | None = None
   outcome = "failed"
   failure: str | None = None
   started_at = time.monotonic()
@@ -4137,9 +4211,12 @@ async def start_scoped_app_chat(
         outcome = state
         failure = "scope_cancelled"
         raise _scope_cancelled(chat_id)
+      if state in ("started", "pending"):
+        _require_same_access(chat, body.agent_access, app_id, db)
+        agent_access = chat.agent_access
       if state == "started":
         outcome = "reused"
-        return {"chat_id": chat_id, "outcome": outcome, "response": None}
+        return _scoped_start_reply(chat_id, outcome, agent_access)
       if state == "absent":
         # The chat and its scope binding commit together, so no admitted chat
         # can exist without the identity that keeps it the scope's only one.
@@ -4151,6 +4228,7 @@ async def start_scoped_app_chat(
           db,
         )
         chat_id = chat.id
+        agent_access = chat.agent_access
         db.add(models.AppChatScopeStart(
           app_id=app_id, scope=body.scope, chat_id=chat_id,
         ))
@@ -4179,7 +4257,7 @@ async def start_scoped_app_chat(
           },
         )
       outcome = "started"
-      return {"chat_id": chat_id, "outcome": outcome, "response": None}
+      return _scoped_start_reply(chat_id, outcome, agent_access)
   except HTTPException:
     failure = failure or "request_rejected"
     raise
@@ -4188,7 +4266,7 @@ async def start_scoped_app_chat(
       # An earlier /start command for this scope, still queued when its
       # request timed out, admitted the first turn before this retry's did.
       outcome = "reused"
-      return {"chat_id": chat_id, "outcome": outcome, "response": None}
+      return _scoped_start_reply(chat_id, outcome, agent_access)
     outcome = "cancelled"
     failure = "scope_cancelled"
     raise _scope_cancelled(chat_id)

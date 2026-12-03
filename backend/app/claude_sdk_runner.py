@@ -1666,10 +1666,9 @@ async def run_claude_sdk_turn(
         stderr_tail.append(line.rstrip("\n")[:500])
 
     options_kwargs = {
-      # A room cannot reach the chat's deliverables folder.
+      # A room reaches the chat's deliverables inbox too (Room.outbox).
       "system_prompt": (
-        _system_prompt_with_register(skill_text).rstrip() + "\n" if app_room is not None
-        else _system_prompt_with_register(skill_text).rstrip()
+        _system_prompt_with_register(skill_text).rstrip()
         + "\n\n" + generated_files.delivery_instruction(generated_dir) + "\n"
       ),
       "resume": session_id if session_id is not None else None,

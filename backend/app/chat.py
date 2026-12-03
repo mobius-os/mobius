@@ -6307,11 +6307,12 @@ async def _run_chat_impl_with_db(
   # A shared project's chats run in the same room (app.project_agent_access).
   room_app = room_role = room_project = None
   if chat_row is not None and chat_row.created_by_app_id is not None:
-    from app.agent_roles import confined_role_for_app, effective_grant, record_run_grant
+    from app.agent_roles import confined_role_for_chat, effective_grant, record_run_grant
     room_app = db.get(models.App, chat_row.created_by_app_id)
-    room_role = confined_role_for_app(room_app)
+    # The chat's own narrower access, if the app started it with one.
+    room_role = confined_role_for_chat(room_app, chat_row)
     # A change of the app's grant stops this run (stop_runs_outside_grant).
-    record_run_grant(chat_id, effective_grant(room_app))
+    record_run_grant(chat_id, effective_grant(room_app, chat_row))
   elif chat_row is not None and chat_row.project_id is not None and run_policy is None:
     from app import project_agent_access
     from app.agent_roles import record_run_grant
@@ -6763,11 +6764,12 @@ async def _run_chat_impl_with_db(
   app_room = None
   if room_role is not None:
     from app.agent_roles import Room
-    from app.generated_files import chat_folder
+    from app.generated_files import chat_folder, output_dir
     from app.project_agent_access import ProjectRoom
     app_room = (ProjectRoom if room_project is not None else Room).for_run(
       room_role, chat_dir=chat_folder(settings.data_dir, chat_id),
       scratch=scratch,
+      outbox=output_dir(settings.data_dir, chat_id, create=True),
       # A project's room works on the project's folder.
       storage_dir=Path(app_context_env["PROJECT_ROOT"]) if room_project is not None
       else Path(app_context_env.get("APP_STORAGE_DIR")
