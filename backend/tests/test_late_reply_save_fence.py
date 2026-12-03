@@ -407,3 +407,142 @@ def test_a_late_first_save_appends_when_a_later_row_breaks_the_ts_order(
     "first", "second", "queued", "old reply",
   ]
   assert _stamps(cid)[old] > before[0]["ts"]
+
+
+def _compact(cid, summary):
+  """Append a manual compaction briefing (an id-less assistant row)."""
+  from app import transcript_rows
+  from app.chat_writer import PersistCompaction, messages_fingerprint
+
+  _drain_actor()
+  with SessionLocal() as db:
+    chat = db.get(models.Chat, cid)
+    provider = chat.provider or "claude"
+    source = messages_fingerprint(transcript_rows.read_all(db, chat))
+  result = _submit(PersistCompaction(
+    chat_id=cid, run_token="rt-compaction", summary=summary,
+    expected_provider=provider, source_messages_hash=source,
+  ))
+  assert result["status"] == "committed", result
+
+
+def test_a_late_first_save_after_a_compaction_leaves_the_briefing_alone(
+  client, auth,
+):
+  """Run A is stopped before saving. Run B answers and finishes, then the
+  owner compacts, appending an id-less briefing as the last row. A's first
+  save, arriving only now, must not adopt and overwrite that briefing: it is
+  written as A's own row after A's message, and the briefing stays last."""
+  from app.chat_writer import Finalize, FinishRun
+
+  cid, old, new = "late-save-compacted", "rt-compact-old", "rt-compact-new"
+  _seed_chat(cid)
+  _start(cid, old, "first")
+  _submit(FinishRun(chat_id=cid, run_token=old, terminal_status="stopped"))
+  _start(cid, new, "second")
+  _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
+  _submit(FinishRun(chat_id=cid, run_token=new, terminal_status="completed"))
+  _compact(cid, "the briefing")
+  briefing = _load(cid)["messages"][-1]
+  assert briefing.get("kind") == "compaction" and briefing.get("id") is None
+  before = _surface(cid)
+
+  _submit(Finalize(chat_id=cid, run_token=old, snapshot=_reply(old, "old reply")))
+
+  assert _reloaded(client, auth, cid) == [
+    ("user", "first"), ("assistant", "old reply"),
+    ("user", "second"), ("assistant", "new reply"),
+    ("assistant", "the briefing"),
+  ]
+  assert _load(cid)["messages"][-1] == briefing
+  assert _surface(cid) == before
+
+
+def test_a_late_save_with_no_origin_appends_after_a_compaction_briefing(
+  client, auth,
+):
+  """With no owner row naming A (it started before rows were stamped), A's
+  late first save has nowhere to anchor. It appends as its own row after the
+  briefing instead of overwriting it."""
+  from app.chat_writer import Finalize, FinishRun
+
+  cid, old, new = "late-save-compacted-unanchored", "rt-unanch-old", "rt-unanch-new"
+  _seed_chat(cid)
+  _start(cid, old, "first")
+  _submit(FinishRun(chat_id=cid, run_token=old, terminal_status="stopped"))
+  _start(cid, new, "second")
+  _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
+  _submit(FinishRun(chat_id=cid, run_token=new, terminal_status="completed"))
+  _drain_actor()
+  from app import transcript_rows
+  from app.chat_writer import _STARTED_RUN_KEY
+  with SessionLocal() as db:
+    chat = db.get(models.Chat, cid)
+    rows = transcript_rows.read_all(db, chat)
+    for row in rows:
+      row.pop(_STARTED_RUN_KEY, None)
+    transcript_rows.replace_all(db, chat, rows)
+    db.commit()
+  _compact(cid, "the briefing")
+  briefing = _load(cid)["messages"][-1]
+  before = _surface(cid)
+
+  _submit(Finalize(chat_id=cid, run_token=old, snapshot=_reply(old, "old reply")))
+
+  assert [text for _role, text in _transcript(cid)] == [
+    "first", "second", "new reply", "the briefing", "old reply",
+  ]
+  assert _load(cid)["messages"][-2] == briefing
+  assert _surface(cid) == before
+  assert _reloaded(client, auth, cid)[-1] == ("assistant", "old reply")
+
+
+def test_a_late_save_rewrites_its_own_row_after_a_compaction():
+  """A saved its reply before it was stopped. After B and a compaction, A's
+  late save finds its own row by id and refreshes it in place; the briefing
+  and B's reply keep their content and position."""
+  from app.chat_writer import Finalize, FinishRun
+
+  cid, old, new = "late-save-own-row-compacted", "rt-own-old", "rt-own-new"
+  _stopped_run_with_its_reply_row(cid, old)
+  _start(cid, new, "second", 5)
+  _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
+  _submit(FinishRun(chat_id=cid, run_token=new, terminal_status="completed"))
+  _compact(cid, "the briefing")
+  briefing = _load(cid)["messages"][-1]
+  before = _surface(cid)
+
+  _submit(Finalize(
+    chat_id=cid, run_token=old, snapshot=_reply(old, "old reply and its tail"),
+  ))
+
+  assert _transcript(cid) == [
+    ("user", "first"), ("assistant", "old reply and its tail"),
+    ("user", "second"), ("assistant", "new reply"),
+    ("assistant", "the briefing"),
+  ]
+  assert _load(cid)["messages"][-1] == briefing
+  assert _surface(cid) == before
+
+
+def test_the_owning_run_still_adopts_a_trailing_id_less_reply():
+  """Legacy rows: an id-less trailing assistant reply is still the reply the
+  owning run's save refreshes, so the exact-id rule is for superseded saves
+  only."""
+  from app import transcript_rows
+  from app.chat_writer import Finalize
+
+  cid, token = "owning-adopts-legacy", "rt-owning-legacy"
+  _seed_chat(cid)
+  _start(cid, token, "first", 1)
+  _drain_actor()
+  with SessionLocal() as db:
+    transcript_rows.append(db, db.get(models.Chat, cid), {
+      "role": "assistant", "content": "legacy partial", "ts": 2,
+    })
+    db.commit()
+
+  _submit(Finalize(chat_id=cid, run_token=token, snapshot=_reply(token, "reply")))
+
+  assert _transcript(cid) == [("user", "first"), ("assistant", "reply")]
+  assert _surface(cid) == (None, token)

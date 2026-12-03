@@ -8078,13 +8078,25 @@ def _apply_last_assistant_message(
   if not chat or not transcript_rows.count(db, chat):
     return _WriteOutcome.NOOP
   assistant_index = transcript_rows.assistant_index(db, chat, message)
-  if assistant_index >= 0:
+  existing_message = (
+    transcript_rows.at(db, chat, assistant_index) if assistant_index >= 0
+    else None
+  )
+  # The lookup falls back to a trailing id-less assistant row: a legacy reply
+  # the owning run is still writing. A superseded run never owns that row (it
+  # may be a newer run's or a compaction briefing), so it rewrites only the
+  # row carrying its own id and otherwise writes a new row.
+  if existing_message is not None and not claim_surface and (
+    message.get("id") is None
+    or str(existing_message.get("id")) != str(message.get("id"))
+  ):
+    assistant_index, existing_message = -1, None
+  if existing_message is not None:
     # Carry answers forward: apply_answers_to_last_question writes
     # them here; the runner rebuilds from assistant_blocks (no
     # answers), so merge keyed by question_block_key to avoid wiping
     # them on writeback. Multi-question turns are supported.
     existing_answers_by_key = {}
-    existing_message = transcript_rows.at(db, chat, assistant_index)
     for ob in existing_message.get("blocks") or []:
       if ob.get("type") == "question":
         existing_answers_by_key[question_block_key(ob)] = _question_answer_fields(ob)
