@@ -2197,7 +2197,8 @@ async def unlink_project_chat(
   and deleting the project no longer deletes it. A chat filed by
   ``app_project_chats`` is never filed again. A member's own chat is theirs,
   so to the owner it is not in the project. A turn in progress keeps the
-  project it started with, so a running chat is refused until it stops.
+  project it started with, so a running chat is refused until it stops. A
+  shared (confined) project keeps all its chats.
   """
   async with serialize_project_lifecycle(project_id):
     db.rollback()
@@ -2210,6 +2211,12 @@ async def unlink_project_chat(
         ).first()
         if chat is None:
           raise HTTPException(404, "Chat is not in this project.")
+        # A shared project's chats run in its agent room, and their history
+        # holds what members wrote; taking one out would resume that history
+        # with the owner's full access. ``trust`` is the way out of the room.
+        from app import project_agent_access
+        if project_agent_access.is_confined(db, project):
+          raise HTTPException(409, "This project is shared, so its chats stay in it.")
         if is_chat_running(chat_id):
           raise HTTPException(
             409, "The chat is working; stop it before taking it out of the project.",

@@ -163,6 +163,23 @@ def test_taking_a_chat_out_refuses_other_chats_and_a_working_chat(client, auth, 
   assert _project_of(db, "filed") == project["id"]
 
 
+def test_a_shared_projects_chats_stay_in_its_room(client, auth, db):
+  source = _source("roomed-app")
+  _chat(db, "owner-chat")
+  project = _import(client, auth, _apply(client, auth, source, "owner-chat", "one"))
+  invite = client.post(f"/api/projects/{project['id']}/invites", headers=auth,
+                       json={"invitee_name": "Sam", "role": "editor"}).json()
+  assert client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+  }).status_code == 200
+
+  # Its history holds what members wrote, so it never leaves with full access.
+  response = _take_out(client, auth, project["id"], "owner-chat")
+  assert response.status_code == 409
+  assert "shared" in response.json()["detail"]
+  assert _project_of(db, "owner-chat") == project["id"]
+
+
 def test_a_members_own_chat_cannot_be_taken_out_by_the_owner(client, auth, db):
   source = _source("shared-app")
   _chat(db, "first")
