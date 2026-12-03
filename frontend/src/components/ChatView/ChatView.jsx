@@ -1974,6 +1974,8 @@ export default function ChatView({
     attachStartedTurn,
     lastReadAtRef: streamLastReadAtRef,
   } = useStreamConnection(chatId, {
+    // A hidden retained owner keeps its stream state but no transport.
+    transportActive: !hidden,
     onOwnerSendAccepted: () => { void modelQueries.prefs.invalidate(queryClient) },
     onCatchUpSettled: acceptInitialStreamCatchUp,
     onConnectionLost: () => {

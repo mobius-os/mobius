@@ -221,6 +221,9 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  * @param {(questionKey: string) => void} [callbacks.onQuestionResponseStart]
  *   Fired in the same React commit as the first renderable assistant activity
  *   after an answer. The answer patch itself is not response activity.
+ * @param {boolean} [callbacks.transportActive=true] Whether this ChatView is
+ *   the painted pane runtime. A hidden retained owner keeps state but cannot
+ *   attach a socket.
  *
  * @returns {{
  *   streamItems: Array<
@@ -272,7 +275,13 @@ export default function useStreamConnection(chatId, {
   onQuestionResponseStart,
   onContextUsage,
   onOwnerSendAccepted,
+  transportActive = true,
 }) {
+  // ChatView owns pane visibility. A retained, hidden owner keeps its stream
+  // snapshot and reconnect intent, but cannot claim a transport until visible.
+  // ChatView's activation handshake reconciles runtime truth on that return.
+  const transportActiveRef = useRef(transportActive)
+  transportActiveRef.current = transportActive
   // sessionStorage reads and JSON parsing are synchronous. Lazy initialization
   // keeps them off every frame-paced render while a reply is revealing.
   const initialStreamSnapshotRef = useRef(null)
@@ -793,6 +802,7 @@ export default function useStreamConnection(chatId, {
   const answerReceiptsByQuestionKeyRef = useRef(new Map())
 
   const connectToStream = useCallback(async (resetState = false) => {
+    if (!transportActiveRef.current) return
     if (abortRef.current && !connectionStaleRef.current
         && activeStreamChatIdRef.current === chatIdRef.current) return
     activeStreamChatIdRef.current = chatIdRef.current
@@ -1632,6 +1642,7 @@ export default function useStreamConnection(chatId, {
   // than another browser online listener or a local polling loop.
   const recoveryReconnectRef = useRef(() => {})
   recoveryReconnectRef.current = () => {
+    if (!transportActiveRef.current) return
     retryCount.current = 0
     if (!wantsReconnectRef.current) return
     setConnectionError(null)

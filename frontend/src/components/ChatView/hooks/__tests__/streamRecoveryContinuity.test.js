@@ -7,6 +7,7 @@ import { listIntents, outboxPrincipalKey } from '../../chatOutbox.js'
 import { renderHook } from './react-hook-shim.mjs'
 import useStreamConnection from '../../useStreamConnection.js'
 import { writeStoredStreamSnapshot, readStoredStreamSnapshot } from '../../streamSnapshotCache.js'
+import { deriveChatSurfaceOwners } from '../../../Shell/chatSurfaceModel.js'
 
 const original = Object.fromEntries(
   ['window', 'document', 'sessionStorage', 'fetch', 'localStorage', 'indexedDB'].map(key => [key, globalThis[key]]),
@@ -28,7 +29,7 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-async function setup(callbacks = {}) {
+async function setup(callbacks = {}, initialItems = [{ type: 'text', content: 'The answer before interruption' }]) {
   globalThis.window = Object.assign(new EventTarget(), { innerHeight: 800 })
   globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
   const values = new Map()
@@ -38,14 +39,18 @@ async function setup(callbacks = {}) {
     removeItem: key => values.delete(key),
   }
   writeStoredStreamSnapshot('a', {
-    items: [{ type: 'text', content: 'The answer before interruption' }],
+    items: initialItems,
     assistantMessageId: 'assistant-a',
   })
   globalThis.fetch = async url => url === '/api/ready'
     ? Response.json({ ready: true, boot_id: 'recovery-fixture' })
     : new Response(null, { status: 204 })
   await verifyConnectivity()
-  hook = renderHook(chat => useStreamConnection(chat, callbacks), 'a')
+  hook = renderHook(
+    (chat, active) => useStreamConnection(chat, { ...callbacks, transportActive: active }),
+    'a',
+    true,
+  )
   return hook
 }
 
@@ -429,6 +434,151 @@ for (const order of ['visible-online', 'online-visible']) {
     } finally { Date.now = originalNow }
   })
 }
+
+test('parked same-chat owner stays detached on wake while its painted twin can attach on reveal', async () => {
+  const owners = deriveChatSurfaceOwners({
+    workspace: {
+      singleScreen: { kind: 'chat', id: 'a' },
+      panes: { left: { activeTabKey: 'chat:a', tabs: [{ kind: 'chat', id: 'a' }] } },
+    },
+    baseProjection: { visibleLeaves: ['left'] },
+    projection: { visibleLeaves: ['left'] },
+  })
+  assert.equal(owners.filter(owner => owner.chatId === 'a').length, 2)
+  await setup()
+  const requests = []
+  globalThis.fetch = async (url, options) => {
+    requests.push(options.signal)
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"type":"catch_up_done"}\n\n'))
+      options.signal.addEventListener('abort', () => controller.close(), { once: true })
+    } }), { status: 200 })
+  }
+  void hook.result.current.connectToStream(true)
+  await Promise.resolve()
+  assert.equal(requests.length, 1)
+  // Shell retains a second owner for the same chat in the parked world. Its
+  // ChatView activation cleanup aborts, but the hook stays mounted.
+  hook.rerender('a', false)
+  hook.result.current.disconnect()
+  assert.equal(requests[0].aborted, true)
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  window.dispatchEvent(new Event('offline'))
+  document.visibilityState = 'visible'
+  document.dispatchEvent(new Event('visibilitychange'))
+  window.dispatchEvent(new Event('online'))
+  void hook.result.current.connectToStream(true) // stale manual attachment
+  hook.result.current.retry() // an old visible control's intent is not a pane owner
+  assert.equal(requests.length, 1, 'hidden owner must not claim a second socket')
+  assert.equal(visibleAnswer(), 'The answer before interruption', 'last-good content survives')
+  hook.rerender('a', true)
+  void hook.result.current.connectToStream(true) // versioned activation handshake
+  assert.equal(requests.length, 2)
+  hook.result.current.disconnect({ clearStreaming: true })
+  window.dispatchEvent(new Event('online'))
+  assert.equal(requests.length, 2, 'Stop remains terminal after reveal')
+})
+
+test('hidden owner retains answered question through gated wake and reveal catch-up', async () => {
+  const question = { type: 'question', question_id: 'q1', questions: [{ question: 'Continue?' }] }
+  await setup({}, [question])
+  const requests = []
+  globalThis.fetch = async (url, options) => {
+    requests.push(options.signal)
+    return new Response(new ReadableStream({ start(controller) {
+      if (requests.length === 2) {
+        const send = event => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+        send({ type: 'stream_snapshot', items: [question], assistant_message_id: 'assistant-a' })
+        send({ type: 'catch_up_done' })
+      }
+      options.signal.addEventListener('abort', () => controller.close(), { once: true })
+    } }), { status: 200 })
+  }
+  void hook.result.current.connectToStream(true)
+  await Promise.resolve()
+  hook.result.current.patchQuestionAnswers('q1', { 'Continue?': 'Yes' }, { answer_turn: 'none' })
+  hook.rerender('a', false)
+  hook.result.current.disconnect()
+  window.dispatchEvent(new Event('online'))
+  assert.equal(requests.length, 1)
+  assert.deepEqual(hook.result.current.streamItems[0].answers, { 'Continue?': 'Yes' })
+  hook.rerender('a', true)
+  void hook.result.current.connectToStream(true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(requests.length, 2)
+  assert.deepEqual(hook.result.current.streamItems[0].answers, { 'Continue?': 'Yes' })
+})
+
+test('a turn finished while parked is retired by authoritative reveal, not hidden wake', async () => {
+  let reconciled = 0
+  await setup({ onNeedsRefresh: options => {
+    reconciled++
+    options.onReconciled({ running: false })
+    return { running: false }
+  } })
+  const requests = []
+  globalThis.fetch = async (url, options) => {
+    requests.push(options.signal)
+    if (requests.length > 1) return new Response(null, { status: 204 })
+    return new Response(new ReadableStream({ start(controller) {
+      options.signal.addEventListener('abort', () => controller.close(), { once: true })
+    } }), { status: 200 })
+  }
+  void hook.result.current.connectToStream(true)
+  await Promise.resolve()
+  hook.rerender('a', false)
+  hook.result.current.disconnect()
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  document.visibilityState = 'visible'
+  document.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(requests.length, 1)
+  hook.rerender('a', true)
+  await hook.result.current.connectToStream(true)
+  assert.equal(requests.length, 2)
+  assert.equal(reconciled, 1)
+  assert.equal(hook.result.current.isStreaming, false)
+  window.dispatchEvent(new Event('online'))
+  assert.equal(requests.length, 2)
+})
+
+test('server recovery leaves a hidden owner detached until its reveal reattaches', async () => {
+  await setup()
+  let ready = true
+  let streamUp = false
+  const requests = []
+  globalThis.fetch = async (url, options) => {
+    if (url === '/api/ready') return Response.json({ ready, boot_id: 'recovery-fixture' })
+    requests.push(options.signal)
+    if (!streamUp) throw new TypeError('network down')
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"type":"catch_up_done"}\n\n'))
+      options.signal.addEventListener('abort', () => controller.close(), { once: true })
+    } }), { status: 200 })
+  }
+  void hook.result.current.connectToStream(true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(hook.result.current.connectionError, 'retrying')
+  hook.rerender('a', false)
+  hook.result.current.disconnect()
+  // The server goes away and returns while this owner is parked.
+  ready = false
+  await verifyConnectivity()
+  ready = true
+  streamUp = true
+  await verifyConnectivity()
+  assert.equal(requests.length, 1, 'recovery must not attach a hidden owner')
+  assert.equal(hook.result.current.isStreaming, false, 'no live state without a transport')
+  assert.equal(hook.result.current.connectionError, 'retrying')
+  assert.equal(visibleAnswer(), 'The answer before interruption')
+  hook.rerender('a', true)
+  void hook.result.current.connectToStream(true) // versioned activation handshake
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].aborted, false)
+  assert.equal(hook.result.current.connectionError, null)
+})
 
 test('repeated attachment shares a live stream but explicit Retry replaces it', async () => {
   await setup()
