@@ -427,3 +427,31 @@ def test_shutdown_refusal_keeps_nothing_and_says_so(client, auth, db, gate, monk
   assert channels._QUEUES == {}
   assert "1 copies not sent at shutdown" in caplog.text
   assert gate.posts == []
+
+
+def test_activity_failures_log_only_the_channel_and_error_type(client, auth, db, gate, monkeypatch, caplog):
+  channel = _add(client, auth, SLACK)
+  target = channels.Target.of(db.get(models.NotificationChannel, channel["id"]))
+  secret_title, secret_note = "Private title 7f3a", "Private note 9c1e"
+
+  def fail(*args, **_kwargs):
+    # A database error carries the statement's parameters: the text itself.
+    raise RuntimeError(f"insert failed with {args!r}")
+
+  monkeypatch.setattr(channels, "record_outcome", fail)
+  monkeypatch.setattr(channels, "_add_activity", fail)
+  with caplog.at_level(logging.DEBUG, logger=channels.logger.name):
+    channels._record(target, channels.Message(
+      title=secret_title, body="Private body 2b8d", url=None,
+      notification_id="n1", source_type="app", source_id="1",
+    ), None)
+    channels._record_omission(target, 4, secret_note)
+
+  messages = [record.getMessage() for record in caplog.records]
+  assert messages == [
+    f"notification channel {channel['id'][:8]}: outcome not recorded (RuntimeError)",
+    f"notification channel {channel['id'][:8]}: omission not recorded (RuntimeError)",
+  ]
+  assert all(record.exc_info is None and record.exc_text is None for record in caplog.records)
+  for secret in (secret_title, secret_note, "Private body 2b8d", SLACK):
+    assert secret not in caplog.text

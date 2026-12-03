@@ -423,8 +423,9 @@ def _record(target: Target, message: Message, error: str | None) -> None:
     logger.warning("notification channel %s: %s", target.id[:8], error)
   try:
     record_outcome(target, message, error)
-  except Exception:
-    logger.exception("notification channel %s: outcome not recorded", target.id[:8])
+  except Exception as exc:
+    # No traceback: its frames and SQL parameters hold the message text.
+    logger.warning("notification channel %s: outcome not recorded (%s)", target.id[:8], type(exc).__name__)
 
 
 def _uncopied(count: int) -> str:
@@ -482,8 +483,9 @@ def _record_omission(target: Target, count: int, note: str | None) -> None:
     with SessionLocal() as db:
       _add_activity(db, target, "notification", f"{count} {noun} not copied", _clip(note, 300))
       db.commit()
-  except Exception:
-    logger.exception("notification channel %s: omission not recorded", target.id[:8])
+  except Exception as exc:
+    # No traceback: its frames and SQL parameters hold the note text.
+    logger.warning("notification channel %s: omission not recorded (%s)", target.id[:8], type(exc).__name__)
 
 
 def _count_overflow(queue: _ChannelQueue, apps: AppFilter) -> None:
@@ -545,7 +547,8 @@ def _send_step(channel_id: str) -> None:
 
 def send_later(selected: tuple[Selected, ...], message: Message) -> None:
   """Queue a copy for each channel; never waits on a service and never retries."""
-  # Keep only what a send can use, so a waiting copy has a fixed size.
+  # Clip the title and text exactly as every send and activity entry does, so
+  # a waiting copy's text is bounded. The link and ids are kept whole.
   message = replace(message, title=_clip(message.title, 200), body=_clip(message.body, _BODY_MAX) or None)
   for item in selected:
     with _LOCK:
