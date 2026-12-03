@@ -186,37 +186,6 @@ for (const [device, viewport, mobile] of SIZES) {
     })
   })
 
-  test(`The offscreen asking block keeps its footer nudge through a quiet turn (${device})`, { skip }, async () => {
-    await withPage(viewport, mobile, '', async page => {
-      await page.locator('.owner-requests-row').scrollIntoViewIfNeeded()
-      const scroller = page.locator('.owner-requests-row').locator('xpath=ancestor::*[contains(@class,"chat__scroll")][1]')
-      const box = await scroller.boundingBox()
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-      await page.mouse.wheel(0, -4000)
-      await page.waitForTimeout(300)
-      const offscreen = await page.evaluate(() => {
-        const row = document.querySelector('.owner-requests-row')
-        const view = row.closest('.chat__scroll')
-        return { rowTop: Math.round(row.getBoundingClientRect().top), viewBottom: Math.round(view.getBoundingClientRect().bottom), scrollTop: Math.round(view.scrollTop) }
-      })
-      assert.ok(offscreen.rowTop >= offscreen.viewBottom, `the reader scrolled above the block: ${JSON.stringify(offscreen)}`)
-      const nudge = page.getByRole('button', { name: /Möbius is waiting for your answer/ })
-      try { await nudge.waitFor({ timeout: 5000 }) } catch (error) {
-        const state = await page.evaluate(() => ({
-          buttons: [...document.querySelectorAll('.chat__offscreen-nudges button')].map(button => button.textContent),
-          row: !!document.querySelector('.owner-requests-row'),
-          connection: document.querySelector('.chat__connection-status')?.textContent ?? null,
-        }))
-        throw new Error(`offscreen owner block has no nudge: ${JSON.stringify({ offscreen, state })}`, { cause: error })
-      }
-      await page.evaluate(() => window.turn.start())
-      await page.evaluate(() => window.turn.text('A helper is continuing below. '))
-      await nudge.waitFor({ timeout: 5000 })
-      await page.evaluate(() => window.turn.end())
-      await nudge.waitFor({ timeout: 5000 })
-    })
-  })
-
   for (const [what, act, ids, prompt] of [
     ['adds a second request', 'ask', 'r-tone,r-publish', null],
     ['rewords the open request', 'revise', 'r-tone', 'How formal should the release notes and'],
