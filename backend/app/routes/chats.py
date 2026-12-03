@@ -4133,6 +4133,15 @@ def _require_same_access(
     })
 
 
+def _scoped_start_reply(chat_id: str, outcome: str, agent_access: dict | None) -> dict:
+  return {
+    "chat_id": chat_id,
+    "outcome": outcome,
+    "response": None,
+    "agent_access": agent_access,
+  }
+
+
 def _scope_cancelled(chat_id: str | None) -> HTTPException:
   return HTTPException(status_code=409, detail={
     "code": "scope_cancelled",
@@ -4172,6 +4181,9 @@ async def start_scoped_app_chat(
 
   app_id = principal.app_id
   chat_id: str | None = None
+  # Echoed like POST /api/app-chats, so the app can see the limit its chat
+  # runs under; an older Möbius omits it (and ignores agent_access).
+  agent_access: dict | None = None
   outcome = "failed"
   failure: str | None = None
   started_at = time.monotonic()
@@ -4188,9 +4200,10 @@ async def start_scoped_app_chat(
         raise _scope_cancelled(chat_id)
       if state in ("started", "pending"):
         _require_same_access(chat, body.agent_access, app_id, db)
+        agent_access = chat.agent_access
       if state == "started":
         outcome = "reused"
-        return {"chat_id": chat_id, "outcome": outcome, "response": None}
+        return _scoped_start_reply(chat_id, outcome, agent_access)
       if state == "absent":
         # The chat and its scope binding commit together, so no admitted chat
         # can exist without the identity that keeps it the scope's only one.
@@ -4202,6 +4215,7 @@ async def start_scoped_app_chat(
           db,
         )
         chat_id = chat.id
+        agent_access = chat.agent_access
         db.add(models.AppChatScopeStart(
           app_id=app_id, scope=body.scope, chat_id=chat_id,
         ))
@@ -4230,7 +4244,7 @@ async def start_scoped_app_chat(
           },
         )
       outcome = "started"
-      return {"chat_id": chat_id, "outcome": outcome, "response": None}
+      return _scoped_start_reply(chat_id, outcome, agent_access)
   except HTTPException:
     failure = failure or "request_rejected"
     raise
@@ -4239,7 +4253,7 @@ async def start_scoped_app_chat(
       # An earlier /start command for this scope, still queued when its
       # request timed out, admitted the first turn before this retry's did.
       outcome = "reused"
-      return {"chat_id": chat_id, "outcome": outcome, "response": None}
+      return _scoped_start_reply(chat_id, outcome, agent_access)
     outcome = "cancelled"
     failure = "scope_cancelled"
     raise _scope_cancelled(chat_id)

@@ -1554,8 +1554,8 @@ the app's permission popup, and Möbius enforces it outside the agent:
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.
-- **One chat with less reach.** `POST /api/app-chats/start` (and
-  `POST /api/app-chats`) take an optional
+- **One chat with less reach.** `POST /api/app-chats` and
+  `POST /api/app-chats/start` take an optional
   `agent_access: {"scope": "tools|read|edit", "allow_tools": [...]}` that
   confines that one chat, and its helpers, to less than the app's own scope.
   An app with several kinds of requester uses it, for example a chat bridge
@@ -1564,6 +1564,19 @@ the app's permission popup, and Möbius enforces it outside the agent:
   the chat is created, and a reused scope asked for different access answers
   409 `access_mismatch`. Use a new scope for new access: a narrower agent
   never inherits a wider chat's transcript.
+- **Start a confined chat in two steps.** A Möbius older than this feature
+  ignores `agent_access` and runs the chat with the app's own access, and an
+  app can be installed on any Möbius version. So `/start` with
+  `agent_access` alone would send the first turn at full access there. This
+  sequence is required whenever the app may run on an older Möbius:
+  1. `POST /api/app-chats` with the `scope` and `agent_access`, and no message.
+  2. Check that the response's `agent_access` has the `scope` you asked for.
+     **If it is missing or `null`, do not send the turn**: this Möbius cannot
+     confine the chat. Tell the requester it needs a Möbius update; never fall
+     back to an unconfined chat.
+  3. `POST /api/app-chats/start` with the same `scope`, `agent_access` and the
+     first message. It sends the turn into that chat and echoes its
+     `agent_access` too.
 
 ---
 
