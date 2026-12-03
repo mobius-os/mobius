@@ -40,6 +40,7 @@ from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control, get_owner_principal,
   is_installation_owner_control, Principal, reject_cross_site,
+  require_owner_or_full_access_control,
 )
 from app.platform_update import (
   PlatformApplyResult, PlatformConflictResolverChatOut, PlatformStatus,
@@ -130,7 +131,7 @@ class PlatformApplyIn(BaseModel):
   )
 
 
-async def _owner_status(read_status, *, stall: bool = True, **kwargs) -> PlatformStatus:
+async def _owner_status(read_status, *, principal: Principal, stall: bool = True, **kwargs) -> PlatformStatus:
   """Status for Settings: Cancel is offered only when cancelling can succeed,
   decided before the stall view, whose actions depend on it.
 
@@ -139,11 +140,19 @@ async def _owner_status(read_status, *, stall: bool = True, **kwargs) -> Platfor
   """
   status = await asyncio.to_thread(read_status, **kwargs)
   pending = status.get("unfinished_update")
-  if (
-    pending and pending["cancellable"]
-    and await deployment_control.cancel_blocked_by_replacement(pending.get("cancel_episode"))
-  ):
-    status["unfinished_update"] = {**pending, "cancellable": False}
+  if pending and pending["cancellable"]:
+    try:
+      await asyncio.to_thread(require_owner_or_full_access_control, principal)
+      blocked = await deployment_control.cancel_blocked_by_replacement(
+        pending.get("cancel_episode"),
+        allow_railway_cancel=is_installation_owner_control(principal),
+      )
+    except HTTPException as exc:
+      if exc.status_code != 403:
+        raise
+      blocked = True
+    if blocked:
+      status["unfinished_update"] = {**pending, "cancellable": False}
   if not stall:
     return status
 
@@ -156,7 +165,7 @@ async def _owner_status(read_status, *, stall: bool = True, **kwargs) -> Platfor
 
 @router.get("/status")
 async def get_platform_status(
-  _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_owner_principal),
 ) -> PlatformStatus:
   """Read-only update availability for Settings. Railway resolves its published
   GHCR release identity; self-hosting remains a cheap local read. A managed
@@ -171,9 +180,9 @@ async def get_platform_status(
     if platform_activation.deployment_kind() == "railway":
       release = await deployment_control.latest_official_release()
       return await _owner_status(
-        platform_update.platform_status, target_sha=release["build_sha"],
+        platform_update.platform_status, principal=principal, target_sha=release["build_sha"],
       )
-    return await _owner_status(platform_update.platform_status)
+    return await _owner_status(platform_update.platform_status, principal=principal)
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code,
@@ -192,7 +201,7 @@ async def get_platform_status(
 
 @router.post("/check", dependencies=[Depends(reject_cross_site)])
 async def check_platform_updates(
-  _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_owner_principal),
 ) -> PlatformStatus:
   """Owner-triggered "Check for updates": fetch origin, then return the fresh
   availability. `GET /status` is fetch-free (cheap), so this is the on-demand
@@ -202,10 +211,10 @@ async def check_platform_updates(
     if platform_activation.deployment_kind() == "railway":
       release = await deployment_control.latest_official_release()
       return await _owner_status(
-        platform_update.check_for_updates, stall=False,
+        platform_update.check_for_updates, principal=principal, stall=False,
         target_sha=release["build_sha"],
       )
-    return await _owner_status(platform_update.check_for_updates, stall=False)
+    return await _owner_status(platform_update.check_for_updates, principal=principal, stall=False)
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code,

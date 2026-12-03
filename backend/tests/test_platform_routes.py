@@ -477,7 +477,8 @@ def test_status_offers_cancel_only_when_no_cancel_blocked_by_replacement(
 
   may_run = [True]
 
-  async def cancel_blocked_by_replacement(_episode):
+  async def cancel_blocked_by_replacement(_episode, *, allow_railway_cancel):
+    assert allow_railway_cancel is True
     return may_run[0]
 
   monkeypatch.setattr(

@@ -29,9 +29,11 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
     ? activationTarget : null
   const replacement = !maintenance && !rollbackTarget && !installedBlocker && !restartTarget
     ? replacementRepairIdentity(evidence.replacement) : null
+  const restartEpisode = restartTarget ? platform?.unfinished_update?.restart_episode : null
   const legacyFingerprint = platformUpdateRepairFingerprint(evidence)
   const fingerprint = maintenance
     ? errorRecoveryFingerprint('platform-restart-diagnosis', JSON.stringify([evidence.installed_release, error]))
+    : restartEpisode ? errorRecoveryFingerprint('platform-update-restart', restartEpisode)
     : rollbackTarget
     ? errorRecoveryFingerprint('platform-update', JSON.stringify({ rollbackTarget }))
     : installedBlocker ? errorRecoveryFingerprint('platform-update', JSON.stringify({
@@ -47,7 +49,7 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
     // A transient error is only the blocker when there is no independently
     // actionable rollback, activation requirement, or replacement failure.
     failure: !rollbackTarget && !installedBlocker && !replacement && (error || errorCode) ? failure : null,
-    preview: review, replacementRecovery, replacement, targetSha, operation,
+    preview: review, replacementRecovery, replacement, targetSha, operation, restartEpisode,
     kind: maintenance || restartTarget ? 'restart'
       : !rollbackTarget && !installedBlocker && (reviewedUpdateUsesContainerRebuild(review) || replacement) ? 'rebuild' : 'apply',
   }
@@ -59,7 +61,7 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
   const admissionPending = !!pendingRepairs?.has(fingerprint)
   const { repair, repairActive, attempt } = useAgentRepair({
     surfaceKey: `platform-update:${fingerprint}`, legacySurfaceKey: 'platform-update',
-    legacyFingerprint: !maintenance && compatibleLegacy ? legacyFingerprint : null, fingerprint, admissionPending,
+    legacyFingerprint: !maintenance && !restartEpisode && compatibleLegacy ? legacyFingerprint : null, fingerprint, admissionPending,
     prompt: buildPlatformUpdateRepairPrompt(rollbackTarget ? { ...evidence, rollback_target: rollbackTarget }
       : installedBlocker ? { ...evidence, installed_release: installedBlocker, replacement: null } : evidence, targetSha ?? null),
   })

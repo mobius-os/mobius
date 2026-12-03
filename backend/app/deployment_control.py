@@ -861,16 +861,17 @@ async def _cancel_binding_selection(episode: str | None) -> tuple[dict | None, s
   return await asyncio.to_thread(_bound_operation), None
 
 
-async def cancel_blocked_by_replacement(episode: str | None = None) -> bool:
-  """Read-only availability. A stranded handoff stays bound until Cancel wins."""
+async def cancel_blocked_by_replacement(
+  episode: str | None = None, *, allow_railway_cancel: bool = False,
+) -> bool:
+  """Read-only availability uses the same policy as dispatch."""
   try:
-    operation, nonce = await _cancel_binding_selection(episode)
-  except platform_update.PlatformUpdateError:
+    await _cancel_replacement_evidence(episode, allow_railway_cancel=allow_railway_cancel)
+  except (DeploymentControlError, platform_update.PlatformUpdateError):
     return True
-  if operation is None:
-    return False
-  disposition = await _binding_disposition(operation)
-  return disposition != "ended" and not (disposition == "conditional_cancel" and nonce)
+  return False
+
+
 async def _replacement_state_for_source_write() -> str:
   status = await read_rebuild_status()
   if (not status["supported"] and status.get("deployment") == "self_hosted"
@@ -905,17 +906,14 @@ def ensure_local_source_apply_allowed() -> None:
     _require_source_apply_idle(_read_host_status().get("state", "idle"))
 
 
-async def ended_operation_for_cancel(
-  episode: str | None = None, *, allow_railway_cancel: bool = False,
-) -> dict | None:
-  """Return exact end proof for a local discard.
+async def _cancel_replacement_evidence(
+  episode: str | None, *, allow_railway_cancel: bool,
+) -> tuple[dict | None, str | None]:
+  """The binding and any still-needed Railway proof admitted for this actor.
 
-  Only installation-owner authority permits asking Railway to end the
-  handoff. Otherwise observe only. Local discard rechecks the exact proof
-  and candidate under the source lock.
+  An unbound local discard needs no provider write. Still require status
+  evidence that no old, unbound replacement is active or unresolved.
   """
-  # Do not discard an active or unresolved transaction even if its old
-  # prepared record did not yet record an operation binding.
   state = await _replacement_state_for_source_write()
   if state in (_ACTIVE_STATES | _UNRESOLVED_STATES):
     raise DeploymentControlError(
@@ -927,18 +925,30 @@ async def ended_operation_for_cancel(
     )
   operation, nonce = await _cancel_binding_selection(episode)
   if operation is None:
-    return None
+    return None, None
   disposition = await _binding_disposition(operation)
   if disposition == "ended":
-    return operation
+    return operation, None
   if disposition != "conditional_cancel" or not nonce:
-    return None
+    raise platform_update.PlatformUpdateError("update_operation_bound")
   if not allow_railway_cancel:
     raise DeploymentControlError(
       "railway_cancel_owner_required",
       "Only the installation owner can ask Railway to cancel this update.",
       status_code=403,
     )
+  return operation, nonce
+
+
+async def ended_operation_for_cancel(
+  episode: str | None = None, *, allow_railway_cancel: bool = False,
+) -> dict | None:
+  """Return exact end proof; the local discard rechecks it under the lock."""
+  operation, nonce = await _cancel_replacement_evidence(
+    episode, allow_railway_cancel=allow_railway_cancel,
+  )
+  if not operation or not nonce:
+    return operation
   try:
     raw = await asyncio.to_thread(_managed_request, "POST", "cancel", {
       "operation_id": operation["id"], "handoff_nonce": nonce,

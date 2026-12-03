@@ -200,7 +200,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const [reconnect, setReconnect] = useState(null)
   const [slow, setSlow] = useState(false)
   const [failedUpdate, setFailedUpdate] = useState(null)
-  const [refusedRestartTarget, setRefusedRestartTarget] = useState(null)
+  const [refusedRestartEpisode, setRefusedRestartEpisode] = useState(null)
   const [repair, setRepair] = useState(readRepairLink)
   const [pendingRepairs, setPendingRepairs] = useState(() => new Set(pendingRepairAdmissions))
   const [unavailableChatId, setUnavailableChatId] = useState(null)
@@ -227,7 +227,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   const rebuildRead = useRef(0)
   const busy = phase !== 'idle' || rebuildIsActive(rebuild) || !!reconnect
   const clearError = useCallback(() => {
-    publishFailure(null); setFailedUpdate(null); setRefusedRestartTarget(null)
+    publishFailure(null); setFailedUpdate(null); setRefusedRestartEpisode(null)
   }, [publishFailure])
 
   const refreshPlatform = useCallback(async ({ preserveCurrentOnFailure = false } = {}) => {
@@ -307,6 +307,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       && !source.activation?.required_actions?.length
       && context.targetSha && [source.installed_release_sha, source.contained_upstream_sha].includes(context.targetSha)) return 'changed'
     if (context?.failure && context.failure !== latestFailure.current) return 'changed'
+    if (context?.restartEpisode && context.restartEpisode !== source?.unfinished_update?.restart_episode) return 'changed'
     if (context?.stage !== undefined && (!context.stage || context.stage !== updateRepairStage(source))) return 'changed'
     if (context?.targetSha && observedTarget(source, replacement, context.operation) !== context.targetSha) return 'changed'
     return null
@@ -524,8 +525,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         publishPlatform(body)
         cachePlatform(body)
         const finish = body?.unfinished_update
-        if (!refusedRestartTarget || finish?.stage !== 'finish' || finish.action !== 'restart'
-          || finish.target_sha !== refusedRestartTarget || body.restart_blocker === null) clearError()
+        if (!refusedRestartEpisode || finish?.stage !== 'finish' || finish.action !== 'restart'
+          || finish.restart_episode !== refusedRestartEpisode || body.restart_blocker === null) clearError()
         // A clear package check restores the explicit retry, not proof the
         // source startup preflight will pass; Restart still runs that check.
         return body
@@ -653,7 +654,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         setPhase('idle')
       } else {
         const finish = platform?.unfinished_update
-        if (episode && finish?.restart_episode === episode) setRefusedRestartTarget(finish.target_sha)
+        if (episode && finish?.restart_episode === episode) setRefusedRestartEpisode(episode)
         setPhase('idle')
       }
     } finally { pending.current = false }
@@ -851,10 +852,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     && platform.installed_release_sha === finish.target_sha
   const currentRepairPreview = !appliedBeforeReplacement && repairPreview?.target_sha
     && currentTarget === repairPreview.target_sha ? repairPreview : null
-  const restartRefused = !!(refusedRestartTarget && finish?.stage === 'finish'
-    && finish.action === 'restart' && finish.target_sha === refusedRestartTarget)
+  const restartRefused = !!(refusedRestartEpisode && finish?.stage === 'finish'
+    && finish.action === 'restart' && finish.restart_episode === refusedRestartEpisode)
   const obsoleteReviewError = appliedBeforeReplacement
-    || !!(refusedRestartTarget && !restartRefused)
+    || !!(refusedRestartEpisode && !restartRefused)
     || !!(failedUpdate && currentTarget && currentTarget !== failedUpdate.preview.target_sha)
 
   return {

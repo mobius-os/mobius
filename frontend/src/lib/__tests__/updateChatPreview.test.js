@@ -1663,6 +1663,29 @@ test('an exact Finish refusal returns to current Updates without waiting for a b
   assert.deepEqual(calls.filter(path => path.includes('/restart')), [`/platform/restart?restart_episode=${prior}`])
 })
 
+test('a refused update restart cannot hide a new preparation of the same release', async () => {
+  const prior = '9'.repeat(64)
+  const next = '8'.repeat(64)
+  const finish = restart_episode => ({
+    state: 'restart_needed', installed_release_sha: reviewedTarget,
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget, restart_episode },
+  })
+  const { update, button, setPlatform } = controllerFixture(finish(prior))
+  await act(async () => {})
+  click(button('Restart to finish'))
+  await act(() => new Promise(resolve => setTimeout(resolve, 530)))
+  click(button('Confirm restart'))
+  await act(async () => {})
+  assert.ok(button('Ask Möbius'))
+  assert.ok(update().restartRefused)
+  setPlatform(finish(next))
+  await act(async () => { await update().refreshUpdateStatus() })
+  assert.ok(button('Restart to finish'))
+  assert.equal(button('Ask Möbius'), undefined)
+  assert.equal(update().restartRefused, false)
+})
+
 test('a pinned restart refusal offers scoped repair rather than hiding the new error', async () => {
   const { view, settings, button, calls, sentRepairs, setPlatform } = controllerFixture({
     state: 'restart_needed', installed_release_sha: reviewedTarget,

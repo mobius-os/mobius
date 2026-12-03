@@ -2152,14 +2152,14 @@ async def test_cancel_cannot_get_end_proof_between_host_binding_and_queue_public
     assert not (inbox / "request.json").exists()
     operation = updater.read_prepared_update()["operation"]
     episode = updater.unfinished_update(tmp_path)["cancel_episode"]
-    ended = await dc.ended_operation_for_cancel()
-    assert ended is None
+    with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+      await dc.ended_operation_for_cancel()
   finally:
     allow_publish.set()
     await dispatch
 
   with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
-    updater.cancel_unfinished_update(tmp_path, cancel_episode=episode, ended_operation=ended)
+    updater.cancel_unfinished_update(tmp_path, cancel_episode=episode)
   assert updater.read_prepared_update()["operation"] == operation
   assert json.loads((inbox / "request.json").read_text(encoding="utf-8"))["nonce"] == operation["id"]
 
@@ -2229,7 +2229,8 @@ async def test_railway_cancel_cannot_end_a_bound_handoff_before_start(tmp_path, 
   # Even after local ownership is released, it cannot prove the binding ended.
   assert dc._managed_handoff is None
   assert (await dc.read_rebuild_status())["state"] == "idle"
-  assert await dc.ended_operation_for_cancel() is None
+  with pytest.raises(dc.platform_update.PlatformUpdateError, match="update_operation_bound"):
+    await dc.ended_operation_for_cancel()
 
 
 @pytest.mark.asyncio
@@ -2268,7 +2269,8 @@ async def test_stranded_railway_cancel_requires_the_exact_provider_confirmation(
     }
 
   monkeypatch.setattr(dc, "_managed_request", managed_request)
-  assert not await dc.cancel_blocked_by_replacement(episode)
+  assert not await dc.cancel_blocked_by_replacement(episode, allow_railway_cancel=True)
+  assert await dc.cancel_blocked_by_replacement(episode)
   assert calls == []  # reading Settings must never cancel a replacement
   with pytest.raises(updater.PlatformUpdateError, match="update_candidate_changed"):
     await dc.ended_operation_for_cancel("0" * 64)
@@ -2321,7 +2323,8 @@ async def test_railway_cancel_requires_terminal_evidence_for_its_bound_operation
 
   monkeypatch.setattr(dc, "_managed_request", managed_request)
   assert await dc.cancel_blocked_by_replacement(episode)
-  assert await dc.ended_operation_for_cancel(episode) is None
+  with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+    await dc.ended_operation_for_cancel(episode)
   assert updater.read_prepared_update()["operation"] == operation
 
 
@@ -2393,7 +2396,8 @@ async def test_stranded_railway_cancel_never_guesses_when_old_binding_has_no_pro
 
   monkeypatch.setattr(dc, "_managed_request", managed_request)
   assert await dc.cancel_blocked_by_replacement(episode)
-  assert await dc.ended_operation_for_cancel(episode) is None
+  with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+    await dc.ended_operation_for_cancel(episode)
   assert updater.read_prepared_update()["operation"] == operation
 
 
@@ -2733,6 +2737,26 @@ def test_a_host_binding_ends_only_with_proof_the_request_cannot_run(
 
 
 @pytest.mark.asyncio
+async def test_local_cancel_is_hidden_when_legacy_replacement_cannot_be_ruled_out(monkeypatch):
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  async def idle():
+    return "idle"
+
+  monkeypatch.setattr(dc, "_replacement_state_for_source_write", idle)
+  assert not await dc.cancel_blocked_by_replacement()
+  assert await dc.ended_operation_for_cancel() is None
+
+  async def unavailable():
+    raise dc.DeploymentControlError("controller_unavailable", "Unavailable in this test.")
+
+  monkeypatch.setattr(dc, "_replacement_state_for_source_write", unavailable)
+  assert await dc.cancel_blocked_by_replacement()
+  with pytest.raises(dc.DeploymentControlError) as refused:
+    await dc.ended_operation_for_cancel()
+  assert refused.value.code == "controller_unavailable"
+
+
+@pytest.mark.asyncio
 async def test_a_bound_replacement_may_run_until_its_end_is_proven(
   tmp_path, monkeypatch,
 ):
@@ -2771,5 +2795,6 @@ async def test_seeing_nothing_running_does_not_release_a_host_binding(
 
   monkeypatch.setattr(dc, "read_rebuild_status", _idle_host_status)
 
-  assert await dc.ended_operation_for_cancel() is None
+  with pytest.raises(dc.platform_update.PlatformUpdateError, match="update_operation_bound"):
+    await dc.ended_operation_for_cancel()
   assert bound_operations == []
