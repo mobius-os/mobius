@@ -831,6 +831,10 @@ def system_prompt(
       f" Its stored data is at $API_BASE_URL/api/storage/apps/{app_id}/<key>, "
       "with the bearer in $AGENT_TOKEN."
     )
+  reach += (
+    f" Files attached to this chat's messages are in {room.uploads}, which "
+    "you can read but not change."
+  )
   prompt = (
     f'You are an AI agent of the Möbius app "{app_name}", with '
     f"{role.spec.label} access. {reach} {web_sentence(room)} Other apps, the "
