@@ -7433,8 +7433,7 @@ def _platform_conflict_resolver_resume_message(flag: dict) -> str:
   )
 
 
-# Shared by every agent the owner asks to unblock an update: the owner's request
-# covers finishing that exact update, through the same controls Settings uses.
+# Dedicated conflict resolvers can finish only their exact prepared answer.
 FINISH_UPDATE_INSTRUCTIONS = (
   "finish this same update yourself; the owner's request to resolve it "
   "covers that. Read `mapi '/api/platform/update-preview?intent=finish'`: it "
@@ -7538,8 +7537,9 @@ def _platform_conflict_resolver_message(
       + "It merges your answer into the live checkout with the normal build "
       "and import checks. If `result` is `conflict`, newer live edits "
       "overlap your answer; resolve the fresh markers and finish again. When "
-      "it is `updated`, request a restart so the server loads the merged "
-      "edits."
+      "it is `updated`, direct the owner to Settings → Updates to review "
+      "and confirm the restart that loads these edits. Do not create a Restart "
+      "card from this chat."
     )
   if overlay and overlay.get("mode") == "net":
     opening = (

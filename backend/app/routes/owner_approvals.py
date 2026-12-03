@@ -20,7 +20,7 @@ from app import transcript_rows
 from app import chat_queue, key_request_cards, key_vault, models, questions, secure_inputs
 from app.chat_event_sink import get_active_sink
 from app.database import get_db
-from app.deps import Principal, get_agent_run_principal, reject_cross_site
+from app.deps import Principal, get_agent_run_principal, reject_cross_site, require_update_repair_dispatch
 from app.owner_input import publish_owner_input_changed
 from app.resource_access import get_active_chat_for_principal
 from app.agent_work_claims import claim_work
@@ -273,7 +273,10 @@ async def request_restart(
   principal: Principal = Depends(get_agent_run_principal),
   db: Session = Depends(get_db),
 ):
-  """Save one platform-owned Restart card. Pressing it always restarts."""
+  """Save one platform-owned Restart card for a normal activation."""
+  if principal.chat_id != chat_id:
+    raise HTTPException(status_code=403, detail="Agent run belongs to another chat.")
+  require_update_repair_dispatch(db, chat_id)
   from app import restart_ledger
   from app.platform_restart import (
     CONDITION_VERSION,

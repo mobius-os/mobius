@@ -790,6 +790,36 @@ def test_resolver_cannot_dispatch_ordinary_update_actions(
     assert response.json()["detail"]["code"] == "confirm_update_in_settings"
 
 
+@pytest.mark.parametrize("opening", [
+  {"content": "Help me resolve this Möbius update blocker while preserving my local work.\n"
+              "Diagnose the current blocker."},
+  {"kind": "platform_update_resolver", "content": "Finish the bound update."},
+])
+def test_repair_chat_cannot_hand_off_a_different_update(
+  client, auth, db, monkeypatch, opening,
+):
+  headers = _resolver_agent_headers(db, "previous-repair", opening)
+
+  def must_not_prepare(*_args, **_kwargs):
+    pytest.fail("A repair chat may not authorize a new update attempt.")
+
+  for name in (
+    "park_update_for_agent", "create_platform_conflict_resolver_chat",
+    "resume_platform_conflict_resolver",
+  ):
+    monkeypatch.setattr(platform_update, name, must_not_prepare)
+
+  expected = {"target_sha": "b" * 40, "resolver_episode": "c" * 64}
+  for path, body in [
+    ("/api/platform/park-for-agent", _REVIEWED_REBUILD),
+    ("/api/platform/conflict-resolver-chat", expected),
+    ("/api/platform/conflict-resolver-chat", {**expected, "resume": True}),
+  ]:
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == 409, (path, response.text)
+    assert response.json()["detail"]["code"] == "confirm_update_in_settings"
+
+
 def test_overlay_finish_admission_uses_the_authenticated_resolver_chat(client, auth, db, monkeypatch):
   headers = _resolver_agent_headers(db, "resolver-agent", {"content": "Finish the bound update."})
 

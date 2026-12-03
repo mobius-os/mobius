@@ -1420,6 +1420,11 @@ def test_finishing_a_late_edit_conflict_records_the_restart_that_loads_it(
   origin, platform = clone_env
   booted, _worktree = _resolvable_late_conflict(platform, origin)
 
+  flag = pu._read_conflict_flag()
+  message = pu._platform_conflict_resolver_message(flag["upstream"], flag["paths"], flag["overlay"])
+  assert "Settings → Updates to review and confirm the restart" in message
+  assert "Do not create a Restart card from this chat" in message
+
   assert pu.continue_platform_overlay_update(platform) == "updated"
 
   marker = pu._read_activation_marker()

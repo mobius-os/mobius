@@ -412,7 +412,9 @@ async def rebuild_reviewed_platform_update(
     ) from exc
 
 
-@router.post("/park-for-agent", dependencies=[Depends(reject_cross_site)])
+@router.post("/park-for-agent", dependencies=[
+  Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair),
+])
 async def park_platform_update_for_agent(
   request: PlatformApplyIn,
   _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
@@ -534,7 +536,9 @@ class ConflictResolverChatIn(BaseModel):
   agent: UpdateAgentChoice | None = None
 
 
-@router.post("/conflict-resolver-chat", dependencies=[Depends(reject_cross_site)])
+@router.post("/conflict-resolver-chat", dependencies=[
+  Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair),
+])
 async def create_platform_conflict_resolver_chat(
   request: ConflictResolverChatIn,
   db: Session = Depends(get_db),

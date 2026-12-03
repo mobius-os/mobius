@@ -864,11 +864,13 @@ def get_owner_principal(principal: Principal = Depends(get_principal)) -> Princi
   return principal
 
 
-def _require_update_repair_dispatch(db: Session, principal: Principal, *, bound_finish: bool) -> None:
+def require_update_repair_dispatch(
+  db: Session, chat_id: str | None, *, bound_finish: bool = False,
+) -> None:
   from app import platform_update
 
   if platform_update.update_repair_requires_settings_confirmation(
-    db, principal.chat_id, bound_finish=bound_finish,
+    db, chat_id, bound_finish=bound_finish,
   ):
     raise HTTPException(status_code=409, detail={
       "code": "confirm_update_in_settings",
@@ -882,7 +884,7 @@ def require_settings_update_confirmation_for_repair(
   db: Session = Depends(get_db),
 ) -> None:
   """Update repair chats cannot dispatch ordinary Apply or Restart."""
-  _require_update_repair_dispatch(db, principal, bound_finish=False)
+  require_update_repair_dispatch(db, principal.chat_id)
 
 
 def require_bound_finish_for_update_repair(
@@ -890,7 +892,7 @@ def require_bound_finish_for_update_repair(
   db: Session = Depends(get_db),
 ) -> None:
   """Allow only dedicated resolvers to enter their exact Finish gates."""
-  _require_update_repair_dispatch(db, principal, bound_finish=True)
+  require_update_repair_dispatch(db, principal.chat_id, bound_finish=True)
 
 
 def get_current_owner_for_lifecycle_control(
