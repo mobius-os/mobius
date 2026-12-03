@@ -88,7 +88,7 @@ from app.goal_plans import presented_goal, presented_deferred_goals, presented_d
 from app.helper_transcripts import read_helper_conversation
 from app.memory_observability import record_memory_checkpoint_once
 from app.owner_input import OwnerInputKind
-from app.update_chat import SETTINGS_UPDATE_REPAIR_KEY
+from app.update_chat import PLATFORM_RESOLVER_KEY, SETTINGS_UPDATE_REPAIR_KEY
 from app.deps import (
   Principal, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control,
@@ -1812,7 +1812,8 @@ async def patch_chat(
       # attached to an update resolver or an auto-filed Goal chat.
       existing = _coerce_agent_settings(chat.agent_settings_json)
       lifecycle = {key: existing[key] for key in (
-        "_app_update_resolver_batch", "archive_on_goal_complete", SETTINGS_UPDATE_REPAIR_KEY,
+        "_app_update_resolver_batch", "archive_on_goal_complete",
+        PLATFORM_RESOLVER_KEY, SETTINGS_UPDATE_REPAIR_KEY,
       ) if key in existing}
       snapshot = providers.snapshot_chat_agent_settings(
         data_dir,

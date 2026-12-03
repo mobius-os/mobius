@@ -39,8 +39,9 @@ from app.database import SessionLocal, get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control, get_owner_principal,
-  is_installation_owner_control, Principal, reject_cross_site,
-  require_owner_or_full_access_control, require_settings_update_confirmation_for_repair,
+  is_installation_owner_control, is_owner_input_principal, Principal, reject_cross_site,
+  require_bound_finish_for_update_repair, require_owner_or_full_access_control,
+  require_settings_update_confirmation_for_repair,
 )
 from app.platform_update import (
   PlatformApplyResult, PlatformConflictResolverChatOut, PlatformStatus,
@@ -134,6 +135,12 @@ class PlatformApplyIn(BaseModel):
   )
 
 
+def _can_cancel_on_railway(principal: Principal) -> bool:
+  # Unlike inspecting or discarding local state, outbound Cancel spends the
+  # installation's handoff credential. An owner's agent is not owner input.
+  return is_installation_owner_control(principal) and is_owner_input_principal(principal)
+
+
 async def _owner_status(read_status, *, principal: Principal, stall: bool = True, **kwargs) -> PlatformStatus:
   """Status for Settings: Cancel is offered only when cancelling can succeed,
   decided before the stall view, whose actions depend on it.
@@ -148,7 +155,7 @@ async def _owner_status(read_status, *, principal: Principal, stall: bool = True
       await asyncio.to_thread(require_owner_or_full_access_control, principal)
       blocked = await deployment_control.cancel_blocked_by_replacement(
         pending.get("cancel_episode"),
-        allow_railway_cancel=is_installation_owner_control(principal),
+        allow_railway_cancel=_can_cancel_on_railway(principal),
       )
     except HTTPException as exc:
       if exc.status_code != 403:
@@ -352,7 +359,7 @@ async def apply_platform_update(
 
 @router.post(
   "/rebuild",
-  dependencies=[Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair)],
+  dependencies=[Depends(reject_cross_site), Depends(require_bound_finish_for_update_repair)],
   status_code=202,
 )
 async def rebuild_reviewed_platform_update(
@@ -385,7 +392,8 @@ async def rebuild_reviewed_platform_update(
       "code": "controller_auth_unavailable",
       "message": "The Host controller credential could not be refreshed.",
     }) from exc
-  resolver_chat_id = principal.chat_id if platform_update.is_platform_resolver_chat(db, principal.chat_id) else None
+  lane = platform_update.update_repair_chat_lane(db, principal.chat_id)
+  resolver_chat_id = principal.chat_id if lane == "resolver" else None
   try:
     return await deployment_control.request_reviewed_rebuild(
       db=db,
@@ -439,7 +447,7 @@ async def cancel_unfinished_platform_update(
       await asyncio.to_thread(platform_update.cancel_unfinished_update, legacy_episode=legacy_episode)
     elif legacy_episode is None and cancel_episode:
       ended_operation = await deployment_control.ended_operation_for_cancel(
-        cancel_episode, allow_railway_cancel=is_installation_owner_control(principal),
+        cancel_episode, allow_railway_cancel=_can_cancel_on_railway(principal),
       )
       await asyncio.to_thread(
         platform_update.cancel_unfinished_update,
@@ -484,7 +492,7 @@ class PlatformOverlayFinishIn(BaseModel):
 
 @router.post(
   "/overlay-finish",
-  dependencies=[Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair)],
+  dependencies=[Depends(reject_cross_site), Depends(require_bound_finish_for_update_repair)],
   status_code=202,
 )
 async def finish_platform_overlay_update(

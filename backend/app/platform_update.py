@@ -7613,51 +7613,57 @@ def _conflict_units_guidance(overlay: dict) -> str:
 _PLATFORM_RESOLVER_MESSAGE_KIND = "platform_update_resolver"
 
 
-def _update_chat_opening(db: Session, chat_id: str | None) -> dict:
-  if not chat_id:
-    return {}
-  from app import transcript_rows
+def update_repair_chat_lane(
+  db: Session, chat_id: str | None,
+) -> Literal["settings", "resolver"] | None:
+  """Classify a repair's permitted path, including pre-marker transcripts.
 
-  opening = transcript_rows.at(db, chat_id, 0)
-  return opening if isinstance(opening, dict) and opening.get("role") == "user" else {}
-
-
-def is_generic_platform_repair_chat(db: Session, chat_id: str | None) -> bool:
-  """Recognize the generated Settings repair request, including older chats.
-
-  New repairs keep their restriction independently of transcript changes.
-  The recognized older opening only restricts; it cannot grant authority.
+  Neither tag nor opening grants authority. A resolver must still prove
+  under the reconciliation lock that it owns the preparation it will finish.
   """
   if not chat_id:
-    return False
-  from app import models
-  from app.update_chat import SETTINGS_UPDATE_REPAIR_KEY
+    return None
+  from app import models, transcript_rows
+  from app.update_chat import PLATFORM_RESOLVER_KEY, SETTINGS_UPDATE_REPAIR_KEY
 
   settings = db.query(models.Chat.agent_settings_json).filter(models.Chat.id == chat_id).scalar()
-  if isinstance(settings, dict) and settings.get(SETTINGS_UPDATE_REPAIR_KEY) is True:
-    return True
-  content = _update_chat_opening(db, chat_id).get("content")
-  return isinstance(content, str) and content.removeprefix("/goal ").startswith(
-    "Help me resolve this Möbius update blocker while preserving my local work.\n"
-  )
-
-
-def is_platform_resolver_chat(db: Session, chat_id: str | None) -> bool:
-  """Recognize the resolver lane, including chats started before it was tagged.
-
-  The old generated opening can only narrow a caller's actions. It never
-  grants authority; the prepared record must still prove the same chat.
-  """
-  opening = _update_chat_opening(db, chat_id)
+  if isinstance(settings, dict):
+    if settings.get(SETTINGS_UPDATE_REPAIR_KEY) is True:
+      return "settings"
+    if settings.get(PLATFORM_RESOLVER_KEY) is True:
+      return "resolver"
+  opening = transcript_rows.at(db, chat_id, 0)
+  if not isinstance(opening, dict) or opening.get("role") != "user":
+    return None
   if opening.get("kind") == _PLATFORM_RESOLVER_MESSAGE_KIND:
-    return True
+    return "resolver"
   content = opening.get("content")
-  return isinstance(content, str) and content.startswith((
+  if not isinstance(content, str):
+    return None
+  if content.removeprefix("/goal ").startswith(
+    "Help me resolve this Möbius update blocker while preserving my local work.\n"
+  ):
+    return "settings"
+  if content.startswith((
     "The platform update compared the final local source with the reviewed upstream source once.",
     "The owner asked you to finish a platform update that was predicted to overlap local changes.",
     "Möbius just finished a platform update. Edits made on the previous version",
     "This platform update conflict was recorded by an older updater ",
-  ))
+  )):
+    return "resolver"
+  return None
+
+
+SETTINGS_UPDATE_CONFIRMATION_MESSAGE = "Review and confirm this update in Settings → Updates."
+
+
+def update_repair_requires_settings_confirmation(
+  db: Session, chat_id: str | None, *, bound_finish: bool = False,
+) -> bool:
+  """Generic repairs only diagnose. A resolver may enter exact Finish gates,
+  which independently prove that the chat owns the current preparation."""
+  lane = update_repair_chat_lane(db, chat_id)
+  return lane == "settings" or (lane == "resolver" and not bound_finish)
 
 
 async def spawn_platform_conflict_chat(
@@ -7694,7 +7700,8 @@ async def spawn_platform_conflict_chat(
   chat_id = str(uuid.uuid4())
   chat = create_chat(
     id=chat_id, title=title, messages=[], pending_messages=[],
-    provider=provider, agent_settings_json=agent_settings,
+    provider=provider,
+    agent_settings_json={**agent_settings, update_chat.PLATFORM_RESOLVER_KEY: True},
     created_by_app_id=None,
   )
   db.add(chat)

@@ -3128,6 +3128,7 @@ async def test_platform_conflict_resolver_preserves_background_choice_effort(
   assert chat.provider == "codex"
   assert chat.agent_settings_json["model"] == "gpt-5.5"
   assert chat.agent_settings_json["effort"] == "xhigh"
+  assert pu.update_repair_chat_lane(db, result["chat_id"]) == "resolver"
 
 
 def test_legacy_conflict_message_abandons_instead_of_hand_merging():

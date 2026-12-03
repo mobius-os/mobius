@@ -761,12 +761,19 @@ def test_full_access_lifts_only_its_own_gate_for_that_person_while_on(https, aut
   assert https.patch(ROOT + "/" + grant, json={"full_access": True}, headers=auth).status_code == 409
 
 
-def test_full_access_can_discard_local_update_but_cannot_cancel_on_railway(https, auth, monkeypatch):
+def test_only_direct_owner_can_send_railway_cancel(https, auth, db, monkeypatch):
   from app import deployment_control as dc, platform_update
 
   grant, token = account_guest("alice")
   full_access(https, auth, grant)
   guest = {"Authorization": "Bearer " + token}
+  created = https.post("/api/chats", headers=auth, json={"title": "Check update"})
+  assert created.is_success, created.text
+  owner = db.query(models.Owner).one()
+  agent_token = tokens.create_access_token({
+    "sub": owner.username, "agent_chat": created.json()["id"],
+  }, token_epoch=owner.token_epoch)
+  agent = {"Authorization": "Bearer " + agent_token}
   episode = "b" * 64
   operation = {"controller": "railway", "id": "test-operation"}
   sent = []
@@ -798,13 +805,15 @@ def test_full_access_can_discard_local_update_but_cannot_cancel_on_railway(https
   monkeypatch.setattr(platform_update, "cancel_unfinished_update", lambda **kw: discarded.append(kw))
   route = f"/api/platform/unfinished-update?cancel_episode={episode}"
 
-  assert https.delete(route, headers=guest).status_code == 204
-  assert discarded.pop() == {"cancel_episode": episode, "ended_operation": None}
+  for headers in (guest, agent):
+    assert https.delete(route, headers=headers).status_code == 204
+    assert discarded.pop() == {"cancel_episode": episode, "ended_operation": None}
 
   binding = (operation, "synthetic-handoff")
-  refused = https.delete(route, headers=guest)
-  assert refused.status_code == 403
-  assert refused.json()["detail"]["code"] == "railway_cancel_owner_required"
+  for headers in (guest, agent):
+    refused = https.delete(route, headers=headers)
+    assert refused.status_code == 403
+    assert refused.json()["detail"]["code"] == "railway_cancel_owner_required"
   assert sent == discarded == []
 
   assert https.delete(route, headers=auth).status_code == 204
@@ -812,9 +821,10 @@ def test_full_access_can_discard_local_update_but_cannot_cancel_on_railway(https
   assert discarded.pop() == {"cancel_episode": episode, "ended_operation": operation}
 
   disposition = "ended"
-  assert https.delete(route, headers=guest).status_code == 204
-  assert sent == [True]  # terminal proof lets guests discard without an outbound request
-  assert discarded.pop() == {"cancel_episode": episode, "ended_operation": operation}
+  for headers in (guest, agent):
+    assert https.delete(route, headers=headers).status_code == 204
+    assert discarded.pop() == {"cancel_episode": episode, "ended_operation": operation}
+  assert sent == [True]  # terminal proof only needs local discard
 
 
 def test_full_access_never_reaches_a_guests_helpers_and_does_reach_their_apps(https, auth, db):

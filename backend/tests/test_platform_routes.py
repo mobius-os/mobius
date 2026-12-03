@@ -455,7 +455,7 @@ def test_update_check_reports_fetch_failure(client, auth, monkeypatch):
 
 
 def test_status_offers_cancel_only_when_no_cancel_blocked_by_replacement(
-  client, auth, monkeypatch,
+  client, auth, db, monkeypatch,
 ):
   """Cancel refuses while a bound replacement may still run, so status must
   not offer it then; once the replacement provably ended, cancel releases the
@@ -480,9 +480,10 @@ def test_status_offers_cancel_only_when_no_cancel_blocked_by_replacement(
 
   may_run = [True]
 
+  can_cancel_remotely = []
   async def cancel_blocked_by_replacement(_episode, *, allow_railway_cancel):
-    assert allow_railway_cancel is True
-    return may_run[0]
+    can_cancel_remotely.append(allow_railway_cancel)
+    return may_run[0] or not allow_railway_cancel
 
   monkeypatch.setattr(
     "app.routes.platform.platform_activation.deployment_kind", lambda: "self_hosted",
@@ -493,14 +494,16 @@ def test_status_offers_cancel_only_when_no_cancel_blocked_by_replacement(
     "app.routes.platform.deployment_control.cancel_blocked_by_replacement",
     cancel_blocked_by_replacement,
   )
-  for request in (
-    lambda: client.get("/api/platform/status", headers=auth),
-    lambda: client.post("/api/platform/check", headers=auth),
-  ):
+  agent = _resolver_agent_headers(db, "status-agent", {"content": "Check the update."})
+  for method, route in (("GET", "status"), ("POST", "check")):
+    def request(headers):
+      return client.request(method, f"/api/platform/{route}", headers=headers)
     may_run[0] = True
-    assert request().json()["unfinished_update"]["cancellable"] is False
+    assert request(auth).json()["unfinished_update"]["cancellable"] is False
     may_run[0] = False
-    assert request().json()["unfinished_update"]["cancellable"] is True
+    assert request(auth).json()["unfinished_update"]["cancellable"] is True
+    assert request(agent).json()["unfinished_update"]["cancellable"] is False
+  assert can_cancel_remotely == [True, True, False, True, True, False]
 
 
 def test_status_failure_does_not_claim_up_to_date(
@@ -753,6 +756,32 @@ def test_generic_settings_repair_can_read_status_but_cannot_dispatch_update(
     ("/api/platform/apply", _REVIEWED_REBUILD),
     ("/api/platform/rebuild", _REVIEWED_REBUILD),
     ("/api/platform/overlay-finish", {"target_sha": "a" * 40}),
+    (f"/api/platform/restart?restart_episode={'a' * 64}", None),
+    ("/api/admin/restart", None),
+  ]:
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == 409, (path, response.text)
+    assert response.json()["detail"]["code"] == "confirm_update_in_settings"
+
+
+def test_resolver_cannot_dispatch_ordinary_update_actions(
+  client, auth, db, monkeypatch,
+):
+  headers = _resolver_agent_headers(db, "superseded-resolver", {
+    "kind": "platform_update_resolver", "content": "Finish the bound update.",
+  })
+
+  def must_not_dispatch(*_args, **_kwargs):
+    pytest.fail("A resolver may not bypass its exact Finish admission.")
+
+  monkeypatch.setattr(platform_update, "apply_platform_update", must_not_dispatch)
+  monkeypatch.setattr("app.routes.platform.schedule_reviewed_restart", must_not_dispatch)
+  monkeypatch.setattr("app.routes.platform._restarting_response", must_not_dispatch)
+  monkeypatch.setattr("app.routes.admin.restart_this_worker", must_not_dispatch)
+
+  for path, body in [
+    ("/api/platform/apply", _REVIEWED_REBUILD),
+    ("/api/platform/restart", None),
     (f"/api/platform/restart?restart_episode={'a' * 64}", None),
     ("/api/admin/restart", None),
   ]:
