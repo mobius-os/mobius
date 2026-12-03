@@ -338,7 +338,8 @@ _RETIRED_PAGE_PALETTES = (
    {"--bg": "#ffffff", "--surface": "#f6f5f3"}),
   # 2026-12: brighten saved default dark text, but leave custom page palettes
   # alone. Earlier page migrations run first, so their old dark page matches.
-  ({"--bg": "#000000", "--text": "#ececec"}, {"--text": "#f5f5f5"}),
+  ({"--bg": "#000000", "--surface": "#171717", "--surface-2": "#212121",
+    "--text": "#ececec"}, {"--text": "#f5f5f5"}),
 )
 
 
@@ -346,14 +347,19 @@ def _hex_declaration_re(name: str) -> re.Pattern:
   return re.compile(rf"(?<![\w-]){re.escape(name)}(\s*:\s*)(#[0-9a-fA-F]{{3,8}})(?=\s*[;}}])")
 
 
+def _declaration_re(name: str) -> re.Pattern:
+  return re.compile(rf"(?<![\w-]){re.escape(name)}\s*:")
+
+
 def migrate_retired_default_palette(data_dir: str) -> bool:
   """Move a saved theme.css that still carries retired default colours to the
   current ones, once and in place.
 
-  Each retired set is checked on its own (page colours, text colour): a set is
-  rewritten only when every colour in it exactly equals the retired default and
-  is declared once anywhere in the file; any other value or a second
-  declaration means the owner chose that colour and it is left alone. Every
+  Each retired set is checked on its own (page palette, including text for the
+  dark text update): a set is rewritten only when every colour in it exactly
+  equals the retired default and is declared once anywhere in the file; any
+  other value or a second declaration means the owner chose that colour and
+  it is left alone. Every
   matching set moves in the same pass, so one boot is enough. An owner who
   deliberately re-enters a complete retired set would see it moved again on
   the next boot, which is accepted as vanishingly rare. Like
@@ -370,7 +376,8 @@ def migrate_retired_default_palette(data_dir: str) -> bool:
     migrated = content
     for retired, current in _RETIRED_PAGE_PALETTES:
       found = {name: _hex_declaration_re(name).findall(migrated) for name in retired}
-      if not all(len(values) == 1 and values[0][1].lower() == retired[name]
+      if not all(len(_declaration_re(name).findall(migrated)) == 1
+                 and len(values) == 1 and values[0][1].lower() == retired[name]
                  for name, values in found.items()):
         continue
       for name, value in current.items():

@@ -401,11 +401,11 @@
   },
   {
     "name": "a leading BOM is part of the selector, not whitespace",
-    "css": "﻿:root { --bg: #f0eeeb; --accent: #00ffff; }\n",
+    "css": "\ufeff:root { --bg: #f0eeeb; --accent: #00ffff; }\n",
     "owner": {},
     "ownerWhenConditionsMatch": {},
     "bg": "#f0eeeb",
-    "expected": "@layer mobius-defaults;\n/* Möbius: injected defaults for variables the theme omitted */\n@layer mobius-defaults {\n:where(:root) {\n  --accent: #8b6cf7;\n  --accent-dim: rgba(139, 108, 247, 0.08);\n  --accent-fg: #000000;\n  --accent-fill: var(--accent);\n  --accent-fill-hover: var(--accent-hover);\n  --accent-hover: #7c5ce6;\n  --accent-text: var(--accent);\n  --bg: #ffffff;\n  --border: #d4d1cc;\n  --border-light: #e2dfdb;\n  --danger: #ef4444;\n  --danger-fill: #ef4444;\n  --danger-text: #b91c1c;\n  --font: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;\n  --green: #059669;\n  --green-fill: #059669;\n  --green-text: #046c4e;\n  --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', Menlo, Consolas, 'Roboto Mono', 'Liberation Mono', monospace;\n  --muted: #6b6864;\n  --surface: #f6f5f3;\n  --surface-2: #e8e6e2;\n  --text: #1c1b1a;\n  --warning: #8f5a00;\n  --warning-fill: #d8922f;\n  --warning-text: #8f5a00;\n}\n}\n﻿:root { --bg: #f0eeeb; --accent: #00ffff; }\n"
+    "expected": "@layer mobius-defaults;\n/* Möbius: injected defaults for variables the theme omitted */\n@layer mobius-defaults {\n:where(:root) {\n  --accent: #8b6cf7;\n  --accent-dim: rgba(139, 108, 247, 0.08);\n  --accent-fg: #000000;\n  --accent-fill: var(--accent);\n  --accent-fill-hover: var(--accent-hover);\n  --accent-hover: #7c5ce6;\n  --accent-text: var(--accent);\n  --bg: #ffffff;\n  --border: #d4d1cc;\n  --border-light: #e2dfdb;\n  --danger: #ef4444;\n  --danger-fill: #ef4444;\n  --danger-text: #b91c1c;\n  --font: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;\n  --green: #059669;\n  --green-fill: #059669;\n  --green-text: #046c4e;\n  --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', Menlo, Consolas, 'Roboto Mono', 'Liberation Mono', monospace;\n  --muted: #6b6864;\n  --surface: #f6f5f3;\n  --surface-2: #e8e6e2;\n  --text: #1c1b1a;\n  --warning: #8f5a00;\n  --warning-fill: #d8922f;\n  --warning-text: #8f5a00;\n}\n}\n\ufeff:root { --bg: #f0eeeb; --accent: #00ffff; }\n"
   },
   {
     "name": "a non-ASCII custom property name is not a core variable",

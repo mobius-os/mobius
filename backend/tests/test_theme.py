@@ -755,6 +755,7 @@ def test_a_palette_the_owner_changed_is_never_migrated(tmp_path):
     _SAVED_DARK.replace("--surface: #171717", "--surface: #181818"),
     _SAVED_LIGHT.replace("--surface: #ffffff", "--surface: #fafafa"),
     _SAVED_DARK + ".panel { --bg: #0d0d0d; }\n",
+    _SAVED_DARK + ".panel { --surface: rgb(24, 24, 24); }\n",
     ":root { --bg: #0d0d0d; }\n",
   ):
     path = _write_theme(tmp_path, css)
@@ -766,12 +767,13 @@ def test_a_palette_the_owner_changed_is_never_migrated(tmp_path):
 
 def test_the_retired_dark_text_default_moves_and_nothing_else_does(tmp_path):
   """A saved dark theme holding the old default text colour moves to the new
-  one; an install with the old page palette too moves both in one pass; a text
-  colour the owner chose, light text and a doubled declaration stay put."""
+  one; an install with the old page palette too moves both in one pass; a
+  customized surface, text colour, or doubled declaration stays put."""
   from app.theme import DEFAULT_THEME, migrate_retired_default_palette
 
   assert "--text: #f5f5f5;" in DEFAULT_THEME
-  saved = (":root {\n  color-scheme: dark;\n  --bg: #000000;\n  --text: #ececec;\n"
+  saved = (":root {\n  color-scheme: dark;\n  --bg: #000000;\n"
+           "  --surface: #171717;\n  --surface-2: #212121;\n  --text: #ececec;\n"
            "  --muted: #a8a8a8;\n}\n.x { color: var(--text); }\n")
   path = _write_theme(tmp_path, saved)
   assert migrate_retired_default_palette(str(tmp_path)) is True
@@ -789,6 +791,11 @@ def test_the_retired_dark_text_default_moves_and_nothing_else_does(tmp_path):
     ":root {\n  color-scheme: light;\n  --bg: #ffffff;\n  --text: #1c1b1a;\n}\n",
     ":root {\n  color-scheme: light;\n  --bg: #ffffff;\n  --text: #ececec;\n}\n",
     saved.replace("--bg: #000000", "--bg: #101010"),
+    saved.replace("--surface: #171717", "--surface: #181818"),
+    saved.replace("--surface-2: #212121", "--surface-2: #222222"),
+    saved.replace("--surface: #171717", "--surface: rgb(23, 23, 23)"),
+    saved + ".panel { --surface: rgb(24, 24, 24); }\n",
+    saved + ".panel { --text: rgb(236, 236, 236); }\n",
     saved + ".panel { --text: #ececec; }\n",
     ":root { --accent-text: #ececec; }\n",
   ):
