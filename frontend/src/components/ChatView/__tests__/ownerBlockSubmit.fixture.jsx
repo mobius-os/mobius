@@ -52,7 +52,7 @@ const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt:
 const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, prompt: 'What should the announcement be called?', options: [] }
 const areas = { id: 'r-areas', key: 'areas', kind: 'question', revision: 1, multiple: true,
   prompt: 'Which areas should the notes cover?', options: [
-    { id: '0', label: 'Editor' }, { id: '1', label: 'Sync' }, { id: '2', label: 'Sharing' }] }
+    { id: '0', label: 'Editor' }, { id: '1', label: 'Sync' }, { id: '2', label: 'Sharing' }, { id: '3', label: 'Search' }] }
 let open = params.get('several') ? [publish, tone, areas, title] : [publish, tone, title]
 let running = false
 let requestsVersion = 1
