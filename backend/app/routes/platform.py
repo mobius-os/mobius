@@ -38,8 +38,10 @@ from app.update_chat import UpdateAgentChoice
 from app.database import SessionLocal, get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
-  get_current_owner_for_full_access_control,
-  reject_cross_site,
+  get_current_owner_for_full_access_control, get_owner_principal,
+  is_installation_owner_control, is_owner_input_principal, Principal, reject_cross_site,
+  require_bound_finish_for_update_repair, require_owner_or_full_access_control,
+  require_settings_update_confirmation_for_repair,
 )
 from app.platform_update import (
   PlatformApplyResult, PlatformConflictResolverChatOut, PlatformStatus,
@@ -48,6 +50,7 @@ from app.platform_update import (
 from app.restart_util import (
   RestartSourceInvalid,
   restart_this_worker,
+  schedule_reviewed_restart,
   validate_restart_source,
 )
 
@@ -84,8 +87,20 @@ _PLAN_ERROR_MESSAGES = {
     "its update action so Möbius can keep the source and running system together."
   ),
   "update_operation_bound": (
-    "A container replacement for this update is still under way. Wait for it "
-    "to finish before cancelling."
+    "A container replacement is still tied to this update. Wait for it to "
+    "finish or recover it first."
+  ),
+  "update_candidate_changed": (
+    "The update waiting to finish has changed. Check its status before cancelling."
+  ),
+  "resolver_attempt_changed": (
+    "This repair chat is not tied to the current update attempt. Return to Updates to review it."
+  ),
+  "update_replacement_unconfirmed": (
+    "The container replacement is not confirmed yet. Check Updates before restarting."
+  ),
+  "reviewed_restart_in_progress": (
+    "Möbius is already restarting. Check Updates when it comes back."
   ),
   "replay_conflict_must_finish": (
     "Finish merging your recent edits into this update; dropping them now "
@@ -123,7 +138,13 @@ class PlatformApplyIn(BaseModel):
   )
 
 
-async def _owner_status(read_status, *, stall: bool = True, **kwargs) -> PlatformStatus:
+def _can_cancel_on_railway(principal: Principal) -> bool:
+  # Unlike inspecting or discarding local state, outbound Cancel spends the
+  # installation's handoff credential. An owner's agent is not owner input.
+  return is_installation_owner_control(principal) and is_owner_input_principal(principal)
+
+
+async def _owner_status(read_status, *, principal: Principal, stall: bool = True, **kwargs) -> PlatformStatus:
   """Status for Settings: Cancel is offered only when cancelling can succeed,
   decided before the stall view, whose actions depend on it.
 
@@ -132,11 +153,19 @@ async def _owner_status(read_status, *, stall: bool = True, **kwargs) -> Platfor
   """
   status = await asyncio.to_thread(read_status, **kwargs)
   pending = status.get("unfinished_update")
-  if (
-    pending and pending["cancellable"]
-    and await deployment_control.bound_replacement_may_run()
-  ):
-    status["unfinished_update"] = {**pending, "cancellable": False}
+  if pending and pending["cancellable"]:
+    try:
+      await asyncio.to_thread(require_owner_or_full_access_control, principal)
+      blocked = await deployment_control.cancel_blocked_by_replacement(
+        pending.get("cancel_episode"),
+        allow_railway_cancel=_can_cancel_on_railway(principal),
+      )
+    except HTTPException as exc:
+      if exc.status_code != 403:
+        raise
+      blocked = True
+    if blocked:
+      status["unfinished_update"] = {**pending, "cancellable": False}
   if not stall:
     return status
 
@@ -147,9 +176,39 @@ async def _owner_status(read_status, *, stall: bool = True, **kwargs) -> Platfor
   return await asyncio.to_thread(with_stall)
 
 
+async def _managed_status(read_status, *, principal: Principal, stall: bool = True) -> PlatformStatus:
+  try:
+    release = await deployment_control.latest_official_release()
+  except deployment_control.DeploymentControlError as exc:
+    if exc.code != "controller_unavailable":
+      raise
+    # Release discovery is not evidence about the local preparation. Offer
+    # the exact local discard even if both managed reads are unavailable; do
+    # not fetch, infer an update target, or advertise a provider mutation.
+    status = await _owner_status(
+      platform_update.platform_status, principal=principal, stall=stall,
+      release_discovery_unavailable=True,
+    )
+    pending = status.get("unfinished_update")
+    episode = pending.get("cancel_episode") if pending and pending["cancellable"] else None
+    try:
+      local_discard = episode and await asyncio.to_thread(
+        platform_update.can_discard_restart_only_preparation, episode,
+      )
+    except platform_update.PlatformUpdateError:
+      local_discard = False
+    if not local_discard:
+      raise
+    status["release_discovery_unavailable"] = True
+    return status
+  return await _owner_status(
+    read_status, principal=principal, stall=stall, target_sha=release["build_sha"],
+  )
+
+
 @router.get("/status")
 async def get_platform_status(
-  _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_owner_principal),
 ) -> PlatformStatus:
   """Read-only update availability for Settings. Railway resolves its published
   GHCR release identity; self-hosting remains a cheap local read. A managed
@@ -162,11 +221,8 @@ async def get_platform_status(
   process the moment the on-disk tree looks reconciled."""
   try:
     if platform_activation.deployment_kind() == "railway":
-      release = await deployment_control.latest_official_release()
-      return await _owner_status(
-        platform_update.platform_status, target_sha=release["build_sha"],
-      )
-    return await _owner_status(platform_update.platform_status)
+      return await _managed_status(platform_update.platform_status, principal=principal)
+    return await _owner_status(platform_update.platform_status, principal=principal)
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code,
@@ -185,20 +241,17 @@ async def get_platform_status(
 
 @router.post("/check", dependencies=[Depends(reject_cross_site)])
 async def check_platform_updates(
-  _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_owner_principal),
 ) -> PlatformStatus:
   """Owner-triggered "Check for updates": fetch origin, then return the fresh
   availability. `GET /status` is fetch-free (cheap), so this is the on-demand
   refresh. A failed check is a 503 so Settings cannot mistake stale tracking
-  data for an authoritative "No updates found" result."""
+  data for an authoritative "No updates found" result. The managed local-only
+  fallback explicitly marks release discovery as unavailable."""
   try:
     if platform_activation.deployment_kind() == "railway":
-      release = await deployment_control.latest_official_release()
-      return await _owner_status(
-        platform_update.check_for_updates, stall=False,
-        target_sha=release["build_sha"],
-      )
-    return await _owner_status(platform_update.check_for_updates, stall=False)
+      return await _managed_status(platform_update.check_for_updates, principal=principal, stall=False)
+    return await _owner_status(platform_update.check_for_updates, principal=principal, stall=False)
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code,
@@ -277,7 +330,9 @@ async def get_platform_update_progress(
   return platform_update.current_update_progress()
 
 
-@router.post("/apply", dependencies=[Depends(reject_cross_site)])
+@router.post("/apply", dependencies=[
+  Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair),
+])
 async def apply_platform_update(
   request: PlatformApplyIn,
   db: Session = Depends(get_db),
@@ -291,7 +346,14 @@ async def apply_platform_update(
       current_sha=request.current_sha,
       target_sha=request.target_sha,
       image_digest=request.image_digest,
+      verify_admission=deployment_control.ensure_source_apply_allowed,
+      verify_local_admission=deployment_control.ensure_local_source_apply_allowed,
     )
+  except deployment_control.DeploymentControlError as exc:
+    raise HTTPException(
+      status_code=exc.status_code,
+      detail={"code": exc.code, "message": exc.message, "apply_not_started": True},
+    ) from exc
   except PlatformUpdateError as exc:
     # A known, recoverable precondition failure (offline fetch, not a clone) —
     # tell the UI plainly; the instance is untouched.
@@ -300,13 +362,14 @@ async def apply_platform_update(
 
 @router.post(
   "/rebuild",
-  dependencies=[Depends(reject_cross_site)],
+  dependencies=[Depends(reject_cross_site), Depends(require_bound_finish_for_update_repair)],
   status_code=202,
 )
 async def rebuild_reviewed_platform_update(
   request: PlatformApplyIn,
   db: Session = Depends(get_db),
   owner: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  principal: Principal = Depends(get_owner_principal),
 ):
   """Rebuild the container for the reviewed update target.
 
@@ -332,6 +395,8 @@ async def rebuild_reviewed_platform_update(
       "code": "controller_auth_unavailable",
       "message": "The Host controller credential could not be refreshed.",
     }) from exc
+  lane = platform_update.update_repair_chat_lane(db, principal.chat_id)
+  resolver_chat_id = principal.chat_id if lane == "resolver" else None
   try:
     return await deployment_control.request_reviewed_rebuild(
       db=db,
@@ -339,6 +404,7 @@ async def rebuild_reviewed_platform_update(
       current_sha=request.current_sha,
       target_sha=request.target_sha,
       image_digest=request.image_digest,
+      **({"resolver_chat_id": resolver_chat_id} if resolver_chat_id else {}),
     )
   except platform_update.PlatformUpdateError as exc:
     raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
@@ -349,7 +415,9 @@ async def rebuild_reviewed_platform_update(
     ) from exc
 
 
-@router.post("/park-for-agent", dependencies=[Depends(reject_cross_site)])
+@router.post("/park-for-agent", dependencies=[
+  Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair),
+])
 async def park_platform_update_for_agent(
   request: PlatformApplyIn,
   _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
@@ -373,13 +441,25 @@ async def park_platform_update_for_agent(
   status_code=204,
 )
 async def cancel_unfinished_platform_update(
+  cancel_episode: str | None = None,
+  legacy_episode: str | None = None,
   _: models.Owner = Depends(get_current_owner_for_full_access_control),
+  principal: Principal = Depends(get_owner_principal),
 ) -> None:
   """Drop an update that has not been swapped in; the live checkout never changed."""
   try:
-    # A replacement that already ended must not keep the update bound.
-    await deployment_control.release_ended_binding()
-    await asyncio.to_thread(platform_update.cancel_unfinished_update)
+    if legacy_episode is not None and cancel_episode is None:
+      await asyncio.to_thread(platform_update.cancel_unfinished_update, legacy_episode=legacy_episode)
+    elif legacy_episode is None and cancel_episode:
+      ended_operation = await deployment_control.ended_operation_for_cancel(
+        cancel_episode, allow_railway_cancel=_can_cancel_on_railway(principal),
+      )
+      await asyncio.to_thread(
+        platform_update.cancel_unfinished_update,
+        cancel_episode=cancel_episode, ended_operation=ended_operation,
+      )
+    else:
+      raise PlatformUpdateError("update_candidate_changed")
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code, detail={"code": exc.code, "message": exc.message},
@@ -417,12 +497,13 @@ class PlatformOverlayFinishIn(BaseModel):
 
 @router.post(
   "/overlay-finish",
-  dependencies=[Depends(reject_cross_site)],
+  dependencies=[Depends(reject_cross_site), Depends(require_bound_finish_for_update_repair)],
   status_code=202,
 )
 async def finish_platform_overlay_update(
   request: PlatformOverlayFinishIn,
   _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  principal: Principal = Depends(get_owner_principal),
 ) -> PlatformUpdateProgress:
   """Start or join the backend-owned finish of a staged parked resolution.
 
@@ -434,6 +515,7 @@ async def finish_platform_overlay_update(
     return await platform_update.finish_platform_overlay_update(
       target_sha=request.target_sha,
       retry_operation_id=request.retry_operation_id,
+      resolver_chat_id=principal.chat_id,
     )
   except PlatformUpdateError as exc:
     code = str(exc)
@@ -451,52 +533,60 @@ async def finish_platform_overlay_update(
 
 
 class ConflictResolverChatIn(BaseModel):
-  # Resume a stalled resolver: start its bound chat again, or open a new one.
+  target_sha: str = Field(pattern=r"^[0-9a-f]{40,64}$")
+  resolver_episode: str = Field(pattern=r"^[0-9a-f]{64}$")
   resume: bool = False
   agent: UpdateAgentChoice | None = None
 
 
-@router.post("/conflict-resolver-chat", dependencies=[Depends(reject_cross_site)])
+@router.post("/conflict-resolver-chat", dependencies=[
+  Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair),
+])
 async def create_platform_conflict_resolver_chat(
-  request: ConflictResolverChatIn | None = None,
+  request: ConflictResolverChatIn,
   db: Session = Depends(get_db),
   _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
 ) -> PlatformConflictResolverChatOut:
-  """Create or return the resolver chat for a recorded platform update conflict."""
+  """Create or resume a chat only for the exact conflict observed by Settings."""
   try:
-    if request is not None and request.resume:
-      if request.agent is not None:
-        return await platform_update.resume_platform_conflict_resolver(
-          db, agent=request.agent,
-        )
-      return await platform_update.resume_platform_conflict_resolver(db)
-    if request is not None and request.agent is not None:
-      return await platform_update.create_platform_conflict_resolver_chat(
-        db, agent=request.agent,
-      )
-    return await platform_update.create_platform_conflict_resolver_chat(db)
+    operation = (platform_update.resume_platform_conflict_resolver if request.resume
+                 else platform_update.create_platform_conflict_resolver_chat)
+    return await operation(db, agent=request.agent, expected=(request.target_sha, request.resolver_episode))
   except PlatformUpdateError as exc:
     raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@router.post("/restart", dependencies=[Depends(reject_cross_site)])
-def restart_platform(
+@router.post("/restart", dependencies=[
+  Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair),
+])
+async def restart_platform(
+  restart_episode: str | None = None,
   _: models.Owner = Depends(get_current_owner_for_full_access_control),
 ) -> JSONResponse:
-  """Owner-confirmed restart to finish an update. Sends the response, then
-  drains and asks the container supervisor to rerun the boot in place, so it
-  starts with the new code (force-exit fallback)."""
-  return _restarting_response()
+  """Accept an exact reviewed restart only once the worker owns it."""
+  if restart_episode is None:
+    return await asyncio.to_thread(_restarting_response)
+  try:
+    await schedule_reviewed_restart(restart_episode)
+  except PlatformUpdateError as exc:
+    raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
+  except RestartSourceInvalid as exc:
+    raise _restart_source_refusal(exc) from exc
+  return JSONResponse({"status": "restarting"})
+
+
+def _restart_source_refusal(exc: RestartSourceInvalid) -> HTTPException:
+  return HTTPException(
+    status_code=409,
+    detail={**exc.detail, "code": "platform_source_invalid", "message": str(exc)},
+  )
 
 
 def _restarting_response() -> JSONResponse:
   try:
     validate_restart_source()
   except RestartSourceInvalid as exc:
-    raise HTTPException(
-      status_code=409,
-      detail={**exc.detail, "code": "platform_source_invalid", "message": str(exc)},
-    ) from exc
+    raise _restart_source_refusal(exc) from exc
   return JSONResponse(
     {"status": "restarting"},
     background=BackgroundTask(restart_this_worker),

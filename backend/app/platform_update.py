@@ -65,7 +65,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Literal, NotRequired, TypedDict
+from typing import Awaitable, Callable, Literal, NotRequired, TypedDict
 
 from sqlalchemy.orm import Session
 
@@ -87,7 +87,9 @@ from app import (
   runtime_provenance,
 )
 from app.platform_activation import PlatformActivationImpact
-from app.restart_util import run_candidate_startup_check
+from app.restart_util import (
+  claim_reviewed_update_restart, reviewed_update_restart_in_progress, run_candidate_startup_check,
+)
 
 
 log = logging.getLogger(__name__)
@@ -275,6 +277,7 @@ class PlatformUpdateProgress(TypedDict):
   # An overlay finish's outcome once it ended: ``prepared``, ``updated``,
   # ``conflict`` or ``rolled_back``. None while it runs and when it failed.
   result: NotRequired[str | None]
+  resolver_chat_id: NotRequired[str | None]
 
 
 class UnfinishedUpdate(TypedDict):
@@ -282,8 +285,9 @@ class UnfinishedUpdate(TypedDict):
 
   ``resolve``: it is parked in the isolated candidate for a resolver.
   ``finish``: it installed, and its container replacement is still owed, so
-  its source would otherwise keep running on the old image. A pending
-  restart alone does not count: several updates may share one restart.
+  its source would otherwise keep running on the old image; or a prepared
+  update still owes a restart to load its source, including replayed late
+  edits. An ordinary local restart alone does not count.
   ``settling``: its new image is running it, and the controller has not yet
   confirmed that replacement, which it can still roll back.
   """
@@ -295,8 +299,14 @@ class UnfinishedUpdate(TypedDict):
   action: Literal["replace", "restart", "none"]
   # Prepared but not yet in place: dropping it changes nothing live.
   cancellable: bool
+  # Exact candidate generation selected for Cancel, not a release SHA.
+  cancel_episode: NotRequired[str]
+  # The exact preparation shown by the update-specific Restart action.
+  restart_episode: NotRequired[str]
   # Set by ``with_update_stall`` when nothing has moved it for a while.
   stalled: NotRequired[StalledUpdate]
+  resolver_episode: NotRequired[str]
+  resolver_target_sha: NotRequired[str]
 
 
 class StalledUpdate(TypedDict):
@@ -373,6 +383,8 @@ class PlatformStatus(TypedDict):
   # self-hosted check this is the freshly fetched origin/main; for a managed
   # deployment it is the verified image release selected by the controller.
   checked_target_sha: str | None
+  # Local update state is known, but the managed release could not be checked.
+  release_discovery_unavailable: NotRequired[bool]
   # Plain-language alias for the historical ``recorded_upstream_sha`` field.
   # This is the last successfully reconciled release, not the latest fetch.
   installed_release_sha: str | None
@@ -396,6 +408,8 @@ class PlatformStatus(TypedDict):
   # the owner straight to it. None unless ``state == "conflict"`` AND the id was
   # recorded.
   conflict_chat_id: str | None
+  legacy_conflict: NotRequired[bool]
+  clearable_legacy_episode: NotRequired[str | None]
   # Backlog signal for an in-flight update: true when ``unfinished_update``
   # is pinned to a release (resolving, prepared/finishing or settling) and
   # the selected release strictly descends it. It stays false for an ordinary
@@ -436,6 +450,8 @@ class PlatformApplyResult(TypedDict):
   phase: str
   reconciliation: dict[str, list]
   error: str | None
+  resolver_target_sha: NotRequired[str]
+  resolver_episode: NotRequired[str]
 
 
 class PlatformReviewedRebuild(TypedDict):
@@ -567,6 +583,7 @@ class ReconcileResult:
   # worktree and its unresolved paths.
   overlay: dict | None = None
   local_tests: dict | None = None
+  resolver_episode: str | None = None
 
   @classmethod
   def unchanged(
@@ -616,6 +633,7 @@ def platform_update_progress() -> PlatformUpdateProgress:
           _OVERLAY_FINISH if payload.get("operation") == _OVERLAY_FINISH
           else "apply"
         ),
+        resolver_chat_id=payload.get("resolver_chat_id") or None,
         result=(
           payload.get("result")
           if payload.get("result") in _OVERLAY_FINISH_RESULTS
@@ -636,6 +654,7 @@ def _set_update_progress(
   image_digest: str | None = None,
   operation: Literal["apply", "overlay_finish"] = "apply",
   result: str | None = None,
+  resolver_chat_id: str | None = None,
 ) -> None:
   """Publish one phase transition from either the event loop or worker thread."""
   with _PROGRESS_LOCK:
@@ -650,6 +669,7 @@ def _set_update_progress(
       updated_at=time.time(),
       operation=operation,
       result=result,
+      resolver_chat_id=resolver_chat_id,
     )
     _atomic_write_text(
       UPDATE_PROGRESS_PATH,
@@ -730,6 +750,7 @@ def _retire_dead_progress() -> str | None:
     image_digest=progress["image_digest"],
     active=False,
     operation=progress.get("operation") or "apply",
+    resolver_chat_id=progress.get("resolver_chat_id"),
     error=(
       # Nothing retries it. Its parked resolution stays parked until a finish
       # completes, so status says whether finishing it again is still owed.
@@ -1521,14 +1542,26 @@ def _parked_at(target: str) -> str:
   return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _read_atomic_publication(path: Path) -> tuple[str, str]:
+  """Return the bytes and exact generation from the same atomic publication."""
+  with path.open(encoding="utf-8") as handle:
+    stat = os.fstat(handle.fileno())
+    content = handle.read()
+  return content, hashlib.sha256(
+    f"{stat.st_dev}:{stat.st_ino}:{stat.st_ctime_ns}:{content}".encode()
+  ).hexdigest()
+
+
 def _read_conflict_flag() -> dict | None:
   """Parse the conflict target, chat, parked tree merge and paths, or None.
 
   ``upstream`` is the target sha (named for backward compatibility with the
   status field, not the ``upstream`` branch)."""
-  if not CONFLICT_FLAG.exists():
+  try:
+    content, episode = _read_atomic_publication(CONFLICT_FLAG)
+  except FileNotFoundError:
     return None
-  lines = CONFLICT_FLAG.read_text().splitlines()
+  lines = content.splitlines()
   target = lines[0].strip() if lines else ""
   chat_id: str | None = None
   overlay: dict | None = None
@@ -1554,6 +1587,7 @@ def _read_conflict_flag() -> dict | None:
     "chat_id": chat_id,
     "overlay": overlay,
     "paths": paths,
+    "resolver_episode": episode,
   }
 
 
@@ -3600,17 +3634,38 @@ class PreparedUpdate(TypedDict):
   # included), or the update alone when a resolver merged the late edits
   # back later; that answer is resolver work, not boot state.
   booted_tree: str | None
+  resolver_chat_id: NotRequired[str | None]
+
+
+@dataclass(frozen=True)
+class PreparedReplacement:
+  """Private result carrying the publication this request may bind to."""
+  record: PreparedUpdate
+  episode: str
 
 
 def read_prepared_update() -> PreparedUpdate | None:
+  record, _ = _read_prepared_publication()
+  return record
+
+
+def _read_raw_prepared_update() -> tuple[dict | None, str | None]:
   try:
-    record = json.loads(PREPARED_UPDATE_PATH.read_text(encoding="utf-8"))
+    content, episode = _read_atomic_publication(PREPARED_UPDATE_PATH)
+    record = json.loads(content)
   except (OSError, ValueError):
-    return None
-  if not isinstance(record, dict) or record.get("state") not in {
-    "prepared", "swapped", "reverted",
-  }:
-    return None
+    return None, None
+  if not isinstance(record, dict) or record.get("state") not in {"prepared", "swapped", "reverted"}:
+    return None, None
+  return record, episode
+
+
+def _read_prepared_publication() -> tuple[PreparedUpdate | None, str | None]:
+  record, episode = _read_raw_prepared_update()
+  if record is None:
+    return None, None
+  # Only this shaped record may leave the updater. The one-time Railway
+  # credential is deliberately absent from it and all status responses.
   return PreparedUpdate(
     state=record["state"],
     snapshot=str(record.get("snapshot") or ""),
@@ -3627,7 +3682,8 @@ def read_prepared_update() -> PreparedUpdate | None:
     protocol=record.get("protocol") if isinstance(record.get("protocol"), int) else 0,
     restore=record.get("restore") if isinstance(record.get("restore"), dict) else None,
     booted_tree=record.get("booted_tree") or None,
-  )
+    resolver_chat_id=record.get("resolver_chat_id") or None,
+  ), episode
 
 
 def _valid_operation(value: object) -> dict | None:
@@ -3641,8 +3697,24 @@ def _valid_operation(value: object) -> dict | None:
   return {"controller": controller, "id": ident}
 
 
-def _write_prepared_update(record: PreparedUpdate) -> None:
-  _atomic_write_text(PREPARED_UPDATE_PATH, json.dumps(record, sort_keys=True))
+def _private_railway_cancel_nonce(raw: dict, operation: dict | None) -> str | None:
+  if (not operation or operation["controller"] != "railway"
+      or operation != _valid_operation(raw.get("operation"))):
+    return None
+  nonce = raw.get("railway_cancel_nonce")
+  return nonce if isinstance(nonce, str) and nonce else None
+
+
+def _write_prepared_update(record: PreparedUpdate, *, railway_cancel_nonce: str | None = None) -> None:
+  payload = dict(record)
+  operation = _valid_operation(record.get("operation"))
+  if operation and operation["controller"] == "railway":
+    if railway_cancel_nonce is None:
+      raw, _ = _read_raw_prepared_update()
+      railway_cancel_nonce = _private_railway_cancel_nonce(raw or {}, operation)
+    if railway_cancel_nonce is not None:
+      payload["railway_cancel_nonce"] = railway_cancel_nonce
+  _atomic_write_text(PREPARED_UPDATE_PATH, json.dumps(payload, sort_keys=True))
 
 
 def _clear_prepared_update(repo: Path) -> None:
@@ -3712,6 +3784,7 @@ def _prepare(
   repo: Path, *, snapshot: str, prepared: str, target: str,
   image_digest: str | None, checkout: Path,
   progress: Callable[[PlatformUpdatePhase], None] | None = None,
+  resolver_chat_id: str | None = None,
 ) -> PreparedUpdate:
   """Check a finished update on its frozen copy and record it for the swap.
 
@@ -3762,6 +3835,7 @@ def _prepare(
     local_tests=local_report,
     late_committed=None, replayed=None, replayed_boot=None, operation=None,
     protocol=BOOT_PROTOCOL, restore=None, booted_tree=None,
+    resolver_chat_id=resolver_chat_id,
   )
   _write_prepared_update(record)
   if progress is None:
@@ -3776,6 +3850,7 @@ def _prepare_committed(
   repo: Path, *, snapshot: str, prepared: str, target: str,
   image_digest: str | None,
   progress: Callable[[PlatformUpdatePhase], None] | None = None,
+  resolver_chat_id: str | None = None,
 ) -> PreparedUpdate:
   """``_prepare`` the committed ``prepared`` in a temporary worktree."""
   with tempfile.TemporaryDirectory(prefix="mobius-prepared-") as tmp:
@@ -3785,6 +3860,7 @@ def _prepare_committed(
       return _prepare(
         repo, snapshot=snapshot, prepared=prepared, target=target,
         image_digest=image_digest, checkout=checkout, progress=progress,
+        resolver_chat_id=resolver_chat_id,
       )
     finally:
       app_git.remove_overlay_worktree(repo, checkout)
@@ -3798,6 +3874,22 @@ def prepare_reviewed_update(
   image_digest: str | None = None,
   repo: Path = PLATFORM_REPO,
 ) -> PreparedUpdate | ReconcileResult:
+  """Prepare a reviewed update without exposing the dispatch selection."""
+  outcome = _prepare_reviewed_replacement(
+    plan_id=plan_id, current_sha=current_sha, target_sha=target_sha,
+    image_digest=image_digest, repo=repo,
+  )
+  return outcome.record if isinstance(outcome, PreparedReplacement) else outcome
+
+
+def _prepare_reviewed_replacement(
+  *,
+  plan_id: str,
+  current_sha: str,
+  target_sha: str,
+  image_digest: str | None = None,
+  repo: Path = PLATFORM_REPO,
+) -> PreparedReplacement | ReconcileResult:
   """Prepare a reviewed update from a snapshot of the live source.
 
   The merge runs against the committed snapshot only; edits made afterwards
@@ -3808,6 +3900,9 @@ def prepare_reviewed_update(
       repo, plan_id=plan_id, current_sha=current_sha,
       target_sha=target_sha, image_digest=image_digest,
     )
+    existing = read_prepared_update()
+    if existing is not None and existing["state"] == "prepared":
+      raise PlatformUpdateError("update_plan_stale")
     carried = _Carried(served=current_sha, pre=current_sha, working=None)
     merged = _final_tree_merge(repo, current_sha, target_sha)
     base = merged.merge_base_oid or _git(
@@ -3821,13 +3916,18 @@ def prepare_reviewed_update(
       flag = _read_conflict_flag() or {}
       overlay = {**(flag.get("overlay") or {}), "image_digest": image_digest}
       _write_conflict_flag(target_sha, list(flag.get("paths") or []), overlay=overlay)
-      return outcome
+      flag = _read_conflict_flag() or {}
+      return replace(outcome, resolver_episode=flag.get("resolver_episode")
+                     if flag.get("upstream") == target_sha else None)
     record = _prepare_committed(
       repo, snapshot=current_sha, prepared=outcome.tip, target=target_sha,
       image_digest=image_digest,
     )
     _pin_if_retired(repo, target_sha, current_sha, outcome.reconciliation)
-    return record
+    _, episode = _read_prepared_publication()
+    if episode is None:
+      raise PlatformUpdateError("update_plan_stale")
+    return PreparedReplacement(record, episode)
 
 
 async def prepare_platform_update(
@@ -3836,19 +3936,19 @@ async def prepare_platform_update(
   current_sha: str,
   target_sha: str,
   image_digest: str | None = None,
-) -> PreparedUpdate | PlatformApplyResult:
+) -> PreparedReplacement | PlatformApplyResult:
   """Prepare a reviewed update off the event loop.
 
   Returns the prepared record, or the conflict the review sheet renders (the
   merge is parked for its resolver and nothing was prepared).
   """
   outcome = await asyncio.to_thread(
-    prepare_reviewed_update, plan_id=plan_id, current_sha=current_sha,
+    _prepare_reviewed_replacement, plan_id=plan_id, current_sha=current_sha,
     target_sha=target_sha, image_digest=image_digest,
   )
   if not isinstance(outcome, ReconcileResult):
     return outcome
-  return PlatformApplyResult(
+  conflict = PlatformApplyResult(
     state=PlatformUpdateState.CONFLICT.value, needs_restart=False,
     activation=platform_activation.classify_activation([]),
     upstream_commit=target_sha, merge_commit=None,
@@ -3856,6 +3956,10 @@ async def prepare_platform_update(
     phase=PlatformUpdatePhase.BLOCKED.value,
     reconciliation=outcome.reconciliation.as_dict(), error=None,
   )
+  if outcome.resolver_episode:
+    conflict["resolver_episode"] = outcome.resolver_episode
+    conflict["resolver_target_sha"] = target_sha
+  return conflict
 
 
 class BootTransactionError(PlatformUpdateError):
@@ -3914,7 +4018,7 @@ def _finish_swap(repo: Path, record: PreparedUpdate) -> None:
 
 
 def swap_in_prepared_update(
-  *, cutover: bool, repo: Path = PLATFORM_REPO,
+  *, cutover: bool, repo: Path = PLATFORM_REPO, restart_episode: str | None = None,
 ) -> bool:
   """At shutdown, after every chat is paused, swap in a prepared update that
   this image can run: a restart-only update.
@@ -3939,7 +4043,10 @@ def swap_in_prepared_update(
   if not swappable(read_prepared_update()):
     return False
   with _reconcile_flock():
-    record = read_prepared_update()
+    if restart_episode is None:
+      record = read_prepared_update()
+    else:
+      record = _reviewed_restart_publication(restart_episode)
     if not swappable(record):
       return False
     try:
@@ -3992,8 +4099,79 @@ def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
   _completed_resolver_path(repo).unlink(missing_ok=True)
 
 
-def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
-  """Drop an update that has not been swapped in yet.
+def _clearable_legacy_episode(repo: Path, flag: dict) -> str | None:
+  """Only an orphan marker, never a candidate or native merge, can be cleared."""
+  if (not flag or flag.get("upstream") or flag.get("overlay") or flag.get("chat_id")
+      or read_prepared_update() is not None or _overlay_candidate_path(repo).exists()
+      or _reconcile_in_progress(repo)):
+    return None
+  return flag.get("resolver_episode")
+
+
+def _require_no_reviewed_restart() -> None:
+  """Protect the admitted preparation while Finish drains; caller holds the reconcile lock."""
+  if reviewed_update_restart_in_progress():
+    raise PlatformUpdateError("reviewed_restart_in_progress")
+
+
+def _assert_cancel_selection(repo: Path, episode: str | None) -> None:
+  pending = unfinished_update(repo)
+  if pending is None:
+    raise PlatformUpdateError("update_candidate_changed")
+  if not pending["cancellable"]:
+    raise PlatformUpdateError("prepared_update_swapped")
+  if not episode or pending.get("cancel_episode") != episode:
+    raise PlatformUpdateError("update_candidate_changed")
+  _require_no_reviewed_restart()
+
+
+def cancel_candidate_binding(
+  episode: str, repo: Path = PLATFORM_REPO,
+) -> tuple[dict | None, str | None]:
+  """Return only the selected update's binding and private conditional-Cancel credential.
+
+  The caller may ask the account service about this operation outside the lock.
+  Local removal must still revalidate the same selection after it replies.
+  """
+  with observe_reconcile_state() as stable:
+    if not stable:
+      raise PlatformUpdateError("platform_update_in_progress")
+    _assert_cancel_selection(repo, episode)
+    raw, _ = _read_raw_prepared_update()
+    operation = _valid_operation((raw or {}).get("operation"))
+    return operation, _private_railway_cancel_nonce(raw or {}, operation)
+
+
+def can_discard_restart_only_preparation(episode: str, repo: Path = PLATFORM_REPO) -> bool:
+  """Prove that a preparation cannot be owned by a container replacement.
+
+  Railway binds only image-requiring preparations before it can start a
+  cutover. Its incoming image also never picks up an unbound restart-only
+  preparation on boot. Do not infer this from missing fields on an old
+  record, or from the absence of a record. The discard compares the same
+  publication again under the source lock.
+  """
+  with observe_reconcile_state() as stable:
+    if not stable:
+      raise PlatformUpdateError("platform_update_in_progress")
+    _assert_cancel_selection(repo, episode)
+    raw, _ = _read_raw_prepared_update()
+    return bool(
+      raw and raw.get("state") == "prepared"
+      and type(raw.get("protocol")) is int and raw["protocol"] == BOOT_PROTOCOL
+      and raw.get("requires_image") is False
+      and "operation" in raw and raw["operation"] is None
+      and _read_conflict_flag() is None
+    )
+
+
+def cancel_unfinished_update(
+  repo: Path = PLATFORM_REPO, *,
+  cancel_episode: str | None = None,
+  legacy_episode: str | None = None,
+  ended_operation: dict | None = None,
+) -> None:
+  """Drop the selected update that has not been swapped in yet.
 
   Until the swap the live checkout is untouched, whether the update is parked
   for its resolver or prepared, so dropping it is always safe and is the
@@ -4001,47 +4179,80 @@ def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
   booted and its late edits must merge back instead.
   """
   with _reconcile_flock():
-    pending = unfinished_update(repo)
-    if pending is None:
+    if legacy_episode is not None:
+      flag = _read_conflict_flag() or {}
+      if _clearable_legacy_episode(repo, flag) != legacy_episode:
+        raise PlatformUpdateError("The legacy update record changed. Recheck status before clearing it.")
+      CONFLICT_FLAG.unlink()
       return
-    if not pending["cancellable"]:
-      raise PlatformUpdateError("prepared_update_swapped")
+    _assert_cancel_selection(repo, cancel_episode)
     record = read_prepared_update()
-    if record is not None and record["operation"] is not None:
-      # Its replacement may still start; the controller releases it first.
+    if (record is not None and record["operation"] is not None
+        and record["operation"] != ended_operation):
       raise PlatformUpdateError("update_operation_bound")
+    # Discard the candidate and its binding together; never unbind a different
+    # candidate on the strength of a stale controller observation.
     if CONFLICT_FLAG.exists():
       _drop_parked_resolution(repo)
     _clear_prepared_update(repo)
     _completed_resolver_path(repo).unlink(missing_ok=True)
 
 
+def _exact_prepared_replacement(target_sha: str, episode: str) -> PreparedUpdate:
+  record, current_episode = _read_prepared_publication()
+  if (
+    not episode or current_episode != episode
+    or record is None or record["state"] != "prepared"
+    or record["target"] != target_sha or not record["requires_image"]
+  ):
+    raise PlatformUpdateError("update_plan_stale")
+  return record
+
+
+def check_prepared_replacement(target_sha: str, episode: str) -> None:
+  """Refuse already-stale dispatch before calling a replacement controller."""
+  _exact_prepared_replacement(target_sha, episode)
+
+
 def bind_update_operation(
   target_sha: str, operation: dict, repo: Path = PLATFORM_REPO,
-  *, replacing: dict | None = None,
+  *, prepared_episode: str, replacing: dict | None = None,
+  publish: Callable[[], None] | None = None,
+  railway_cancel_nonce: str | None = None,
 ) -> None:
   """Bind the container replacement that is to confirm a prepared update.
 
   Called before the replacement can start, so no other operation's success
   (an earlier attempt at the same release included) can retire the record.
-  Compare-and-set: the record must be unbound, already bound to exactly this
+  Compare-and-set the exact prepared publication, not just its release.
+  Its record must be unbound, already bound to exactly this
   operation, or bound to ``replacing``, a binding the caller observed after
   the controller proved no replacement was running. A concurrent Finish that
   bound first therefore wins, and the other is refused before it publishes.
+
+  A host dispatch publishes its atomic inbox request under this same lock.
+  A reader proving the operation ended must see either the old binding or
+  the new binding after publication, not the gap between them.
   """
   bound = _valid_operation(operation)
   if bound is None:
     raise PlatformUpdateError("update_operation_invalid")
   with _reconcile_flock():
-    record = read_prepared_update()
-    if (
-      record is None or record["state"] != "prepared"
-      or record["target"] != target_sha or not record["requires_image"]
-    ):
-      raise PlatformUpdateError("update_plan_stale")
+    record = _exact_prepared_replacement(target_sha, prepared_episode)
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
-    _write_prepared_update(PreparedUpdate(**{**record, "operation": bound}))
+    raw, _ = _read_raw_prepared_update()
+    previous_nonce = _private_railway_cancel_nonce(raw or {}, record["operation"])
+    # The binding and one-time credential survive a worker exit together.
+    _write_prepared_update(
+      PreparedUpdate(**{**record, "operation": bound}), railway_cancel_nonce=railway_cancel_nonce,
+    )
+    if publish is not None:
+      try:
+        publish()
+      except Exception:
+        _write_prepared_update(record, railway_cancel_nonce=previous_nonce)
+        raise
 
 
 def late_edits_pending() -> bool:
@@ -5226,6 +5437,7 @@ def _continue_parked_resolution(
     _prepare_committed(
       repo, snapshot=source, prepared=committed, target=target,
       image_digest=parked.get("image_digest"), progress=progress,
+      resolver_chat_id=flag.get("chat_id"),
     )
     keep_candidate()
     app_git.remove_overlay_worktree(repo, worktree)
@@ -5553,27 +5765,53 @@ def boot_guard_sync() -> str:
     return boot_guard_clean_served_tree(PLATFORM_REPO)
 
 
-def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
-  """The update that must finish before another starts, if any.
+def _unfinished_publication_episode(flag: dict | None, prepared_episode: str | None) -> str:
+  # Count both publications, including a legacy flag: a change in the
+  # visible recovery context invalidates either update action.
+  conflict_episode = flag["resolver_episode"] if flag else ""
+  return hashlib.sha256(f"{conflict_episode}:{prepared_episode or ''}".encode()).hexdigest()
 
-  Derived from records the updater already keeps: the parked merge and the
-  activation remainder an update recorded for its release.
-  """
-  prepared = read_prepared_update()
-  flag = _read_conflict_flag() if CONFLICT_FLAG.exists() else None
+
+def _unfinished_conflict(
+  flag: dict, prepared: PreparedUpdate | None, prepared_episode: str | None,
+) -> UnfinishedUpdate:
+  # The resolver can be bound to late edits beneath a prepared update.
+  pending = UnfinishedUpdate(
+    target_sha=prepared["target"] if prepared else str(flag["upstream"]), stage="resolve", action="replace",
+    cancellable=prepared is None or prepared["state"] == "prepared",
+    resolver_episode=flag["resolver_episode"], resolver_target_sha=str(flag["upstream"]),
+  )
+  if pending["cancellable"]:
+    pending["cancel_episode"] = _unfinished_publication_episode(flag, prepared_episode)
+  return pending
+
+
+def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
+  """The update that must finish before another starts, if any."""
+  prepared, prepared_episode = _read_prepared_publication()
+  flag = _read_conflict_flag()
+  return _describe_unfinished_update(prepared, prepared_episode, flag)
+
+
+def _describe_unfinished_update(
+  prepared: PreparedUpdate | None, prepared_episode: str | None, flag: dict | None,
+) -> UnfinishedUpdate | None:
   if flag and flag.get("upstream"):
-    # Parked before its swap, nothing is live yet; parked after it, the
-    # update has booted and only its late edits are waiting.
-    return UnfinishedUpdate(
-      target_sha=prepared["target"] if prepared else str(flag["upstream"]),
-      stage="resolve", action="replace",
-      cancellable=prepared is None or prepared["state"] == "prepared",
-    )
+    return _unfinished_conflict(flag, prepared, prepared_episode)
   if prepared and prepared["state"] == "swapped" and prepared["operation"]:
-    return UnfinishedUpdate(
-      target_sha=prepared["target"], stage="settling", action="none",
-      cancellable=False,
+    # A running boot can merge back late edits after importing the update.
+    # Until a later boot loads that exact replay, checking the replacement
+    # cannot finish it even if the controller already reported success.
+    replay_needs_restart = (
+      bool(prepared["replayed"] and prepared["replayed_boot"])
+      and prepared["replayed_boot"] == _current_boot_id()
+      and (not prepared["requires_image"] or frozen_image_sha() == prepared["target"])
     )
+    if not replay_needs_restart:
+      return UnfinishedUpdate(
+        target_sha=prepared["target"], stage="settling", action="none",
+        cancellable=False,
+      )
   if prepared and prepared["state"] in {"prepared", "swapped"}:
     # Once the target image is running, only its own boot is still owed:
     # another replacement would find nothing to change.
@@ -5581,11 +5819,18 @@ def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
       prepared["requires_image"]
       and frozen_image_sha() != prepared["target"]
     )
-    return UnfinishedUpdate(
+    pending = UnfinishedUpdate(
       target_sha=prepared["target"], stage="finish",
       action="replace" if replace else "restart",
       cancellable=prepared["state"] == "prepared",
     )
+    if prepared_episode:
+      selection = _unfinished_publication_episode(flag, prepared_episode)
+      if pending["cancellable"]:
+        pending["cancel_episode"] = selection
+      if pending["action"] == "restart":
+        pending["restart_episode"] = selection
+    return pending
   marker = _read_activation_marker()
   if marker and marker["upstream_sha"] and any(
     platform_activation.classify_activation([path])["level"]
@@ -5597,6 +5842,39 @@ def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
       cancellable=False,
     )
   return None
+
+
+def _reviewed_restart_publication(episode: str) -> PreparedUpdate | None:
+  record, publication = _read_prepared_publication()
+  pending = _describe_unfinished_update(record, publication, _read_conflict_flag())
+  return record if pending and pending.get("restart_episode") == episode else None
+
+
+def reviewed_restart_needs_controller_confirmation(episode: str) -> bool:
+  """Avoid a controller read for a restart without a replacement binding."""
+  record = _reviewed_restart_publication(episode)
+  return record is not None and record["operation"] is not None
+
+
+def admit_reviewed_restart(episode: str, *, replacement_status: dict | None = None) -> None:
+  """Reserve the exact preparation in publication order, not click order.
+
+  A bound replay needs terminal success for this exact controller operation:
+  a new boot before the controller captures its boot proof could strand it.
+  Once Finish wins the lock, competing Apply and Cancel cannot replace
+  the candidate during drain. The swap rechecks it under the same lock.
+  """
+  with _reconcile_flock(blocking=False):
+    record = _reviewed_restart_publication(episode)
+    if record is None:
+      raise PlatformUpdateError("update_plan_stale")
+    if record["operation"] is not None and (
+      not replacement_status or replacement_status.get("state") != "succeeded"
+      or not status_reports_bound_operation(replacement_status, record)
+    ):
+      raise PlatformUpdateError("update_replacement_unconfirmed")
+    if not claim_reviewed_update_restart():
+      raise PlatformUpdateError("reviewed_restart_in_progress")
 
 
 _UPDATE_STALL_HOURS = 6.0
@@ -5862,14 +6140,18 @@ def park_update_for_agent(
   finish until the resolver continues it or abandons it.
   """
   with _reconcile_flock():
+    _require_no_reviewed_restart()
+    if unfinished_update(repo) is not None:
+      # An existing park has its own confirmation through the resolver
+      # endpoint. Even a matching release may be a different attempt.
+      raise PlatformUpdateError("update_plan_stale")
     _validate_update_plan(
       repo, plan_id=plan_id, current_sha=current_sha,
       target_sha=target_sha, image_digest=image_digest,
     )
-    if not unfinished_update(repo):
-      _park_for_repair(repo, target_sha, image_digest)
+    _park_for_repair(repo, target_sha, image_digest)
     pending = unfinished_update(repo)
-    if not pending or pending["target_sha"] != target_sha:
+    if not pending or pending["stage"] != "resolve" or pending["target_sha"] != target_sha:
       raise PlatformUpdateError("update_plan_stale")
     return pending
 
@@ -5971,6 +6253,7 @@ def platform_status(
   repo: Path = PLATFORM_REPO,
   *,
   target_sha: str | None = None,
+  release_discovery_unavailable: bool = False,
 ) -> PlatformStatus:
   """Compute update availability on demand (no daemon, no polling, no fetch).
 
@@ -5978,7 +6261,8 @@ def platform_status(
   self-hosted callers use ``origin/main``; managed deployments pass the exact
   GHCR release SHA so Settings never advertises a Git commit that has no
   deployable image. Conflict and rolled-back states take precedence over a bare
-  "available".
+  "available". A degraded managed read must not substitute a local Git ref
+  for the unknown published release.
   """
   local = _update_source_tip(repo)
   recovery_refs = (
@@ -6009,8 +6293,10 @@ def platform_status(
   image_build_applied = serves_image_release(
     repo, served_sha, image_sha, activation=activation,
   )
-  target = _rev(repo, target_sha) if target_sha else _latest_known_release(repo)
-  if not target and not target_sha:
+  target = None if release_discovery_unavailable else (
+    _rev(repo, target_sha) if target_sha else _latest_known_release(repo)
+  )
+  if not target and not target_sha and not release_discovery_unavailable:
     raise PlatformUpdateError("platform_target_unavailable")
   # Managed deployments may select a verified image release whose Git object
   # is not present in the persistent checkout yet. Preserve that exact selected
@@ -6028,9 +6314,11 @@ def platform_status(
   blocker = restart_blocker(repo)
   # Newer releases stacked up behind the update in flight wait until it
   # finishes or is cancelled; ``target`` is the last-fetched selected release.
-  pending = unfinished_update(repo)
-  if (pending is None and not activation["required_actions"]
-      and read_prepared_update() is None and upstream_sha):
+  flag = _read_conflict_flag()
+  prepared, prepared_episode = _read_prepared_publication()
+  pending = _describe_unfinished_update(prepared, prepared_episode, flag)
+  if (not release_discovery_unavailable and pending is None and not activation["required_actions"]
+      and prepared is None and upstream_sha):
     _archive_confirmed_update_resolver(repo, upstream_sha)
   pinned = pending["target_sha"] if pending else None
   newer_available = bool(
@@ -6039,7 +6327,7 @@ def platform_status(
   )
 
   if conflict:
-    flag = _read_conflict_flag() or {}
+    flag = flag or {}
     paths = flag.get("paths") or _unmerged_paths(repo)
     return PlatformStatus(
       state=PlatformUpdateState.CONFLICT.value, available=False,
@@ -6057,6 +6345,8 @@ def platform_status(
       upstream_checked_at=upstream_checked_at,
       seed_required=False,
       conflict_paths=paths, conflict_chat_id=flag.get("chat_id"),
+      legacy_conflict=not bool(flag.get("upstream")),
+      clearable_legacy_episode=_clearable_legacy_episode(repo, flag),
       newer_updates_available=newer_available,
       rollback_target_sha=None, rollback_error=None,
       recovery_refs=recovery_refs,
@@ -6080,7 +6370,7 @@ def platform_status(
     # A not-yet-landed target whose last apply failed (import probe or build).
     # Stale rollbacks whose target already landed were cleared above.
     state = PlatformUpdateState.ROLLED_BACK
-    available = True
+    available = not release_discovery_unavailable
   elif activation_state is not PlatformUpdateState.UP_TO_DATE:
     state = activation_state
   elif available:
@@ -6212,12 +6502,41 @@ def _with_prepared_image_requirement(
   )
 
 
+def _prepared_finish_plan_id(
+  repo: Path, record: PreparedUpdate, episode: str, current_sha: str,
+) -> str:
+  evidence = app_git.overlay_evidence_fingerprint(repo)
+  if record["requires_image"]:
+    evidence += f"\0prepared-finish\0{episode}"
+  # Restart-only reviews still use the ordinary Apply-plan contract;
+  # only replacement dispatch consumes a prepared publication identity.
+  return _update_plan_id(current_sha, record["target"], record["image_digest"], evidence=evidence)
+
+
+def reviewed_prepared_replacement(
+  *, plan_id: str, current_sha: str, target_sha: str, image_digest: str | None,
+  repo: Path = PLATFORM_REPO,
+) -> PreparedReplacement | None:
+  """Validate an already prepared Finish, or let a new update use its own plan."""
+  record = read_prepared_update()
+  if not record or record["state"] != "prepared" or record["target"] != target_sha:
+    return None
+  with _reconcile_flock():
+    record, episode = _read_prepared_publication()
+    if (record is None or not episode or record["state"] != "prepared"
+        or record["target"] != target_sha or record["image_digest"] != image_digest
+        or _update_source_tip(repo) != current_sha
+        or _prepared_finish_plan_id(repo, record, episode, current_sha) != plan_id):
+      raise PlatformUpdateError("update_plan_stale")
+    return PreparedReplacement(record, episode)
+
+
 def prepared_update_preview(
   repo: Path = PLATFORM_REPO,
 ) -> PlatformUpdatePreview | None:
   """Finish review for a prepared update: what its swap still needs."""
-  record = read_prepared_update()
-  if record is None or record["state"] != "prepared":
+  record, episode = _read_prepared_publication()
+  if record is None or not episode or record["state"] != "prepared":
     return None
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
@@ -6233,10 +6552,7 @@ def prepared_update_preview(
   preview.update(
     state=PlatformUpdateState.ACTIVATION_NEEDED.value, actionable=True,
     operation="finish", activation=activation, incoming_activation=activation,
-    plan_id=_update_plan_id(
-      current, record["target"], record["image_digest"],
-      evidence=app_git.overlay_evidence_fingerprint(repo),
-    ),
+    plan_id=_prepared_finish_plan_id(repo, record, episode, current),
   )
   local_report = record["local_tests"]
   if local_report is not None:
@@ -6494,6 +6810,8 @@ async def apply_platform_update(
   image_digest: str | None = None,
   repo: Path = PLATFORM_REPO,
   allow_image_activation: bool = False,
+  verify_admission: Callable[[], Awaitable[None]] | None = None,
+  verify_local_admission: Callable[[], None] | None = None,
 ) -> PlatformApplyResult:
   """Complete an admitted Apply transaction even if its HTTP client leaves.
 
@@ -6511,6 +6829,8 @@ async def apply_platform_update(
     image_digest=image_digest,
     repo=repo,
     allow_image_activation=allow_image_activation,
+    verify_admission=verify_admission,
+    verify_local_admission=verify_local_admission,
     started=started,
   ))
   try:
@@ -6547,6 +6867,8 @@ async def _apply_platform_update_guarded(
   image_digest: str | None = None,
   repo: Path = PLATFORM_REPO,
   allow_image_activation: bool = False,
+  verify_admission: Callable[[], Awaitable[None]] | None = None,
+  verify_local_admission: Callable[[], None] | None = None,
   started: asyncio.Event,
 ) -> PlatformApplyResult:
   """Owner-triggered reconcile with an explicit activation remainder.
@@ -6557,6 +6879,8 @@ async def _apply_platform_update_guarded(
   plane.
   """
   async with _APPLY_LOCK:
+    if verify_admission is not None:
+      await verify_admission()
     started.set()
     return await asyncio.to_thread(
       _apply_platform_update_sync,
@@ -6566,6 +6890,8 @@ async def _apply_platform_update_guarded(
       image_digest=image_digest,
       repo=repo,
       allow_image_activation=allow_image_activation,
+      require_no_replacement=verify_admission is not None,
+      verify_local_admission=verify_local_admission,
     )
 
 
@@ -6577,9 +6903,20 @@ def _apply_platform_update_sync(
   image_digest: str | None,
   repo: Path,
   allow_image_activation: bool,
+  require_no_replacement: bool = False,
+  verify_local_admission: Callable[[], None] | None = None,
 ) -> PlatformApplyResult:
   """Own reconcile through terminal progress under one cross-process lock."""
   with _reconcile_flock():
+    _require_no_reviewed_restart()
+    if require_no_replacement:
+      prepared = read_prepared_update()
+      if prepared is not None and prepared["operation"] is not None:
+        # A reviewed cutover binds under this same lock before it dispatches.
+        # Cover the window between reading its status and taking this lock.
+        raise PlatformUpdateError("update_operation_bound")
+    if verify_local_admission is not None:
+      verify_local_admission()
     _set_update_progress(
       PlatformUpdatePhase.PREPARING,
       plan_id=plan_id,
@@ -6598,7 +6935,6 @@ def _apply_platform_update_sync(
       )
 
     try:
-      existing_conflict = _read_conflict_flag() or {}
       res = _reconcile_under_lock(
         repo,
         target_ref=target_sha,
@@ -6625,22 +6961,18 @@ def _apply_platform_update_sync(
         activation = record_current_activation(res.new_sha)
         state = _state_for_activation(activation)
       elif res.status == "conflict":
-        # Keep the resolver gated behind the owner's next click. A conflict pass
-        # rewrites the flag with target + paths, so preserve a previously opened
-        # chat only when it belongs to this same target.
-        target = res.target_sha or existing_conflict.get("upstream")
-        existing_chat_id = (
-          existing_conflict.get("chat_id")
-          if target and existing_conflict.get("upstream") == target
-          else None
-        )
-        chat_id = existing_chat_id
-        _write_conflict_flag(
-          target,
-          res.conflict_paths or existing_conflict.get("paths") or [],
-          existing_chat_id,
-          overlay=res.overlay,
-        )
+        # Reconcile owns the park. The current flag may be the work it reused
+        # or a new candidate it just parked. Never copy a chat from the
+        # predecessor by target SHA: the release need not change.
+        flag = _read_conflict_flag() or {}
+        target = res.target_sha or flag.get("upstream")
+        matched = flag if flag.get("upstream") == target else {}
+        chat_id = matched.get("chat_id")
+        paths = res.conflict_paths or matched.get("paths") or []
+        # A repeated Apply that found the existing park must not republish it
+        # and invalidate the episode shown in Settings.
+        if not matched or matched.get("paths") != paths or matched.get("overlay") != res.overlay:
+          _write_conflict_flag(target, paths, chat_id, overlay=res.overlay)
         state = PlatformUpdateState.CONFLICT
       elif res.status == "rolled_back":
         state = PlatformUpdateState.ROLLED_BACK
@@ -6667,7 +6999,7 @@ def _apply_platform_update_sync(
         active=False,
         error=res.error if state is PlatformUpdateState.ROLLED_BACK else None,
       )
-      return PlatformApplyResult(
+      result = PlatformApplyResult(
         state=state.value,
         needs_restart=(
           _state_for_activation(activation) is PlatformUpdateState.RESTART_NEEDED
@@ -6681,6 +7013,12 @@ def _apply_platform_update_sync(
         reconciliation=res.reconciliation.as_dict(),
         error=res.error if state is PlatformUpdateState.ROLLED_BACK else None,
       )
+      if state is PlatformUpdateState.CONFLICT:
+        flag = _read_conflict_flag()
+        if flag and flag.get("upstream") == target_sha:
+          result["resolver_target_sha"] = target_sha
+          result["resolver_episode"] = flag["resolver_episode"]
+      return result
     except Exception as exc:
       phase = PlatformUpdatePhase.FAILED
       _set_update_progress(
@@ -6707,10 +7045,10 @@ _overlay_finish_task: _OverlayFinishTask | None = None
 
 
 def _overlay_finish_id(flag: dict, parked: dict, answer: str) -> str:
-  """Identity of one finish: the frozen parked merge plus the exact answer.
+  """Identity of the frozen merge and answer, independent of who may finish it.
 
-  A re-parked merge (fresh markers, a newer live side) or a re-staged answer
-  is a different operation; repeating the same request is the same one.
+  Replacing a resolver must not renew an unchanged answer's retry allowance.
+  Authorization is checked separately against the current park under lock.
   """
   material = "\0".join([
     "mobius-overlay-finish-v1", str(flag.get("upstream") or ""),
@@ -6729,6 +7067,7 @@ def _finish_overlay_operation_sync(
   retry_operation_id: str | None,
   repo: Path,
   admitted: Callable[[PlatformUpdateProgress], None],
+  resolver_chat_id: str | None = None,
 ) -> PlatformUpdateProgress:
   """Admit, then own one overlay finish under the cross-process lock.
 
@@ -6741,6 +7080,22 @@ def _finish_overlay_operation_sync(
   """
   with contextlib.ExitStack() as held:
     _enter_reconcile_flock_briefly(held)
+    _require_no_reviewed_restart()
+    flag = _read_conflict_flag() or {}
+    parked = flag.get("overlay") or {}
+    if resolver_chat_id is not None and (
+      resolver_chat_id != flag.get("chat_id") or target_sha != flag.get("upstream")
+    ):
+      # A completed operation can answer a lost reply only for its own chat,
+      # and only if there is no replacement park to finish instead.
+      latest = platform_update_progress()
+      if (not flag and latest.get("operation") == _OVERLAY_FINISH
+          and latest.get("resolver_chat_id") == resolver_chat_id
+          and latest["target_sha"] == target_sha and not latest["active"]
+          and retry_operation_id is None):
+        return latest
+      raise PlatformUpdateError("resolver_attempt_changed")
+    bound_chat = flag.get("chat_id")
     # This process holds the Apply lock, so taking the reconcile lock did not
     # retire a record a dead process left active. Nothing else owns it now;
     # retire it so a crashed finish is never silently run again.
@@ -6752,8 +7107,6 @@ def _finish_overlay_operation_sync(
     # Retiring it just ended them; nothing could start more since.
     if latest["plan_id"] != retired:
       _end_finish_test_processes(latest["plan_id"])
-    flag = _read_conflict_flag() or {}
-    parked = flag.get("overlay") or {}
     if parked.get("mode") != "net":
       if (
         retry_operation_id is None
@@ -6771,10 +7124,9 @@ def _finish_overlay_operation_sync(
         "/api/platform/status and finish the release it names."
       )
     operation_id = _overlay_finish_id(flag, parked, answer)
-    # The id alone identifies the record: an older image's boot retires it
-    # without ``operation``, and a sha256 over this namespace never equals an
-    # Apply plan id.
-    recorded = latest["plan_id"] == operation_id
+    # Baked boot may omit the operation kind and resolver. The answer ID
+    # identifies the attempt regardless; the current chat was checked above.
+    recorded = latest["target_sha"] == target_sha and latest["plan_id"] == operation_id
     if retry_operation_id is not None:
       if retry_operation_id != operation_id:
         raise PlatformUpdateError(
@@ -6803,6 +7155,7 @@ def _finish_overlay_operation_sync(
       _set_update_progress(
         phase, plan_id=operation_id, target_sha=target_sha,
         image_digest=image_digest, active=True, operation=_OVERLAY_FINISH,
+        resolver_chat_id=bound_chat,
       )
 
     publish(PlatformUpdatePhase.PREPARING)
@@ -6816,6 +7169,7 @@ def _finish_overlay_operation_sync(
       _set_update_progress(
         PlatformUpdatePhase.FAILED, plan_id=operation_id, target_sha=target_sha,
         image_digest=image_digest, active=False, operation=_OVERLAY_FINISH,
+        resolver_chat_id=bound_chat,
         error=str(exc)[-_ERROR_EXCERPT_CHARS:] or exc.__class__.__name__,
       )
       raise
@@ -6825,6 +7179,7 @@ def _finish_overlay_operation_sync(
       else PlatformUpdatePhase.BLOCKED if known else PlatformUpdatePhase.FAILED,
       plan_id=operation_id, target_sha=target_sha, image_digest=image_digest,
       active=False, operation=_OVERLAY_FINISH,
+      resolver_chat_id=bound_chat,
       result=result if known else None,
       # A rollback keeps its cause, as Apply records it; an ``error`` outcome
       # (an incomplete transition boot recovery owns) keeps its own.
@@ -6857,6 +7212,7 @@ async def finish_platform_overlay_update(
   target_sha: str,
   retry_operation_id: str | None = None,
   repo: Path = PLATFORM_REPO,
+  resolver_chat_id: str | None = None,
 ) -> PlatformUpdateProgress:
   """Start or join the backend-owned finish of the parked resolution.
 
@@ -6866,15 +7222,25 @@ async def finish_platform_overlay_update(
   Apply and reconcile locks, ignores its caller leaving, and reports through
   ``/api/platform/update-progress``. A request while it runs for the same
   release joins it. If the process dies, the next lock holder or progress
-  read retires the record as failed; nothing replays it.
+  read retires the record as failed; nothing replays it. An agent may only
+  start or join the finish of the park bound to its authenticated chat.
   """
   global _overlay_finish_task
   running = _overlay_finish_task
   if running is not None and not running.task.done():
     if running.target_sha != target_sha:
       raise PlatformUpdateError("platform_update_in_progress")
-    await asyncio.shield(running.admitted)
-    return platform_update_progress()
+    admitted_progress = await asyncio.shield(running.admitted)
+    # The locked admission identifies the park's resolver, even when the
+    # owner requested Finish directly. The requester is not that evidence.
+    if resolver_chat_id is not None and resolver_chat_id != admitted_progress.get("resolver_chat_id"):
+      raise PlatformUpdateError("resolver_attempt_changed")
+    latest = platform_update_progress()
+    if latest["plan_id"] == admitted_progress["plan_id"]:
+      return latest
+    # A newer writer replaced the shared progress after this operation ended.
+    # Return this finish's terminal result, not the successor's progress.
+    return await asyncio.shield(running.task)
   if _APPLY_LOCK.locked():
     raise PlatformUpdateError("platform_update_in_progress")
   loop = asyncio.get_running_loop()
@@ -6903,7 +7269,7 @@ async def finish_platform_overlay_update(
         progress = await run_settled(
           _finish_overlay_operation_sync, target_sha=target_sha,
           retry_operation_id=retry_operation_id, repo=repo,
-          admitted=admit_from_worker,
+          admitted=admit_from_worker, resolver_chat_id=resolver_chat_id,
         )
     except BaseException as exc:
       # Only shutdown cancels this task; before admission nothing changed.
@@ -6931,25 +7297,33 @@ async def finish_platform_overlay_update(
   return await asyncio.shield(admitted)
 
 
-def _reconcile_lock_held() -> bool:
-  """Whether a live process holds RECONCILE_LOCK, without taking ownership.
+@contextlib.contextmanager
+def observe_reconcile_state():
+  """Read without retiring progress or waiting for the writer's lock.
 
-  A shared probe never retires a record (``_reconcile_flock`` does), so a
-  read-only check can tell a running operation from a dead one.
+  False means the evidence is not stable and cannot authorize a write.
+  A known binding implies the lock file already exists: creating a binding
+  and publishing its host request both require the writer's lock.
   """
   try:
     fd = os.open(str(RECONCILE_LOCK), os.O_RDONLY)
   except FileNotFoundError:
-    return False
+    yield True
+    return
   try:
     try:
       fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
-      return True
-    fcntl.flock(fd, fcntl.LOCK_UN)
-    return False
+      yield False
+    else:
+      yield True
   finally:
     os.close(fd)
+
+
+def _reconcile_lock_held() -> bool:
+  with observe_reconcile_state() as stable:
+    return not stable
 
 
 def overlay_finish_check(operation_id: str) -> int:
@@ -6993,80 +7367,75 @@ def overlay_finish_check(operation_id: str) -> int:
 _resolver_creation_lock = asyncio.Lock()
 
 
-async def create_platform_conflict_resolver_chat(
-  db: Session, repo: Path = PLATFORM_REPO, *, replace_chat_id: str | None = None,
-  agent=None,
+def _require_resolver_episode(flag: dict, expected: tuple[str, str] | None) -> None:
+  if expected is not None and (flag.get("upstream"), flag.get("resolver_episode")) != expected:
+    raise PlatformUpdateError("The parked update changed. Recheck status before starting a resolver.")
+
+
+async def _open_resolver_for_flag(
+  db: Session, repo: Path, flag: dict, *, replace_chat_id: str | None = None, agent=None,
 ) -> PlatformConflictResolverChatOut:
-  """Create or return the owner-clicked resolver chat for a platform conflict.
+  """Open the resolver for a flag already read and validated under the lock."""
+  existing = _bound_resolver_chat(db, flag)
+  if existing is not None and existing.id != replace_chat_id:
+    return PlatformConflictResolverChatOut(chat_id=existing.id, created=False, started=False)
 
-  The conflict flag's ``chat_id`` is the resolver's identity.
-  ``replace_chat_id`` names a bound chat the caller found unusable (it cannot
-  take a system turn): a new resolver replaces it and is bound to the update,
-  unless a concurrent caller already replaced it, whose chat is returned.
-  """
+  conflict_paths = flag.get("paths") or _unmerged_paths(repo)
+  target_sha = flag.get("upstream") or _rev(repo, DEFAULT_TARGET_REF)
+  parked = flag.get("overlay")
+  if not target_sha:
+    raise PlatformUpdateError("Platform conflict target is unavailable.")
+  if agent is None:
+    result = await spawn_platform_conflict_chat(db, conflict_paths, target_sha, parked)
+  else:
+    result = await spawn_platform_conflict_chat(db, conflict_paths, target_sha, parked, agent=agent)
+  if result is None:
+    raise PlatformUpdateError("Could not open resolver chat.")
+  _write_conflict_flag(target_sha, conflict_paths, result["chat_id"], overlay=parked)
+  return result
+
+
+async def create_platform_conflict_resolver_chat(
+  db: Session, repo: Path = PLATFORM_REPO, *, agent=None, expected: tuple[str, str] | None = None,
+) -> PlatformConflictResolverChatOut:
+  """Open the verified conflict, or during startup recover the current conflict."""
   async with _resolver_creation_lock:
-    flag = _read_conflict_flag() or {}
-    if not (CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)):
-      raise PlatformUpdateError("No unresolved platform update conflict.")
-
-    existing = _bound_resolver_chat(db, flag)
-    if existing is not None and existing.id != replace_chat_id:
-      return PlatformConflictResolverChatOut(
-        chat_id=existing.id, created=False, started=False,
-      )
-
-    conflict_paths = flag.get("paths") or _unmerged_paths(repo)
-    target_sha = flag.get("upstream") or _rev(repo, DEFAULT_TARGET_REF)
-    parked = flag.get("overlay")
-    if not target_sha:
-      raise PlatformUpdateError("Platform conflict target is unavailable.")
-    if agent is None:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked,
-      )
-    else:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked, agent=agent,
-      )
-    if result is None:
-      raise PlatformUpdateError("Could not open resolver chat.")
-
-    _write_conflict_flag(
-      target_sha,
-      conflict_paths,
-      result["chat_id"],
-      overlay=parked,
-    )
-    return result
+    # Mutations of the parked candidate use this same cross-process lock.
+    # Do not block the event loop waiting for another reconciliation.
+    with _reconcile_flock(blocking=False):
+      flag = _read_conflict_flag() or {}
+      _require_resolver_episode(flag, expected)
+      if not (flag or _reconcile_in_progress(repo)):
+        raise PlatformUpdateError("No unresolved platform update conflict.")
+      return await _open_resolver_for_flag(db, repo, flag, agent=agent)
 
 
 async def resume_platform_conflict_resolver(
-  db: Session, repo: Path = PLATFORM_REPO, *, agent=None,
+  db: Session, repo: Path = PLATFORM_REPO, *, agent=None, expected: tuple[str, str] | None = None,
 ) -> PlatformConflictResolverChatOut:
-  """Start the stalled resolver again: a new turn in its bound chat when it
-  exists and is idle, otherwise a new resolver chat bound to the update.
-
-  A bound chat with no explicitly selected model cannot take a system turn
-  (``require_programmatic_chat_model``), so it is replaced the same way.
-  """
+  """Resume or replace the resolver without retargeting the candidate."""
   from app.chat_start import ProgrammaticChatModelRequired, start_programmatic_chat_turn
 
-  flag = _read_conflict_flag() or {}
-  if not flag.get("upstream"):
-    raise PlatformUpdateError("No unresolved platform update conflict.")
-  chat = _bound_resolver_chat(db, flag)
-  if chat is None:
-    return await create_platform_conflict_resolver_chat(db, repo, agent=agent)
-  if _resolver_is_busy(db, chat):
-    return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=False)
-  try:
-    started = await start_programmatic_chat_turn(
-      chat_id=chat.id, title=chat.title, provider=chat.provider,
-      content=_platform_conflict_resolver_resume_message(flag),
-    )
-  except ProgrammaticChatModelRequired:
-    return await create_platform_conflict_resolver_chat(db, repo, replace_chat_id=chat.id, agent=agent)
-  return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=started)
+  observed = _read_conflict_flag() or {}
+  async with _resolver_creation_lock:
+    with _reconcile_flock(blocking=False):
+      flag = _read_conflict_flag() or {}
+      _require_resolver_episode(flag, expected)
+      if not flag.get("upstream"):
+        raise PlatformUpdateError("No unresolved platform update conflict.")
+      chat = _bound_resolver_chat(db, flag)
+      if chat is None:
+        return await _open_resolver_for_flag(db, repo, flag, agent=agent)
+      if chat.id != observed.get("chat_id") or _resolver_is_busy(db, chat):
+        return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=False)
+      try:
+        started = await start_programmatic_chat_turn(
+          chat_id=chat.id, title=chat.title, provider=chat.provider,
+          content=_platform_conflict_resolver_resume_message(flag),
+        )
+      except ProgrammaticChatModelRequired:
+        return await _open_resolver_for_flag(db, repo, flag, replace_chat_id=chat.id, agent=agent)
+      return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=started)
 
 
 def _platform_conflict_resolver_resume_message(flag: dict) -> str:
@@ -7092,18 +7461,22 @@ def _platform_conflict_resolver_resume_message(flag: dict) -> str:
   )
 
 
-# Shared by every agent the owner asks to unblock an update: the owner's request
-# covers finishing that exact update, through the same controls Settings uses.
+# Dedicated conflict resolvers can finish only their exact prepared answer.
 FINISH_UPDATE_INSTRUCTIONS = (
   "finish this same update yourself; the owner's request to resolve it "
   "covers that. Read `mapi '/api/platform/update-preview?intent=finish'`: it "
-  "names the prepared release and never offers a newer one. If "
+  "names the prepared release and never offers a newer one. Stop if its "
+  "`target_sha` does not match the release this chat was asked to finish. "
+  "The controller only allows this chat to rebuild its own prepared answer. "
+  "If it reports that this attempt changed, stop; do not request a different plan. If "
   "`activation.required_actions` includes `image_rebuild`, POST its "
   "`plan_id`, `current_sha`, `target_sha` and `image_digest` to "
   "`/api/platform/rebuild`: the prepared update is swapped in at that "
-  "container cutover and Möbius restarts once. Otherwise request a restart "
-  "with the restart card; the prepared update is swapped in at that restart. "
-  "Either way this chat resumes after boot: confirm the release is running. "
+  "container cutover and Möbius restarts once. If this prepared release only "
+  "needs a restart, direct the owner to its Restart to finish button in "
+  "Settings → Updates. Do not offer a generic restart card for that step: "
+  "it does not identify which update the owner reviewed. Confirm the "
+  "release is running after boot when the owner returns to this chat. "
   "A plain restart never swaps in an update that needs a new image. If it "
   "cannot finish, say exactly why: Settings keeps offering Finish update for "
   "this release until it does, and Cancel update until it is swapped in."
@@ -7125,7 +7498,7 @@ def _overlay_finish_instructions(target_sha: str) -> str:
     "not edit the candidate or `/data/platform` until it ends: candidate "
     "edits are not part of it (any are set aside under `recovery_refs` in "
     "`/api/platform/status`). A refusal (409) changed nothing; fix what it "
-    "names, or, when another update task holds it, repeat the same request "
+    "names (if this repair attempt changed, stop), or, when another update task holds it, repeat the same request "
     "shortly. Repeating the request joins a running finish or returns the "
     "recorded outcome; it never runs one twice. If the reply is still "
     "`active`, declare a wait with condition owner `Möbius platform "
@@ -7192,8 +7565,9 @@ def _platform_conflict_resolver_message(
       + "It merges your answer into the live checkout with the normal build "
       "and import checks. If `result` is `conflict`, newer live edits "
       "overlap your answer; resolve the fresh markers and finish again. When "
-      "it is `updated`, request a restart so the server loads the merged "
-      "edits."
+      "it is `updated`, direct the owner to Settings → Updates to review "
+      "and confirm the restart that loads these edits. Do not create a Restart "
+      "card from this chat."
     )
   if overlay and overlay.get("mode") == "net":
     opening = (
@@ -7264,6 +7638,62 @@ def _conflict_units_guidance(overlay: dict) -> str:
   return "Conflicted paths by local unit:\n" + "\n".join(lines) + "\n\n"
 
 
+_PLATFORM_RESOLVER_MESSAGE_KIND = "platform_update_resolver"
+
+
+def update_repair_chat_lane(
+  db: Session, chat_id: str | None,
+) -> Literal["settings", "resolver"] | None:
+  """Classify a repair's permitted path, including pre-marker transcripts.
+
+  Neither tag nor opening grants authority. A resolver must still prove
+  under the reconciliation lock that it owns the preparation it will finish.
+  """
+  if not chat_id:
+    return None
+  from app import models, transcript_rows
+  from app.update_chat import PLATFORM_RESOLVER_KEY, SETTINGS_UPDATE_REPAIR_KEY
+
+  settings = db.query(models.Chat.agent_settings_json).filter(models.Chat.id == chat_id).scalar()
+  if isinstance(settings, dict):
+    if settings.get(SETTINGS_UPDATE_REPAIR_KEY) is True:
+      return "settings"
+    if settings.get(PLATFORM_RESOLVER_KEY) is True:
+      return "resolver"
+  opening = transcript_rows.at(db, chat_id, 0)
+  if not isinstance(opening, dict) or opening.get("role") != "user":
+    return None
+  if opening.get("kind") == _PLATFORM_RESOLVER_MESSAGE_KIND:
+    return "resolver"
+  content = opening.get("content")
+  if not isinstance(content, str):
+    return None
+  if content.removeprefix("/goal ").startswith(
+    "Help me resolve this Möbius update blocker while preserving my local work.\n"
+  ):
+    return "settings"
+  if content.startswith((
+    "The platform update compared the final local source with the reviewed upstream source once.",
+    "The owner asked you to finish a platform update that was predicted to overlap local changes.",
+    "Möbius just finished a platform update. Edits made on the previous version",
+    "This platform update conflict was recorded by an older updater ",
+  )):
+    return "resolver"
+  return None
+
+
+SETTINGS_UPDATE_CONFIRMATION_MESSAGE = "Review and confirm this update in Settings → Updates."
+
+
+def update_repair_requires_settings_confirmation(
+  db: Session, chat_id: str | None, *, bound_finish: bool = False,
+) -> bool:
+  """Generic repairs only diagnose. A resolver may enter exact Finish gates,
+  which independently prove that the chat owns the current preparation."""
+  lane = update_repair_chat_lane(db, chat_id)
+  return lane == "settings" or (lane == "resolver" and not bound_finish)
+
+
 async def spawn_platform_conflict_chat(
   db: Session,
   conflict_paths: list[str],
@@ -7298,7 +7728,8 @@ async def spawn_platform_conflict_chat(
   chat_id = str(uuid.uuid4())
   chat = create_chat(
     id=chat_id, title=title, messages=[], pending_messages=[],
-    provider=provider, agent_settings_json=agent_settings,
+    provider=provider,
+    agent_settings_json={**agent_settings, update_chat.PLATFORM_RESOLVER_KEY: True},
     created_by_app_id=None,
   )
   db.add(chat)
@@ -7310,6 +7741,7 @@ async def spawn_platform_conflict_chat(
       title=title,
       content=content,
       provider=provider,
+      message_kind=_PLATFORM_RESOLVER_MESSAGE_KIND,
     )
   finally:
     try:

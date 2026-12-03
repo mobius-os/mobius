@@ -11,11 +11,13 @@ either cutover.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
 import re
 import secrets
+import stat
 import subprocess
 import time
 from collections.abc import Awaitable, Callable
@@ -91,7 +93,9 @@ _UNRESOLVED_STATES = {"needs_recovery"}
 _UNCLAIMED_REQUEST_BOUND_S = 120
 _HANDOFF_VERSION = "external-cutover-v1"
 _HOST_REQUEST_VERSION = 2
+_HOST_REQUEST_MAX_BYTES = 4096
 _managed_recovery_tasks: set[asyncio.Task[None]] = set()
+_managed_dispatch_lock = asyncio.Lock()
 # The Railway handoff this process can still start or cancel. Its nonce lives
 # only in that request, and the account service never expires a prepared
 # handoff, so ``awaiting_handoff`` for any other operation is abandoned: nothing
@@ -230,15 +234,20 @@ def _configured() -> bool:
   )
 
 
-def _normalize_status(
-  raw: dict[str, Any], *, expected_sha: str | None = None,
-) -> RebuildStatus:
-  state = str(raw.get("state") or "idle").strip().lower()
+def _validated_host_state(raw: dict[str, Any]) -> str:
+  state = str(raw.get("state") or "").strip().lower()
   if state not in _KNOWN_STATES:
     raise DeploymentControlError(
       "controller_invalid_response",
       "The host controller returned an unknown replacement state.",
     )
+  return state
+
+
+def _normalize_status(
+  raw: dict[str, Any], *, expected_sha: str | None = None,
+) -> RebuildStatus:
+  state = _validated_host_state(raw)
   operation_id = str(raw.get("operation_id") or "").strip() or None
   code = str(raw.get("code") or "").strip() or None
   message = str(raw.get("message") or "").strip() or None
@@ -431,10 +440,26 @@ async def applied_release_digest(target_sha: str) -> str:
   )
 
 
-def _read_host_status() -> dict[str, Any]:
+def _read_host_queue_record(path: Path) -> tuple[dict, datetime]:
+  """Read only the bounded regular-file request format the host accepts."""
+  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+  with os.fdopen(fd, "rb") as handle:
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _HOST_REQUEST_MAX_BYTES:
+      raise ValueError("invalid host replacement request file")
+    raw = handle.read(_HOST_REQUEST_MAX_BYTES + 1)
+  if len(raw) > _HOST_REQUEST_MAX_BYTES:
+    raise ValueError("oversized host replacement request")
+  value = json.loads(raw)
+  if not isinstance(value, dict):
+    raise ValueError("invalid host replacement request payload")
+  return value, datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)
+
+
+def _read_reported_host_status() -> dict[str, Any]:
   try:
     value = json.loads(_status_path().read_text(encoding="utf-8"))
-  except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError) as exc:
+  except (OSError, UnicodeError, json.JSONDecodeError) as exc:
     raise DeploymentControlError(
       "controller_unavailable",
       "The host replacement status is unavailable.",
@@ -444,30 +469,46 @@ def _read_host_status() -> dict[str, Any]:
       "controller_invalid_response",
       "The host controller returned unreadable replacement status.",
     )
-  request = _inbox_dir() / "request.json"
-  if str(value.get("state") or "idle") not in (_ACTIVE_STATES | _UNRESOLVED_STATES) and request.is_file():
-    try:
-      pending = json.loads(request.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-      pending = {}
-    expected = str(pending.get("expected_sha") or "") if isinstance(pending, dict) else ""
-    if _SHA_RE.fullmatch(expected):
-      # The host worker atomically renames request.json out of the inbox before
-      # it acts, so a request still present here was never claimed. Its mtime is
-      # when it was queued; a long-idle request means the path unit is not firing.
-      try:
-        queued_at = datetime.fromtimestamp(request.stat().st_mtime, tz=timezone.utc)
-      except OSError:
-        queued_at = datetime.now(timezone.utc)
+  value["state"] = _validated_host_state(value)
+  return value
+
+
+def _read_host_status() -> dict[str, Any]:
+  # The helper publishes its nonce in status before renaming the inbox
+  # request away. Read them in that order of observation (inbox, then
+  # status): a request we did not see must already be reflected in status.
+  pending = None
+  queued_at = None
+  try:
+    pending, queued_at = _read_host_queue_record(_inbox_dir() / "request.json")
+  except (FileNotFoundError, ValueError):
+    # No request or a file the helper cannot accept.
+    pass
+  except OSError as exc:
+    if exc.errno != errno.ELOOP:  # O_NOFOLLOW proves a final-component symlink
+      raise DeploymentControlError(
+        "controller_unavailable",
+        "The host replacement queue could not be verified.",
+      ) from exc
+  value = _read_reported_host_status()
+  reported_state = value["state"]
+  if reported_state not in (_ACTIVE_STATES | _UNRESOLVED_STATES):
+    expected = str((pending or {}).get("expected_sha") or "")
+    nonce = str((pending or {}).get("nonce") or "") or None
+    if queued_at is not None and _SHA_RE.fullmatch(expected):
+      # The earlier inbox snapshot may already have been claimed. A terminal
+      # result proves that only for the exact request, not the next one.
+      if (
+        nonce and value.get("request_nonce") == nonce and value.get("expected_sha") == expected
+        and reported_state in ("succeeded", "no_change", "failed", "rolled_back")
+      ):
+        return value
       synthesized = {
         "expected_sha": expected,
         "updated_at": queued_at.isoformat(),
         "handoff": value.get("handoff"),
         "request_versions": value.get("request_versions"),
-        "request_nonce": (
-          str(pending.get("nonce") or "") or None
-          if isinstance(pending, dict) else None
-        ),
+        "request_nonce": nonce,
         # Helpers predating image-owned protected runtime advertised the same
         # handoff version. Preserve their retired capability through this
         # synthesized state so a pending request cannot make them look current.
@@ -607,7 +648,11 @@ def _write_request(expected_sha: str, nonce: str) -> None:
       "The host replacement request could not be queued.",
     ) from exc
   finally:
-    temp.unlink(missing_ok=True)
+    try:
+      temp.unlink(missing_ok=True)
+    except OSError:
+      # An atomic link that succeeded already admitted the request.
+      log.warning("could not clean up the host request temporary file", exc_info=True)
 
 
 def replacement_ready_path(operation_id: str) -> Path:
@@ -677,8 +722,8 @@ def _claim_unclaimed_request() -> dict | None:
   except FileNotFoundError:
     return None
   try:
-    value = json.loads(claimed.read_text(encoding="utf-8"))
-  except (OSError, UnicodeError, json.JSONDecodeError):
+    value, _ = _read_host_queue_record(claimed)
+  except (OSError, ValueError):
     value = None
   finally:
     claimed.unlink(missing_ok=True)
@@ -737,11 +782,14 @@ def _bound_operation() -> dict | None:
 
 async def _bind_operation(
   expected_sha: str, operation: dict, replacing: dict | None,
+  *, prepared_episode: str, publish: Callable[[], None] | None = None,
+  railway_cancel_nonce: str | None = None,
 ) -> None:
   try:
     await asyncio.to_thread(
       lambda: platform_update.bind_update_operation(
-        expected_sha, operation, replacing=replacing,
+        expected_sha, operation, prepared_episode=prepared_episode, replacing=replacing, publish=publish,
+        railway_cancel_nonce=railway_cancel_nonce,
       ),
     )
   except platform_update.PlatformUpdateError as exc:
@@ -778,67 +826,184 @@ def _host_request_ended(nonce: str) -> bool:
   Read the inbox first: a request gone from it is already in the status.
   """
   try:
-    pending = json.loads((_inbox_dir() / "request.json").read_text(encoding="utf-8"))
+    pending, _ = _read_host_queue_record(_inbox_dir() / "request.json")
   except FileNotFoundError:
     pending = None
-  except (OSError, UnicodeError, json.JSONDecodeError):
+  except (OSError, ValueError):
     return False
   if isinstance(pending, dict) and pending.get("nonce") == nonce:
     return False
   try:
-    status = json.loads(_status_path().read_text(encoding="utf-8"))
-  except (OSError, UnicodeError, json.JSONDecodeError):
-    return False
-  if not isinstance(status, dict):
+    status = _read_reported_host_status()
+  except DeploymentControlError:
     return False
   if status.get("request_nonce") == nonce:
-    return str(status.get("state") or "idle") not in (_ACTIVE_STATES | _UNRESOLVED_STATES)
+    return status["state"] not in (_ACTIVE_STATES | _UNRESOLVED_STATES)
   return True
+
+
+async def _binding_disposition(operation: dict) -> Literal["blocked", "ended", "conditional_cancel"]:
+  """Use controller evidence, not the browser-facing idle projection."""
+  if operation["controller"] == "host":
+    def host_dispatch_ended() -> bool:
+      with platform_update.observe_reconcile_state() as stable:
+        return stable and _host_request_ended(operation["id"])
+
+    return "ended" if await asyncio.to_thread(host_dispatch_ended) else "blocked"
+  if operation["id"] == _managed_handoff or not managed_cutover_ready():
+    return "blocked"
+  try:
+    raw = await asyncio.to_thread(_managed_request, "GET", "status")
+    status = _normalize_managed_status(raw)
+  except DeploymentControlError:
+    return "blocked"
+  if operation["id"] == _managed_handoff:
+    return "blocked"
+  if status["operation_id"] != operation["id"]:
+    return "blocked"
+  if raw.get("state") == "awaiting_handoff":
+    return "conditional_cancel"
+  # Idle, missing fields, and a report about a different operation do
+  # not prove that the selected replacement can no longer start.
+  return "ended" if raw.get("state") in {"failed", "rolled_back", "no_change", "succeeded"} else "blocked"
 
 
 async def _binding_ended(operation: dict) -> bool:
-  """Proof that a bound replacement can no longer start or succeed: the
-  exact operation reported terminal, or (Railway) a newer operation reported,
-  or (host) the request provably never claimed. Merely seeing nothing
-  running is not proof: a host request may be claimed but not yet reported."""
-  if operation["controller"] == "host":
-    return await asyncio.to_thread(_host_request_ended, operation["id"])
+  return await _binding_disposition(operation) == "ended"
+
+
+async def _cancel_binding_selection(episode: str | None) -> tuple[dict | None, str | None]:
+  if episode:
+    return await asyncio.to_thread(platform_update.cancel_candidate_binding, episode)
+  return await asyncio.to_thread(_bound_operation), None
+
+
+async def cancel_blocked_by_replacement(
+  episode: str | None = None, *, allow_railway_cancel: bool = False,
+) -> bool:
+  """Read-only availability uses the same policy as dispatch."""
   try:
-    status = await read_rebuild_status()
-  except DeploymentControlError:
-    return False
-  if not status.get("supported") or status.get("state") in (_ACTIVE_STATES | _UNRESOLVED_STATES):
-    return False
-  return True
+    await _cancel_replacement_evidence(episode, allow_railway_cancel=allow_railway_cancel)
+  except (DeploymentControlError, platform_update.PlatformUpdateError):
+    return True
+  return False
 
 
-async def bound_replacement_may_run() -> bool:
-  """Whether the prepared update's bound replacement may still start or
-  succeed. Cancelling refuses exactly then: ``release_ended_binding`` frees
-  only a binding whose replacement provably ended."""
-  operation = await asyncio.to_thread(_bound_operation)
-  return operation is not None and not await _binding_ended(operation)
+def _host_replacement_state_for_source_write() -> str:
+  """Read actual transaction evidence, independent of host write capability."""
+  for path in (_status_path(), _inbox_dir() / "request.json"):
+    try:
+      path.lstat()
+    except FileNotFoundError:
+      continue
+    except OSError as exc:
+      raise DeploymentControlError(
+        "controller_unavailable", "The host replacement status is unavailable.",
+      ) from exc
+    # A retired or read-only helper may still own a replacement. A queued
+    # request without readable status also cannot certify a safe source write.
+    return _read_host_status()["state"]
+  return "idle"
 
 
-async def release_ended_binding() -> None:
-  """Before cancelling a prepared update, release a binding whose
-  replacement provably ended. Anything short of that proof keeps it, and
-  cancelling then refuses."""
-  # Cancellation must not silently discard an unresolved host transaction
-  # even if an older prepared record lacks the operation binding.
-  try:
-    status = await read_rebuild_status()
-  except DeploymentControlError:
-    status = None
-  if status is not None and status.get("state") in _UNRESOLVED_STATES:
+async def _replacement_state_for_source_write() -> str:
+  status = await read_rebuild_status()
+  if not status["supported"] and status.get("deployment") == "self_hosted":
+    return await asyncio.to_thread(_host_replacement_state_for_source_write)
+  return status["state"]
+
+
+def _require_source_apply_idle(state: str) -> None:
+  if state in (_ACTIVE_STATES | _UNRESOLVED_STATES):
     raise DeploymentControlError(
-      "recovery_required",
-      "The unresolved container replacement must be recovered before cancelling this update.",
+      "recovery_required" if state in _UNRESOLVED_STATES else "already_running",
+      "Recover the unresolved container replacement before applying a source update."
+      if state in _UNRESOLVED_STATES else
+      "Wait for the container replacement to finish before applying a source update.",
       status_code=409,
     )
-  operation = await asyncio.to_thread(_bound_operation)
-  if operation is not None and await _binding_ended(operation):
-    await _release_binding(operation)
+
+
+async def ensure_source_apply_allowed() -> None:
+  """Check deployment state at Apply admission, not when the review opens."""
+  _require_source_apply_idle(await _replacement_state_for_source_write())
+
+
+def ensure_local_source_apply_allowed() -> None:
+  """Called with the source lock held, shared with the host's queue writer."""
+  if platform_activation.deployment_kind() == "self_hosted":
+    _require_source_apply_idle(_host_replacement_state_for_source_write())
+
+
+async def _cancel_replacement_evidence(
+  episode: str | None, *, allow_railway_cancel: bool,
+) -> tuple[dict | None, str | None]:
+  """The binding and any still-needed Railway proof admitted for this actor.
+
+  An unbound local discard needs no provider write. Still require status
+  evidence that no old, unbound replacement is active or unresolved.
+  """
+  # Exact Railway bindings are checked against the controller's actual
+  # operation below. A second projected status would neither strengthen
+  # that proof nor safely identify which operation it describes.
+  selected = await _cancel_binding_selection(episode) if episode else None
+  if not (selected and selected[0] and selected[0]["controller"] == "railway"):
+    try:
+      state = await _replacement_state_for_source_write()
+    except DeploymentControlError as exc:
+      if (
+        exc.code == "controller_unavailable"
+        and episode and selected and selected[0] is None
+        and platform_activation.deployment_kind() == "railway"
+        and await asyncio.to_thread(platform_update.can_discard_restart_only_preparation, episode)
+      ):
+        return None, None
+      raise
+    if state in (_ACTIVE_STATES | _UNRESOLVED_STATES):
+      raise DeploymentControlError(
+        "recovery_required" if state in _UNRESOLVED_STATES else "already_running",
+        "The unresolved container replacement must be recovered before cancelling this update."
+        if state in _UNRESOLVED_STATES else
+        "Wait for the container replacement to finish before cancelling this update.",
+        status_code=409,
+      )
+  operation, nonce = selected if selected is not None else await _cancel_binding_selection(episode)
+  if operation is None:
+    return None, None
+  disposition = await _binding_disposition(operation)
+  if disposition == "ended":
+    return operation, None
+  if disposition != "conditional_cancel" or not nonce:
+    raise platform_update.PlatformUpdateError("update_operation_bound")
+  if not allow_railway_cancel:
+    raise DeploymentControlError(
+      "railway_cancel_owner_required",
+      "Only the installation owner can ask Railway to cancel this update.",
+      status_code=403,
+    )
+  return operation, nonce
+
+
+async def ended_operation_for_cancel(
+  episode: str | None = None, *, allow_railway_cancel: bool = False,
+) -> dict | None:
+  """Return exact end proof; the local discard rechecks it under the lock."""
+  operation, nonce = await _cancel_replacement_evidence(
+    episode, allow_railway_cancel=allow_railway_cancel,
+  )
+  if not operation or not nonce:
+    return operation
+  try:
+    raw = await asyncio.to_thread(_managed_request, "POST", "cancel", {
+      "operation_id": operation["id"], "handoff_nonce": nonce,
+    })
+  except DeploymentControlError as exc:
+    # Provider error text must never reflect the one-time credential.
+    raise DeploymentControlError(
+      "cancel_unconfirmed", "Railway did not confirm cancellation. The update was kept.",
+      status_code=exc.status_code,
+    ) from None
+  return operation if raw.get("operation_id") == operation["id"] and raw.get("cancelled") is True else None
 
 
 _settle_window_ends: float | None = None
@@ -947,7 +1112,7 @@ def _ensure_can_rebuild(status: RebuildStatus) -> None:
 
 
 async def _request_self_hosted_rebuild(
-  *, expected_sha: str, final_check: Callable[[], None],
+  *, expected_sha: str, prepared_episode: str, final_check: Callable[[], None],
 ) -> RebuildStatus:
   """Queue the host controller for the exact target already reviewed and applied.
 
@@ -968,16 +1133,11 @@ async def _request_self_hosted_rebuild(
   await asyncio.to_thread(final_check)
   nonce = secrets.token_hex(16)
   operation = {"controller": "host", "id": nonce}
-  # Bind before the helper can see the request: only this replacement's
-  # success may retire the prepared update.
-  await _bind_operation(expected_sha, operation, replacing)
-  try:
-    await asyncio.to_thread(_write_request, expected_sha, nonce)
-  except BaseException:
-    await asyncio.to_thread(
-      platform_update.unbind_update_operation, expected_sha, operation,
-    )
-    raise
+  # Bind and publish together, so no status read can mistake a request
+  # between these two steps for a replacement that can no longer run.
+  await _bind_operation(
+    expected_sha, operation, replacing, prepared_episode=prepared_episode, publish=lambda: _write_request(expected_sha, nonce),
+  )
   return _normalize_status({
     "state": "queued",
     "expected_sha": expected_sha,
@@ -993,6 +1153,7 @@ async def request_reviewed_rebuild(
   current_sha: str,
   target_sha: str,
   image_digest: str | None,
+  resolver_chat_id: str | None = None,
 ) -> RebuildStatus | platform_update.PlatformApplyResult:
   """Keep an admitted source-and-container update one coherent operation."""
   started = asyncio.Event()
@@ -1002,7 +1163,7 @@ async def request_reviewed_rebuild(
     current_sha=current_sha,
     target_sha=target_sha,
     image_digest=image_digest,
-    started=started,
+    started=started, resolver_chat_id=resolver_chat_id,
   ))
   try:
     return await asyncio.shield(task)
@@ -1032,6 +1193,7 @@ async def _request_reviewed_rebuild_transaction(
   target_sha: str,
   image_digest: str | None,
   started: asyncio.Event,
+  resolver_chat_id: str | None = None,
 ) -> RebuildStatus | platform_update.PlatformApplyResult:
   """Drive the container rebuild bound to an owner-reviewed update target.
 
@@ -1114,15 +1276,19 @@ async def _request_reviewed_rebuild_transaction(
         status_code=409,
       )
 
-  prepared = platform_update.read_prepared_update()
-  final_check: Callable[[], None]
-  if (
-    prepared and prepared["state"] == "prepared"
-    and prepared["target"] == target_sha
+  selection = await asyncio.to_thread(
+    platform_update.reviewed_prepared_replacement, plan_id=plan_id,
+    current_sha=current_sha, target_sha=target_sha, image_digest=image_digest,
+  )
+  if resolver_chat_id is not None and (
+    selection is None or selection.record.get("resolver_chat_id") != resolver_chat_id
   ):
-    # A resolver already prepared and checked this exact release.
+    # No normal-plan fallback: the resolver is finishing its own staged
+    # answer, not preparing or binding a different update.
+    raise platform_update.PlatformUpdateError("resolver_attempt_changed")
+  needs_preparation = selection is None
+  if selection is not None:
     started.set()
-    final_check = lambda: None  # noqa: E731
   else:
     await asyncio.to_thread(validate_reviewed_release)
     _ensure_can_rebuild(await read_rebuild_status())
@@ -1137,10 +1303,10 @@ async def _request_reviewed_rebuild_transaction(
       plan_id=plan_id, current_sha=current_sha,
       target_sha=target_sha, image_digest=image_digest,
     )
-    if outcome.get("state") != "prepared":
+    if not isinstance(outcome, platform_update.PreparedReplacement):
       return outcome  # parked for its resolver; nothing was prepared
-    prepared = outcome
-    final_check = validate_reviewed_release
+    selection = outcome
+  prepared = selection.record
   if not prepared["requires_image"]:
     raise DeploymentControlError(
       "activation_changed",
@@ -1154,13 +1320,18 @@ async def _request_reviewed_rebuild_transaction(
       "This container already runs the update's image. Restart Möbius to finish it.",
       status_code=409,
     )
+  def final_check() -> None:
+    if needs_preparation:
+      validate_reviewed_release()
+    platform_update.check_prepared_replacement(target_sha, selection.episode)
+
   if deployment != "railway":
     return await _request_self_hosted_rebuild(
-      expected_sha=target_sha, final_check=final_check,
+      expected_sha=target_sha, prepared_episode=selection.episode, final_check=final_check,
     )
   return await _request_managed_rebuild(
     target_sha, image_digest or prepared["image_digest"] or "",
-    final_check=final_check,
+    prepared_episode=selection.episode, final_check=final_check,
   )
 
 
@@ -1183,6 +1354,27 @@ async def _request_managed_rebuild(
   expected_sha: str,
   expected_digest: str,
   *,
+  prepared_episode: str,
+  final_check: Callable[[], None] | None = None,
+) -> RebuildStatus:
+  # Reject a second local attempt before it can send Prepare, even while
+  # the first awaits an operation ID. Cross-worker admission belongs to
+  # the provider, not to this process-local lock.
+  if _managed_dispatch_lock.locked() or _managed_handoff is not None:
+    raise DeploymentControlError(
+      "already_running", "A managed container handoff is already under way.", status_code=409,
+    )
+  async with _managed_dispatch_lock:
+    return await _run_managed_rebuild(
+      expected_sha, expected_digest, prepared_episode=prepared_episode, final_check=final_check,
+    )
+
+
+async def _run_managed_rebuild(
+  expected_sha: str,
+  expected_digest: str,
+  *,
+  prepared_episode: str,
   final_check: Callable[[], None] | None = None,
 ) -> RebuildStatus:
   global _managed_handoff
@@ -1228,13 +1420,20 @@ async def _request_managed_rebuild(
   # The account service runs one replacement at a time, so after this fresh
   # prepare a binding left on the record belongs to an attempt that ended.
   operation = {"controller": "railway", "id": operation_id}
-  replacing = await asyncio.to_thread(_bound_operation)
-  await _bind_operation(expected_sha, operation, replacing)
+  # Claim local handoff ownership before publishing the binding. Keep this
+  # reservation until start settles or the exact binding is released.
   _managed_handoff = operation_id
+  bound = False
   drained = False
   provider_start_attempted = False
   reconciling = False
   try:
+    replacing = await asyncio.to_thread(_bound_operation)
+    await _bind_operation(
+      expected_sha, operation, replacing, prepared_episode=prepared_episode,
+      railway_cancel_nonce=handoff_nonce,
+    )
+    bound = True
     restart_ledger.request_managed_cutover(
       boot_id=boot_id, cutover_id=operation_id,
     )
@@ -1268,7 +1467,7 @@ async def _request_managed_rebuild(
     )
   except Exception as exc:
     code = exc.code if isinstance(exc, DeploymentControlError) else None
-    if not (drained and provider_start_attempted and code != "controller_rejected"):
+    if bound and not (drained and provider_start_attempted and code != "controller_rejected"):
       # The replacement definitively never started; only an ambiguous start
       # keeps its binding, for the account service's outcome to settle.
       await _release_binding(operation)

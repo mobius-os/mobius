@@ -2837,6 +2837,11 @@ class ChatWriterActor:
       )
 
     if selected_restart:
+      from app.platform_update import (
+        SETTINGS_UPDATE_CONFIRMATION_MESSAGE, update_repair_requires_settings_confirmation,
+      )
+      if update_repair_requires_settings_confirmation(db, cmd.chat_id):
+        raise RestartCardActionConflict(SETTINGS_UPDATE_CONFIRMATION_MESSAGE)
       # Keep the exact card open when the edited platform would fall back on
       # the next boot.  The owner gets a retryable error while this healthy
       # process remains available for repair; no drain or restart is started.

@@ -735,6 +735,27 @@
   container: settings / inline-size;
 }
 
+.shell__settings-view:has(> .integrated-chat-layer--dock) {
+  --integrated-chat-dock-width: min(50%, 760px);
+}
+.shell__settings-view:has(> .integrated-chat-layer--dock) > .settings {
+  margin-right: var(--integrated-chat-dock-width);
+}
+
+.settings__update-chat-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The portal includes its own link. Offer this one only if the panel fails. */
+.settings__update-chat-fallback { display: none; }
+.settings__update-chat-preview:has(> [role="alert"]) > .settings__update-chat-fallback {
+  display: inline-block;
+  margin-block-start: 4px;
+  color: var(--text);
+  text-decoration: underline;
+}
+
 .shell__apps-view {
   background: var(--bg);
   container: apps-directory / inline-size;

@@ -31,7 +31,7 @@ from app.database import get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control,
-  reject_cross_site,
+  reject_cross_site, require_settings_update_confirmation_for_repair,
 )
 from app.restart_util import (
   RestartSourceInvalid,
@@ -231,7 +231,7 @@ def sign_out_everywhere(
 
 @router.post(
   "/restart",
-  dependencies=[Depends(reject_cross_site)],
+  dependencies=[Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair)],
 )
 def restart_server(
   _: models.Owner = Depends(get_current_owner_for_full_access_control),

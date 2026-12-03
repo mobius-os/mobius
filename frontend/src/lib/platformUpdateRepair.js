@@ -4,7 +4,7 @@ import { errorRecoveryFingerprint } from './errorRecovery.js'
 import { requiresAgentActivation } from './platformUpdateState.js'
 
 const REVIEW_AGAIN = new Set([
-  'update_plan_stale', 'update_plan_invalid', 'activation_changed',
+  'update_plan_stale', 'update_plan_invalid', 'activation_changed', 'reviewed_restart_in_progress', 'platform_update_in_progress',
 ])
 
 function repairTarget({ preview, platform }) {
@@ -89,7 +89,8 @@ export function platformUpdateRepairFingerprint(evidence) {
   }))
 }
 
-export function buildPlatformUpdateRepairPrompt(evidence) {
+export function buildPlatformUpdateRepairPrompt(evidence, selectedTarget = null) {
+  const target = typeof selectedTarget === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(selectedTarget) ? selectedTarget : null
   const diagnostic = redactDiagnosticText(JSON.stringify(evidence, null, 2))
     .split('\n').map(line => `    ${line}`).join('\n')
   return [
@@ -99,8 +100,11 @@ export function buildPlatformUpdateRepairPrompt(evidence) {
     'Read the platform-maintenance and relevant owning skills. Compare the reviewed release, current source, working edits, installed dependencies and active runtime as needed. Diagnose at the owning layer; do not bypass preservation checks or automatically discard local changes.',
     'Do not install image-dependent source separately. Keep source and system replacement as one reviewed operation until the replacement executor can prove the new source with the new environment.',
     'Local changes to image-owned files (`local_image_paths`) never block an update: they stay in the source, and the official image does not run them. Do not hold the update for them; after it finishes, restore what they did through a live install or the owning skill or app, or an upstream contribution.',
-    'Implement a targeted non-destructive repair when supported by the evidence and test it. Ask before destructive migrations, host-authority changes or paid external operations. This request covers finishing this exact update, including its container replacement; it is not permission to publish, push, or move to a newer release.',
-    'When the blocker is resolved, finish this same update yourself through the existing update controller. Read `mapi \'/api/platform/update-preview?intent=finish\'`: it stays on this release and never offers a newer one. If `activation.required_actions` includes `image_rebuild`, POST its `plan_id`, `current_sha`, `target_sha` and `image_digest` to `/api/platform/rebuild`; that installs the source and replaces the container with the matching image in one step, restarting Möbius once, and this chat resumes afterwards to confirm the new version is running. Otherwise POST the same plan to `/api/platform/apply`, then use the restart card if `server_restart` remains. Never use a plain restart in place of the rebuild. A stale plan or an uncertain earlier attempt must be re-read, never retried blindly.',
+    'Implement a targeted non-destructive repair when supported by the evidence and test it. Ask before destructive migrations, host-authority changes or paid external operations. This is not permission to publish, push, or move to a newer release.',
+    target ? `Release to diagnose: ${target}. This is context, not permission to finish any attempt at that release.`
+      : 'No exact release was confirmed when this repair was requested. Do not select one for the owner.',
+    'Keep diagnosis and non-destructive repairs in this chat. Do not Apply, Rebuild, or restart Möbius from this chat, finish a parked update, or substitute a generic restart card.',
+    'When the blocker is fixed, direct the owner to Settings → Updates to review the current attempt and confirm its Apply, Restart to finish, or Rebuild action. Do not promise that the original attempt is still current.',
     'If it still cannot be finished safely, explain the concrete remaining step.',
   ].join('\n\n')
 }

@@ -209,7 +209,7 @@ async def test_reviewed_settings_request_reaches_host_worker_without_connect(dep
   """The durable inbox is the integration seam; no remote-control app exists."""
   d = deployment
   host, legacy, docker = d.host, d.legacy, d.docker
-  outcome = await dc._request_self_hosted_rebuild(expected_sha=TARGET, final_check=lambda: None)
+  outcome = await dc._request_self_hosted_rebuild(prepared_episode=dc.platform_update._read_prepared_publication()[1], expected_sha=TARGET, final_check=lambda: None)
   nonce = outcome["request_nonce"]
   assert outcome["state"] == "queued" and len(nonce) == 32
   operation = {"controller": "host", "id": nonce}
@@ -343,8 +343,9 @@ async def test_real_host_recovery_journal_remains_owned_when_restore_cannot_star
   )
   assert dc.platform_update.read_prepared_update()["operation"] == operation
   for action in (
-    dc.release_ended_binding,
-    lambda: dc._request_self_hosted_rebuild(expected_sha=TARGET, final_check=lambda: None),
+    dc.ensure_source_apply_allowed,
+    dc.ended_operation_for_cancel,
+    lambda: dc._request_self_hosted_rebuild(prepared_episode=dc.platform_update._read_prepared_publication()[1], expected_sha=TARGET, final_check=lambda: None),
     dc.withdraw_unclaimed_host_request,
   ):
     with pytest.raises(dc.DeploymentControlError) as exc:

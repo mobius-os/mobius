@@ -8,7 +8,9 @@ an apparently successful empty review or up-to-date status.
 
 from pathlib import Path
 
-from app import deployment_control
+import pytest
+
+from app import deployment_control, platform_update
 from app.config import get_settings
 from app.platform_activation import classify_activation
 
@@ -98,8 +100,65 @@ def test_apply_forwards_exact_reviewed_plan(client, auth, monkeypatch):
   res = client.post("/api/platform/apply", headers=auth, json=body)
 
   assert res.status_code == 200
+  assert captured.pop("verify_admission") is deployment_control.ensure_source_apply_allowed
+  assert captured.pop("verify_local_admission") is deployment_control.ensure_local_source_apply_allowed
   assert captured == {**body, "image_digest": None}
   assert res.json()["upstream_commit"] == body["target_sha"]
+
+
+@pytest.mark.parametrize(("state", "expected"), [
+  ("needs_recovery", "recovery_required"), ("replacing", "already_running"),
+])
+def test_apply_refuses_to_mutate_while_replacement_owns_the_update(
+  client, auth, monkeypatch, state, expected,
+):
+  async def status():
+    return {"supported": True, "state": state}
+
+  monkeypatch.setattr(deployment_control, "read_rebuild_status", status)
+  executions = []
+  monkeypatch.setattr(
+    platform_update, "_apply_platform_update_sync",
+    lambda **kwargs: executions.append(kwargs),
+  )
+  response = client.post("/api/platform/apply", headers=auth, json={
+    "plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40,
+  })
+
+  assert response.status_code == 409
+  assert response.json()["detail"]["code"] == expected
+  assert executions == []
+
+
+def test_apply_reports_controller_outage_as_not_admitted(client, auth, monkeypatch):
+  async def status():
+    raise deployment_control.DeploymentControlError("controller_unavailable", "Try after recovery.")
+
+  monkeypatch.setattr(deployment_control, "read_rebuild_status", status)
+  executions = []
+  monkeypatch.setattr(platform_update, "_apply_platform_update_sync", lambda **kw: executions.append(kw))
+  response = client.post("/api/platform/apply", headers=auth, json={
+    "plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40,
+  })
+
+  assert response.status_code == 503
+  assert response.json()["detail"] == {
+    "code": "controller_unavailable", "message": "Try after recovery.", "apply_not_started": True,
+  }
+  assert executions == []
+
+
+def test_unpinned_cancel_never_consults_or_mutates_the_pending_update(
+  client, auth, monkeypatch,
+):
+  async def unexpected():
+    pytest.fail("An unpinned Cancel must not consult the replacement controller.")
+
+  monkeypatch.setattr(deployment_control, "ended_operation_for_cancel", unexpected)
+  response = client.delete("/api/platform/unfinished-update", headers=auth)
+
+  assert response.status_code == 409
+  assert response.json()["detail"]["code"] == "update_candidate_changed"
 
 
 def test_reviewed_rebuild_forwards_exact_sha_and_digest(
@@ -367,6 +426,9 @@ def test_railway_status_does_not_call_unknown_release_current(
     unavailable,
   )
 
+  monkeypatch.setattr(platform_update, "platform_status",
+                      lambda **_kwargs: {"unfinished_update": None})
+
   response = client.get("/api/platform/status", headers=auth)
 
   assert response.status_code == 503
@@ -392,8 +454,8 @@ def test_update_check_reports_fetch_failure(client, auth, monkeypatch):
   }
 
 
-def test_status_offers_cancel_only_when_no_bound_replacement_may_run(
-  client, auth, monkeypatch,
+def test_status_offers_cancel_only_when_no_cancel_blocked_by_replacement(
+  client, auth, db, monkeypatch,
 ):
   """Cancel refuses while a bound replacement may still run, so status must
   not offer it then; once the replacement provably ended, cancel releases the
@@ -418,8 +480,10 @@ def test_status_offers_cancel_only_when_no_bound_replacement_may_run(
 
   may_run = [True]
 
-  async def bound_replacement_may_run():
-    return may_run[0]
+  can_cancel_remotely = []
+  async def cancel_blocked_by_replacement(_episode, *, allow_railway_cancel):
+    can_cancel_remotely.append(allow_railway_cancel)
+    return may_run[0] or not allow_railway_cancel
 
   monkeypatch.setattr(
     "app.routes.platform.platform_activation.deployment_kind", lambda: "self_hosted",
@@ -427,17 +491,19 @@ def test_status_offers_cancel_only_when_no_bound_replacement_may_run(
   monkeypatch.setattr("app.routes.platform.platform_update.platform_status", status)
   monkeypatch.setattr("app.routes.platform.platform_update.check_for_updates", status)
   monkeypatch.setattr(
-    "app.routes.platform.deployment_control.bound_replacement_may_run",
-    bound_replacement_may_run,
+    "app.routes.platform.deployment_control.cancel_blocked_by_replacement",
+    cancel_blocked_by_replacement,
   )
-  for request in (
-    lambda: client.get("/api/platform/status", headers=auth),
-    lambda: client.post("/api/platform/check", headers=auth),
-  ):
+  agent = _resolver_agent_headers(db, "status-agent", {"content": "Check the update."})
+  for method, route in (("GET", "status"), ("POST", "check")):
+    def request(headers):
+      return client.request(method, f"/api/platform/{route}", headers=headers)
     may_run[0] = True
-    assert request().json()["unfinished_update"]["cancellable"] is False
+    assert request(auth).json()["unfinished_update"]["cancellable"] is False
     may_run[0] = False
-    assert request().json()["unfinished_update"]["cancellable"] is True
+    assert request(auth).json()["unfinished_update"]["cancellable"] is True
+    assert request(agent).json()["unfinished_update"]["cancellable"] is False
+  assert can_cancel_remotely == [True, True, False, True, True, False]
 
 
 def test_status_failure_does_not_claim_up_to_date(
@@ -542,27 +608,68 @@ def test_restart_refusal_names_the_package_gap(client, auth, monkeypatch):
   assert response.json()["detail"] == expected
 
 
-def test_conflict_resolver_chat_resume_restarts_the_stalled_resolver(client, auth, monkeypatch):
-  calls = []
+def test_finish_restart_returns_refusal_if_cancel_wins_before_admission(client, auth, monkeypatch):
+  from app import platform_update, restart_util
 
-  async def resume(db):
-    calls.append("resume")
+  calls = []
+  episode = "b" * 64
+  pending = episode
+
+  def preflight():
+    nonlocal pending
+    pending = None  # Cancel wins while the startup preflight is in flight.
+
+  def admit(selected):
+    calls.append(("admit", selected))
+    if selected != pending:
+      raise platform_update.PlatformUpdateError("update_plan_stale")
+
+  async def restart(*, restart_episode):
+    calls.append(("restart", restart_episode))
+
+  monkeypatch.setattr(restart_util, "validate_restart_source", preflight)
+  monkeypatch.setattr(platform_update, "admit_reviewed_restart", admit)
+  monkeypatch.setattr(restart_util, "_restart_admitted_worker", restart)
+  monkeypatch.setattr(restart_util, "_reviewed_restart_task", None)
+  stale = client.post(f"/api/platform/restart?restart_episode={episode}", headers=auth)
+  assert stale.status_code == 409
+  assert stale.json()["detail"]["code"] == "update_plan_stale"
+  assert calls == [("admit", episode)]
+  assert restart_util._reviewed_restart_task is None
+
+  pending = episode
+  monkeypatch.setattr(restart_util, "validate_restart_source", lambda: None)
+  response = client.post(f"/api/platform/restart?restart_episode={episode}", headers=auth)
+  assert response.status_code == 200
+  assert response.json() == {"status": "restarting"}
+  assert restart_util._reviewed_restart_task is not None
+  assert calls[:2] == [("admit", episode), ("admit", episode)]
+
+
+def test_conflict_resolver_route_requires_and_passes_the_expected_episode(client, auth, monkeypatch):
+  calls = []
+  expectation = {"target_sha": "a" * 40, "resolver_episode": "b" * 64}
+
+  async def resume(db, *, agent, expected):
+    calls.append(("resume", expected))
     return {"chat_id": "resolver", "created": False, "started": True}
 
-  async def create(db):
-    calls.append("create")
+  async def create(db, *, agent, expected):
+    calls.append(("create", expected))
     return {"chat_id": "resolver", "created": False, "started": False}
 
   monkeypatch.setattr("app.routes.platform.platform_update.resume_platform_conflict_resolver", resume)
   monkeypatch.setattr("app.routes.platform.platform_update.create_platform_conflict_resolver_chat", create)
 
-  resumed = client.post("/api/platform/conflict-resolver-chat", headers=auth, json={"resume": True})
-  opened = client.post("/api/platform/conflict-resolver-chat", headers=auth)
+  path = "/api/platform/conflict-resolver-chat"
+  assert client.post(path, headers=auth, json={"resume": True}).status_code == 422
+  resumed = client.post(path, headers=auth, json={**expectation, "resume": True})
+  opened = client.post(path, headers=auth, json=expectation)
 
   assert resumed.status_code == 200 and resumed.json()["started"] is True
   assert opened.status_code == 200
-  assert calls == ["resume", "create"]
-
+  expected = (expectation["target_sha"], expectation["resolver_episode"])
+  assert calls == [("resume", expected), ("create", expected)]
 
 def test_overlay_finish_requires_owner(client):
   response = client.post(
@@ -594,7 +701,158 @@ def test_overlay_finish_answers_admission_with_its_operation(client, auth, monke
   assert response.status_code == 202
   assert response.json()["plan_id"] == "b" * 64
   assert response.json()["operation"] == "overlay_finish"
-  assert captured == {"target_sha": "a" * 40, "retry_operation_id": "b" * 64}
+  assert captured == {"target_sha": "a" * 40, "retry_operation_id": "b" * 64, "resolver_chat_id": None}
+
+
+def _resolver_agent_headers(db, chat_id: str, opening: dict) -> dict[str, str]:
+  from app import auth, models
+  from app.chat_writer import create_chat
+
+  db.add(create_chat(id=chat_id, title="Renamed repair chat", messages=[{"role": "user", **opening}]))
+  owner = db.query(models.Owner).filter_by(username="test").one()
+  db.commit()
+  token = auth.create_access_token({"sub": "test", "agent_chat": chat_id}, token_epoch=owner.token_epoch)
+  return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_generic_settings_repair_can_read_status_but_cannot_dispatch_update(
+  client, auth, db, monkeypatch, legacy,
+):
+  from app import auth as tokens, models
+
+  if legacy:
+    headers = _resolver_agent_headers(db, "legacy-repair", {
+      "content": "/goal Help me resolve this Möbius update blocker while preserving my local work.\n"
+                 "An older chat instruction might offer to finish this release.",
+    })
+  else:
+    created = client.post("/api/chats", headers=auth, json={
+      "recovery_request_id": "settings-repair-attempt",
+      "settings_update_repair": True,
+    })
+    assert created.is_success, created.text
+    chat_id = created.json()["id"]
+    cleared = client.patch(f"/api/chats/{chat_id}", headers=auth, json={"clear_agent_settings": True})
+    assert cleared.is_success, cleared.text
+    owner = db.query(models.Owner).filter_by(username="test").one()
+    token = tokens.create_access_token({"sub": "test", "agent_chat": chat_id}, token_epoch=owner.token_epoch)
+    headers = {"Authorization": f"Bearer {token}"}
+
+  def must_not_dispatch(*_args, **_kwargs):
+    pytest.fail("A generic repair must hand update dispatch back to Settings.")
+
+  for owner, name in [
+    (platform_update, "apply_platform_update"),
+    (platform_update, "finish_platform_overlay_update"),
+    (deployment_control, "request_reviewed_rebuild"),
+  ]:
+    monkeypatch.setattr(owner, name, must_not_dispatch)
+  monkeypatch.setattr("app.routes.platform.restart_this_worker", must_not_dispatch)
+  monkeypatch.setattr("app.routes.admin.restart_this_worker", must_not_dispatch)
+
+  assert client.get("/api/platform/update-progress", headers=headers).is_success
+  for path, body in [
+    ("/api/platform/apply", _REVIEWED_REBUILD),
+    ("/api/platform/rebuild", _REVIEWED_REBUILD),
+    ("/api/platform/overlay-finish", {"target_sha": "a" * 40}),
+    (f"/api/platform/restart?restart_episode={'a' * 64}", None),
+    ("/api/admin/restart", None),
+  ]:
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == 409, (path, response.text)
+    assert response.json()["detail"]["code"] == "confirm_update_in_settings"
+
+
+def test_resolver_cannot_dispatch_ordinary_update_actions(
+  client, auth, db, monkeypatch,
+):
+  headers = _resolver_agent_headers(db, "superseded-resolver", {
+    "kind": "platform_update_resolver", "content": "Finish the bound update.",
+  })
+
+  def must_not_dispatch(*_args, **_kwargs):
+    pytest.fail("A resolver may not bypass its exact Finish admission.")
+
+  monkeypatch.setattr(platform_update, "apply_platform_update", must_not_dispatch)
+  monkeypatch.setattr("app.routes.platform.schedule_reviewed_restart", must_not_dispatch)
+  monkeypatch.setattr("app.routes.platform._restarting_response", must_not_dispatch)
+  monkeypatch.setattr("app.routes.admin.restart_this_worker", must_not_dispatch)
+
+  for path, body in [
+    ("/api/platform/apply", _REVIEWED_REBUILD),
+    ("/api/platform/restart", None),
+    (f"/api/platform/restart?restart_episode={'a' * 64}", None),
+    ("/api/admin/restart", None),
+  ]:
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == 409, (path, response.text)
+    assert response.json()["detail"]["code"] == "confirm_update_in_settings"
+
+
+@pytest.mark.parametrize("opening", [
+  {"content": "Help me resolve this Möbius update blocker while preserving my local work.\n"
+              "Diagnose the current blocker."},
+  {"kind": "platform_update_resolver", "content": "Finish the bound update."},
+])
+def test_repair_chat_cannot_hand_off_a_different_update(
+  client, auth, db, monkeypatch, opening,
+):
+  headers = _resolver_agent_headers(db, "previous-repair", opening)
+
+  def must_not_prepare(*_args, **_kwargs):
+    pytest.fail("A repair chat may not authorize a new update attempt.")
+
+  for name in (
+    "park_update_for_agent", "create_platform_conflict_resolver_chat",
+    "resume_platform_conflict_resolver",
+  ):
+    monkeypatch.setattr(platform_update, name, must_not_prepare)
+
+  expected = {"target_sha": "b" * 40, "resolver_episode": "c" * 64}
+  for path, body in [
+    ("/api/platform/park-for-agent", _REVIEWED_REBUILD),
+    ("/api/platform/conflict-resolver-chat", expected),
+    ("/api/platform/conflict-resolver-chat", {**expected, "resume": True}),
+  ]:
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == 409, (path, response.text)
+    assert response.json()["detail"]["code"] == "confirm_update_in_settings"
+
+
+def test_overlay_finish_admission_uses_the_authenticated_resolver_chat(client, auth, db, monkeypatch):
+  headers = _resolver_agent_headers(db, "resolver-agent", {"content": "Finish the bound update."})
+
+  async def finish(**request):
+    assert request["resolver_chat_id"] == "resolver-agent"
+    raise platform_update.PlatformUpdateError("resolver_attempt_changed")
+
+  monkeypatch.setattr(platform_update, "finish_platform_overlay_update", finish)
+  response = client.post("/api/platform/overlay-finish", headers=headers, json={"target_sha": "a" * 40})
+  assert response.status_code == 409
+  assert response.json()["detail"]["code"] == "resolver_attempt_changed"
+
+
+@pytest.mark.parametrize(("opening", "restricted"), [
+  ({"kind": "platform_update_resolver", "content": "Resolve the update."}, True),
+  ({"content": "The platform update compared the final local source with the reviewed upstream source once."
+                " Stage your changes and POST /api/platform/overlay-finish."}, True),
+  ({"content": "Please review this update."}, False),
+])
+def test_reviewed_rebuild_preserves_the_resolver_lane_after_its_chat_was_renamed(
+  client, auth, db, monkeypatch, opening, restricted,
+):
+  headers = _resolver_agent_headers(db, "repair-agent", opening)
+  seen = []
+
+  async def rebuild(**request):
+    seen.append(request.get("resolver_chat_id"))
+    return {"state": "queued"}
+
+  monkeypatch.setattr(deployment_control, "request_reviewed_rebuild", rebuild)
+  response = client.post("/api/platform/rebuild", headers=headers, json=_REVIEWED_REBUILD)
+  assert response.status_code == 202
+  assert seen == ["repair-agent" if restricted else None]
 
 
 def test_overlay_finish_refusal_names_its_reason(client, auth, monkeypatch):

@@ -17,6 +17,8 @@ class UpdateAgentChoice(BaseModel):
   effort: str | None = Field(default=None, max_length=32)
 
 
+SETTINGS_UPDATE_REPAIR_KEY = "_settings_update_repair"
+PLATFORM_RESOLVER_KEY = "_platform_update_resolver"
 _BATCH_KEY = "_app_update_resolver_batch"
 
 

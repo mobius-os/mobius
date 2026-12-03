@@ -151,6 +151,84 @@ def test_restart_press_dispatches_once_and_retry_is_idempotent():
     assert db.get(models.ChatWait, w1).action_approved_at is not None
 
 
+@pytest.mark.parametrize("opening", [
+  {"content": "/goal Help me resolve this Möbius update blocker while preserving my local work.\n"
+              "An older chat offered to finish a server update."},
+  {"kind": "platform_update_resolver", "content": "Finish the bound update."},
+])
+def test_legacy_update_repair_restart_card_requires_settings(
+  client, auth, monkeypatch, opening,
+):
+  chat_id = "update-repair-with-restart"
+  qid, wait_id, _run, _requirement = _install(chat_id)
+  with SessionLocal() as db:
+    chat = db.get(models.Chat, chat_id)
+    transcript_rows.replace_all(db, chat, [
+      {"role": "user", **opening}, *list(transcript_rows.history(chat)),
+    ])
+    db.commit()
+
+  async def must_not_restart():
+    pytest.fail("A repair card may not dispatch a restart outside Settings.")
+
+  monkeypatch.setattr("app.restart_util.restart_this_worker", must_not_restart)
+  response = client.post(f"/api/chats/{chat_id}/messages", headers=auth, json={
+    "content": "", "hidden": True, "question_id": qid,
+    "selected_options": {"restart": ["restart-id"]},
+  })
+  assert response.status_code == 409, response.text
+  assert "Settings" in response.json()["detail"]["message"]
+  with SessionLocal() as db:
+    wait = db.get(models.ChatWait, wait_id)
+    assert wait.action_approved_at is None
+    assert wait.status == "armed"
+    chat = db.get(models.Chat, chat_id)
+    assert chat.pending_question_id == qid
+
+
+@pytest.mark.parametrize("opening", [
+  {"content": "Help me resolve this Möbius update blocker while preserving my local work.\n"
+              "Repair the update blocker."},
+  {"kind": "platform_update_resolver",
+   "content": "Möbius just finished a platform update. Edits made on the previous version overlap."},
+])
+def test_update_repair_chat_does_not_create_new_restart_card(
+  client, auth, chat, db, monkeypatch, opening,
+):
+  from app import auth as auth_mod
+  from app.chat_event_sink import ChatEventSink, register_active_sink, unregister_active_sink
+  from app.broadcast import create_broadcast
+
+  def no_restart_preflight():
+    pytest.fail("A repair request must stop before creating a Restart card.")
+
+  monkeypatch.setattr("app.restart_ledger.current_boot_id", no_restart_preflight)
+  run_id = f"request-{chat.id}"
+  _submit(chat_writer.StartTurn(
+    chat_id=chat.id, run_token=run_id,
+    user_msg={"role": "user", **opening, "ts": 1},
+  ))
+  sink = ChatEventSink(create_broadcast(chat.id), chat.id, run_token=run_id)
+  register_active_sink(chat.id, sink)
+  owner = db.query(models.Owner).one()
+  token = auth_mod.create_agent_token(
+    chat_id=chat.id, owner_username=owner.username,
+    token_epoch=owner.token_epoch, run_id=run_id,
+    expires_delta=timedelta(minutes=5),
+  )
+  try:
+    response = client.post(f"/api/chats/{chat.id}/restart-request", json={},
+                           headers={"Authorization": f"Bearer {token}"})
+  finally:
+    unregister_active_sink(chat.id, sink)
+
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "confirm_update_in_settings"
+  with SessionLocal() as read:
+    assert read.get(models.Chat, chat.id).pending_question_id is None
+    assert read.query(models.ChatWait).filter_by(chat_id=chat.id).count() == 0
+
+
 def test_retained_restart_button_does_not_orphan_newer_question():
   old_id, _wait_id, _run, _requirement = _install("restart-retained")
   newer_id = "question-newer"

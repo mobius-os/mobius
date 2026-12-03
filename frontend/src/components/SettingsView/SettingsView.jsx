@@ -242,6 +242,7 @@ function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLab
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
+  previewHostRef,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -1240,7 +1241,8 @@ export default function SettingsView({
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
-        <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat} inertBoundaryRef={settingsBoundaryRef} />
+        <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
+          previewHostRef={previewHostRef} inertBoundaryRef={settingsBoundaryRef} />
 
         <section className="settings-group" aria-labelledby="settings-session-title">
           <div className="settings-group__head">

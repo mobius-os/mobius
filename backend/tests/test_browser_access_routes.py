@@ -761,6 +761,72 @@ def test_full_access_lifts_only_its_own_gate_for_that_person_while_on(https, aut
   assert https.patch(ROOT + "/" + grant, json={"full_access": True}, headers=auth).status_code == 409
 
 
+def test_only_direct_owner_can_send_railway_cancel(https, auth, db, monkeypatch):
+  from app import deployment_control as dc, platform_update
+
+  grant, token = account_guest("alice")
+  full_access(https, auth, grant)
+  guest = {"Authorization": "Bearer " + token}
+  created = https.post("/api/chats", headers=auth, json={"title": "Check update"})
+  assert created.is_success, created.text
+  owner = db.query(models.Owner).one()
+  agent_token = tokens.create_access_token({
+    "sub": owner.username, "agent_chat": created.json()["id"],
+  }, token_epoch=owner.token_epoch)
+  agent = {"Authorization": "Bearer " + agent_token}
+  episode = "b" * 64
+  operation = {"controller": "railway", "id": "test-operation"}
+  sent = []
+  discarded = []
+  binding = (None, None)
+  disposition = "conditional_cancel"
+
+  async def replacement_status():
+    return "idle"
+
+  async def selection(selected):
+    assert selected == episode
+    return binding
+
+  async def current_disposition(selected):
+    assert selected == operation
+    return disposition
+
+  def managed(method, resource, payload):
+    assert (method, resource) == ("POST", "cancel")
+    assert payload["operation_id"] == operation["id"]
+    sent.append(True)
+    return {"operation_id": operation["id"], "cancelled": True}
+
+  monkeypatch.setattr(dc, "_replacement_state_for_source_write", replacement_status)
+  monkeypatch.setattr(dc, "_cancel_binding_selection", selection)
+  monkeypatch.setattr(dc, "_binding_disposition", current_disposition)
+  monkeypatch.setattr(dc, "_managed_request", managed)
+  monkeypatch.setattr(platform_update, "cancel_unfinished_update", lambda **kw: discarded.append(kw))
+  route = f"/api/platform/unfinished-update?cancel_episode={episode}"
+
+  for headers in (guest, agent):
+    assert https.delete(route, headers=headers).status_code == 204
+    assert discarded.pop() == {"cancel_episode": episode, "ended_operation": None}
+
+  binding = (operation, "synthetic-handoff")
+  for headers in (guest, agent):
+    refused = https.delete(route, headers=headers)
+    assert refused.status_code == 403
+    assert refused.json()["detail"]["code"] == "railway_cancel_owner_required"
+  assert sent == discarded == []
+
+  assert https.delete(route, headers=auth).status_code == 204
+  assert sent == [True]
+  assert discarded.pop() == {"cancel_episode": episode, "ended_operation": operation}
+
+  disposition = "ended"
+  for headers in (guest, agent):
+    assert https.delete(route, headers=headers).status_code == 204
+    assert discarded.pop() == {"cancel_episode": episode, "ended_operation": operation}
+  assert sent == [True]  # terminal proof only needs local discard
+
+
 def test_full_access_never_reaches_a_guests_helpers_and_does_reach_their_apps(https, auth, db):
   grant, token = account_guest("alice")
   full_access(https, auth, grant)

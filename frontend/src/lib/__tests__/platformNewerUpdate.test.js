@@ -57,3 +57,16 @@ test('an ordinary available update with nothing in flight shows no in-flight sug
   assert.doesNotMatch(html, /than the update in progress/)
   assert.doesNotMatch(html, /Cancel and update to latest/)
 })
+
+test('unknown Railway release availability still offers the verified local discard', () => {
+  const html = render({
+    state: 'up_to_date', available: false, release_discovery_unavailable: true,
+    unfinished_update: {
+      stage: 'finish', action: 'restart', target_sha: target,
+      cancel_episode: 'local-publication', restart_episode: 'local-publication', cancellable: true,
+    },
+  })
+  assert.match(html, /Couldn’t check for newer updates/)
+  assert.match(html, /<button[^>]*>Cancel update<\/button>/)
+  assert.doesNotMatch(html, /Review update|Cancel and update to latest|Up to date/)
+})

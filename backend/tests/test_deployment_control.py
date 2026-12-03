@@ -8,6 +8,7 @@ import os
 import subprocess
 import threading
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import SimpleNamespace
 
 import httpx
@@ -16,6 +17,8 @@ import pytest
 from app import deployment_control as dc
 
 
+_BIND_UPDATE_OPERATION = dc.platform_update.bind_update_operation
+_CHECK_PREPARED_REPLACEMENT = dc.platform_update.check_prepared_replacement
 _TEST_DIGEST = "sha256:" + "d" * 64
 _REQUIRED_HELPER_PROTOCOL = dc._required_helper_protocol
 _ENSURE_HOST_HELPER = dc._ensure_host_helper_meets_release
@@ -40,10 +43,14 @@ def bound_operations(monkeypatch):
   """Replacement requests bind their exact operation to the prepared update;
   record those bindings instead of requiring a prepared checkout."""
   calls = []
-  monkeypatch.setattr(
-    dc.platform_update, "bind_update_operation",
-    lambda target, operation, **_kw: calls.append(("bind", target, operation)),
-  )
+
+  def bind(target, operation, *, publish=None, **_kw):
+    calls.append(("bind", target, operation))
+    if publish is not None:
+      publish()
+
+  monkeypatch.setattr(dc.platform_update, "bind_update_operation", bind)
+  monkeypatch.setattr(dc.platform_update, "check_prepared_replacement", lambda _target, _episode: None)
   monkeypatch.setattr(
     dc.platform_update, "unbind_update_operation",
     lambda target, operation, **_kw: calls.append(("unbind", target, operation)),
@@ -75,7 +82,7 @@ def _install_source_apply(monkeypatch):
   async def ready():
     return {"supported": True, "state": "idle"}
   async def apply(**plan):
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
   monkeypatch.setattr(dc, "read_rebuild_status", ready)
   monkeypatch.setattr(dc.platform_update, "prepare_platform_update", apply)
 
@@ -267,7 +274,7 @@ async def test_reviewed_rebuild_uses_exact_plan_target_and_digest(monkeypatch):
     },
   )
 
-  async def start(expected_sha, expected_digest, *, final_check):
+  async def start(expected_sha, expected_digest, *, prepared_episode, final_check):
     captured.update(sha=expected_sha, digest=expected_digest)
     final_check()
     return {"state": "queued"}
@@ -325,7 +332,7 @@ async def test_reviewed_immutable_plan_does_not_reconsult_moving_ghcr_main(
     },
   )
 
-  async def start(expected_sha, expected_digest, *, final_check):
+  async def start(expected_sha, expected_digest, *, prepared_episode, final_check):
     final_check()
     return {
       "state": "queued", "expected_sha": expected_sha,
@@ -369,11 +376,11 @@ async def test_self_hosted_reviewed_rebuild_applies_then_queues_host_rebuild(
 
   async def fake_apply(**plan):
     calls.append(("apply", plan))
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
   monkeypatch.setattr(dc.platform_update, "prepare_platform_update", fake_apply)
 
-  async def fake_request_rebuild(*, expected_sha, final_check):
+  async def fake_request_rebuild(*, expected_sha, prepared_episode, final_check):
     final_check()
     assert expected_sha == target
     calls.append(("rebuild", expected_sha))
@@ -418,9 +425,9 @@ async def test_cancelled_reviewed_rebuild_finishes_after_source_apply_starts(
     apply_started.set()
     await release_apply.wait()
     calls.append("apply")
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
-  async def fake_request_rebuild(*, expected_sha, final_check):
+  async def fake_request_rebuild(*, expected_sha, prepared_episode, final_check):
     final_check()
     calls.append("rebuild")
     return {"state": "queued", "expected_sha": expected_sha}
@@ -566,7 +573,7 @@ async def test_managed_prepare_rejects_mismatched_release_echo(
   monkeypatch.setattr(dc, "_managed_request", managed_request)
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
 
   assert exc.value.code == "controller_invalid_response"
 
@@ -612,7 +619,7 @@ async def test_managed_start_rejects_mismatched_release_echo(
   )
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
 
   assert exc.value.code == "controller_invalid_response"
 
@@ -664,6 +671,7 @@ async def test_managed_final_validation_runs_before_the_handoff_swaps_source(
   result = await dc._request_managed_rebuild(
     "a" * 40,
     _TEST_DIGEST,
+    prepared_episode="reviewed-publication",
     final_check=final_check,
   )
 
@@ -781,7 +789,7 @@ async def test_abandoned_railway_handoff_reads_idle_so_the_update_can_retry(
   monkeypatch.setattr(restart_util, "restart_this_worker", restart)
 
   with pytest.raises(dc.DeploymentControlError):
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
   await asyncio.sleep(0)
 
   assert seen_during_handoff == ["preparing"]
@@ -909,7 +917,7 @@ async def test_managed_start_failure_restarts_only_after_definitive_rejection(
   )
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
   await asyncio.sleep(0)
 
   assert exc.value.code == error_code
@@ -1073,7 +1081,7 @@ async def test_pre_start_receipt_timeout_recovers_the_drained_worker(
   monkeypatch.setattr(restart_util, "restart_this_worker", restart)
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
   await asyncio.sleep(0)
 
   assert exc.value.code == "controller_unavailable"
@@ -1128,7 +1136,7 @@ async def test_definitive_rejection_owns_recovery_until_restart_settles(
   monkeypatch.setattr(restart_util, "restart_this_worker", restart)
 
   with pytest.raises(dc.DeploymentControlError, match="rejected"):
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
   await started.wait()
 
   assert len(owned) == 1
@@ -1155,6 +1163,7 @@ async def test_self_hosted_dispatch_writes_only_the_reviewed_sha(
     assert not (inbox / "request.json").exists()
 
   status = await dc._request_self_hosted_rebuild(
+    prepared_episode="reviewed-publication",
     expected_sha="c" * 40, final_check=final_check,
   )
 
@@ -1253,7 +1262,7 @@ async def test_self_hosted_revalidates_full_review_after_controller_readiness(
     }
 
   async def apply(**_plan):
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
   monkeypatch.setattr(dc, "read_rebuild_status", readiness)
   monkeypatch.setattr(dc.platform_update, "reviewed_container_rebuild_plan", review)
@@ -1280,6 +1289,7 @@ async def test_self_hosted_dispatch_refuses_invalid_target(tmp_path, monkeypatch
 
   with pytest.raises(dc.DeploymentControlError) as exc:
     await dc._request_self_hosted_rebuild(
+      prepared_episode="reviewed-publication",
       expected_sha="", final_check=lambda: pytest.fail("invalid target was checked"),
     )
   assert exc.value.code == "target_unavailable"
@@ -1310,6 +1320,7 @@ async def test_legacy_host_helper_is_visible_but_cannot_queue_replacement(
   assert status["code"] == "controller_upgrade_required"
   with pytest.raises(dc.DeploymentControlError) as exc:
     await dc._request_self_hosted_rebuild(
+      prepared_episode="reviewed-publication",
       expected_sha="a" * 40,
       final_check=lambda: pytest.fail("unsupported controller reached final check"),
     )
@@ -1338,6 +1349,7 @@ async def test_host_helper_below_the_release_protocol_cannot_queue_replacement(
   assert (await dc.read_rebuild_status())["supported"] is True
   with pytest.raises(dc.DeploymentControlError) as exc:
     await dc._request_self_hosted_rebuild(
+      prepared_episode="reviewed-publication",
       expected_sha="a" * 40,
       final_check=lambda: pytest.fail("outdated helper reached final check"),
     )
@@ -1385,15 +1397,16 @@ async def test_target_release_requiring_a_newer_helper_is_refused_before_dispatc
   monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
   with pytest.raises(dc.DeploymentControlError) as exc:
     await dc._request_self_hosted_rebuild(
+      prepared_episode="reviewed-publication",
       expected_sha=newer, final_check=lambda: pytest.fail("newer requirement reached final check"),
     )
   assert exc.value.code == "controller_upgrade_required"
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_self_hosted_rebuild(expected_sha="f" * 40, final_check=lambda: None)
+    await dc._request_self_hosted_rebuild(prepared_episode="reviewed-publication", expected_sha="f" * 40, final_check=lambda: None)
   assert exc.value.code == "helper_requirement_unavailable"
   assert not (inbox / "request.json").exists()
   for target in (older, unmarked):
-    status = await dc._request_self_hosted_rebuild(expected_sha=target, final_check=lambda: None)
+    status = await dc._request_self_hosted_rebuild(prepared_episode="reviewed-publication", expected_sha=target, final_check=lambda: None)
     assert status["state"] == "queued"
     (inbox / "request.json").unlink()
 
@@ -1574,8 +1587,8 @@ async def test_managed_update_prepares_before_cutover_and_keeps_its_failures(mon
   async def apply(**plan):
     calls.append(("apply", plan["target_sha"]))
     assert plan["current_sha"] == "1" * 40
-    return _prepared_record("2" * 40) if outcome == "activation_needed" else {"state": outcome}
-  async def cutover(sha, digest, *, final_check):
+    return dc.platform_update.PreparedReplacement(_prepared_record("2" * 40), "reviewed-publication") if outcome == "activation_needed" else {"state": outcome}
+  async def cutover(sha, digest, *, prepared_episode, final_check):
     final_check()
     calls.append(("cutover", sha))
     return {"state": "queued"}
@@ -1602,7 +1615,7 @@ async def test_managed_update_refuses_a_stale_final_check_and_stays_prepared(mon
       raise dc.platform_update.PlatformUpdateError("update_plan_stale")
     return {"activation": {"level": "image_rebuild", "required_actions": ["image_rebuild"]}}
   monkeypatch.setattr(dc.platform_update, "reviewed_container_rebuild_plan", verify)
-  async def cutover(sha, digest, *, final_check):
+  async def cutover(sha, digest, *, prepared_episode, final_check):
     final_check()
     pytest.fail("a stale review must never reach the cutover")
   monkeypatch.setattr(dc, "_request_managed_rebuild", cutover)
@@ -1631,7 +1644,7 @@ async def test_mixed_activation_cannot_dispatch_replacement(monkeypatch, deploym
     return {'supported': True, 'state': 'idle'}
   async def apply(**plan):
     calls.append('apply')
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
   async def forbidden(*args, **kwargs):
     kwargs['final_check']()  # every dispatch runs the final review first
     pytest.fail('independent deployment work must never dispatch a container replacement')
@@ -1705,9 +1718,9 @@ async def test_existing_python_drift_does_not_block_image_replacement(
     return {"supported": True, "state": "idle"}
 
   async def apply(**_plan):
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
-  async def replace(*, expected_sha, final_check):
+  async def replace(*, expected_sha, prepared_episode, final_check):
     final_check()
     return {"state": "queued", "expected_sha": expected_sha}
 
@@ -1749,14 +1762,14 @@ async def test_compatible_deployment_source_does_not_block_reviewed_replacement(
 
   async def apply(**_plan):
     calls.append('apply')
-    return _prepared_record()
+    return dc.platform_update.PreparedReplacement(_prepared_record(), "reviewed-publication")
 
-  async def self_hosted(*, expected_sha, final_check):
+  async def self_hosted(*, expected_sha, prepared_episode, final_check):
     final_check()
     calls.append(('replace', expected_sha))
     return {'state': 'queued'}
 
-  async def managed(expected_sha, image_digest, *, final_check):
+  async def managed(expected_sha, image_digest, *, prepared_episode, final_check):
     final_check()
     calls.append(('replace', expected_sha, image_digest))
     return {'state': 'queued'}
@@ -1922,12 +1935,60 @@ async def test_a_host_helper_without_request_nonces_must_be_reinstalled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("binding", [None, "another-resolver", "current-resolver"])
+@pytest.mark.parametrize("deployment", ["self_hosted", "railway"])
+async def test_resolver_replacement_requires_its_own_prepared_answer(monkeypatch, binding, deployment):
+  target = "b" * 40
+  record = {**_prepared_record(target), "resolver_chat_id": binding}
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: deployment)
+  monkeypatch.setattr(
+    dc.platform_update, "reviewed_prepared_replacement",
+    lambda **_: dc.platform_update.PreparedReplacement(record, "owned-publication"),
+  )
+  requests = []
+
+  async def request(*args, **kwargs):
+    requests.append(kwargs["prepared_episode"])
+    return {"state": "queued"}
+
+  monkeypatch.setattr(dc, "_request_self_hosted_rebuild", request)
+  monkeypatch.setattr(dc, "_request_managed_rebuild", request)
+  if binding == "current-resolver":
+    result = await dc.request_reviewed_rebuild(
+      db=None, plan_id="p", current_sha="a" * 40, target_sha=target,
+      image_digest=_TEST_DIGEST, resolver_chat_id="current-resolver",
+    )
+    assert result["state"] == "queued" and requests == ["owned-publication"]
+  else:
+    with pytest.raises(dc.platform_update.PlatformUpdateError, match="resolver_attempt_changed"):
+      await dc.request_reviewed_rebuild(
+        db=None, plan_id="p", current_sha="a" * 40, target_sha=target,
+        image_digest=_TEST_DIGEST, resolver_chat_id="current-resolver",
+      )
+    assert not requests
+
+
+@pytest.mark.asyncio
+async def test_resolver_cannot_use_an_ordinary_rebuild_plan_to_create_a_new_attempt(monkeypatch):
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "reviewed_prepared_replacement", lambda **_: None)
+  monkeypatch.setattr(dc.platform_update, "reviewed_container_rebuild_plan",
+                      lambda **_: pytest.fail("the resolver must not use normal Apply admission"))
+  with pytest.raises(dc.platform_update.PlatformUpdateError, match="resolver_attempt_changed"):
+    await dc.request_reviewed_rebuild(
+      db=None, plan_id="p", current_sha="a" * 40, target_sha="b" * 40,
+      image_digest=None, resolver_chat_id="old-resolver",
+    )
+
+
+@pytest.mark.asyncio
 async def test_finish_restarts_instead_of_replacing_when_the_target_image_runs(
   monkeypatch,
 ):
   _install_reviewed_image_plan(monkeypatch)
   monkeypatch.setattr(
-    dc.platform_update, "read_prepared_update", lambda: _prepared_record("b" * 40),
+    dc.platform_update, "reviewed_prepared_replacement",
+    lambda **_plan: dc.platform_update.PreparedReplacement(_prepared_record("b" * 40), "reviewed-publication"),
   )
   monkeypatch.setattr(dc.platform_update, "frozen_image_sha", lambda: "b" * 40)
   monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
@@ -1957,7 +2018,7 @@ async def test_railway_reporting_no_change_for_another_image_is_inconsistent(
   )
 
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST)
+    await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
 
   assert exc.value.code == "controller_inconsistent"
   assert bound_operations == []
@@ -2004,24 +2065,577 @@ async def test_package_updates_wait_for_an_image_that_runs_the_boot_transaction(
   assert prepared
 
 
+def _install_real_prepared_binding(tmp_path, monkeypatch, target):
+  updater = dc.platform_update
+  monkeypatch.setattr(updater, "bind_update_operation", _BIND_UPDATE_OPERATION)
+  monkeypatch.setattr(updater, "check_prepared_replacement", _CHECK_PREPARED_REPLACEMENT)
+  monkeypatch.setattr(updater, "RECONCILE_LOCK", tmp_path / "reconcile.lock")
+  monkeypatch.setattr(updater, "UPDATE_PROGRESS_PATH", tmp_path / "progress.json")
+  monkeypatch.setattr(updater, "CONFLICT_FLAG", tmp_path / "conflict")
+  monkeypatch.setattr(updater, "PREPARED_UPDATE_PATH", tmp_path / "prepared.json")
+  updater.PREPARED_UPDATE_PATH.write_text(json.dumps(_prepared_record(target)), encoding="utf-8")
+  return updater
+
+
 @pytest.mark.asyncio
-async def test_a_request_that_is_never_published_releases_its_binding(
-  tmp_path, monkeypatch, bound_operations,
+@pytest.mark.parametrize("deployment", ["railway", "self_hosted"])
+async def test_cancel_wins_before_finish_can_bind_a_same_release_replacement(
+  tmp_path, monkeypatch, deployment,
+):
+  from app import restart_ledger
+
+  target, current = "a" * 40, "1" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  monkeypatch.setattr(updater, "_update_source_tip", lambda _repo: current)
+  monkeypatch.setattr(updater.app_git, "overlay_evidence_fingerprint", lambda _repo: "review-evidence")
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: deployment)
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  at_dispatch = threading.Event()
+  allow_dispatch = threading.Event()
+  writes = []
+
+  def pause():
+    at_dispatch.set()
+    if not allow_dispatch.wait(5):
+      raise AssertionError("test did not release Finish")
+
+  if deployment == "railway":
+    monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+    def managed_request(method, suffix, payload=None):
+      writes.append(suffix)
+      assert (method, suffix) == ("POST", "prepare")
+      pause()
+      return {
+        "state": "awaiting_handoff", "operation_id": "replace_12345678",
+        "expected_sha": target, "image_digest": _TEST_DIGEST, "handoff_nonce": "test-nonce",
+      }
+    monkeypatch.setattr(dc, "_managed_request", managed_request)
+    monkeypatch.setattr(restart_ledger, "current_boot_id", lambda: "boot-test")
+    monkeypatch.setattr(restart_ledger, "request_managed_cutover",
+                        lambda **_kwargs: pytest.fail("stale Finish must not drain the worker"))
+    digest = _TEST_DIGEST
+    updater._write_prepared_update({**updater.read_prepared_update(), "image_digest": digest})
+  else:
+    write = dc._write_request
+    def host_write(expected_sha, nonce):
+      writes.append("inbox")
+      return write(expected_sha, nonce)
+    monkeypatch.setattr(dc, "_write_request", host_write)
+    # Let the final read pass; then simulate a cancellation winning before
+    # the host dispatch acquires the authoritative binding lock.
+    check = updater.check_prepared_replacement
+    def pause_after_check(expected_sha, expected_episode):
+      check(expected_sha, expected_episode)
+      pause()
+    monkeypatch.setattr(updater, "check_prepared_replacement", pause_after_check)
+    digest = None
+
+  record, episode = updater._read_prepared_publication()
+  plan = updater._prepared_finish_plan_id(tmp_path, record, episode, current)
+  finish = asyncio.create_task(dc.request_reviewed_rebuild(
+    db=None, plan_id=plan, current_sha=current, target_sha=target, image_digest=digest,
+  ))
+  try:
+    assert await asyncio.to_thread(at_dispatch.wait, 3)
+    cancel_episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+    updater.cancel_unfinished_update(tmp_path, cancel_episode=cancel_episode)
+    # Even identical bytes at the same release are a separate preparation.
+    updater._write_prepared_update(record)
+    assert updater._read_prepared_publication()[1] != episode
+  finally:
+    allow_dispatch.set()
+    with pytest.raises(dc.DeploymentControlError) as exc:
+      await finish
+    assert exc.value.code == "update_plan_stale"
+
+  assert updater.read_prepared_update() == record
+  assert not (inbox / "request.json").exists()
+  assert writes == (["prepare"] if deployment == "railway" else [])
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_is_never_published_releases_its_binding(tmp_path, monkeypatch):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  target = "c" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  (inbox / "request.json").write_text("{}", encoding="utf-8")  # another request won
+  monkeypatch.setattr(dc, "read_rebuild_status", _idle_host_status)
+  before = updater.read_prepared_update()
+
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await dc._request_self_hosted_rebuild(prepared_episode=updater._read_prepared_publication()[1], expected_sha=target, final_check=lambda: None)
+
+  assert exc.value.code == "already_running"
+  assert updater.read_prepared_update() == before
+  assert (inbox / "request.json").read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.asyncio
+async def test_cancel_cannot_get_end_proof_between_host_binding_and_queue_publication(
+  tmp_path, monkeypatch,
+):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  target = "c" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  real_write = dc._write_request
+  about_to_publish = threading.Event()
+  allow_publish = threading.Event()
+
+  def pause_before_inbox(expected_sha, nonce):
+    about_to_publish.set()
+    if not allow_publish.wait(5):
+      raise AssertionError("test did not release host publication")
+    real_write(expected_sha, nonce)
+
+  monkeypatch.setattr(dc, "_write_request", pause_before_inbox)
+  dispatch = asyncio.create_task(dc._request_self_hosted_rebuild(
+    prepared_episode=updater._read_prepared_publication()[1],
+    expected_sha=target, final_check=lambda: None,
+  ))
+  try:
+    assert await asyncio.to_thread(about_to_publish.wait, 3)
+    assert not (inbox / "request.json").exists()
+    operation = updater.read_prepared_update()["operation"]
+    episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+    with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+      await dc.ended_operation_for_cancel()
+  finally:
+    allow_publish.set()
+    await dispatch
+
+  with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+    updater.cancel_unfinished_update(tmp_path, cancel_episode=episode)
+  assert updater.read_prepared_update()["operation"] == operation
+  assert json.loads((inbox / "request.json").read_text(encoding="utf-8"))["nonce"] == operation["id"]
+
+
+@pytest.mark.asyncio
+async def test_railway_cancel_cannot_end_a_bound_handoff_before_start(tmp_path, monkeypatch):
+  from app import restart_ledger, restart_util
+
+  target = "a" * 40
+  operation_id = "replace_12345678"
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  _install_managed_cutover_marker(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  monkeypatch.setattr(dc, "get_settings", lambda: SimpleNamespace(data_dir=str(tmp_path)))
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  waiting = {
+    "operation_id": operation_id, "handoff_nonce": "test-nonce",
+    "state": "awaiting_handoff", "expected_sha": target, "image_digest": _TEST_DIGEST,
+  }
+  starts = []
+
+  def managed_request(method, suffix, payload=None):
+    if suffix == "start":
+      starts.append(payload["operation_id"])
+      return {**waiting, "state": "queued"}
+    return waiting
+
+  async def drain(_operation_id):
+    return None
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  monkeypatch.setattr(restart_ledger, "current_boot_id", lambda: "boot-test")
+  monkeypatch.setattr(restart_ledger, "request_managed_cutover", lambda **_kw: None)
+  monkeypatch.setattr(restart_ledger, "authorized_cutover_challenge", lambda _id: True)
+  monkeypatch.setattr(restart_ledger, "accepted_cutover_receipt", lambda _id: True)
+  monkeypatch.setattr(restart_util, "prepare_managed_container_cutover", drain)
+  bind = dc._bind_operation
+  binding_published = asyncio.Event()
+  allow_start = asyncio.Event()
+
+  async def pause_after_binding(*args, **kwargs):
+    await bind(*args, **kwargs)
+    binding_published.set()
+    await allow_start.wait()
+
+  monkeypatch.setattr(dc, "_bind_operation", pause_after_binding)
+  dispatch = asyncio.create_task(dc._request_managed_rebuild(target, _TEST_DIGEST, prepared_episode=updater._read_prepared_publication()[1]))
+  try:
+    await asyncio.wait_for(binding_published.wait(), timeout=3)
+    episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+    operation, nonce = updater.cancel_candidate_binding(episode, repo=tmp_path)
+    assert operation["id"] == operation_id
+    assert nonce == "test-nonce"
+    assert (await dc.read_rebuild_status())["state"] == "preparing"
+    with pytest.raises(dc.DeploymentControlError) as exc:
+      await dc.ended_operation_for_cancel()
+    assert exc.value.code == "already_running"
+    assert starts == []
+  finally:
+    allow_start.set()
+    result = await dispatch
+
+  assert result["state"] == "queued"
+  assert starts == [operation_id]
+  assert updater.read_prepared_update()["operation"]["id"] == operation_id
+  # The fixture's delayed status still reports the old handoff snapshot.
+  # Even after local ownership is released, it cannot prove the binding ended.
+  assert dc._managed_handoff is None
+  assert (await dc.read_rebuild_status())["state"] == "idle"
+  with pytest.raises(dc.platform_update.PlatformUpdateError, match="update_operation_bound"):
+    await dc.ended_operation_for_cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["cancelled", "start_won", "wrong_operation", "unavailable"])
+async def test_stranded_railway_cancel_requires_the_exact_provider_confirmation(
+  tmp_path, monkeypatch, reply,
+):
+  target = "a" * 40
+  operation = {"controller": "railway", "id": "replace_12345678"}
+  secret = "synthetic-handoff"
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  updater.bind_update_operation(target, operation, prepared_episode=updater._read_prepared_publication()[1], railway_cancel_nonce=secret)
+  # A boot-time rewrite for this same binding must not strip its proof.
+  updater._write_prepared_update(updater.read_prepared_update())
+  episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+  assert updater.PREPARED_UPDATE_PATH.stat().st_mode & 0o777 == 0o600
+  assert secret not in json.dumps(updater.read_prepared_update())
+  assert secret not in json.dumps(updater.unfinished_update(tmp_path))
+  # No process-local reservation survives the worker exit.
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  calls = []
+
+  def managed_request(method, suffix, payload=None):
+    if (method, suffix) == ("GET", "status"):
+      return {"state": "awaiting_handoff", "operation_id": operation["id"]}
+    assert (method, suffix) == ("POST", "cancel")
+    assert payload == {"operation_id": operation["id"], "handoff_nonce": secret}
+    calls.append(suffix)
+    if reply == "unavailable":
+      raise dc.DeploymentControlError("controller_unavailable", secret)
+    return {
+      "operation_id": "replace_other" if reply == "wrong_operation" else operation["id"],
+      "cancelled": reply != "start_won",
+    }
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  assert not await dc.cancel_blocked_by_replacement(episode, allow_railway_cancel=True)
+  assert await dc.cancel_blocked_by_replacement(episode)
+  assert calls == []  # reading Settings must never cancel a replacement
+  with pytest.raises(updater.PlatformUpdateError, match="update_candidate_changed"):
+    await dc.ended_operation_for_cancel("0" * 64)
+  assert calls == []
+  with pytest.raises(dc.DeploymentControlError) as forbidden:
+    await dc.ended_operation_for_cancel(episode)
+  assert forbidden.value.status_code == 403
+  assert calls == []
+  if reply == "unavailable":
+    with pytest.raises(dc.DeploymentControlError) as exc:
+      await dc.ended_operation_for_cancel(episode, allow_railway_cancel=True)
+    assert exc.value.code == "cancel_unconfirmed"
+    assert secret not in exc.value.message
+  else:
+    proof = await dc.ended_operation_for_cancel(episode, allow_railway_cancel=True)
+    if reply == "cancelled":
+      assert proof == operation
+      updater.cancel_unfinished_update(tmp_path, cancel_episode=episode, ended_operation=proof)
+      assert not updater.PREPARED_UPDATE_PATH.exists()  # removes credential with the record
+    else:
+      assert proof is None
+      with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+        updater.cancel_unfinished_update(tmp_path, cancel_episode=episode, ended_operation=proof)
+  assert calls == ["cancel"]
+  if reply != "cancelled":
+    assert updater.unfinished_update(tmp_path)["cancel_episode"] == episode
+    assert updater.read_prepared_update()["operation"] == operation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_status", [
+  {}, {"state": "idle", "operation_id": "replace_12345678"},
+  {"state": "failed", "operation_id": "replace_other"},
+])
+async def test_railway_cancel_requires_terminal_evidence_for_its_bound_operation(
+  tmp_path, monkeypatch, provider_status,
+):
+  target = "a" * 40
+  operation = {"controller": "railway", "id": "replace_12345678"}
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  updater.bind_update_operation(target, operation, prepared_episode=updater._read_prepared_publication()[1], railway_cancel_nonce="synthetic-handoff")
+  episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+
+  def managed_request(method, suffix):
+    assert (method, suffix) == ("GET", "status")
+    return provider_status
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  assert await dc.cancel_blocked_by_replacement(episode)
+  with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+    await dc.ended_operation_for_cancel(episode)
+  assert updater.read_prepared_update()["operation"] == operation
+
+
+@pytest.mark.asyncio
+async def test_a_second_railway_finish_is_refused_before_sending_prepare(monkeypatch):
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  preparing = threading.Event()
+  allow_prepare_to_return = threading.Event()
+  calls = []
+
+  def managed_request(method, suffix, _payload):
+    calls.append((method, suffix))
+    if len(calls) == 1:
+      preparing.set()
+      if not allow_prepare_to_return.wait(5):
+        raise AssertionError("test did not release Railway Prepare")
+    raise dc.DeploymentControlError("controller_unavailable", "Prepare did not complete.")
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  first = asyncio.create_task(dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication"))
+  try:
+    assert await asyncio.to_thread(preparing.wait, 3)
+    with pytest.raises(dc.DeploymentControlError) as second:
+      await dc._request_managed_rebuild("a" * 40, _TEST_DIGEST, prepared_episode="reviewed-publication")
+    assert second.value.code == "already_running"
+    assert calls == [("POST", "prepare")]
+  finally:
+    allow_prepare_to_return.set()
+    with pytest.raises(dc.DeploymentControlError) as original:
+      await first
+    assert original.value.code == "controller_unavailable"
+  assert not dc._managed_dispatch_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_source_writes_see_host_recovery_without_inbox_write_access(tmp_path, monkeypatch):
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  real_access = dc.os.access
+  monkeypatch.setattr(
+    dc.os, "access", lambda path, mode: False if path == inbox else real_access(path, mode),
+  )
+  (control / "status.json").write_text(json.dumps({
+    "state": "needs_recovery", "handoff": "external-cutover-v1", "request_versions": [1, 2],
+  }), encoding="utf-8")
+  assert not (await dc.read_rebuild_status())["supported"]
+  for action in (dc.ensure_source_apply_allowed, dc.ended_operation_for_cancel):
+    with pytest.raises(dc.DeploymentControlError) as exc:
+      await action()
+    assert exc.value.code == "recovery_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_state", [{}, {"state": "unrecognized"}])
+@pytest.mark.parametrize("inbox_writable", [True, False])
+async def test_unknown_host_state_refuses_source_writes_even_when_host_is_read_only(
+  tmp_path, monkeypatch, host_state, inbox_writable,
 ):
   control, inbox = _install_control(tmp_path, monkeypatch)
   monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
-  (inbox / "request.json").write_text("{}", encoding="utf-8")  # another request won
-  monkeypatch.setattr(dc, "read_rebuild_status", lambda: _idle_host_status())
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  real_access = dc.os.access
+  monkeypatch.setattr(
+    dc.os, "access", lambda path, mode: inbox_writable if path == inbox else real_access(path, mode),
+  )
+  (control / "status.json").write_text(json.dumps(host_state), encoding="utf-8")
 
-  with pytest.raises(dc.DeploymentControlError):
-    await dc._request_self_hosted_rebuild(
-      expected_sha="c" * 40, final_check=lambda: None,
+  for action in (dc.ensure_source_apply_allowed, dc.ended_operation_for_cancel):
+    with pytest.raises(dc.DeploymentControlError, match="unknown replacement state") as exc:
+      await action()
+    assert exc.value.code == "controller_invalid_response"
+  assert await dc.cancel_blocked_by_replacement()
+  with pytest.raises(dc.DeploymentControlError, match="unknown replacement state"):
+    dc.ensure_local_source_apply_allowed()
+
+
+@pytest.mark.asyncio
+async def test_queued_host_request_requires_status_before_source_writes(tmp_path, monkeypatch):
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  (control / "status.json").unlink()
+  # No helper transaction is evidenced yet.
+  await dc.ensure_source_apply_allowed()
+  assert not await dc.cancel_blocked_by_replacement()
+  (inbox / "request.json").write_text(json.dumps({
+    "version": 1, "expected_sha": "a" * 40,
+  }), encoding="utf-8")
+
+  with pytest.raises(dc.DeploymentControlError, match="status is unavailable"):
+    await dc.ensure_source_apply_allowed()
+  with pytest.raises(dc.DeploymentControlError, match="status is unavailable"):
+    dc.ensure_local_source_apply_allowed()
+  assert await dc.cancel_blocked_by_replacement()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [PermissionError, OSError])
+async def test_an_unreadable_host_queue_blocks_source_writes_despite_idle_status(
+  tmp_path, monkeypatch, failure,
+):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  (inbox / "request.json").write_text(json.dumps({
+    "version": 1, "expected_sha": "a" * 40,
+  }), encoding="utf-8")
+
+  def unreadable(path):
+    assert path == inbox / "request.json"
+    raise failure("The queue could not be read.")
+
+  monkeypatch.setattr(dc, "_read_host_queue_record", unreadable)
+  for action in (dc.ensure_source_apply_allowed, dc.ended_operation_for_cancel):
+    with pytest.raises(dc.DeploymentControlError, match="queue could not be verified"):
+      await action()
+  assert await dc.cancel_blocked_by_replacement()
+  with pytest.raises(dc.DeploymentControlError, match="queue could not be verified"):
+    dc.ensure_local_source_apply_allowed()
+  assert not dc._host_request_ended("c" * 32)
+
+
+@pytest.mark.asyncio
+async def test_stranded_railway_cancel_never_guesses_when_old_binding_has_no_proof(tmp_path, monkeypatch):
+  target = "a" * 40
+  operation = {"controller": "railway", "id": "replace_12345678"}
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  updater.bind_update_operation(target, operation, prepared_episode=updater._read_prepared_publication()[1])
+  episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+  monkeypatch.setattr(dc, "_managed_handoff", None)
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+
+  def managed_request(method, suffix):
+    assert (method, suffix) == ("GET", "status")
+    return {"state": "awaiting_handoff", "operation_id": operation["id"]}
+
+  monkeypatch.setattr(dc, "_managed_request", managed_request)
+  assert await dc.cancel_blocked_by_replacement(episode)
+  with pytest.raises(updater.PlatformUpdateError, match="update_operation_bound"):
+    await dc.ended_operation_for_cancel(episode)
+  assert updater.read_prepared_update()["operation"] == operation
+
+
+@pytest.mark.asyncio
+async def test_apply_rechecks_the_host_inbox_after_acquiring_the_source_lock(tmp_path, monkeypatch):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  updater = dc.platform_update
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(updater, "RECONCILE_LOCK", tmp_path / "reconcile.lock")
+  monkeypatch.setattr(updater, "UPDATE_PROGRESS_PATH", tmp_path / "progress.json")
+  monkeypatch.setattr(updater, "PREPARED_UPDATE_PATH", tmp_path / "no-prepared-record")
+  monkeypatch.setattr(updater, "_set_update_progress",
+                      lambda *_args, **_kw: pytest.fail("Apply must not start writing progress"))
+
+  def publish_unbound_request():
+    # The host bridge takes the same lock but does not bind a prepared update.
+    with updater._reconcile_flock():
+      (inbox / "request.json").write_text(json.dumps({
+        "version": 1, "expected_sha": "a" * 40,
+      }), encoding="utf-8")
+
+  async def first_status_read():
+    await dc.ensure_source_apply_allowed()
+    await asyncio.to_thread(publish_unbound_request)
+
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await updater.apply_platform_update(
+      None, plan_id="a" * 64, current_sha="1" * 40, target_sha="2" * 40, repo=tmp_path,
+      verify_admission=first_status_read, verify_local_admission=dc.ensure_local_source_apply_allowed,
     )
+  assert exc.value.code == "already_running"
+  assert (inbox / "request.json").exists()
 
-  bound = bound_operations[0][2]
-  assert bound_operations == [
-    ("bind", "c" * 40, bound), ("unbind", "c" * 40, bound),
-  ]
+
+@pytest.mark.parametrize("same_request", [True, False])
+def test_host_terminal_status_only_supersedes_its_exact_inbox_snapshot(tmp_path, monkeypatch, same_request):
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  release, nonce = "a" * 40, "e" * 32
+  path = inbox / "request.json"
+  path.write_text(json.dumps({"version": 2, "expected_sha": release, "nonce": nonce}), encoding="utf-8")
+  # Seeing an inbox just before the helper publishes this terminal result
+  # must not hide that result, but a new request for the same SHA still queues.
+  _write_host_status(control, state="no_change", expected_sha=release,
+                     request_nonce=nonce if same_request else "f" * 32)
+  status = dc._read_host_status()
+  assert status["state"] == ("no_change" if same_request else "queued")
+  assert status["request_nonce"] == nonce
+
+
+@pytest.mark.parametrize("kind", ["pipe", "link", "oversized"])
+def test_host_status_ignores_invalid_inbox_entries_without_blocking(tmp_path, monkeypatch, kind):
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  path = inbox / "request.json"
+  record = json.dumps({"version": 2, "expected_sha": "a" * 40, "nonce": "e" * 32})
+  guard_fd = None
+  if kind == "pipe":
+    os.mkfifo(path)
+    guard_fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+  elif kind == "link":
+    backing = tmp_path / "not-the-inbox.json"
+    backing.write_text(record, encoding="utf-8")
+    path.symlink_to(backing)
+  else:
+    path.write_text(record + " " * 4096, encoding="utf-8")
+  try:
+    # Active host evidence remains authoritative even beside an invalid entry.
+    _write_host_status(control, state="preparing")
+    assert dc._read_host_status()["state"] == "preparing"
+    _write_host_status(control, state="idle")
+    assert dc._read_host_status()["state"] == "idle"
+    assert not dc._host_request_ended("e" * 32)
+  finally:
+    if guard_fd is not None:
+      os.close(guard_fd)
+
+
+@pytest.mark.asyncio
+async def test_apply_refuses_a_legacy_request_claimed_during_status_read(tmp_path, monkeypatch):
+  from pathlib import Path
+
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  status_path = control / "status.json"
+  request_path = inbox / "request.json"
+  request_path.write_text(json.dumps({
+    "version": 1, "expected_sha": "a" * 40,
+  }), encoding="utf-8")
+  read_text = Path.read_text
+  claimed = False
+
+  def read_and_claim(path, *args, **kwargs):
+    nonlocal claimed
+    old = read_text(path, *args, **kwargs)
+    if path == status_path and not claimed:
+      claimed = True
+      # Match the real helper: publish queued status before taking the request.
+      status_path.write_text(json.dumps({
+        **json.loads(old), "state": "queued", "expected_sha": "a" * 40, "request_nonce": None,
+      }), encoding="utf-8")
+      request_path.unlink()
+    return old
+
+  monkeypatch.setattr(Path, "read_text", read_and_claim)
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await dc.ensure_source_apply_allowed()
+  assert exc.value.code == "already_running"
+  assert claimed
+
+
+@pytest.mark.asyncio
+async def test_cancel_refuses_a_known_active_legacy_replacement_without_a_binding(monkeypatch):
+  async def active():
+    return {"supported": True, "state": "replacing"}
+
+  monkeypatch.setattr(dc, "read_rebuild_status", active)
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await dc.ended_operation_for_cancel()
+  assert exc.value.code == "already_running"
 
 
 async def _idle_host_status():
@@ -2086,13 +2700,15 @@ async def test_unresolved_host_recovery_keeps_exact_binding_and_status_even_with
   assert status["operation_id"] == "original"
   assert dc._host_request_ended(nonce) is False
   with pytest.raises(dc.DeploymentControlError, match="unresolved container replacement") as exc:
-    await dc.release_ended_binding()
+    await dc.ended_operation_for_cancel()
   assert exc.value.code == "recovery_required"
   assert bound_operations == []
   with pytest.raises(dc.platform_update.PlatformUpdateError, match="update_operation_bound"):
-    dc.platform_update.cancel_unfinished_update(repo=tmp_path)
+    dc.platform_update.cancel_unfinished_update(
+      repo=tmp_path, cancel_episode=dc.platform_update.unfinished_update(tmp_path)["cancel_episode"],
+    )
   for action in (
-    lambda: dc._request_self_hosted_rebuild(expected_sha=target, final_check=lambda: None),
+    lambda: dc._request_self_hosted_rebuild(prepared_episode="reviewed-publication", expected_sha=target, final_check=lambda: None),
     dc.withdraw_unclaimed_host_request,
   ):
     with pytest.raises(dc.DeploymentControlError) as exc:
@@ -2116,13 +2732,13 @@ async def test_recovery_refuses_cancel_even_without_a_prepared_binding(
   }), encoding="utf-8")
   monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
   with pytest.raises(dc.DeploymentControlError) as exc:
-    await dc.release_ended_binding()
+    await dc.ended_operation_for_cancel()
   assert exc.value.code == "recovery_required"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["failed", "rolled_back", "no_change"])
-async def test_safe_terminal_host_status_releases_binding_and_allows_retry(
+async def test_safe_terminal_host_status_proves_binding_ended_and_allows_retry(
   tmp_path, monkeypatch, bound_operations, state,
 ):
   control, _inbox = _install_control(tmp_path, monkeypatch)
@@ -2138,9 +2754,10 @@ async def test_safe_terminal_host_status_releases_binding_and_allows_retry(
     "handoff": "external-cutover-v1", "request_versions": [1, 2],
     "helper_protocol": dc._required_helper_protocol(),
   }), encoding="utf-8")
-  await dc.release_ended_binding()
-  assert bound_operations == [("unbind", target, old)]
+  assert await dc.ended_operation_for_cancel() == old
+  assert bound_operations == []
   outcome = await dc._request_self_hosted_rebuild(
+    prepared_episode="reviewed-publication",
     expected_sha=target, final_check=lambda: None,
   )
   assert outcome["state"] == "queued"
@@ -2185,7 +2802,7 @@ async def test_the_owner_cannot_keep_an_update_during_its_confirmation_window(
 
 
 @pytest.mark.asyncio
-async def test_cancel_releases_a_binding_only_when_no_replacement_runs(
+async def test_cancel_proves_a_binding_ended_only_when_no_replacement_runs(
   monkeypatch, bound_operations,
 ):
   operation = {"controller": "railway", "id": "replace_1"}
@@ -2198,15 +2815,21 @@ async def test_cancel_releases_a_binding_only_when_no_replacement_runs(
     return {"supported": True, "state": "replacing"}
 
   monkeypatch.setattr(dc, "read_rebuild_status", active)
-  await dc.release_ended_binding()
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    await dc.ended_operation_for_cancel()
+  assert exc.value.code == "already_running"
   assert bound_operations == []
 
-  async def idle():
+  async def idle(**_options):
     return {"supported": True, "state": "failed"}
 
   monkeypatch.setattr(dc, "read_rebuild_status", idle)
-  await dc.release_ended_binding()
-  assert bound_operations == [("unbind", "c" * 40, operation)]
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  monkeypatch.setattr(dc, "_managed_request", lambda *_args: {
+    "state": "failed", "operation_id": operation["id"],
+  })
+  assert await dc.ended_operation_for_cancel() == operation
+  assert bound_operations == []
 
 
 @pytest.mark.parametrize(("queued", "status", "ended"), [
@@ -2232,6 +2855,124 @@ def test_a_host_binding_ends_only_with_proof_the_request_cannot_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["restart_only", "legacy", "image"])
+async def test_railway_outage_allows_only_a_proven_local_discard(tmp_path, monkeypatch, kind):
+  target = "a" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  record = {
+    **updater.read_prepared_update(),
+    "protocol": 0 if kind == "legacy" else updater.BOOT_PROTOCOL,
+    "requires_image": kind == "image",
+  }
+  updater._write_prepared_update(record)
+  episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  calls = []
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+
+  def unavailable(method, suffix):
+    calls.append((method, suffix))
+    assert (method, suffix) == ("GET", "status")
+    raise dc.DeploymentControlError("controller_unavailable", "Unavailable in this test.")
+
+  monkeypatch.setattr(dc, "_managed_request", unavailable)
+  if kind == "restart_only":
+    assert not await dc.cancel_blocked_by_replacement(episode)
+    assert await dc.ended_operation_for_cancel(episode) is None
+    updater.cancel_unfinished_update(tmp_path, cancel_episode=episode)
+    assert not updater.PREPARED_UPDATE_PATH.exists()
+  else:
+    assert await dc.cancel_blocked_by_replacement(episode)
+    with pytest.raises(dc.DeploymentControlError) as refused:
+      await dc.ended_operation_for_cancel(episode)
+    assert refused.value.code == "controller_unavailable"
+    assert updater.PREPARED_UPDATE_PATH.exists()
+  assert calls == [("GET", "status"), ("GET", "status")]
+
+
+@pytest.mark.parametrize(("method", "path"), [("GET", "status"), ("POST", "check")])
+@pytest.mark.parametrize("kind", ["restart_only", "legacy", "image"])
+def test_settings_retains_only_proven_local_cancel_during_account_service_outage(
+  client, auth, tmp_path, monkeypatch, method, path, kind,
+):
+  subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+  subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin", str(tmp_path)], check=True)
+  subprocess.run(
+    ["git", "-C", str(tmp_path), "-c", "user.name=test", "-c", "user.email=test@example.com",
+     "commit", "-q", "--allow-empty", "-m", "installed source"],
+    check=True,
+  )
+  target = "a" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  updater._write_prepared_update({
+    **updater.read_prepared_update(),
+    "protocol": 0 if kind == "legacy" else updater.BOOT_PROTOCOL,
+    "requires_image": kind == "image",
+  })
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  for fn in ("platform_status", "can_discard_restart_only_preparation",
+             "cancel_candidate_binding", "cancel_unfinished_update"):
+    monkeypatch.setattr(updater, fn, partial(getattr(updater, fn), repo=tmp_path))
+  for flag in ("ROLLED_BACK_FLAG", "RESTART_NEEDED_FLAG"):
+    monkeypatch.setattr(updater, flag, tmp_path / flag)
+  # This is a local read, not a way to fetch or select a Railway release.
+  subprocess.run(["git", "-C", str(tmp_path), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                 check=True)
+  monkeypatch.setattr(updater, "_fetch", lambda *_args, **_kwargs: pytest.fail("must not fetch"))
+  calls = []
+
+  def unavailable(method, suffix):
+    calls.append((method, suffix))
+    assert method == "GET" and suffix in ("release", "status")
+    raise dc.DeploymentControlError("controller_unavailable", "Unavailable in this test.")
+
+  monkeypatch.setattr(dc, "_managed_request", unavailable)
+  response = client.request(method, f"/api/platform/{path}", headers=auth)
+  if kind != "restart_only":
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "controller_unavailable"
+    assert updater.PREPARED_UPDATE_PATH.exists()
+    return
+  assert response.status_code == 200, response.text
+  status = response.json()
+  assert status["release_discovery_unavailable"] is True
+  assert status["checked_target_sha"] is None
+  assert status["available"] is False
+  assert status["newer_updates_available"] is False
+  pending = status["unfinished_update"]
+  assert pending["target_sha"] == target
+  assert pending["cancellable"] is True
+  cancelled = client.delete(
+    "/api/platform/unfinished-update", headers=auth,
+    params={"cancel_episode": pending["cancel_episode"]},
+  )
+  assert cancelled.status_code == 204, cancelled.text
+  assert not updater.PREPARED_UPDATE_PATH.exists()
+  assert calls == [("GET", "release"), ("GET", "status"), ("GET", "status")]
+
+
+@pytest.mark.asyncio
+async def test_local_cancel_is_hidden_when_legacy_replacement_cannot_be_ruled_out(monkeypatch):
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  async def idle():
+    return "idle"
+
+  monkeypatch.setattr(dc, "_replacement_state_for_source_write", idle)
+  assert not await dc.cancel_blocked_by_replacement()
+  assert await dc.ended_operation_for_cancel() is None
+
+  async def unavailable():
+    raise dc.DeploymentControlError("controller_unavailable", "Unavailable in this test.")
+
+  monkeypatch.setattr(dc, "_replacement_state_for_source_write", unavailable)
+  assert await dc.cancel_blocked_by_replacement()
+  with pytest.raises(dc.DeploymentControlError) as refused:
+    await dc.ended_operation_for_cancel()
+  assert refused.value.code == "controller_unavailable"
+
+
+@pytest.mark.asyncio
 async def test_a_bound_replacement_may_run_until_its_end_is_proven(
   tmp_path, monkeypatch,
 ):
@@ -2239,17 +2980,17 @@ async def test_a_bound_replacement_may_run_until_its_end_is_proven(
   nonce = "e" * 32
   record = {**_prepared_record("c" * 40), "operation": None}
   monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: record)
-  assert await dc.bound_replacement_may_run() is False  # nothing bound
+  assert await dc.cancel_blocked_by_replacement() is False  # nothing bound
 
   record["operation"] = {"controller": "host", "id": nonce}
   (control / "status.json").write_text(
     json.dumps({"state": "preparing", "request_nonce": nonce}), encoding="utf-8",
   )
-  assert await dc.bound_replacement_may_run() is True
+  assert await dc.cancel_blocked_by_replacement() is True
   (control / "status.json").write_text(
     json.dumps({"state": "failed", "request_nonce": nonce}), encoding="utf-8",
   )
-  assert await dc.bound_replacement_may_run() is False
+  assert await dc.cancel_blocked_by_replacement() is False
 
 
 @pytest.mark.asyncio
@@ -2268,6 +3009,8 @@ async def test_seeing_nothing_running_does_not_release_a_host_binding(
     json.dumps({"state": "preparing", "request_nonce": nonce}), encoding="utf-8",
   )
 
-  await dc.release_ended_binding()
+  monkeypatch.setattr(dc, "read_rebuild_status", _idle_host_status)
 
+  with pytest.raises(dc.platform_update.PlatformUpdateError, match="update_operation_bound"):
+    await dc.ended_operation_for_cancel()
   assert bound_operations == []

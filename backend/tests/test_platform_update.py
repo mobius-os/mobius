@@ -752,7 +752,7 @@ def test_a_prepared_update_can_be_cancelled_until_it_is_swapped_in(clone_env):
   assert json.loads(marker.read_text())["chat_id"] == "resolver-chat"
   assert pu.unfinished_update(platform)["cancellable"] is True
 
-  pu.cancel_unfinished_update(platform)
+  pu.cancel_unfinished_update(platform, cancel_episode=pu.unfinished_update(platform)["cancel_episode"])
   assert not marker.exists()
   assert pu.unfinished_update(platform) is None
   assert _served_sha(platform) == served
@@ -774,7 +774,7 @@ def test_a_cancel_racing_the_shutdown_swap_keeps_the_live_source(
   def cancel_before_locking(*args, **kwargs):
     if not cancelled:
       cancelled.append(True)
-      pu.cancel_unfinished_update(platform)
+      pu.cancel_unfinished_update(platform, cancel_episode=pu.unfinished_update(platform)["cancel_episode"])
     with real_lock(*args, **kwargs):
       yield
 
@@ -785,6 +785,68 @@ def test_a_cancel_racing_the_shutdown_swap_keeps_the_live_source(
   assert _served_sha(platform) == served
 
 
+def test_old_finish_cannot_swap_a_new_preparation_of_the_same_release(clone_env, monkeypatch):
+  from app import restart_util
+
+  origin, platform = clone_env
+  served, target, _ = _park_resolved_line_a_conflict(platform, origin)
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  selected = pu.unfinished_update(platform)
+  record = pu.read_prepared_update()
+  pu.cancel_unfinished_update(platform, cancel_episode=selected["cancel_episode"])
+  # Recreating an identical preparation still publishes a different attempt.
+  pu._write_prepared_update(record)
+  current = pu.unfinished_update(platform)
+  assert current["target_sha"] == target
+  assert current["restart_episode"] != selected["restart_episode"]
+
+  monkeypatch.setattr(restart_util, "_RESTART_ADMITTED", False)
+  monkeypatch.setattr(restart_util, "_REVIEWED_RESTART_ADMITTED", False)
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.admit_reviewed_restart(selected["restart_episode"])
+  assert not restart_util.restart_admission_in_progress()
+  assert not pu.swap_in_prepared_update(
+    cutover=False, repo=platform, restart_episode=selected["restart_episode"],
+  )
+  assert _served_sha(platform) == served
+
+  pu.admit_reviewed_restart(current["restart_episode"])
+  with pytest.raises(pu.PlatformUpdateError, match="reviewed_restart_in_progress"):
+    pu.cancel_unfinished_update(platform, cancel_episode=current["cancel_episode"])
+  assert pu.swap_in_prepared_update(
+    cutover=False, repo=platform, restart_episode=current["restart_episode"],
+  )
+
+
+@pytest.mark.asyncio
+async def test_apply_cannot_reopen_the_conflict_while_reviewed_restart_drains(clone_env, monkeypatch):
+  origin, platform = clone_env
+  served, target, _ = _park_resolved_line_a_conflict(platform, origin)
+  preview = pu.platform_update_preview(platform, target_sha=target)
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  prepared = pu.read_prepared_update()
+  episode = pu.unfinished_update(platform)["restart_episode"]
+  monkeypatch.setattr(restart_util, "_RESTART_ADMITTED", False)
+  monkeypatch.setattr(restart_util, "_REVIEWED_RESTART_ADMITTED", False)
+
+  async def admit_restart_during_apply_preflight():
+    # Finish wins after Apply begins but before it takes the write lock.
+    pu.admit_reviewed_restart(episode)
+
+  progress_before = pu.current_update_progress()
+  with pytest.raises(pu.PlatformUpdateError, match="reviewed_restart_in_progress"):
+    await pu.apply_platform_update(
+      None, plan_id=preview["plan_id"], current_sha=served, target_sha=target,
+      repo=platform, verify_admission=admit_restart_during_apply_preflight,
+    )
+
+  assert pu.current_update_progress() == progress_before
+  assert pu.unfinished_update(platform)["restart_episode"] == episode
+  assert _served_sha(platform) == served
+  assert pu.swap_in_prepared_update(cutover=False, repo=platform, restart_episode=episode)
+  assert _served_sha(platform) == prepared["prepared"]
+
+
 def test_a_parked_resolution_can_be_cancelled_before_its_swap(clone_env):
   """The owner's exit from a resolver that cannot finish: nothing is live yet."""
   origin, platform = clone_env
@@ -792,7 +854,7 @@ def test_a_parked_resolution_can_be_cancelled_before_its_swap(clone_env):
   assert pu.unfinished_update(platform)["stage"] == "resolve"
   assert pu.unfinished_update(platform)["cancellable"] is True
 
-  pu.cancel_unfinished_update(platform)
+  pu.cancel_unfinished_update(platform, cancel_episode=pu.unfinished_update(platform)["cancel_episode"])
 
   assert pu.unfinished_update(platform) is None
   assert not pu.CONFLICT_FLAG.exists()
@@ -1022,7 +1084,9 @@ def _assert_restored_late_edits_finish_once_loaded(platform: Path) -> None:
   assert record["state"] == "swapped"
   assert record["replayed"] == _served_sha(platform)
   assert pu.late_edits_pending()
-  assert pu.unfinished_update(platform) == {
+  pending = pu.unfinished_update(platform)
+  assert pending.pop("restart_episode")
+  assert pending == {
     "target_sha": record["target"], "stage": "finish", "action": "restart",
     "cancellable": False,
   }
@@ -1356,6 +1420,11 @@ def test_finishing_a_late_edit_conflict_records_the_restart_that_loads_it(
   origin, platform = clone_env
   booted, _worktree = _resolvable_late_conflict(platform, origin)
 
+  flag = pu._read_conflict_flag()
+  message = pu._platform_conflict_resolver_message(flag["upstream"], flag["paths"], flag["overlay"])
+  assert "Settings → Updates to review and confirm the restart" in message
+  assert "Do not create a Restart card from this chat" in message
+
   assert pu.continue_platform_overlay_update(platform) == "updated"
 
   marker = pu._read_activation_marker()
@@ -1657,6 +1726,8 @@ async def test_second_conflict_parks_again_and_abandon_serves_old(clone_env):
     SimpleNamespace(), **_apply_plan(pre, target, platform),
   )
   assert applied["state"] == pu.PlatformUpdateState.CONFLICT.value
+  assert applied["resolver_target_sha"] == target
+  assert applied["resolver_episode"] == flag["resolver_episode"]
   assert pu._read_conflict_flag() == flag
   assert _served_sha(platform) == pre
 
@@ -2931,6 +3002,72 @@ async def test_apply_conflict_waits_for_owner_before_opening_chat(
   assert flag["paths"] == ["backend/app/main.py"]
 
 
+def test_prepared_restart_review_keeps_the_ordinary_plan_contract(clone_env):
+  origin, platform = clone_env
+  _served, target, _worktree = _park_resolved_line_a_conflict(platform, origin)
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  assert not pu.read_prepared_update()["requires_image"]
+  review = pu.prepared_update_preview(platform)
+  assert review["operation"] == "finish" and review["target_sha"] == target
+  plan = {key: review[key] for key in ("plan_id", "current_sha", "target_sha", "image_digest")}
+  pu._validate_update_plan(platform, **plan)
+
+
+def test_prepared_finish_review_does_not_match_an_identical_republication(clone_env):
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  review = pu.prepared_update_preview(platform)
+  plan = {key: review[key] for key in ("plan_id", "current_sha", "target_sha", "image_digest")}
+
+  first = pu.reviewed_prepared_replacement(**plan, repo=platform)
+  assert len(first.episode) == 64
+  pu._write_prepared_update(record)
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.reviewed_prepared_replacement(**plan, repo=platform)
+
+  fresh = pu.prepared_update_preview(platform)
+  plan["plan_id"] = fresh["plan_id"]
+  assert pu.reviewed_prepared_replacement(**plan, repo=platform).episode != first.episode
+
+
+def test_a_targetless_legacy_flag_does_not_hide_the_prepared_update(clone_env):
+  origin, platform = clone_env
+  prepared = _prepare_package_update(platform, origin)
+  pu.CONFLICT_FLAG.write_text("\nlegacy.py\n", encoding="utf-8")
+
+  observed = pu.platform_status(platform)
+  assert observed["legacy_conflict"] is True
+  assert observed["clearable_legacy_episode"] is None
+  pending = observed["unfinished_update"]
+  assert pending == pu.unfinished_update(platform)
+  assert pending["target_sha"] == prepared["target"]
+  assert pending["stage"] == "finish" and pending["cancellable"]
+  assert len(pending["cancel_episode"]) == 64
+
+
+def test_only_the_observed_orphan_legacy_conflict_can_be_cleared(clone_env):
+  _origin, platform = clone_env
+  served = _served_sha(platform)
+  pu._write_conflict_flag(None, ["backend/app/main.py"])
+  before = pu.platform_status(platform)
+  assert before["legacy_conflict"] and before["unfinished_update"] is None
+  episode = before["clearable_legacy_episode"]
+  assert episode
+
+  pu._write_conflict_flag(None, ["backend/app/main.py"], overlay={"mode": "net"})
+  assert pu.platform_status(platform)["clearable_legacy_episode"] is None
+  with pytest.raises(pu.PlatformUpdateError, match="The legacy update record changed"):
+    pu.cancel_unfinished_update(platform, legacy_episode=episode)
+  assert pu.CONFLICT_FLAG.exists()
+
+  pu._write_conflict_flag(None, ["backend/app/main.py"])
+  current = pu.platform_status(platform)["clearable_legacy_episode"]
+  assert current and current != episode
+  pu.cancel_unfinished_update(platform, legacy_episode=current)
+  assert not pu.CONFLICT_FLAG.exists()
+  assert _served_sha(platform) == served
+
+
 @pytest.mark.asyncio
 async def test_platform_conflict_resolver_chat_is_click_gated(
   monkeypatch, clone_env,
@@ -2996,6 +3133,7 @@ async def test_platform_conflict_resolver_preserves_background_choice_effort(
   assert chat.provider == "codex"
   assert chat.agent_settings_json["model"] == "gpt-5.5"
   assert chat.agent_settings_json["effort"] == "xhigh"
+  assert pu.update_repair_chat_lane(db, result["chat_id"]) == "resolver"
 
 
 def test_legacy_conflict_message_abandons_instead_of_hand_merging():
@@ -3034,6 +3172,7 @@ def test_platform_conflict_resolver_message_points_at_the_parked_worktree():
   assert "finish this same update yourself" in content
   assert "update-preview?intent=finish" in content
   assert "/api/platform/rebuild" in content
+  assert "Do not offer a generic restart card" in content
   assert "without touching the live checkout" in content
   assert "merged back after it boots" in content
   assert "A plain restart never swaps in an update that needs a new image" in content
@@ -4172,7 +4311,7 @@ def test_rebuild_request_and_finish_review_use_the_host_certification(
       "local_tests": None,
     }
     with monkeypatch.context() as m:
-      m.setattr(pu, "read_prepared_update", lambda: record)
+      m.setattr(pu, "_read_prepared_publication", lambda: (record, "reviewed-publication"))
       return pu.prepared_update_preview(platform)["activation"]
 
   plan = reviewed()
@@ -4523,7 +4662,9 @@ def test_conflict_flag_roundtrips_chat_id_and_reads_legacy(clone_env):
     ["backend/app/a.py", "backend/app/b.py"],
     "chat-42",
   )
-  assert pu._read_conflict_flag() == {
+  flag = pu._read_conflict_flag()
+  assert len(flag.pop("resolver_episode")) == 64
+  assert flag == {
     "upstream": "tgt-sha", "chat_id": "chat-42", "overlay": None,
     "paths": ["backend/app/a.py", "backend/app/b.py"],
   }
@@ -6204,11 +6345,15 @@ def test_a_parked_update_is_the_only_one_until_it_finishes(clone_env):
   plan = _apply_plan(current, pinned, platform)
   plan.pop("repo")
 
-  assert pu.park_update_for_agent(**plan, repo=platform) == {
+  parked = pu.park_update_for_agent(**plan, repo=platform)
+  assert parked == {
     "target_sha": pinned, "stage": "resolve", "action": "replace",
-    "cancellable": True,
+    "cancellable": True, "resolver_target_sha": pinned,
+    "resolver_episode": parked["resolver_episode"],
+    "cancel_episode": parked["cancel_episode"],
   }
-  assert pu.platform_status(platform)["unfinished_update"]["target_sha"] == pinned
+  assert len(parked["resolver_episode"]) == 64
+  assert pu.platform_status(platform)["unfinished_update"] == parked
 
   newer = _advance_origin(origin, edits={"release.txt": "newer\n"})
   pu._fetch(platform)
@@ -6219,6 +6364,24 @@ def test_a_parked_update_is_the_only_one_until_it_finishes(clone_env):
     )
   assert pu.abandon_platform_overlay_update(platform) == "abandoned"
   assert pu.unfinished_update(platform) is None
+
+
+def test_park_click_cannot_adopt_an_existing_park_at_the_same_release(clone_env):
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  release = _advance_origin(origin, edits={"release.txt": "reviewed\n"})
+  pu._fetch(platform)
+  plan = _apply_plan(current, release, platform)
+  first = pu.park_update_for_agent(**plan)
+  pu.cancel_unfinished_update(platform, cancel_episode=first["cancel_episode"])
+  other = pu.park_update_for_agent(**plan)
+  assert first["resolver_episode"] != other["resolver_episode"]
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.park_update_for_agent(**plan)
+
+  assert pu.unfinished_update(platform) == other
+  assert _served_sha(platform) == current
 
 
 def test_only_an_owed_container_replacement_blocks_newer_updates(clone_env):
@@ -6789,7 +6952,7 @@ def test_only_this_boot_s_transaction_certifies_image_updates(clone_env):
 
 def _activate_bound(platform: Path, origin: Path, operation: dict) -> dict:
   record = _prepare_package_update(platform, origin)
-  pu.bind_update_operation(record["target"], operation, repo=platform)
+  pu.bind_update_operation(record["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
   _boot_image(record["target"])
   assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
   _boot_started_server(platform)
@@ -6854,7 +7017,7 @@ def test_a_railway_success_for_another_image_digest_does_not_retire(clone_env):
   record = _prepare_package_update(platform, origin)
   pu._write_prepared_update({**record, "image_digest": "sha256:" + "1" * 64})
   pu.bind_update_operation(
-    record["target"], {"controller": "railway", "id": "replace_1"}, repo=platform,
+    record["target"], {"controller": "railway", "id": "replace_1"}, prepared_episode=pu._read_prepared_publication()[1], repo=platform,
   )
   _boot_image(record["target"])
   pu.settle_prepared_update_for_this_image(platform)
@@ -6876,7 +7039,7 @@ def test_a_replacement_that_never_booted_the_target_releases_its_binding(
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   operation = {"controller": "railway", "id": "replace_1"}
-  pu.bind_update_operation(record["target"], operation, repo=platform)
+  pu.bind_update_operation(record["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
   status = {
     "state": state, "expected_sha": record["target"],
     "operation_id": "replace_1", "image_digest": None,
@@ -6891,7 +7054,7 @@ def test_only_the_exact_binding_is_released_after_a_definitive_failure(clone_env
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   bound = {"controller": "railway", "id": "replace_2"}
-  pu.bind_update_operation(record["target"], bound, repo=platform)
+  pu.bind_update_operation(record["target"], bound, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
 
   pu.unbind_update_operation(
     record["target"], {"controller": "railway", "id": "replace_1"}, repo=platform,
@@ -6952,17 +7115,24 @@ def test_finishing_needs_only_a_restart_once_the_target_image_runs(clone_env):
   assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
 
 
-def test_a_late_edit_conflict_resolution_keeps_the_replacement_binding(clone_env):
+@pytest.mark.asyncio
+async def test_bound_late_edit_resolution_offers_an_exact_restart_before_replacement_retirement(
+  clone_env, monkeypatch,
+):
+  from app import deployment_control, restart_util
+
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   _local_commit(platform, edits={
     "backend/requirements.lock": "late-local-package==1\n",
   }, msg="late conflicting commit")
   pu.bind_update_operation(
-    record["target"], {"controller": "host", "id": "d" * 32}, repo=platform,
+    record["target"], {"controller": "host", "id": "d" * 32}, prepared_episode=pu._read_prepared_publication()[1], repo=platform,
   )
   _boot_image(record["target"])
   assert pu.settle_prepared_update_for_this_image(platform) == "conflict"
+  _boot_started_server(platform)
+  assert pu.unfinished_update(platform)["stage"] == "resolve"
   worktree = Path(pu._read_conflict_flag()["overlay"]["worktree"])
   (worktree / "backend/requirements.lock").write_text("new-package==1\n")
   _git(worktree, "add", "backend/requirements.lock")
@@ -6972,6 +7142,61 @@ def test_a_late_edit_conflict_resolution_keeps_the_replacement_binding(clone_env
   kept = pu.read_prepared_update()
   assert kept["state"] == "swapped" and kept["operation"]["id"] == "d" * 32
   assert kept["replayed"] == _served_sha(platform)
+
+  # Even controller success cannot retire a tree this boot has not loaded.
+  assert pu.reconcile_bound_operation(_succeeded(kept, request_nonce="d" * 32), platform) is None
+  assert pu.late_edits_pending()
+  pending = pu.unfinished_update(platform)
+  assert (pending["stage"], pending["action"], pending["cancellable"]) == ("finish", "restart", False)
+  episode = pending["restart_episode"]
+  monkeypatch.setattr(restart_util, "_RESTART_ADMITTED", False)
+  monkeypatch.setattr(restart_util, "_REVIEWED_RESTART_ADMITTED", False)
+  settled = _succeeded(kept, request_nonce="d" * 32)
+  requested = asyncio.Event()
+  deliver_status = asyncio.Event()
+  dispatched = []
+
+  async def controller_verifying():
+    requested.set()
+    await deliver_status.wait()
+    return {**settled, "state": "verifying"}
+
+  async def worker(*, restart_episode):
+    dispatched.append(restart_episode)
+
+  monkeypatch.setattr(restart_util, "validate_restart_source", lambda: None)
+  monkeypatch.setattr(restart_util, "_restart_admitted_worker", worker)
+  monkeypatch.setattr(restart_util, "_reviewed_restart_task", None)
+  monkeypatch.setattr(deployment_control, "read_rebuild_status", controller_verifying)
+  admission = asyncio.create_task(restart_util.schedule_reviewed_restart(episode))
+  await asyncio.wait_for(requested.wait(), timeout=3)
+  assert not dispatched and not restart_util.restart_admission_in_progress()
+  deliver_status.set()
+  with pytest.raises(pu.PlatformUpdateError, match="update_replacement_unconfirmed"):
+    await admission
+  assert not dispatched and restart_util._reviewed_restart_task is None
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_replacement_unconfirmed"):
+    pu.admit_reviewed_restart(episode, replacement_status={**settled, "request_nonce": "a" * 32})
+
+  async def controller_confirmed():
+    return settled
+
+  monkeypatch.setattr(deployment_control, "read_rebuild_status", controller_confirmed)
+  await restart_util.schedule_reviewed_restart(episode)
+  await restart_util._reviewed_restart_task
+  assert dispatched == [episode]
+  # This is a boot of source already in the checkout, not a second swap.
+  assert not pu.swap_in_prepared_update(cutover=False, repo=platform, restart_episode=episode)
+  assert pu.read_prepared_update() == kept
+
+  _boot_started_server(platform)
+  assert not pu.late_edits_pending()
+  assert pu.unfinished_update(platform)["stage"] == "settling"
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.admit_reviewed_restart(episode)
+  assert pu.reconcile_bound_operation(_succeeded(kept, request_nonce="d" * 32), platform) == "retired"
+  assert pu.unfinished_update(platform) is None
 
 
 def _record_image_inputs(platform: Path, lock: bytes) -> None:
@@ -7088,28 +7313,78 @@ def test_a_second_finish_cannot_rebind_an_update_already_bound(clone_env):
   record = _prepare_package_update(platform, origin)
   first = {"controller": "host", "id": "a" * 32}
   second = {"controller": "host", "id": "b" * 32}
-  pu.bind_update_operation(record["target"], first, repo=platform)
+  pu.bind_update_operation(record["target"], first, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
 
-  pu.bind_update_operation(record["target"], first, repo=platform)  # idempotent
+  pu.bind_update_operation(record["target"], first, prepared_episode=pu._read_prepared_publication()[1], repo=platform)  # idempotent
   with pytest.raises(pu.PlatformUpdateError, match="update_operation_bound"):
-    pu.bind_update_operation(record["target"], second, repo=platform)
+    pu.bind_update_operation(record["target"], second, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
   # Only a caller that saw the first binding after its replacement ended may
   # replace it.
-  pu.bind_update_operation(record["target"], second, repo=platform, replacing=first)
+  pu.bind_update_operation(record["target"], second, prepared_episode=pu._read_prepared_publication()[1], repo=platform, replacing=first)
   assert pu.read_prepared_update()["operation"] == second
 
 
-def test_a_bound_update_cannot_be_cancelled_until_its_binding_is_released(clone_env):
+def test_a_bound_update_can_only_be_cancelled_with_proof_it_ended(clone_env):
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   operation = {"controller": "railway", "id": "replace_1"}
-  pu.bind_update_operation(record["target"], operation, repo=platform)
+  pu.bind_update_operation(record["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
+  episode = pu.unfinished_update(platform)["cancel_episode"]
 
   with pytest.raises(pu.PlatformUpdateError, match="update_operation_bound"):
-    pu.cancel_unfinished_update(platform)
-  pu.unbind_update_operation(record["target"], operation, repo=platform)
-  pu.cancel_unfinished_update(platform)
+    pu.cancel_unfinished_update(platform, cancel_episode=episode)
+  pu.cancel_unfinished_update(platform, cancel_episode=episode, ended_operation=operation)
   assert pu.read_prepared_update() is None
+
+
+@pytest.mark.asyncio
+async def test_apply_cannot_overtake_a_replacement_bound_during_admission(clone_env):
+  origin, platform = clone_env
+  prepared = _prepare_package_update(platform, origin)
+  operation = {"controller": "railway", "id": "replace_1"}
+  current = _served_sha(platform)
+  plan = _apply_plan(current, prepared["target"], platform)
+
+  async def verify_admission():
+    # The controller read idle, but another request bound the replacement
+    # before Apply acquired the source lock.
+    pu.bind_update_operation(prepared["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_operation_bound"):
+    await pu.apply_platform_update(None, **plan, verify_admission=verify_admission)
+  assert pu.read_prepared_update()["operation"] == operation
+  assert _served_sha(platform) == current
+
+
+def test_a_stale_cancel_does_not_discard_a_reparked_resolution_at_the_same_release(clone_env):
+  origin, platform = clone_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  episode = pu.unfinished_update(platform)["cancel_episode"]
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], flag["chat_id"], flag["overlay"])
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_candidate_changed"):
+    pu.cancel_unfinished_update(platform, cancel_episode=episode)
+  assert pu.unfinished_update(platform)["target_sha"] == target
+  assert pu.unfinished_update(platform)["cancel_episode"] != episode
+  assert worktree.exists()
+  assert _served_sha(platform) == served
+
+
+def test_a_stale_cancel_preserves_a_republished_prepared_candidate_and_its_binding(clone_env):
+  origin, platform = clone_env
+  prepared = _prepare_package_update(platform, origin)
+  operation = {"controller": "railway", "id": "replace_1"}
+  pu.bind_update_operation(prepared["target"], operation, prepared_episode=pu._read_prepared_publication()[1], repo=platform)
+  episode = pu.unfinished_update(platform)["cancel_episode"]
+  record = pu.read_prepared_update()
+  # Even a new atomic publication with identical contents is a new candidate.
+  pu._write_prepared_update(record)
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_candidate_changed"):
+    pu.cancel_unfinished_update(platform, cancel_episode=episode, ended_operation=operation)
+  assert pu.unfinished_update(platform)["cancel_episode"] != episode
+  assert pu.read_prepared_update() == record
 
 
 def _bound_late_conflict(platform: Path, origin: Path, *, uncommitted: bool) -> tuple[dict, Path]:
@@ -7120,7 +7395,7 @@ def _bound_late_conflict(platform: Path, origin: Path, *, uncommitted: bool) -> 
   else:
     _local_commit(platform, edits={"backend/requirements.lock": conflicting})
   pu.bind_update_operation(
-    record["target"], {"controller": "host", "id": "d" * 32}, repo=platform,
+    record["target"], {"controller": "host", "id": "d" * 32}, prepared_episode=pu._read_prepared_publication()[1], repo=platform,
   )
   _boot_image(record["target"])
   assert pu.settle_prepared_update_for_this_image(platform) == "conflict"
@@ -10056,6 +10331,35 @@ async def test_concurrent_resumes_of_a_model_less_resolver_open_one_replacement(
   assert pu._read_conflict_flag()["chat_id"] == "replacement-1"
 
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("new_target", [False, True])
+@pytest.mark.asyncio
+async def test_resolver_rejects_an_earlier_parked_candidate(clone_env, db, monkeypatch, resume, new_target):
+  _origin, platform = clone_env
+  old_target = _served_sha(platform)
+  pu._write_conflict_flag(old_target, ["backend/app/main.py"], overlay={"mode": "net"})
+  old = pu.unfinished_update(platform)
+  # Recreating a candidate can reuse the same target, pathname and contents.
+  target = "a" * 40 if new_target else old_target
+  pu._write_conflict_flag(target, ["backend/app/main.py"], overlay={"mode": "net"})
+  current = pu.unfinished_update(platform)
+  spawned = []
+
+  async def spawn(_session, _paths, target_sha, _overlay):
+    spawned.append(target_sha)
+    return {"chat_id": "new-resolver", "created": True, "started": True}
+
+  monkeypatch.setattr(pu, "spawn_platform_conflict_chat", spawn)
+  open_chat = pu.resume_platform_conflict_resolver if resume else pu.create_platform_conflict_resolver_chat
+  assert current["resolver_episode"] != old["resolver_episode"]
+  with pytest.raises(pu.PlatformUpdateError, match="The parked update changed"):
+    await open_chat(db, platform, expected=(old["resolver_target_sha"], old["resolver_episode"]))
+  assert spawned == []
+  result = await open_chat(db, platform, expected=(current["resolver_target_sha"], current["resolver_episode"]))
+  assert result["chat_id"] == "new-resolver"
+  assert spawned == [target]
+
+
 @pytest.mark.asyncio
 async def test_resume_recreates_a_missing_resolver_and_rebinds_the_update(
   clone_env, db, monkeypatch,
@@ -10230,6 +10534,113 @@ async def test_overlay_finish_answers_on_admission_and_outlives_its_caller(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("existing_workspace", [True, False])
+async def test_repeated_apply_keeps_a_chat_only_when_it_reuses_the_existing_park(
+  finish_env, existing_workspace,
+):
+  origin, platform = finish_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "original-resolver", flag["overlay"])
+  before = pu._read_conflict_flag()
+  if not existing_workspace:
+    pu.app_git.remove_overlay_worktree(platform, worktree)
+    assert not worktree.exists()
+
+  result = await pu.apply_platform_update(None, **_apply_plan(served, target, platform))
+  assert result["state"] == "conflict"
+  after = pu._read_conflict_flag()
+  assert after["upstream"] == target
+  if existing_workspace:
+    assert after == before
+    assert result["chat_id"] == "original-resolver"
+  else:
+    assert after["resolver_episode"] != before["resolver_episode"]
+    assert after["chat_id"] is None and result["chat_id"] is None
+    with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+      await pu.finish_platform_overlay_update(
+        target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+      )
+    with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+      await _owned_finish()
+
+
+@pytest.mark.asyncio
+async def test_old_resolver_cannot_finish_a_new_attempt_at_the_same_release(finish_env, monkeypatch):
+  origin, platform = finish_env
+  served, target, _ = _park_resolved_line_a_conflict(platform, origin)
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "original-resolver", flag["overlay"])
+  pending = pu.unfinished_update(platform)
+  pu.cancel_unfinished_update(platform, cancel_episode=pending["cancel_episode"])
+
+  parked = pu.reconcile_clone(platform)
+  assert parked.status == "conflict" and parked.target_sha == target
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "current-resolver", flag["overlay"])
+  worktree = Path(parked.overlay["worktree"])
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'RESOLVED'"))
+  _git(worktree, "add", "backend/app/main.py")
+  changed = pu.unfinished_update(platform)
+  progress = pu.platform_update_progress()
+  with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+    await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+    )
+  with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+    await _owned_finish()
+  assert pu.unfinished_update(platform) == changed
+  assert pu.platform_update_progress() == progress
+
+  started, release, _calls = _gate_local_tests(monkeypatch)
+  try:
+    admitted = await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+    )
+    assert admitted["active"]
+    assert await asyncio.to_thread(started.wait, 30)
+    with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+      await pu.finish_platform_overlay_update(
+        target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+      )
+  finally:
+    release.set()
+  assert (await _owned_finish())["result"] == "prepared"
+  assert pu.read_prepared_update()["resolver_chat_id"] == "current-resolver"
+  assert _served_sha(platform) == served
+
+  replay = await pu.finish_platform_overlay_update(
+    target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+  )
+  assert replay["plan_id"] == admitted["plan_id"]
+  assert replay["result"] == "prepared"
+
+
+@pytest.mark.asyncio
+async def test_bound_resolver_can_join_a_finish_started_by_the_owner(finish_env, monkeypatch):
+  origin, platform = finish_env
+  _served, target, _ = _park_resolved_line_a_conflict(platform, origin)
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "current-resolver", flag["overlay"])
+  started, release, calls = _gate_local_tests(monkeypatch)
+  try:
+    owner = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+    assert await asyncio.to_thread(started.wait, 30)
+    bound = await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+    )
+    assert bound["plan_id"] == owner["plan_id"] and bound["active"]
+    with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+      await pu.finish_platform_overlay_update(
+        target_sha=target, repo=platform, resolver_chat_id="old-resolver",
+      )
+  finally:
+    release.set()
+  assert (await _owned_finish())["plan_id"] == owner["plan_id"]
+  assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_an_untouched_candidate_is_removed_without_a_recovery_ref(
   finish_env,
 ):
@@ -10400,13 +10811,17 @@ async def test_a_retry_token_without_its_recorded_failure_is_refused(finish_env)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resolver_chat_id", [None, "current-resolver"])
 async def test_a_finish_an_older_boot_retired_is_still_this_operation(
-  finish_env, monkeypatch,
+  finish_env, resolver_chat_id,
 ):
   """The image's baked boot retires an active record with its own code,
   which writes no ``operation``/``result`` and Apply's wording."""
   origin, platform = finish_env
   served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  if resolver_chat_id:
+    flag = pu._read_conflict_flag()
+    pu._write_conflict_flag(target, flag["paths"], resolver_chat_id, flag["overlay"])
   with pu._reconcile_flock():
     flag, parked, answer = pu._parked_answer(platform)
   operation = pu._overlay_finish_id(flag, parked, answer)
@@ -10427,18 +10842,79 @@ async def test_a_finish_an_older_boot_retired_is_still_this_operation(
   assert pu.platform_update_progress()["operation"] == "apply"
 
   assert pu.overlay_finish_check(operation) == 0
-  repeated = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  repeated = await pu.finish_platform_overlay_update(
+    target_sha=target, repo=platform, resolver_chat_id=resolver_chat_id,
+  )
   await _owned_finish()
   assert repeated["plan_id"] == operation and repeated["phase"] == "failed"
   assert pu.read_prepared_update() is None and worktree.exists()
 
   retried = await pu.finish_platform_overlay_update(
-    target_sha=target, retry_operation_id=operation, repo=platform,
+    target_sha=target, retry_operation_id=operation, repo=platform, resolver_chat_id=resolver_chat_id,
   )
   final = await _owned_finish()
   assert retried["plan_id"] == operation
   assert final["result"] == "prepared" and final["operation"] == "overlay_finish"
   assert _served_sha(platform) == served
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_resolver_does_not_retry_the_same_failed_answer(finish_env, db, monkeypatch):
+  from app.chat_start import ProgrammaticChatModelRequired
+  from app.chat_writer import create_chat
+
+  origin, platform = finish_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "original-resolver", flag["overlay"])
+  db.add(create_chat(id="original-resolver", title="Repair chat", messages=[], provider="claude"))
+  db.commit()
+
+  def fail_startup(checkout=None):
+    raise restart_util.RestartSourceInvalid("startup check failed")
+
+  with monkeypatch.context() as failures:
+    failures.setattr(restart_util, "validate_restart_source", fail_startup)
+    first = await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+    )
+    with pytest.raises(pu.PlatformUpdateError, match="startup check failed"):
+      await _owned_finish()
+
+  async def no_model(**_kwargs):
+    raise ProgrammaticChatModelRequired("no explicitly selected model")
+
+  async def replace_resolver(*_args):
+    return {"chat_id": "replacement-resolver", "created": True, "started": True}
+
+  monkeypatch.setattr("app.chat_start.start_programmatic_chat_turn", no_model)
+  monkeypatch.setattr(pu, "spawn_platform_conflict_chat", replace_resolver)
+  replacement = await pu.resume_platform_conflict_resolver(db, platform)
+  assert replacement["chat_id"] == "replacement-resolver"
+
+  repeated = await pu.finish_platform_overlay_update(
+    target_sha=target, repo=platform, resolver_chat_id="replacement-resolver",
+  )
+  await _owned_finish()
+  assert repeated["plan_id"] == first["plan_id"] and repeated["phase"] == "failed"
+  assert pu.read_prepared_update() is None and worktree.exists()
+  assert _served_sha(platform) == served
+
+  with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+    await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+      retry_operation_id=first["plan_id"],
+    )
+  with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+    await _owned_finish()
+
+  retried = await pu.finish_platform_overlay_update(
+    target_sha=target, repo=platform, resolver_chat_id="replacement-resolver",
+    retry_operation_id=first["plan_id"],
+  )
+  assert retried["plan_id"] == first["plan_id"]
+  assert (await _owned_finish())["result"] == "prepared"
+  assert pu.read_prepared_update()["resolver_chat_id"] == "replacement-resolver"
 
 
 @pytest.mark.asyncio

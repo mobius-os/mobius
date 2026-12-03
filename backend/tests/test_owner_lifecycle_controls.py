@@ -384,6 +384,7 @@ def test_delegated_bearer_cannot_enter_host_or_platform_lifecycle(
     client.post("/api/platform/rebuild", json=plan, headers=delegated_auth),
     client.post(
       "/api/platform/conflict-resolver-chat", headers=delegated_auth,
+      json={"target_sha": "a" * 40, "resolver_episode": "b" * 64},
     ),
     client.post("/api/platform/restart", headers=delegated_auth),
     client.post("/api/settings", json={}, headers=delegated_auth),

@@ -570,3 +570,66 @@ def test_competing_restart_cards_share_one_worker_drain_and_dispatch(monkeypatch
   assert drains == [True]
   assert requests == [{"boot_id": "boot-multiple-cards", "nonce": "one-restart-nonce", "runs": []}]
   assert len(_FakeTimer.instances) == 1
+
+
+def test_admitted_finish_keeps_its_episode_through_drain_and_swap(monkeypatch):
+  from app import platform_update
+
+  monkeypatch.setattr(ru, "validate_restart_source", lambda: None)
+  monkeypatch.setattr(ru.threading, "Timer", _FakeTimer)
+  monkeypatch.setattr(chat_mod, "begin_drain", lambda: None)
+  monkeypatch.setattr(restart_ledger, "current_boot_id", lambda: "test-boot")
+  monkeypatch.setattr(restart_ledger, "new_nonce", lambda: "test-restart")
+  calls = []
+
+  async def prepare(_nonce):
+    return []
+
+  async def drain(**_kwargs):
+    calls.append("drain")
+    return []
+
+  monkeypatch.setattr(platform_update, "admit_reviewed_restart",
+                      lambda selected: calls.append(("admit", selected)))
+  monkeypatch.setattr(chat_mod, "prepare_restart_intents", prepare)
+  monkeypatch.setattr(chat_mod, "drain_all_for_restart", drain)
+  monkeypatch.setattr(platform_update, "swap_in_prepared_update",
+                      lambda **kwargs: calls.append(("swap", kwargs)))
+  monkeypatch.setattr(restart_ledger, "request_restart", lambda **_kwargs: calls.append("request"))
+  episode = "a" * 64
+  monkeypatch.setattr(ru, "_reviewed_restart_task", None)
+
+  async def request():
+    await ru.schedule_reviewed_restart(episode)
+    assert calls == [("admit", episode)]
+    await ru._reviewed_restart_task
+
+  asyncio.run(request())
+  assert calls == [
+    ("admit", episode), "drain", ("swap", {"cutover": False, "restart_episode": episode}), "request",
+  ]
+
+
+def test_finish_that_becomes_stale_before_drain_does_not_restart(monkeypatch):
+  from app import platform_update
+
+  monkeypatch.setattr(ru, "_RESTART_ADMITTED", False)
+  monkeypatch.setattr(ru, "_REVIEWED_RESTART_ADMITTED", False)
+  monkeypatch.setattr(ru, "validate_restart_source", lambda: None)
+  attempted = []
+
+  def stale(episode):
+    attempted.append(episode)
+    raise platform_update.PlatformUpdateError("update_plan_stale")
+
+  def unexpected():
+    pytest.fail("a stale update must not drain a running chat")
+
+  monkeypatch.setattr(platform_update, "admit_reviewed_restart", stale)
+  monkeypatch.setattr(chat_mod, "begin_drain", unexpected)
+  monkeypatch.setattr(ru, "_reviewed_restart_task", None)
+  with pytest.raises(platform_update.PlatformUpdateError, match="update_plan_stale"):
+    asyncio.run(ru.schedule_reviewed_restart("a" * 64))
+  assert ru._reviewed_restart_task is None
+  assert attempted == ["a" * 64]
+  assert not ru.restart_admission_in_progress()

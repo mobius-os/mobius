@@ -199,6 +199,7 @@ async function startAgentRepair({
   onChatCreated,
   agent,
   archiveOnGoalComplete = false,
+  settingsUpdateRepair = false,
 }) {
   if (!client?.chats?.create || !client?.chats?.send) {
     throw new Error('repair chat client is unavailable')
@@ -210,7 +211,8 @@ async function startAgentRepair({
   const createResponse = await client.chats.create(
     { title: 'Fix a Möbius error', recovery_request_id: repairRequestId,
       ...(agent ? { agent } : {}),
-      ...(archiveOnGoalComplete ? { archive_on_goal_complete: true } : {}) },
+      ...(archiveOnGoalComplete ? { archive_on_goal_complete: true } : {}),
+      ...(settingsUpdateRepair ? { settings_update_repair: true } : {}) },
     requestOptions,
   )
   if (createResponse.status === REPAIR_CHAT_DELETED_STATUS) {
@@ -244,6 +246,7 @@ export async function runAgentRepair({
   storage,
   agent,
   archiveOnGoalComplete = false,
+  settingsUpdateRepair = false,
 }) {
   const identity = createRepairIdentity(previousAttempt)
   let attempt = {
@@ -270,6 +273,7 @@ export async function runAgentRepair({
     base,
     agent: attempt.agent,
     archiveOnGoalComplete,
+    settingsUpdateRepair,
     repairRequestId: attempt.repairRequestId,
     messageCid: attempt.messageCid,
     signal,

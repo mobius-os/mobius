@@ -31,6 +31,14 @@ async function seedTwoPaneWorkspace(page, leftChatId, rightChatId) {
   }, [paneModel.STORAGE_KEY, paneModel.serializeWorkspace(workspace)])
 }
 
+function parkedResolver() {
+  return { target_sha: preview.target_sha, stage: 'resolve', action: 'restart', cancellable: true,
+    resolver_target_sha: preview.target_sha, resolver_episode: 'd'.repeat(64) }
+}
+function resolverRequest() {
+  return { agent: UPDATE_AGENT, target_sha: preview.target_sha, resolver_episode: 'd'.repeat(64) }
+}
+
 function platformStatus(state = 'available', overrides = {}) {
   return {
     state,
@@ -42,6 +50,9 @@ function platformStatus(state = 'available', overrides = {}) {
     seed_required: false,
     conflict_paths: state === 'conflict' ? ['frontend/src/example.js'] : [],
     conflict_chat_id: null,
+    unfinished_update: state === 'conflict' ? parkedResolver() : null,
+    checked_target_sha: state === 'available' || state === 'conflict' ? preview.target_sha : null,
+    rollback_target_sha: state === 'rolled_back' ? preview.target_sha : null,
     ...overrides,
   }
 }
@@ -291,7 +302,7 @@ test('a clean apply closes the review and exposes the restart step', async ({ pa
     current_sha: preview.current_sha,
     target_sha: preview.target_sha,
   })
-  const restart = page.getByRole('button', { name: 'Restart to finish' })
+  const restart = page.getByRole('button', { name: 'Restart Möbius' })
   await expect(restart).toBeVisible()
   await expect(restart).toBeFocused()
 })
@@ -333,7 +344,7 @@ test('a staged update can review another release before one restart', async ({ p
   // Opening Settings does not move focus; PlatformUpdates restores focus to its
   // action only after a review closes, which the end of this case asserts.
   await expect(page.getByRole('button', { name: 'Restart', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Restart Möbius' })).toHaveCount(0)
   await review.click()
 
   const dialog = page.getByRole('dialog', { name: 'Review update' })
@@ -342,7 +353,7 @@ test('a staged update can review another release before one restart', async ({ p
 
   await expect(dialog).toHaveCount(0)
   await expect(page.getByText('Ready to restart', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Restart Möbius' })).toBeFocused()
   await expect(page.getByRole('button', { name: 'Restart', exact: true })).toBeVisible()
 })
 
@@ -371,7 +382,7 @@ test('staged-update actions stack without overflow in a narrow settings pane', a
   expect(box.x + box.width).toBeLessThanOrEqual(viewport.width)
   await expect(page.getByRole('button', { name: 'Review update' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Restart', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Restart Möbius' })).toHaveCount(0)
 })
 
 test('a blocked apply stays open, focuses its result, and shows resolver failures', async ({ page }) => {
@@ -384,6 +395,8 @@ test('a blocked apply stays open, focuses its result, and shows resolver failure
       contentType: 'application/json',
       body: JSON.stringify({
         state: 'conflict',
+        resolver_target_sha: preview.target_sha,
+        resolver_episode: parkedResolver().resolver_episode,
         needs_restart: false,
         upstream_commit: preview.target_sha,
         merge_commit: null,
@@ -395,7 +408,7 @@ test('a blocked apply stays open, focuses its result, and shows resolver failure
 
   const resolver = deferred()
   await page.route('**/api/platform/conflict-resolver-chat', async route => {
-    expect(route.request().postDataJSON()).toEqual({ agent: UPDATE_AGENT })
+    expect(route.request().postDataJSON()).toEqual(resolverRequest())
     await resolver.promise
     return route.fulfill({
       status: 409,
@@ -441,7 +454,7 @@ test('a blocked apply stays open, focuses its result, and shows resolver failure
     'The recorded conflict is no longer resolvable.',
   )
   await expect(blocked.getByRole('alert')).toHaveCount(1)
-  expect(state.agentRequests).toEqual([{ path: '/api/platform/conflict-resolver-chat', body: { agent: UPDATE_AGENT } }])
+  expect(state.agentRequests).toEqual([{ path: '/api/platform/conflict-resolver-chat', body: resolverRequest() }])
   await expect(blocked.getByRole('button', { name: 'Resolve in chat' })).toBeEnabled()
 
   await page.locator('.urm__overlay').click({ position: { x: 2, y: 2 } })
@@ -458,13 +471,11 @@ test('a predicted overlap goes straight to an agent without applying', async ({ 
   await page.route('**/api/platform/park-for-agent', route => {
     parked = route.request().postDataJSON()
     state.current = 'conflict'
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
-      target_sha: preview.target_sha, stage: 'resolve', action: 'restart', cancellable: true,
-    }) })
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(parkedResolver()) })
   })
   let opened = false
   await page.route('**/api/platform/conflict-resolver-chat', route => {
-    expect(route.request().postDataJSON()).toEqual({ agent: UPDATE_AGENT })
+    expect(route.request().postDataJSON()).toEqual(resolverRequest())
     opened = true
     return route.fulfill({ status: 200, contentType: 'application/json',
       body: JSON.stringify({ chat_id: 'resolver-chat', created: true, started: true }) })
@@ -509,13 +520,11 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
     })
     await park.promise
     state.current = 'conflict'
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
-      target_sha: preview.target_sha, stage: 'resolve', action: 'restart', cancellable: true,
-    }) })
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(parkedResolver()) })
   })
   await page.route('**/api/platform/conflict-resolver-chat', route => {
     resolverCount += 1
-    expect(route.request().postDataJSON()).toEqual({ agent: UPDATE_AGENT })
+    expect(route.request().postDataJSON()).toEqual(resolverRequest())
     return route.fulfill({ status: 200, contentType: 'application/json',
       body: JSON.stringify({ chat_id: 'resolver-chat', created: true, started: true }) })
   })
@@ -541,7 +550,7 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
   await expect.poll(() => parkCount).toBe(1)
   expect(resolverCount).toBe(0)
 
-  // The resolver's confirmed chat must open even if the follow-up status read stalls.
+  // The confirmed resolver can be previewed even if the follow-up status read stalls.
   await page.route('**/api/platform/status', async route => {
     await status.promise
     return route.fulfill({ status: 200, contentType: 'application/json',
@@ -549,14 +558,20 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
   })
   park.resolve()
   await expect.poll(() => resolverCount).toBe(1)
+  const chatPreview = page.getByRole('dialog', { name: 'Update repair', exact: true })
+  const fullChat = page.locator('[data-chat-id="resolver-chat"]')
+  await expect(chatPreview).toBeVisible()
+  await expect(fullChat).not.toBeVisible()
+  await chatPreview.getByRole('link', { name: 'Open chat', exact: true }).click()
   // Internal shell navigation is workspace-owned, not a URL change.
-  await expect(page.locator('[data-chat-id="resolver-chat"]')).toBeVisible()
+  await expect(fullChat).toBeVisible()
+  await expect(chatPreview).toHaveCount(0)
   status.resolve()
   expect(state.agentRequests).toEqual([
     { path: '/api/platform/park-for-agent', body: {
       plan_id: preview.plan_id, current_sha: preview.current_sha, target_sha: preview.target_sha,
     } },
-    { path: '/api/platform/conflict-resolver-chat', body: { agent: UPDATE_AGENT } },
+    { path: '/api/platform/conflict-resolver-chat', body: resolverRequest() },
   ])
   expect(state.unexpectedMutations).toEqual([])
 })
@@ -618,12 +633,13 @@ for (const failure of ['http', 'network']) test(`agent handoff reports ${failure
 })
 
 test('an update waiting for its resolver can be cancelled from Settings', async ({ page }) => {
-  const waiting = { target_sha: preview.target_sha, stage: 'resolve', action: 'restart', cancellable: true }
+  const waiting = { ...parkedResolver(), cancel_episode: '9'.repeat(64) }
   const state = { current: 'conflict', overrides: { unfinished_update: waiting } }
   await mockPlatform(page, state)
   let cancelled = false
-  await page.route('**/api/platform/unfinished-update', route => {
+  await page.route(/\/api\/platform\/unfinished-update\?/, route => {
     cancelled = route.request().method() === 'DELETE'
+      && new URL(route.request().url()).searchParams.get('cancel_episode') === waiting.cancel_episode
     state.current = 'available'
     state.overrides = {}
     return route.fulfill({ status: 204 })
@@ -696,7 +712,7 @@ test('a clean apply remains truthful when every follow-up status read fails', as
   await expect(
     page.locator('.platform-updates').getByText('Ready to restart', { exact: true }),
   ).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Restart to finish' })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Restart Möbius' })).toBeFocused()
 })
 
 test('a conflict result closes to truthful repair state when status reads fail', async ({ page }) => {
@@ -709,6 +725,8 @@ test('a conflict result closes to truthful repair state when status reads fail',
       contentType: 'application/json',
       body: JSON.stringify({
         state: 'conflict',
+        resolver_target_sha: preview.target_sha,
+        resolver_episode: parkedResolver().resolver_episode,
         needs_restart: false,
         upstream_commit: preview.target_sha,
         merge_commit: null,
@@ -726,12 +744,12 @@ test('a conflict result closes to truthful repair state when status reads fail',
   await result.getByRole('button', { name: 'Not now' }).click()
   await expect(result).toHaveCount(0)
   await expect(page.getByText('Update blocked', { exact: true })).toBeVisible()
-  // After the dialog, the Settings conflict action finishes the update (#1395).
+  // A stale conflict has to be reread before starting a resolver.
   await expect(page.locator('.platform-updates')
-    .getByRole('button', { name: 'Finish update', exact: true })).toBeFocused()
+    .getByRole('button', { name: 'Recheck status', exact: true })).toBeFocused()
 })
 
-test('a rollback result keeps an explicit repair action when status reads fail', async ({ page }) => {
+test('a rollback result offers a status recheck before repair when status reads fail', async ({ page }) => {
   const state = { current: 'available', failStatus: false }
   await mockPlatform(page, state)
   await page.route('**/api/platform/apply', route => {
@@ -755,11 +773,11 @@ test('a rollback result keeps an explicit repair action when status reads fail',
 
   const result = page.getByRole('dialog', { name: 'Update rolled back' })
   await expect(result).toBeVisible()
-  await expect(result.getByRole('button', { name: 'Fix with an agent' })).toBeFocused()
+  await expect(result.getByRole('button', { name: 'Recheck status' })).toBeFocused()
   await result.getByRole('button', { name: 'Not now' }).click()
   await expect(result).toHaveCount(0)
   await expect(page.getByText('Update needs repair', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Ask Möbius', exact: true })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Recheck status', exact: true })).toBeFocused()
 })
 
 for (const [label, body] of [
@@ -909,13 +927,13 @@ test('server restart completion confirms on the pressed button and an unconfirme
     activation: { level: 'server_restart', required_actions: ['server_restart'], deployment: 'self_hosted', reasons: [], guidance: [] } } }
   await mockPlatform(page, state)
   const updates = await openSettings(page)
-  await updates.getByRole('button', { name: 'Restart to finish' }).click()
+  await updates.getByRole('button', { name: 'Restart Möbius' }).click()
   // The first press arms that same button as its own confirmation.
   await expect(updates.getByRole('button', { name: 'Confirm restart' })).toBeEnabled()
   await expect(updates.getByText(/briefly pauses active chats/)).toBeVisible()
   expect(state.unexpectedMutations).toEqual([])
   // Left unconfirmed, the prompt expires and nothing restarts.
-  await expect(updates.getByRole('button', { name: 'Restart to finish' })).toBeVisible({ timeout: 6000 })
+  await expect(updates.getByRole('button', { name: 'Restart Möbius' })).toBeVisible({ timeout: 6000 })
   await expect(updates.getByText(/briefly pauses active chats/)).toHaveCount(0)
   expect(state.unexpectedMutations).toEqual([])
 })
