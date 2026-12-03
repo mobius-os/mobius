@@ -251,6 +251,7 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   retry: () => void,
  *   disconnect: (opts?: {clearStreaming?: boolean}) => void,
  *   clearStreamItems: () => void,
+ *   retireStaleStreamFrame: () => void,
  * }}
  *
  * `isStreamingRef` is the synchronous mirror of `isStreaming`. It
@@ -2221,6 +2222,24 @@ export default function useStreamConnection(chatId, {
   function clearStreamItems() {
     clearSharedStreamSnapshot()
     frameAuthoritativeRef.current = transportActiveRef.current
+    resetStreamFrame()
+  }
+
+  // Retire a frame ChatView proved stale from this owner's frame alone (a
+  // restored prefix lacking the durable question). That proof speaks for the
+  // shared cache only while this frame is the one the cache mirrors. A newly
+  // painted twin still shows the frame it parked with, older than the frame
+  // its predecessor just handed off, so it retires locally: no eviction, and
+  // no write authority until its own catch-up.
+  function retireStaleStreamFrame() {
+    if (frameAuthoritativeRef.current) {
+      clearStreamItems()
+      return
+    }
+    resetStreamFrame()
+  }
+
+  function resetStreamFrame() {
     // Semantic boundary: ChatView just copied the stream into `messages`
     // or retired the turn. Do not keep the last-good fallback alive, or a
     // later reconnect can restore already-promoted assistant text below a
@@ -2285,6 +2304,7 @@ export default function useStreamConnection(chatId, {
     retry,
     disconnect,
     clearStreamItems,
+    retireStaleStreamFrame,
     patchQuestionAnswers,
     attachStartedTurn,
     lastReadAtRef,

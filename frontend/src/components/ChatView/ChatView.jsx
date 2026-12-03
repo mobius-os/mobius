@@ -1970,6 +1970,7 @@ export default function ChatView({
     retry,
     disconnect,
     clearStreamItems,
+    retireStaleStreamFrame,
     patchQuestionAnswers,
     attachStartedTurn,
     lastReadAtRef: streamLastReadAtRef,
@@ -5674,7 +5675,9 @@ export default function ChatView({
   // prefix lacks the durable question, retire that regenerable prefix before
   // Stop or promotion can mutate history from data we already proved stale.
   // Live sockets keep their buffer because same-turn answer continuation
-  // still promotes from it.
+  // still promotes from it. The proof covers only this owner's frame, so a
+  // newly painted twin retires it locally and keeps the newer shared frame
+  // its predecessor handed off.
   const retireRestoredQuestionSnapshot = shouldRetireRestoredQuestionSnapshot({
     isStreaming,
     messages,
@@ -5682,8 +5685,8 @@ export default function ChatView({
     pendingQuestionId: liveQuestionId,
   })
   useLayoutEffect(() => {
-    if (retireRestoredQuestionSnapshot) clearStreamItems()
-  }, [clearStreamItems, retireRestoredQuestionSnapshot])
+    if (retireRestoredQuestionSnapshot) retireStaleStreamFrame()
+  }, [retireRestoredQuestionSnapshot, retireStaleStreamFrame])
 
   // ── Sticky "needs your answer" affordance ──────────────────────────
   // A pending AskUserQuestion freezes the turn until the user answers,

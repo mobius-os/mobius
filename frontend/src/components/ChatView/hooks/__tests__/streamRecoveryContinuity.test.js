@@ -691,6 +691,48 @@ test('a hidden twin retiring its own stale frame leaves the painted owner cache 
   assert.equal(storedAnswer(), '')
 })
 
+test('a newly revealed twin retires its stale frame locally until catch-up; boundaries still evict', async () => {
+  await setup()
+  hook.unmount()
+  const painted = { onSettled: () => {}, current: () => hook.result.current.painted }
+  const parked = { onSettled: () => {}, current: () => hook.result.current.parked }
+  hook = renderHook(active => ({
+    painted: useStreamConnection('a', { transportActive: active, onCatchUpSettled: () => painted.onSettled() }),
+    parked: useStreamConnection('a', { transportActive: !active, onCatchUpSettled: () => parked.onSettled() }),
+  }), true)
+  await attachNewerFrame(painted)
+
+  // The other world is revealed: the outgoing owner hands its newer frame to
+  // the cache, and the twin owns the chat while still showing its parked frame.
+  hook.rerender(false)
+  hook.result.current.painted.disconnect()
+  assert.equal(storedAnswer(), 'Newer live answer', 'the outgoing owner hands off its frame')
+  assert.equal(text(hook.result.current.parked.streamItems), 'The answer before interruption')
+
+  // ChatView's restored-question retirement judges only that parked frame.
+  hook.result.current.parked.retireStaleStreamFrame()
+  assert.deepEqual(hook.result.current.parked.streamItems, [])
+  assert.equal(storedAnswer(), 'Newer live answer', 'local retirement keeps the handed-off frame')
+  window.dispatchEvent(new Event('pagehide'))
+  window.dispatchEvent(new Event(BEFORE_SHELL_RELOAD_EVENT))
+  assert.equal(storedAnswer(), 'Newer live answer', 'local retirement grants no write authority')
+
+  // A confirmed Stop or terminal boundary still evicts through clearStreamItems.
+  hook.result.current.parked.clearStreamItems()
+  assert.equal(storedAnswer(), '', 'an authoritative boundary still evicts before catch-up')
+})
+
+test('an owner whose frame the cache mirrors still evicts when it retires a stale frame', async () => {
+  const owner = { onSettled: () => {}, current: () => hook.result.current }
+  await setup({ onCatchUpSettled: () => owner.onSettled() })
+  await attachNewerFrame(owner)
+  window.dispatchEvent(new Event('pagehide'))
+  assert.equal(storedAnswer(), 'Newer live answer')
+  hook.result.current.retireStaleStreamFrame()
+  assert.deepEqual(hook.result.current.streamItems, [])
+  assert.equal(storedAnswer(), '', 'the caught-up owner retires its own cached frame')
+})
+
 test('an owner that is hidden hands its newest frame to storage and keeps it', async () => {
   const owner = { onSettled: () => {}, current: () => hook.result.current }
   await setup({ onCatchUpSettled: () => owner.onSettled() })
