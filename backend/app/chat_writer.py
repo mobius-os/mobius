@@ -4639,6 +4639,8 @@ class ChatWriterActor:
       derived_status,
       delegation_goal_id,
       delegation_source_work_filter,
+      held_at_stop_boundary,
+      not_held_at_stop_boundary,
       parent_wake_blocker,
     )
     from app.models import ChatRun
@@ -4654,12 +4656,16 @@ class ChatWriterActor:
       delegation_source_work_filter(cmd.source_work_id),
       models.Delegation.notify_parent_on_complete.is_(True),
       current_result_undelivered(),
+      # A Stop may have reached this helper after the caller planned the wake.
+      not_held_at_stop_boundary(),
       models.Delegation.cancelled_at.is_(None),
     ).first()
     if (
       trigger is None
       or derived_status(db, trigger, load_result=False)[0]
         not in WAKE_ELIGIBLE_STATUSES
+      # The recorded run may have been continued by a recovery under a new id.
+      or held_at_stop_boundary(db, trigger)
     ):
       db.rollback()
       return StartContinuationBlocked("activity_unavailable")

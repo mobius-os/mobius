@@ -553,6 +553,7 @@ def _restart_manual_hold_for_chat(db: Session, chat_id: str) -> bool:
 
 def programmatic_start_blocker(
   db: Session, chat_id: str, *, activation_wait_id: str | None = None,
+  explicit_helper_answer: bool = False,
 ) -> str | None:
   """Why a product wake (delegation result, wait resume) must queue
   instead of starting a turn.
@@ -601,6 +602,13 @@ def programmatic_start_blocker(
     return "provider_park"
   if _restart_manual_hold_for_chat(db, chat_id):
     return "manual_resume"
+  # A parent's Stop holds a helper until someone resumes it. The parent's
+  # answer to the helper's question is that resume, and the only one that
+  # arrives through this gate; it passes this hold and no other.
+  if not explicit_helper_answer:
+    from app.delegations import chat_held_at_stop_boundary
+    if chat_held_at_stop_boundary(db, chat_id):
+      return "helper_stopped"
   return None
 
 
@@ -3352,19 +3360,124 @@ async def stop_chat(
   Returns a `ChatStopOutcome`; the global sweep carries no receipt."""
   if chat_id is not None:
     return await stop_chat_for(chat_id, db=db, actor=actor, actor_id=actor_id)
-  from app.broadcast import _broadcasts
-  # Snapshot `_broadcasts` via `list()` first — iterating the live
-  # mapping can raise RuntimeError if a concurrent task creates a
-  # new broadcast (e.g. a chat starts during a global Stop sweep).
-  targets = registry.all_alive_chat_ids() | {
-    cid for cid, bc in list(_broadcasts.items()) if bc.running
-  }
   stopped_any = False
-  for cid in targets:
+  for cid in _global_stop_targets():
     stopped_cid, _ = await stop_chat_for(cid, db=db, actor=actor, actor_id=actor_id)
     if stopped_cid:
       stopped_any = True
   return ChatStopOutcome(stopped_any)
+
+
+def _global_stop_targets() -> set[str]:
+  """Every chat with live work, for the global Stop sweep."""
+  from app.broadcast import _broadcasts
+  # Snapshot `_broadcasts` via `list()` first — iterating the live
+  # mapping can raise RuntimeError if a concurrent task creates a
+  # new broadcast (e.g. a chat starts during a global Stop sweep).
+  return registry.all_alive_chat_ids() | {
+    cid for cid, bc in list(_broadcasts.items()) if bc.running
+  }
+
+
+class ChatTreeStopOutcome(NamedTuple):
+  """An explicit Stop of a chat, or of every chat, and its helpers.
+
+  ``chat`` is the chat's own Stop (`ChatStopOutcome`, unchanged: its receipt
+  certifies only that chat's run, and the global sweep carries none).
+  ``cancelled`` lists the direct helpers this Stop cancelled.
+  """
+
+  chat: "ChatStopOutcome"
+  cancelled: list[str]
+
+
+async def stop_chat_tree(
+  chat_id: str | None = None, db: Session = None, *,
+  actor: str | None = None, actor_id: str | None = None,
+  helpers_if_unstopped: bool = False,
+) -> ChatTreeStopOutcome:
+  """The owner's explicit Stop: the chat and then its helpers.
+
+  One hold of the chat's transition lock covers the chat's own Stop and the
+  whole walk of its helpers (`delegations.stop_helpers_under`). Sends, helper
+  admission and helper-result wakes all take that lock, so none of them can
+  land between the chat stopping and its helpers being reached. The helpers
+  are reached only once the chat itself stopped, unless
+  ``helpers_if_unstopped`` (a review's Stop always reaches them). Planned
+  restart draining does not come through here and leaves durable child work
+  parked and resumable.
+
+  With no ``chat_id`` this stops every chat that has live work, helpers before
+  the chats that started them, and, once any chat stopped, reaches the
+  helpers of every other chat that started one, as the global sweep always
+  has.
+  """
+  from app.delegations import stop_helpers_under
+
+  if chat_id is not None:
+    return await _stop_chat_tree_for(
+      chat_id, db=db, actor=actor, actor_id=actor_id,
+      helpers_if_unstopped=helpers_if_unstopped,
+    )
+  stopped_any = False
+  reached: set[str] = set()
+  cancelled: list[str] = []
+  for cid in _deepest_helpers_first(_global_stop_targets()):
+    tree = await _stop_chat_tree_for(cid, db=db, actor=actor, actor_id=actor_id)
+    if tree.chat.stopped:
+      stopped_any = True
+      reached.add(cid)
+    cancelled.extend(tree.cancelled)
+  if stopped_any:
+    # A chat with no live work, or one whose own Stop did not settle, has
+    # nothing of its own left to stop here, so its hold covers only the walk.
+    for parent_chat_id in _other_helper_parents(reached):
+      cancelled.extend(await stop_helpers_under(parent_chat_id))
+  return ChatTreeStopOutcome(ChatStopOutcome(stopped_any), cancelled)
+
+
+async def _stop_chat_tree_for(
+  chat_id: str, db: Session = None, *,
+  actor: str | None = None, actor_id: str | None = None,
+  helpers_if_unstopped: bool = False,
+) -> ChatTreeStopOutcome:
+  from app.delegations import stop_helpers_under
+
+  async with chat_queue.get_transition_lock(chat_id):
+    stopped = await _stop_chat_for_locked(
+      chat_id, db=db, actor=actor, actor_id=actor_id,
+    )
+    cancelled = await stop_helpers_under(
+      chat_id, held_chat_locks=frozenset({chat_id}),
+    ) if stopped.stopped or helpers_if_unstopped else []
+  return ChatTreeStopOutcome(stopped, cancelled)
+
+
+def _deepest_helpers_first(chat_ids: set[str]) -> list[str]:
+  """Order chats so a helper is stopped before the chat that started it.
+
+  Its parent's walk then finds it already stopped and keeps it, exactly as
+  when every live chat was stopped before any helper was reached.
+  """
+  from app.database import SessionLocal
+  from app.delegations import delegation_depth
+
+  with SessionLocal() as db:
+    rows = db.query(models.Delegation).filter(
+      models.Delegation.child_chat_id.in_(chat_ids),
+    ).all() if chat_ids else []
+    depth = {row.child_chat_id: delegation_depth(db, row) for row in rows}
+  return sorted(chat_ids, key=lambda cid: (-depth.get(cid, 0), cid))
+
+
+def _other_helper_parents(stopped: set[str]) -> list[str]:
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    return sorted({
+      parent_chat_id
+      for (parent_chat_id,) in db.query(models.Delegation.parent_chat_id).distinct()
+    } - stopped)
 
 
 def browser_grant_active_chat_ids(db, grant_id: str) -> list[str]:

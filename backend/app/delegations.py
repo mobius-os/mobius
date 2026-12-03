@@ -2161,9 +2161,74 @@ async def cancel_active_delegations_for_chat(db: Session, chat_id: str) -> bool:
   return True
 
 
+async def stop_helpers_under(
+  parent_chat_id: str, *, held_chat_locks: frozenset[str] = frozenset(),
+) -> list[str]:
+  """Carry a chat's explicit Stop to its helpers; return those it cancelled.
+
+  It cancels what an explicit Stop always has: each direct helper still
+  working, together with everything below it. A helper whose own turn has
+  ended, or that waits for its parent's answer, keeps its result or question,
+  and nothing below it is cancelled.
+
+  Every helper the Stop reaches, at any depth, also records its Stop boundary
+  (``held_at_stop_boundary``): nothing below the stopped chat starts again by
+  itself and no result wakes the helper or chat above it until someone
+  resumes that helper. The returned ids name direct helpers only.
+
+  The whole walk holds the stopped chat's own transition lock, the gate a
+  helper result takes to wake that chat and helper admission takes to add a
+  child: no wake is admitted, and no helper appears, between reading the
+  chat's helpers and recording their boundaries. ``chat.stop_chat_tree``
+  enters with that lock already held from the chat's own Stop, so the two are
+  one hold. ``held_chat_locks`` names chats whose transition lock the caller
+  already holds; the lock is not reentrant. Locks are taken ancestor first,
+  the order cancellation and follow-ups already use.
+  """
+  from app import chat_queue
+
+  if parent_chat_id in held_chat_locks:
+    return await _stop_helpers_under_locked(parent_chat_id, held_chat_locks)
+  async with chat_queue.get_transition_lock(parent_chat_id):
+    return await _stop_helpers_under_locked(
+      parent_chat_id, held_chat_locks | {parent_chat_id},
+    )
+
+
+async def _stop_helpers_under_locked(
+  parent_chat_id: str, held_chat_locks: frozenset[str],
+) -> list[str]:
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    direct = [
+      (row.id, derived_status(db, row, load_result=False)[0]
+       in ACTIVE_DELEGATION_STATUSES)
+      for row in db.query(models.Delegation).filter(
+        models.Delegation.parent_chat_id == parent_chat_id,
+        models.Delegation.cancelled_at.is_(None),
+      ).order_by(
+        models.Delegation.created_at.asc(), models.Delegation.id.asc(),
+      ).all()
+    ]
+  cancelled: list[str] = []
+  for delegation_id, working in direct:
+    stopped = await cancel_delegation_execution(
+      delegation_id, held_chat_locks=held_chat_locks,
+      stop_boundary=True, hold_only=not working,
+    )
+    if working and stopped:
+      cancelled.append(delegation_id)
+  if cancelled:
+    publish_parent_waiting_changed(parent_chat_id)
+  return cancelled
+
+
 async def cancel_delegation_execution(
   delegation_id: str, *, _seen: frozenset[str] = frozenset(),
   held_chat_locks: frozenset[str] = frozenset(),
+  stop_boundary: bool = False,
+  hold_only: bool = False,
 ) -> bool:
   """Serialize cancellation against new direct-child admission.
 
@@ -2172,6 +2237,10 @@ async def cancel_delegation_execution(
   transition lock is not reentrant, so re-acquiring it for a delegation whose
   child chat is the one already locked would deadlock; those are entered
   directly under the caller's lock instead.
+
+  ``stop_boundary`` is set by a parent's Stop: every helper the walk reaches
+  records its Stop boundary. ``hold_only`` records boundaries in this branch
+  without cancelling anything in it.
   """
   from app import chat_queue
   from app.database import SessionLocal
@@ -2188,22 +2257,27 @@ async def cancel_delegation_execution(
   if child_id in held_chat_locks:
     return await _cancel_delegation_execution_locked(
       delegation_id, _seen=_seen, held_chat_locks=held_chat_locks,
+      stop_boundary=stop_boundary, hold_only=hold_only,
     )
   async with chat_queue.get_transition_lock(child_id):
     return await _cancel_delegation_execution_locked(
       delegation_id, _seen=_seen, held_chat_locks=held_chat_locks | {child_id},
+      stop_boundary=stop_boundary, hold_only=hold_only,
     )
 
 
 async def _cancel_delegation_execution_locked(
   delegation_id: str, *, _seen: frozenset[str],
   held_chat_locks: frozenset[str] = frozenset(),
+  stop_boundary: bool = False,
+  hold_only: bool = False,
 ) -> bool:
   """Stop one child and latch cancellation only after it is quiescent.
 
   This owns the reusable cancellation boundary for the direct API, app/chat
-  deletion, and future lifecycle callers. A timed-out provider remains active
-  and returns ``False`` so no caller can tombstone or purge rows under it.
+  deletion, a parent's Stop, and future lifecycle callers. A timed-out
+  provider remains active and returns ``False`` so no caller can tombstone or
+  purge rows under it, or report its branch as stopped.
   """
   from app.chat import _finish_run, _stop_chat_for_locked, is_chat_running
   from app.database import SessionLocal
@@ -2221,7 +2295,11 @@ async def _cancel_delegation_execution_locked(
     if row is None:
       return True
     child_id = row.child_chat_id
-    active = _delegation_is_active(db, row)
+    if stop_boundary:
+      # Before anything is stopped: a helper that outlives this Stop, or a
+      # result already waiting below it, must still find the boundary.
+      _record_stop_boundary(db, row)
+    active = not hold_only and _delegation_is_active(db, row)
     descendants = [
       child.id for child in db.query(models.Delegation).filter(
         models.Delegation.parent_chat_id == child_id,
@@ -2234,6 +2312,7 @@ async def _cancel_delegation_execution_locked(
   for descendant_id in descendants:
     if not await cancel_delegation_execution(
       descendant_id, _seen=seen, held_chat_locks=held_chat_locks,
+      stop_boundary=stop_boundary, hold_only=hold_only,
     ):
       return False
   if not active:
@@ -2542,7 +2621,7 @@ def parent_wake_blocker(
   example an answered question card) does not supersede the helper; what
   decides is the parent's last outcome and the helper's own source work: a
   closed Goal, or plain work whose latest run the owner stopped, stays quiet
-  until the owner returns.
+  until the owner returns. So does a helper a parent's Stop still holds.
   """
   from app.run_state import _recoverable_result_goal
 
@@ -2556,6 +2635,10 @@ def parent_wake_blocker(
     or parent_helper.interrupted_at is not None
   ):
     return "legacy_parent_interrupted", None
+  if held_at_stop_boundary(db, parent_helper):
+    # Not "helper_stopped": followup_refusal passes this through, and that
+    # names the helper's own cancellation, not its parent helper's hold.
+    return "parent_helper_stopped", None
 
   latest_status = db.query(models.ChatRun.status).filter(
     models.ChatRun.chat_id == parent_chat_id,
@@ -2614,6 +2697,7 @@ def _self_resuming_helper_rows(
       models.Delegation.source_work_id.is_(None),
       models.Delegation.cancelled_at.is_(None),
       current_result_undelivered(),
+      not_held_at_stop_boundary(),
       or_(
         models.ChatRun.status.in_(candidate_run_statuses),
         and_(
@@ -2639,7 +2723,7 @@ def _self_resuming_helper_rows(
       blocked[key] = parent_wake_blocker(
         db, *key, _parent_wake_continuation_root(db, *key),
       )[0] is not None
-    if blocked[key]:
+    if blocked[key] or held_at_stop_boundary(db, row):
       continue
     status, _run, _result = derived_status(db, row, load_result=False)
     if status in waiting_statuses:
@@ -2868,6 +2952,66 @@ def current_result_undelivered():
   )
 
 
+def not_held_at_stop_boundary():
+  """SQL criterion: no parent's Stop still holds this helper's current run.
+
+  A wake is machine work, so it selects only these rows. Reads that hand a
+  result to a turn someone started (provider context, the owner's views) do
+  not use this: a held result stays owed to that next explicit turn.
+
+  This names only the recorded run itself. A run that an automatic recovery
+  continued under a new id passes here, so whatever starts work rechecks the
+  selected rows with ``held_at_stop_boundary``.
+  """
+  return or_(
+    models.Delegation.stop_boundary_run_id.is_(None),
+    models.Delegation.stop_boundary_run_id != _latest_child_run_id(),
+  )
+
+
+def held_at_stop_boundary(db: Session, row: models.Delegation | None) -> bool:
+  """Whether a parent's Stop still holds this helper.
+
+  True while the run the Stop recorded is still the helper's latest attempt:
+  that run itself, or the same attempt carried on by a planned restart or a
+  limit or resource park (``_attempt_run_ids``), which is recovery, not
+  anyone's decision to resume. An answer, a follow-up, the owner's message or
+  a manual Resume starts a new attempt and ends the hold without a write: a
+  later Stop records the then-latest run and holds again.
+  """
+  if row is None or row.stop_boundary_run_id is None:
+    return False
+  from app.run_state import latest_run
+  latest = latest_run(db, row.child_chat_id)
+  return latest is not None and (
+    row.stop_boundary_run_id in _attempt_run_ids(db, latest)
+  )
+
+
+def chat_held_at_stop_boundary(db: Session, chat_id: str) -> bool:
+  """Whether this chat is a helper that a parent's Stop still holds."""
+  return held_at_stop_boundary(db, db.query(models.Delegation).filter(
+    models.Delegation.child_chat_id == chat_id,
+    models.Delegation.stop_boundary_run_id.is_not(None),
+  ).first())
+
+
+def _record_stop_boundary(db: Session, row: models.Delegation) -> None:
+  """Name the helper's latest run as the one this Stop reached.
+
+  The caller holds the helper's transition lock, which every turn start in
+  its chat takes, so that run is exact. A helper with no run yet has nothing
+  to name and stays unrecorded.
+  """
+  from app.run_state import latest_run
+  if row.cancelled_at is not None:
+    return
+  latest = latest_run(db, row.child_chat_id)
+  if latest is not None and row.stop_boundary_run_id != latest.id:
+    row.stop_boundary_run_id = latest.id
+    db.commit()
+
+
 def current_result_run_ids(db: Session, ids) -> dict[str, str]:
   """Map each Delegation id to the child run holding its current result."""
   ids = list(ids)
@@ -3028,6 +3172,7 @@ def _wake_recovery_groups(
       models.Delegation.notify_parent_on_complete.is_(True),
       models.Delegation.cancelled_at.is_(None),
       current_result_undelivered(),
+      not_held_at_stop_boundary(),
       models.ChatRun.status.in_(WAKE_ELIGIBLE_RUN_STATUSES),
     )
     .group_by(
@@ -3081,11 +3226,22 @@ def _wake_eligible_rows_for_parent(
       models.Delegation.notify_parent_on_complete.is_(True),
       models.Delegation.cancelled_at.is_(None),
       current_result_undelivered(),
+      not_held_at_stop_boundary(),
       models.ChatRun.status.in_(WAKE_ELIGIBLE_RUN_STATUSES),
     )
   )
   if pending_ids:
     query = query.filter(models.Delegation.id.notin_(pending_ids))
+  # A recorded run that a recovery continued under a new id still holds. Like
+  # pending ownership, exclude those rows before the bounded batch limit.
+  recovered = [
+    row.id for row in query.filter(
+      models.Delegation.stop_boundary_run_id.is_not(None),
+    ).all()
+    if held_at_stop_boundary(db, row)
+  ]
+  if recovered:
+    query = query.filter(models.Delegation.id.notin_(recovered))
   return (
     query.order_by(
       models.Delegation.created_at.asc(), models.Delegation.id.asc(),
@@ -3683,6 +3839,7 @@ def _undelivered_result_sources(parent_chat_id: str) -> list[str]:
         models.Delegation.notify_parent_on_complete.is_(True),
         models.Delegation.cancelled_at.is_(None),
         current_result_undelivered(),
+        not_held_at_stop_boundary(),
       ).distinct().all()
     ]
 
@@ -3886,6 +4043,7 @@ def _settle_child(child_chat_id: str) -> _ChildSettle | None:
       or row.cancelled_at is not None
       or current_result_delivered(db, row)
       or status not in WAKE_ELIGIBLE_STATUSES
+      or held_at_stop_boundary(db, row)
     ):
       return settle
     return replace(settle, wake_source_work_id=delegation_source_work_id(row))

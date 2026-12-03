@@ -7536,6 +7536,21 @@ def _add_autopilot_owner_choices(eng) -> None:
       ))
 
 
+def _add_delegation_stop_boundary(eng) -> None:
+  """Helpers recorded before Stop boundaries existed have none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "delegations" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("delegations")}
+  if "stop_boundary_run_id" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE delegations ADD COLUMN stop_boundary_run_id VARCHAR(64)"
+      ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7673,6 +7688,7 @@ _SCHEMA_MIGRATIONS = (
   ("0113_live_copy_columns", _add_live_copy_columns),
   ("0114_autopilot_owner_choices", _add_autopilot_owner_choices),
   ("0115_owner_block_projection", _add_owner_block_projection),
+  ("0116_delegation_stop_boundary", _add_delegation_stop_boundary),
 )
 
 
