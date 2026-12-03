@@ -6805,7 +6805,7 @@ export default function ChatView({
                         { activateOnTouchEnd: true },
                       )}
                     >
-                      Question waiting above — tap to view
+                      Question waiting in chat — tap to view
                     </button>
                   )}
                   {blockNudgeShown && (

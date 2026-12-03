@@ -144,6 +144,11 @@ for (const [device, viewport, mobile] of SIZES) {
         `from its first frame the new request is the live block after the answered record, at the end: ${show([first])}`)
       assert.equal(await page.locator('.owner-requests-row:not(.owner-requests-row--aside) + .chat__reply--foot').count(), 1,
         'the block sits above its reply’s footer')
+      const cue = page.getByRole('button', { name: 'Question waiting in chat — tap to view' })
+      await cue.waitFor({ state: 'visible', timeout: 10000 })
+      await cue.click()
+      await page.waitForFunction(`${TRANSCRIPT}?.querySelector('[data-request-id="r-publish"]')?.getBoundingClientRect().top < ${TRANSCRIPT}?.getBoundingClientRect().bottom`,
+        null, { timeout: 10000 })
     } finally {
       await context.close()
     }
