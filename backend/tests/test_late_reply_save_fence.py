@@ -409,6 +409,83 @@ def test_a_late_first_save_appends_when_a_later_row_breaks_the_ts_order(
   assert _stamps(cid)[old] > before[0]["ts"]
 
 
+def test_a_late_post_steer_reply_follows_the_steered_owner_row(client, auth):
+  """The cut records Q2 as this run's latest origin. A late A2 must not
+  jump back before A1 and Q2 just because Q1 started the run."""
+  import asyncio
+  from app.chat import create_broadcast
+  from app.chat_event_sink import ChatEventSink
+  from app.chat_writer import Finalize
+
+  cid, old, new = "late-save-steered", "rt-steered-old", "rt-steered-new"
+  first = _future_ms()
+  _seed_chat(cid)
+  _start(cid, old, "first", first)
+  sink = ChatEventSink(create_broadcast(cid), cid, run_token=old)
+  sink.publish({"type": "text", "content": "before steer"})
+  asyncio.run(sink.split_for_steer(
+    {"role": "user", "content": "steer", "cid": "steer-cid", "ts": first + 10},
+    [],
+  ))
+  segment_id = sink.assistant_message_id
+  assert segment_id == f"{old}:assistant:1"
+  _start(cid, new, "second", first + 100)
+  before = _surface(cid)
+
+  _submit(Finalize(chat_id=cid, run_token=old, snapshot=_reply(segment_id, "after steer")))
+  assert _surface(cid) == before
+  assert _reloaded(client, auth, cid) == [
+    ("user", "first"), ("assistant", "before steer"),
+    ("user", "steer"), ("assistant", "after steer"), ("user", "second"),
+  ]
+  _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
+  assert _reloaded(client, auth, cid) == [
+    ("user", "first"), ("assistant", "before steer"),
+    ("user", "steer"), ("assistant", "after steer"),
+    ("user", "second"), ("assistant", "new reply"),
+  ]
+
+
+def test_repeated_steers_anchor_each_late_reply_to_its_exact_segment(client, auth):
+  """The sink sends empty ownership tokens at each cut. Two segment IDs
+  still retain separate durable Q2/Q3 origins after a successor starts."""
+  import asyncio
+  from app.chat import create_broadcast
+  from app.chat_event_sink import ChatEventSink
+  from app.chat_writer import Finalize
+
+  cid, old, new = "late-save-two-steers", "rt-two-steers-old", "rt-two-steers-new"
+  first = _future_ms()
+  _seed_chat(cid)
+  _start(cid, old, "first", first)
+  sink = ChatEventSink(create_broadcast(cid), cid, run_token=old)
+  asyncio.run(sink.split_for_steer(
+    {"role": "user", "content": "first steer", "cid": "steer-one", "ts": first + 10}, [],
+  ))
+  first_segment = sink.assistant_message_id
+  asyncio.run(sink.split_for_steer(
+    {"role": "user", "content": "second steer", "cid": "steer-two", "ts": first + 30}, [],
+  ))
+  second_segment = sink.assistant_message_id
+  assert (first_segment, second_segment) == (
+    f"{old}:assistant:1", f"{old}:assistant:2",
+  )
+  _start(cid, new, "successor", first + 100)
+
+  _submit(Finalize(chat_id=cid, run_token=old,
+                   snapshot=_reply(first_segment, "first continuation")))
+  _submit(Finalize(chat_id=cid, run_token=old,
+                   snapshot=_reply(second_segment, "second continuation")))
+  assert _reloaded(client, auth, cid) == [
+    ("user", "first"), ("user", "first steer"),
+    ("assistant", "first continuation"), ("user", "second steer"),
+    ("assistant", "second continuation"), ("user", "successor"),
+  ]
+  _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
+  assert _reloaded(client, auth, cid)[-2:] == [
+    ("user", "successor"), ("assistant", "new reply"),
+  ]
+
 def _compact(cid, summary):
   """Append a manual compaction briefing (an id-less assistant row)."""
   from app import transcript_rows
