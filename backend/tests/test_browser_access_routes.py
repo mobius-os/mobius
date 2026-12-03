@@ -761,6 +761,62 @@ def test_full_access_lifts_only_its_own_gate_for_that_person_while_on(https, aut
   assert https.patch(ROOT + "/" + grant, json={"full_access": True}, headers=auth).status_code == 409
 
 
+def test_full_access_can_discard_local_update_but_cannot_cancel_on_railway(https, auth, monkeypatch):
+  from app import deployment_control as dc, platform_update
+
+  grant, token = account_guest("alice")
+  full_access(https, auth, grant)
+  guest = {"Authorization": "Bearer " + token}
+  episode = "b" * 64
+  operation = {"controller": "railway", "id": "test-operation"}
+  sent = []
+  discarded = []
+  binding = (None, None)
+  disposition = "conditional_cancel"
+
+  async def replacement_status():
+    return "idle"
+
+  async def selection(selected):
+    assert selected == episode
+    return binding
+
+  async def current_disposition(selected):
+    assert selected == operation
+    return disposition
+
+  def managed(method, resource, payload):
+    assert (method, resource) == ("POST", "cancel")
+    assert payload["operation_id"] == operation["id"]
+    sent.append(True)
+    return {"operation_id": operation["id"], "cancelled": True}
+
+  monkeypatch.setattr(dc, "_replacement_state_for_source_write", replacement_status)
+  monkeypatch.setattr(dc, "_cancel_binding_selection", selection)
+  monkeypatch.setattr(dc, "_binding_disposition", current_disposition)
+  monkeypatch.setattr(dc, "_managed_request", managed)
+  monkeypatch.setattr(platform_update, "cancel_unfinished_update", lambda **kw: discarded.append(kw))
+  route = f"/api/platform/unfinished-update?cancel_episode={episode}"
+
+  assert https.delete(route, headers=guest).status_code == 204
+  assert discarded.pop() == {"cancel_episode": episode, "ended_operation": None}
+
+  binding = (operation, "synthetic-handoff")
+  refused = https.delete(route, headers=guest)
+  assert refused.status_code == 403
+  assert refused.json()["detail"]["code"] == "railway_cancel_owner_required"
+  assert sent == discarded == []
+
+  assert https.delete(route, headers=auth).status_code == 204
+  assert sent == [True]
+  assert discarded.pop() == {"cancel_episode": episode, "ended_operation": operation}
+
+  disposition = "ended"
+  assert https.delete(route, headers=guest).status_code == 204
+  assert sent == [True]  # terminal proof lets guests discard without an outbound request
+  assert discarded.pop() == {"cancel_episode": episode, "ended_operation": operation}
+
+
 def test_full_access_never_reaches_a_guests_helpers_and_does_reach_their_apps(https, auth, db):
   grant, token = account_guest("alice")
   full_access(https, auth, grant)

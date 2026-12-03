@@ -2273,13 +2273,17 @@ async def test_stranded_railway_cancel_requires_the_exact_provider_confirmation(
   with pytest.raises(updater.PlatformUpdateError, match="update_candidate_changed"):
     await dc.ended_operation_for_cancel("0" * 64)
   assert calls == []
+  with pytest.raises(dc.DeploymentControlError) as forbidden:
+    await dc.ended_operation_for_cancel(episode)
+  assert forbidden.value.status_code == 403
+  assert calls == []
   if reply == "unavailable":
     with pytest.raises(dc.DeploymentControlError) as exc:
-      await dc.ended_operation_for_cancel(episode)
+      await dc.ended_operation_for_cancel(episode, allow_railway_cancel=True)
     assert exc.value.code == "cancel_unconfirmed"
     assert secret not in exc.value.message
   else:
-    proof = await dc.ended_operation_for_cancel(episode)
+    proof = await dc.ended_operation_for_cancel(episode, allow_railway_cancel=True)
     if reply == "cancelled":
       assert proof == operation
       updater.cancel_unfinished_update(tmp_path, cancel_episode=episode, ended_operation=proof)

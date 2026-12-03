@@ -905,9 +905,15 @@ def ensure_local_source_apply_allowed() -> None:
     _require_source_apply_idle(_read_host_status().get("state", "idle"))
 
 
-async def ended_operation_for_cancel(episode: str | None = None) -> dict | None:
-  """Prove a binding ended without mutating it. Cancel compares this proof
-  and the selected candidate under the source lock before discarding either."""
+async def ended_operation_for_cancel(
+  episode: str | None = None, *, allow_railway_cancel: bool = False,
+) -> dict | None:
+  """Return exact end proof for a local discard.
+
+  Only installation-owner authority permits asking Railway to end the
+  handoff. Otherwise observe only. Local discard rechecks the exact proof
+  and candidate under the source lock.
+  """
   # Do not discard an active or unresolved transaction even if its old
   # prepared record did not yet record an operation binding.
   state = await _replacement_state_for_source_write()
@@ -927,6 +933,12 @@ async def ended_operation_for_cancel(episode: str | None = None) -> dict | None:
     return operation
   if disposition != "conditional_cancel" or not nonce:
     return None
+  if not allow_railway_cancel:
+    raise DeploymentControlError(
+      "railway_cancel_owner_required",
+      "Only the installation owner can ask Railway to cancel this update.",
+      status_code=403,
+    )
   try:
     raw = await asyncio.to_thread(_managed_request, "POST", "cancel", {
       "operation_id": operation["id"], "handoff_nonce": nonce,

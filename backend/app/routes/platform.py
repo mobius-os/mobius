@@ -38,8 +38,8 @@ from app.update_chat import UpdateAgentChoice
 from app.database import SessionLocal, get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
-  get_current_owner_for_full_access_control,
-  reject_cross_site,
+  get_current_owner_for_full_access_control, get_owner_principal,
+  is_installation_owner_control, Principal, reject_cross_site,
 )
 from app.platform_update import (
   PlatformApplyResult, PlatformConflictResolverChatOut, PlatformStatus,
@@ -390,13 +390,16 @@ async def cancel_unfinished_platform_update(
   cancel_episode: str | None = None,
   legacy_episode: str | None = None,
   _: models.Owner = Depends(get_current_owner_for_full_access_control),
+  principal: Principal = Depends(get_owner_principal),
 ) -> None:
   """Drop an update that has not been swapped in; the live checkout never changed."""
   try:
     if legacy_episode is not None and cancel_episode is None:
       await asyncio.to_thread(platform_update.cancel_unfinished_update, legacy_episode=legacy_episode)
     elif legacy_episode is None and cancel_episode:
-      ended_operation = await deployment_control.ended_operation_for_cancel(cancel_episode)
+      ended_operation = await deployment_control.ended_operation_for_cancel(
+        cancel_episode, allow_railway_cancel=is_installation_owner_control(principal),
+      )
       await asyncio.to_thread(
         platform_update.cancel_unfinished_update,
         cancel_episode=cancel_episode, ended_operation=ended_operation,
