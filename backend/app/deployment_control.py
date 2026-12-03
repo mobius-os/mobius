@@ -914,16 +914,31 @@ async def _cancel_replacement_evidence(
   An unbound local discard needs no provider write. Still require status
   evidence that no old, unbound replacement is active or unresolved.
   """
-  state = await _replacement_state_for_source_write()
-  if state in (_ACTIVE_STATES | _UNRESOLVED_STATES):
-    raise DeploymentControlError(
-      "recovery_required" if state in _UNRESOLVED_STATES else "already_running",
-      "The unresolved container replacement must be recovered before cancelling this update."
-      if state in _UNRESOLVED_STATES else
-      "Wait for the container replacement to finish before cancelling this update.",
-      status_code=409,
-    )
-  operation, nonce = await _cancel_binding_selection(episode)
+  # Exact Railway bindings are checked against the controller's actual
+  # operation below. A second projected status would neither strengthen
+  # that proof nor safely identify which operation it describes.
+  selected = await _cancel_binding_selection(episode) if episode else None
+  if not (selected and selected[0] and selected[0]["controller"] == "railway"):
+    try:
+      state = await _replacement_state_for_source_write()
+    except DeploymentControlError as exc:
+      if (
+        exc.code == "controller_unavailable"
+        and episode and selected and selected[0] is None
+        and platform_activation.deployment_kind() == "railway"
+        and await asyncio.to_thread(platform_update.can_discard_restart_only_preparation, episode)
+      ):
+        return None, None
+      raise
+    if state in (_ACTIVE_STATES | _UNRESOLVED_STATES):
+      raise DeploymentControlError(
+        "recovery_required" if state in _UNRESOLVED_STATES else "already_running",
+        "The unresolved container replacement must be recovered before cancelling this update."
+        if state in _UNRESOLVED_STATES else
+        "Wait for the container replacement to finish before cancelling this update.",
+        status_code=409,
+      )
+  operation, nonce = selected if selected is not None else await _cancel_binding_selection(episode)
   if operation is None:
     return None, None
   disposition = await _binding_disposition(operation)

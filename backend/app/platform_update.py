@@ -4123,6 +4123,29 @@ def cancel_candidate_binding(
     return operation, _private_railway_cancel_nonce(raw or {}, operation)
 
 
+def can_discard_restart_only_preparation(episode: str, repo: Path = PLATFORM_REPO) -> bool:
+  """Prove that a preparation cannot be owned by a container replacement.
+
+  Railway binds only image-requiring preparations before it can start a
+  cutover. Its incoming image also never picks up an unbound restart-only
+  preparation on boot. Do not infer this from missing fields on an old
+  record, or from the absence of a record. The discard compares the same
+  publication again under the source lock.
+  """
+  with observe_reconcile_state() as stable:
+    if not stable:
+      raise PlatformUpdateError("platform_update_in_progress")
+    _assert_cancel_selection(repo, episode)
+    raw, _ = _read_raw_prepared_update()
+    return bool(
+      raw and raw.get("state") == "prepared"
+      and type(raw.get("protocol")) is int and raw["protocol"] == BOOT_PROTOCOL
+      and raw.get("requires_image") is False
+      and "operation" in raw and raw["operation"] is None
+      and _read_conflict_flag() is None
+    )
+
+
 def cancel_unfinished_update(
   repo: Path = PLATFORM_REPO, *,
   cancel_episode: str | None = None,

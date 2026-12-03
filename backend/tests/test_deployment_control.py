@@ -2737,6 +2737,42 @@ def test_a_host_binding_ends_only_with_proof_the_request_cannot_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["restart_only", "legacy", "image"])
+async def test_railway_outage_allows_only_a_proven_local_discard(tmp_path, monkeypatch, kind):
+  target = "a" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  record = {
+    **updater.read_prepared_update(),
+    "protocol": 0 if kind == "legacy" else updater.BOOT_PROTOCOL,
+    "requires_image": kind == "image",
+  }
+  updater._write_prepared_update(record)
+  episode = updater.unfinished_update(tmp_path)["cancel_episode"]
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  calls = []
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+
+  def unavailable(method, suffix):
+    calls.append((method, suffix))
+    assert (method, suffix) == ("GET", "status")
+    raise dc.DeploymentControlError("controller_unavailable", "Unavailable in this test.")
+
+  monkeypatch.setattr(dc, "_managed_request", unavailable)
+  if kind == "restart_only":
+    assert not await dc.cancel_blocked_by_replacement(episode)
+    assert await dc.ended_operation_for_cancel(episode) is None
+    updater.cancel_unfinished_update(tmp_path, cancel_episode=episode)
+    assert not updater.PREPARED_UPDATE_PATH.exists()
+  else:
+    assert await dc.cancel_blocked_by_replacement(episode)
+    with pytest.raises(dc.DeploymentControlError) as refused:
+      await dc.ended_operation_for_cancel(episode)
+    assert refused.value.code == "controller_unavailable"
+    assert updater.PREPARED_UPDATE_PATH.exists()
+  assert calls == [("GET", "status"), ("GET", "status")]
+
+
+@pytest.mark.asyncio
 async def test_local_cancel_is_hidden_when_legacy_replacement_cannot_be_ruled_out(monkeypatch):
   monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
   async def idle():
