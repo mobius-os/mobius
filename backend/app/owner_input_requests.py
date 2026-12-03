@@ -4,7 +4,9 @@ Asking is separate from showing: an agent adds, revises and withdraws requests
 here without ending its turn, and a turn end shows whatever is still open to
 the owner, who settles each request on its own. The rows are the authority for
 what is being asked and what the owner is shown, so the list survives
-compaction, restart and a provider switch; the model's memory never is. See
+compaction, restart and a provider switch; the model's memory never is.
+Platform-authored key-vault and shared-project deletion confirmations remain
+turn-ending saved cards rather than entries in this list. See
 OWNER_INPUT_REQUESTS_DESIGN.md for the contract.
 """
 
