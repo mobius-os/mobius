@@ -285,8 +285,9 @@ class UnfinishedUpdate(TypedDict):
 
   ``resolve``: it is parked in the isolated candidate for a resolver.
   ``finish``: it installed, and its container replacement is still owed, so
-  its source would otherwise keep running on the old image. A pending
-  restart alone does not count: several updates may share one restart.
+  its source would otherwise keep running on the old image; or a prepared
+  update still owes a restart to load its source, including replayed late
+  edits. An ordinary local restart alone does not count.
   ``settling``: its new image is running it, and the controller has not yet
   confirmed that replacement, which it can still roll back.
   """
@@ -5798,10 +5799,19 @@ def _describe_unfinished_update(
   if flag and flag.get("upstream"):
     return _unfinished_conflict(flag, prepared, prepared_episode)
   if prepared and prepared["state"] == "swapped" and prepared["operation"]:
-    return UnfinishedUpdate(
-      target_sha=prepared["target"], stage="settling", action="none",
-      cancellable=False,
+    # A running boot can merge back late edits after importing the update.
+    # Until a later boot loads that exact replay, checking the replacement
+    # cannot finish it even if the controller already reported success.
+    replay_needs_restart = (
+      bool(prepared["replayed"] and prepared["replayed_boot"])
+      and prepared["replayed_boot"] == _current_boot_id()
+      and (not prepared["requires_image"] or frozen_image_sha() == prepared["target"])
     )
+    if not replay_needs_restart:
+      return UnfinishedUpdate(
+        target_sha=prepared["target"], stage="settling", action="none",
+        cancellable=False,
+      )
   if prepared and prepared["state"] in {"prepared", "swapped"}:
     # Once the target image is running, only its own boot is still owed:
     # another replacement would find nothing to change.

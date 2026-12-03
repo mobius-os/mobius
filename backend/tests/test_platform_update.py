@@ -7097,7 +7097,11 @@ def test_finishing_needs_only_a_restart_once_the_target_image_runs(clone_env):
   assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
 
 
-def test_a_late_edit_conflict_resolution_keeps_the_replacement_binding(clone_env):
+def test_bound_late_edit_resolution_offers_an_exact_restart_before_replacement_retirement(
+  clone_env, monkeypatch,
+):
+  from app import restart_util
+
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   _local_commit(platform, edits={
@@ -7108,6 +7112,8 @@ def test_a_late_edit_conflict_resolution_keeps_the_replacement_binding(clone_env
   )
   _boot_image(record["target"])
   assert pu.settle_prepared_update_for_this_image(platform) == "conflict"
+  _boot_started_server(platform)
+  assert pu.unfinished_update(platform)["stage"] == "resolve"
   worktree = Path(pu._read_conflict_flag()["overlay"]["worktree"])
   (worktree / "backend/requirements.lock").write_text("new-package==1\n")
   _git(worktree, "add", "backend/requirements.lock")
@@ -7117,6 +7123,27 @@ def test_a_late_edit_conflict_resolution_keeps_the_replacement_binding(clone_env
   kept = pu.read_prepared_update()
   assert kept["state"] == "swapped" and kept["operation"]["id"] == "d" * 32
   assert kept["replayed"] == _served_sha(platform)
+
+  # Even controller success cannot retire a tree this boot has not loaded.
+  assert pu.reconcile_bound_operation(_succeeded(kept, request_nonce="d" * 32), platform) is None
+  assert pu.late_edits_pending()
+  pending = pu.unfinished_update(platform)
+  assert (pending["stage"], pending["action"], pending["cancellable"]) == ("finish", "restart", False)
+  episode = pending["restart_episode"]
+  monkeypatch.setattr(restart_util, "_RESTART_ADMITTED", False)
+  monkeypatch.setattr(restart_util, "_REVIEWED_RESTART_ADMITTED", False)
+  pu.admit_reviewed_restart(episode)
+  # This is a boot of source already in the checkout, not a second swap.
+  assert not pu.swap_in_prepared_update(cutover=False, repo=platform, restart_episode=episode)
+  assert pu.read_prepared_update() == kept
+
+  _boot_started_server(platform)
+  assert not pu.late_edits_pending()
+  assert pu.unfinished_update(platform)["stage"] == "settling"
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.admit_reviewed_restart(episode)
+  assert pu.reconcile_bound_operation(_succeeded(kept, request_nonce="d" * 32), platform) == "retired"
+  assert pu.unfinished_update(platform) is None
 
 
 def _record_image_inputs(platform: Path, lock: bytes) -> None:

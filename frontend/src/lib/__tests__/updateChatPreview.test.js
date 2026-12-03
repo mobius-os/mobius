@@ -1906,6 +1906,34 @@ test('a pinned restart refusal offers scoped repair rather than hiding the new e
   assert.equal(sentRepairs.size, 1)
 })
 
+test('a bound replay offers exact restart instead of waiting for the replacement', async () => {
+  const episode = '6'.repeat(64)
+  const { view, button, update, setRebuild, calls } = controllerFixture({
+    state: 'restart_needed', installed_release_sha: reviewedTarget,
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+    unfinished_update: {
+      stage: 'finish', action: 'restart', target_sha: reviewedTarget, restart_episode: episode,
+      cancellable: false,
+    },
+  })
+  const replacement = { expected_sha: reviewedTarget, operation_id: 'bound-replacement' }
+  setRebuild({ ...replacement, state: 'verifying' })
+  await act(async () => { await update().refreshUpdateStatus() })
+  assert.equal(button('Restart to finish'), undefined, 'do not restart while the replacement is still verifying')
+  assert.deepEqual(calls.filter(path => path.includes('/restart')), [])
+
+  setRebuild({ ...replacement, state: 'succeeded' })
+  await act(async () => { await update().refreshUpdateStatus() })
+  assert.match(view.container.textContent, /Restart to finish the update/)
+  assert.equal(button('Check again'), undefined)
+  assert.equal(button('Keep this version'), undefined)
+  click(button('Restart to finish'))
+  await act(() => new Promise(resolve => setTimeout(resolve, 530)))
+  click(button('Confirm restart'))
+  await act(async () => {})
+  assert.deepEqual(calls.filter(path => path.includes('/restart')), [`/platform/restart?restart_episode=${episode}`])
+})
+
 test('a completed rebuild reconciles a settling snapshot taken before retirement', async () => {
   const { view, button, settings, setPlatform, holdRebuild, calls } = controllerFixture({ state: 'up_to_date' })
   await act(async () => {})
