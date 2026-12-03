@@ -211,7 +211,7 @@ export default function OwnerRequestsPanel({
     // version confirms closure; only text and files need composer rescue.
     const protectedIds = new Set(gone.filter(id => (local.drafts[id] || filesRef.current.some(file => file.group === id))
       && !(local.unsent[id] && local.unsent[id] === local.drafts[id])))
-    const confirmedIds = confirmedClosed && Number.isInteger(confirmedClosed.version)
+    const confirmedIds = confirmedClosed?.chatId === chatId && Number.isInteger(confirmedClosed.version)
       && confirmedClosed.version >= requestsVersion ? new Set(confirmedClosed.ids) : null
     const closed = gone.filter(id => !protectedIds.has(id) || (confirmedIds && !confirmedIds.has(id)
       && confirmedClosed.version >= (checkingRef.current.get(id) ?? shownRef.current.get(id)?.version ?? 0)))
