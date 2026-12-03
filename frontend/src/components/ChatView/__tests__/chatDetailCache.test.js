@@ -377,3 +377,14 @@ test('helper retry identity survives detail caching and does not leak into an or
   assert.equal(ordinary.chatInfo.helper_delegation_id, null)
   assert.equal(ordinary.chatInfo.helper_parent_chat_id, null)
 })
+
+test('canonical cache round-trips the complete shown owner envelope', () => {
+  const data = { messages: [], offset: 0, total: 0,
+    owner_requests: [{ id: 'r' }], pending_question_id: 'card',
+    owner_block_run_id: 'rt-ask', owner_requests_version: 7 }
+  const cached = chatDetailCacheValue(data)
+  assert.deepEqual(cached.owner_requests, data.owner_requests)
+  assert.equal(cached.owner_requests_hidden, true)
+  assert.equal(cached.owner_block_run_id, 'rt-ask')
+  assert.equal(cached.owner_requests_version, 7)
+})

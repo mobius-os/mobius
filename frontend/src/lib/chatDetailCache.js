@@ -1,3 +1,4 @@
+import { cacheOwnerEnvelope, ownerEnvelope } from './ownerProjectionEnvelope.js'
 // Canonical cache projection for GET /api/chats/{id}: the shape ChatView mounts
 // from on activation, kept as one cache convention rather than a second,
 // parallel one.
@@ -178,7 +179,7 @@ export function chatDetailCacheValue(data = {}) {
   const total = Number.isInteger(data.total) && data.total >= 0
     ? data.total
     : null
-  return {
+  return cacheOwnerEnvelope({
     // Reject persisted legacy/poisoned cache shapes on first paint. This marker
     // is minted only by a canonical window that reaches the current tail and
     // survives later local/stream updates through existing spread paths.
@@ -208,7 +209,8 @@ export function chatDetailCacheValue(data = {}) {
       ? data.pending_revision
       : 0,
     pending_question_id: data.pending_question_id || null,
-    // The chat's open owner requests, drawn as one block in the message that asked.
+    // Legacy fixtures without a version still carry the list; production
+    // projections include the complete envelope below.
     owner_requests: Array.isArray(data.owner_requests) ? data.owner_requests : [],
     waits: Array.isArray(data.waits) ? data.waits : [],
     background_helpers: data.background_helpers
@@ -233,7 +235,7 @@ export function chatDetailCacheValue(data = {}) {
       helper_delegation_id: data.helper_delegation_id || null,
       helper_parent_chat_id: data.helper_parent_chat_id || null,
     },
-  }
+  }, ownerEnvelope(data))
 }
 
 /** A bounded historical reveal is not the conversation tail. */

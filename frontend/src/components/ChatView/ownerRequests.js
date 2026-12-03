@@ -571,12 +571,24 @@ export function recordPlaces(messages, { rootOf }) {
  * moved to its place (recordPlaces). */
 export function withRecordsInPlace(rows, places) {
   if (!places.size) return rows
-  const placed = [...rows]
+  const buckets = new Map()
+  const moved = new Set()
+  const beforeFirst = []
   for (const [i, target] of places) {
-    placed[target < 0 ? 0 : target] = target < 0 ? [...rows[i], ...placed[0]] : [...placed[target], ...rows[i]]
-    placed[i] = []
+    if (target < 0) beforeFirst.push(...rows[i])
+    else {
+      const group = buckets.get(target) || []
+      group.push(...rows[i])
+      buckets.set(target, group)
+    }
+    moved.add(i)
   }
-  return placed
+  return rows.map((row, i) => {
+    const base = moved.has(i) ? [] : row
+    const group = buckets.get(i)
+    if (i === 0) return [...beforeFirst, ...base, ...(group || [])]
+    return group ? [...base, ...group] : base
+  })
 }
 
 /**

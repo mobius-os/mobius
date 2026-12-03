@@ -698,7 +698,8 @@ async def test_a_secret_is_asked_by_its_labels_and_its_receipt_names_the_consume
     pending = session.get(models.Chat, chat.id).pending_messages or []
   [carried] = [m for m in pending if m.get("cid") == f"secure-input:{entry['id']}"]
   assert carried["owner_answers"] == [{"key": "mail-key", "kind": "secret",
-                                       "prompt": entry["prompt"], "text": row.answer_json["text"]}]
+                                       "prompt": entry["prompt"], "text": row.answer_json["text"],
+                                       "asked": requests.asked_entry(entry)}]
   assert carried["owner_block_run_id"] == inputs.asking_run_id(chat)
   assert SECRET_VALUE not in json.dumps(carried)
 
@@ -1455,3 +1456,22 @@ async def test_a_rolled_back_withdrawal_tells_the_owners_view_nothing(
 
   assert told == []
   assert inputs.request_row("publish-notes").status == "open"
+
+  def closures():
+    with SessionLocal() as session:
+      chat_row = session.get(models.Chat, chat.id)
+      return [m for m in transcript_rows.history(chat_row)
+              if m.get("continuation_reason") == "owner_request_closed"]
+
+  assert closures() == [], "rolling back the status also rolls back its record"
+  with SessionLocal() as session:
+    requests.stage_approvals_withdrawn(
+      session, chat.id, {APPROVAL["work_key"]}, reason="Claim released.")
+    session.commit()
+  assert inputs.request_row("publish-notes").status == "withdrawn"
+  assert len(closures()) == 1, "one committed closure has one durable record"
+  with SessionLocal() as session:
+    requests.stage_approvals_withdrawn(
+      session, chat.id, {APPROVAL["work_key"]}, reason="Claim released.")
+    session.commit()
+  assert len(closures()) == 1, "repeating the closed event never duplicates it"

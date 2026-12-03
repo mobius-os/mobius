@@ -1,6 +1,7 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
+import { ownerEnvelope, chooseOwnerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
   askedItem, isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, ownerRunStartedByOwner, recordedRestartIds, ownerBlockPlace, ownerRequestsOf, recordPlaces, replyHostAt,
   restartPressOutcome, withOwnerBlock, withRecordsInPlace,
@@ -797,32 +798,36 @@ export default function ChatView({
   const [ownerClosureConfirm, setOwnerClosureConfirm] = useState(null)
   const [ownerClosedSerial, setOwnerClosedSerial] = useState(0)
   const ownerRequestsRef = useRef(ownerRequests)
-  const ownerProjectionRef = useRef({ chatId, version: cached?.owner_requests_version ?? -1 })
+  const ownerProjectionRef = useRef({ chatId, envelope: ownerEnvelope(cached) })
   const applyOwnerProjection = useCallback(data => {
-    const version = data?.owner_requests_version ?? data?.requests_version
+    const incoming = ownerEnvelope(data)
     if (ownerProjectionRef.current.chatId !== chatId) {
-      ownerProjectionRef.current = { chatId, version: -1 }
+      ownerProjectionRef.current = { chatId, envelope: null }
       ownerRequestsRef.current = []
     }
-    if (Number.isInteger(version) && version < ownerProjectionRef.current.version) return false
-    if (Number.isInteger(version)) {
-      ownerProjectionRef.current.version = version
-      setOwnerRequestsVersion(version)
-    }
-    const nextRequests = Array.isArray(data?.owner_requests) ? data.owner_requests
-      : Array.isArray(data?.requests) ? data.requests : null
-    if (nextRequests) {
-      const hidden = Boolean(data?.hidden ?? data?.pending_question_id)
-      if (!hidden && ownerRequestsRef.current.some(old => !nextRequests.some(now => now.id === old.id))) {
+    const previous = ownerProjectionRef.current.envelope
+    const chosen = chooseOwnerEnvelope(previous, incoming)
+    if (incoming && chosen === previous && previous
+        && JSON.stringify(incoming) !== JSON.stringify(previous)) return false
+    if (incoming) ownerProjectionRef.current.envelope = chosen
+    const requests = incoming?.requests ?? (Array.isArray(data?.owner_requests) ? data.owner_requests
+      : Array.isArray(data?.requests) ? data.requests : null)
+    if (requests) {
+      const hidden = incoming?.hidden ?? Boolean(data?.hidden ?? data?.pending_question_id)
+      if (!hidden && ownerRequestsRef.current.some(old => !requests.some(now => now.id === old.id))) {
         setOwnerClosedSerial(value => value + 1)
       }
-      ownerRequestsRef.current = nextRequests
-      setOwnerRequests(nextRequests)
+      ownerRequestsRef.current = requests
+      setOwnerRequests(requests)
     }
-    if ('owner_block_run_id' in (data || {})) setOwnerBlockRunId(data.owner_block_run_id ?? null)
-    else if ('block_run_id' in (data || {})) setOwnerBlockRunId(data.block_run_id ?? null)
-    if ('pending_question_id' in (data || {})) setOwnerRequestsHidden(Boolean(data.pending_question_id))
-    else if ('hidden' in (data || {})) setOwnerRequestsHidden(Boolean(data.hidden))
+    if (incoming) {
+      setOwnerRequestsVersion(incoming.version)
+      setOwnerBlockRunId(incoming.block_run_id)
+      setOwnerRequestsHidden(incoming.hidden)
+    } else {
+      if ('owner_block_run_id' in (data || {})) setOwnerBlockRunId(data.owner_block_run_id ?? null)
+      if ('pending_question_id' in (data || {})) setOwnerRequestsHidden(Boolean(data.pending_question_id))
+    }
     return true
   }, [chatId])
   // Whether the owner is in the block (focus or a press), so it is not moved
@@ -832,7 +837,8 @@ export default function ChatView({
   const [ownerBlockEngaged, setOwnerBlockEngaged] = useState(false)
   const [ownerBlockHeldCids, setOwnerBlockHeldCids] = useState(() => [])
   // True while the list is empty only because a barring card hides it.
-  const [ownerRequestsHidden, setOwnerRequestsHidden] = useState(() => Boolean(cached?.pending_question_id))
+  const [ownerRequestsHidden, setOwnerRequestsHidden] = useState(() => Boolean(
+    cached?.owner_requests_hidden ?? cached?.pending_question_id))
   // Acceptance and response activity may commit in either order. One explicit
   // reducer owns that handshake so neither boundary can move the card alone.
   const [questionFollowHandoff, dispatchQuestionFollowHandoff] = useReducer(
@@ -1593,8 +1599,7 @@ export default function ChatView({
       if (adoptAssistantOwner) {
         setActiveAssistantMessageId(data.active_assistant_message_id || null)
       }
-      setLiveQuestionId(data.pending_question_id || null)
-      applyOwnerProjection(data)
+      if (applyOwnerProjection(data)) setLiveQuestionId(data.pending_question_id || null)
       if (Array.isArray(data.waits)) setArmedWaits(data.waits)
       setServerHandoff(data.handoff || null)
       if (!staleSnapshot) setChatCompacting(chatId, data.compacting || null)
@@ -1614,6 +1619,7 @@ export default function ChatView({
         owner_requests: ownerRequestsOf(data),
         owner_block_run_id: data.owner_block_run_id ?? null,
         owner_requests_version: data.owner_requests_version,
+        owner_requests_hidden: Boolean(data.pending_question_id),
         ...(adoptAssistantOwner ? {
           activeAssistantMessageId: data.active_assistant_message_id || null,
         } : {}),
@@ -1811,8 +1817,7 @@ export default function ChatView({
       const runtimeGoal = goalPresentationFromRuntime(data)
       setGoalPresentationLocalState(runtimeGoal)
       const pendingQuestionId = runtime.pendingQuestionId
-      setLiveQuestionId(pendingQuestionId)
-      applyOwnerProjection(data)
+      if (applyOwnerProjection(data)) setLiveQuestionId(pendingQuestionId)
       if (Array.isArray(data.waits)) setArmedWaits(data.waits)
       setServerHandoff(data.handoff || null)
       setChatCompacting(chatId, data.compacting || null)
@@ -1832,6 +1837,7 @@ export default function ChatView({
         owner_requests: ownerRequestsOf(data),
         owner_block_run_id: data.owner_block_run_id ?? null,
         owner_requests_version: data.owner_requests_version,
+        owner_requests_hidden: Boolean(data.pending_question_id),
         ...(adoptAssistantOwner ? {
           activeAssistantMessageId: runtime.activeAssistantMessageId,
         } : {}),
@@ -2101,6 +2107,7 @@ export default function ChatView({
       if (applyOwnerProjection({ requests, hidden, block_run_id: blockRunId, requests_version: version })) {
         updateChatRuntimeCache(queryClient, chatMessagesQueryKey(chatId), {
           owner_requests: requests, owner_block_run_id: blockRunId, owner_requests_version: version,
+          owner_requests_hidden: hidden,
         })
       }
     },
@@ -2744,8 +2751,7 @@ export default function ChatView({
       )
       setGoalPresentationLocalState(goalPresentationFromRuntime(runtime))
       hadMessagesRef.current = visibleMessages.length > 0
-      setLiveQuestionId(runtime.pending_question_id || null)
-      applyOwnerProjection(runtime)
+      if (applyOwnerProjection(runtime)) setLiveQuestionId(runtime.pending_question_id || null)
       setArmedWaits(Array.isArray(runtime.waits) ? runtime.waits : [])
       setServerHandoff(runtime.handoff || null)
       setBackgroundHelpers(normalizeBackgroundHelpers(runtime.background_helpers))
@@ -2905,6 +2911,7 @@ export default function ChatView({
           owner_requests: ownerRequestsOf(runtime),
           owner_block_run_id: runtime.owner_block_run_id ?? null,
           owner_requests_version: runtime.owner_requests_version,
+          owner_requests_hidden: Boolean(runtime.pending_question_id),
           waits: runtime.waits || [],
           background_helpers: normalizeBackgroundHelpers(
             runtime.background_helpers,
@@ -2935,7 +2942,7 @@ export default function ChatView({
             messagesRef.current,
             offsetRef.current,
           )
-          return {
+          return retainNewerOwnerEnvelope(existing, {
             ...detailCache,
             // The local suffix is not proven by this server version. Preserve
             // the latest cache/mounted owner for the optimistic handoff but
@@ -2943,7 +2950,7 @@ export default function ChatView({
             updated_at: null,
             goal: runtimeGoal,
             ...handoffWindow,
-          }
+          })
         })
         settleRuntime(runtime, messagesRef.current, msgs)
         return
@@ -2964,12 +2971,12 @@ export default function ChatView({
             recentOffset: runtime.offset || 0,
           })
       const runtimeGoal = goalPresentationFromRuntime(runtime)
-      queryClient.setQueryData(queryKey, {
+      queryClient.setQueryData(queryKey, existing => retainNewerOwnerEnvelope(existing, {
         ...detailCache,
         goal: runtimeGoal,
         messages: refreshed.messages,
         offset: refreshed.offset,
-      })
+      }))
 
       // A freshly created chat has no transcript work to prepare. Settle this
       // tiny activation immediately so the canonical composer finishes its

@@ -5141,7 +5141,7 @@ class ChatWriterActor:
     offered again. The owner's Cancel applies only to the revision shown,
     asserted by its settling write; refused, it writes nothing.
     """
-    from app.owner_input_requests import offered, stage_answered
+    from app.owner_input_requests import offered, stage_answered, owner_requests, asked_entry
     from app.saved_secure_inputs import SAFE_OUTCOMES
 
     if request.chat_id != cmd.chat_id:
@@ -5152,6 +5152,7 @@ class ChatWriterActor:
       return {"status": row.status}
     if cmd.status != "cancelled" and row.status != "consuming":
       return {"status": "pending"}
+    shown = {entry["id"]: asked_entry(entry) for entry in owner_requests(db, chat)} if chat else {}
     outcome = SAFE_OUTCOMES[cmd.outcome]
     if cmd.status == "cancelled" and not (
       offered(request, chat, cmd.revision)
@@ -5179,7 +5180,10 @@ class ChatWriterActor:
                 "goal_id": request.goal_id,
                 "source_work_id": request.created_by_run_id,
                 **owner_record_fields(chat.owner_block_run_id, answers=[
-                  {"key": request.key, "kind": "secret", "prompt": title, "text": row.outcome}]),
+                  {"key": request.key, "kind": "secret", "prompt": title, "text": row.outcome,
+                   **({"asked": shown[request.id]} if request.id in shown else {})}],
+                  unanswered=[entry for request_id, entry in shown.items()
+                              if request_id != request.id]),
                 "content": f"- Secure input ({request.key}): {row.outcome}"},
     ))
     return {"status": cmd.status, "queued": True, "request": True,
