@@ -52,7 +52,7 @@ const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt:
 const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, prompt: 'What should the announcement be called?', options: [] }
 const areas = { id: 'r-areas', key: 'areas', kind: 'question', revision: 1, multiple: true,
   prompt: 'Which areas should the notes cover?', options: [
-    { id: '0', label: 'Editor' }, { id: '1', label: 'Sync' }, { id: '2', label: 'Sharing' }, { id: '3', label: 'Search' }] }
+    { id: '0', label: 'Editor' }, { id: '1', label: 'Sync' }, { id: '2', label: 'Sharing' }] }
 let open = params.get('several') ? [publish, tone, areas, title] : [publish, tone, title]
 let running = false
 let requestsVersion = 1
@@ -85,7 +85,9 @@ const scriptEvents = {
   text: () => [{ type: 'text', content: 'Publishing the notes now with the title you chose. ', text_item_id: 'x1' }],
 }
 const streamOpens = []
+let live = null
 const quietStream = () => new Response(new ReadableStream({ start(controller) {
+  live = controller
   controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: 'a-answer' }))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
   // Once per turn: a reconnect does not replay the script.
@@ -95,6 +97,16 @@ const quietStream = () => new Response(new ReadableStream({ start(controller) {
     setTimeout(() => { for (const event of scriptEvents[kind]()) controller.enqueue(encode(event)) }, at)
   }
 } }), { headers: { 'Content-Type': 'text/event-stream' } })
+
+window.endTurn = () => {
+  running = false
+  chats[0].running = false
+  messages.push({ role: 'assistant', id: 'a-answer', ts: Date.now() - 1000,
+    run_ended_ts: Date.now(), blocks: [] })
+  live?.enqueue(encode({ type: 'done', run_ended_ts: Date.now() }))
+  live?.close()
+  live = null
+}
 
 window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
@@ -111,11 +123,13 @@ window.fetch = async (input, options = {}) => {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context,
+          options: request.options, ...(request.multiple ? { multiple: true } : {}) },
       }
     })
     const unanswered = open.filter(entry => !ids.has(entry.id))
-      .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context, options: entry.options }))
+      .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context,
+        options: entry.options, ...(entry.multiple ? { multiple: true } : {}) }))
     const row = {
       role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
       ts: Date.now(), cid: body.cid, owner_answers: answers, owner_block_run_id: 'a-ask',
