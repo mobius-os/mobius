@@ -1927,7 +1927,8 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0113_live_copy_columns",
     "0114_autopilot_owner_choices",
     "0115_owner_block_projection",
-    "0116_chat_agent_access",
+    "0116_chat_embed_member_grants",
+    "0117_chat_agent_access",
   ]
   assert second == first
 

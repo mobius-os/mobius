@@ -36,6 +36,7 @@ Callers hold the project's source lock (``apply_changes``) or let
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from dataclasses import dataclass, replace
@@ -94,6 +95,31 @@ class MoveBlocked(Exception):
   def __init__(self, path: str):
     super().__init__(f"{path} is already taken")
     self.path = path
+
+
+class AuthorMayNotWrite(Exception):
+  """The changeset's author is a project member who may no longer edit it
+  (demoted or removed since they began): nothing of it lands."""
+
+  def __init__(self, actor_key: str):
+    super().__init__(f"{actor_key} may no longer edit this project")
+    self.actor_key = actor_key
+
+
+def _may_still_write(project_id: str, actor_key: str) -> bool:
+  """Whether the changeset's author may edit the project now. The owner and
+  her agents always may; a member only while they still may write, read
+  fresh, since a role can change while their edits are on the way."""
+  if not actor_key.startswith("member:"):
+    return True
+  from app import models, project_guest_chats
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    member = db.get(models.ProjectMember, actor_key.removeprefix("member:"))
+    return (
+      member is not None and str(member.project_id) == str(project_id)
+      and project_guest_chats.may_write(member)
+    )
 
 
 @dataclass(frozen=True)
@@ -250,8 +276,11 @@ async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None,
 ) -> tuple[str, list[Outcome]]:
-  """``apply_changes`` under the project's source lock."""
+  """``apply_changes`` under the project's source lock, once its author is
+  confirmed to still be allowed to edit (``AuthorMayNotWrite``)."""
   async with fs_locks.source_dir_lock(str(root)):
+    if not await asyncio.to_thread(_may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
+      raise AuthorMayNotWrite(actor_key)
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
       actor_key=actor_key, display_name=display_name, txn_id=txn_id,
