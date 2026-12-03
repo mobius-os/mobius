@@ -455,3 +455,52 @@ def test_activity_failures_log_only_the_channel_and_error_type(client, auth, db,
   assert all(record.exc_info is None and record.exc_text is None for record in caplog.records)
   for secret in (secret_title, secret_note, "Private body 2b8d", SLACK):
     assert secret not in caplog.text
+
+
+def test_a_count_goes_out_before_the_omission_note_is_written(client, auth, db, gate, monkeypatch):
+  channel = _add(client, auth, SLACK, app_ids=[1])
+  gate.held.add(SLACK)
+  channels.send_later(_selected(db), _message(0))
+  assert gate.entered.wait(5)
+  for n in range(1, 15):
+    channels.send_later(_selected(db), _message(n))
+  assert client.patch(
+    f"/api/channels/{channel['id']}", headers=auth, json={"app_ids": [1, 2]},
+  ).status_code == 200
+  for n in range(15, 18):
+    channels.send_later(_selected(db), _message(n))
+  queue = channels._QUEUES[channel["id"]]
+  assert (queue.count, queue.unattributable) == (3, 4)  # a count and an omission in one step
+
+  new_link = "https://hooks.slack.com/services/T999/B999/newsecret"
+  events, real_record_omission = [], channels._record_omission
+
+  def replace_link_while_noting(target, count, note):
+    # The owner replaces the link while the note is being written.
+    events.append("omission")
+    assert client.patch(
+      f"/api/channels/{channel['id']}", headers=auth, json={"url": new_link},
+    ).status_code == 200
+    real_record_omission(target, count, note)
+
+  real_post = gate.post
+
+  def post(url, payload):
+    real_post(url, payload)
+    if url != SLACK or "Notification 0" not in payload["text"]:
+      events.append(("post", url, payload["text"].split("*")[1]))
+
+  monkeypatch.setattr(channels, "_record_omission", replace_link_while_noting)
+  monkeypatch.setattr(channels, "_post", post)
+  gate.release.set()
+  _drain()
+
+  assert events[:2] == [("post", SLACK, "3 more notifications are in Möbius"), "omission"]
+  # Nothing reaches the old link once it was replaced; the waiting copies follow the new one.
+  assert {event[1] for event in events[2:]} == {new_link}
+  db.expire_all()
+  row = db.get(models.NotificationChannel, channel["id"])
+  assert row.last_error is None
+  activity = _activity(client, auth, channel)
+  # The replacement keeps its own history: the old link's note is not added to it.
+  assert _OMITTED not in [item["error"] for item in activity]

@@ -448,25 +448,26 @@ def _deliver_count(channel_id: str, count: int, apps: AppFilter, unattributable:
   if count and (current_apps != apps or not wants_copies):
     unattributable += count
     count = 0
-  note = (
-    f"{_uncopied(unattributable)} copied here because the channel's settings "
-    "changed while they waited; they are in Möbius."
-  ) if unattributable else None
-  # Copies left out are an activity note, separate from whether this send worked.
-  _record_omission(target, unattributable, note)
-  if not count:
-    return True
-  noun = "notification is" if count == 1 else "notifications are"
-  summary = Message(
-    title=f"{count} more {noun} in Möbius",
-    body="They arrived while this channel was busy, so they weren't copied one by one.",
-    url=get_settings().frontend_origin.rstrip("/") + "/shell/",
-    notification_id=f"summary-{uuid.uuid4()}", source_type="system", source_id=None,
-  )
-  error = deliver(target, summary)
-  if error:
-    error = _clip(f"{_uncopied(count)} copied here. {error}", 300)
-  _record(target, summary, error)
+  if count:
+    # Send straight after reading the channel, before any other write, so
+    # the count goes to the link and app choice it was just checked against.
+    noun = "notification is" if count == 1 else "notifications are"
+    summary = Message(
+      title=f"{count} more {noun} in Möbius",
+      body="They arrived while this channel was busy, so they weren't copied one by one.",
+      url=get_settings().frontend_origin.rstrip("/") + "/shell/",
+      notification_id=f"summary-{uuid.uuid4()}", source_type="system", source_id=None,
+    )
+    error = deliver(target, summary)
+    if error:
+      error = _clip(f"{_uncopied(count)} copied here. {error}", 300)
+    _record(target, summary, error)
+  if unattributable:
+    # Copies left out are an activity note, separate from whether a send worked.
+    _record_omission(target, unattributable, (
+      f"{_uncopied(unattributable)} copied here because the channel's settings "
+      "changed while they waited; they are in Möbius."
+    ))
   return True
 
 
