@@ -230,11 +230,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
     publishFailure(null); setFailedUpdate(null); setRefusedRestartEpisode(null)
   }, [publishFailure])
 
-  const refreshPlatform = useCallback(async ({ preserveCurrentOnFailure = false } = {}) => {
+  const readPlatform = useCallback(async (request, { preserveCurrentOnFailure = false } = {}) => {
     const read = ++platformRead.current
     const scope = activeScope.current
     try {
-      const body = await responseBody(await api.platform.status())
+      const body = await responseBody(await request())
       if (!body || typeof body.state !== 'string') throw new Error('Unreadable update status')
       // Only the latest read may paint, but a recovery waiter still needs
       // the successful response it requested, rather than a false outage.
@@ -248,18 +248,22 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         publishPlatform(body)
         cachePlatform(body)
       }
-      return body
+      return { body, read }
     } catch {
-      if (read !== platformRead.current) return null
+      if (read !== platformRead.current) return { body: null, read }
       observedPlatformRead.current = read
       // An unavailable read is not evidence to auto-open a new preview,
       // even if recovery keeps an admitted result visible on the card.
       latestPlatform.current = platformStatusUnavailable(latestPlatform.current)
       setRepairStatusUnverified(true)
       if (!preserveCurrentOnFailure) setPlatform(current => platformStatusUnavailable(current))
-      return null
+      return { body: null, read }
     }
   }, [cachePlatform, latestPlatform, publishPlatform])
+
+  const refreshPlatform = useCallback(async options => (
+    await readPlatform(api.platform.status, options)
+  ).body, [readPlatform])
 
   const refreshRebuild = useCallback(async () => {
     const read = ++rebuildRead.current
@@ -512,25 +516,10 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   async function check() {
     if (pending.current || busy) return
     pending.current = true
-    const scope = activeScope.current
     setPhase('checking'); setCheckResult('')
     void refreshRebuild()
-    const results = await Promise.allSettled([
-      (async () => {
-        const body = await responseBody(await api.platform.check())
-        observedPlatformRead.current = ++platformRead.current
-        setConfirmedResolver(confirmed => keepProvisionalResolver(confirmed, body))
-        setRepairStatusUnverified(false)
-        verifiedPlatformScope.current = scope
-        publishPlatform(body)
-        cachePlatform(body)
-        const finish = body?.unfinished_update
-        if (!refusedRestartEpisode || finish?.stage !== 'finish' || finish.action !== 'restart'
-          || finish.restart_episode !== refusedRestartEpisode || body.restart_blocker === null) clearError()
-        // A clear package check restores the explicit retry, not proof the
-        // source startup preflight will pass; Restart still runs that check.
-        return body
-      })(),
+    const [checked, version] = await Promise.allSettled([
+      readPlatform(api.platform.check),
       (async () => {
         await inspectShellUpdate({ serviceWorker: navigator.serviceWorker })
         await versionQueries.current.invalidate(queryClient)
@@ -538,16 +527,22 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         if (result.isError) throw result.error
       })(),
     ])
-    if (results[0].status === 'rejected') {
-      observedPlatformRead.current = ++platformRead.current
-      publishPlatform(current => platformStatusUnavailable(current))
+    const observation = checked.value
+    const body = observation?.read === platformRead.current ? observation.body : null
+    if (observation?.read === platformRead.current) {
+      // Only a still-current check can change the card's errors or retry
+      // affordance. A newer event read may have changed both while we waited.
+      if (body) {
+        const finish = body.unfinished_update
+        if (!refusedRestartEpisode || finish?.stage !== 'finish' || finish.action !== 'restart'
+          || finish.restart_episode !== refusedRestartEpisode || body.restart_blocker === null) clearError()
+      }
+      setCheckResult(!body || version.status === 'rejected' ? 'Couldn’t finish checking. Try again.'
+        : body.release_discovery_unavailable ? '' : 'Checked just now')
     }
-    const failure = results.find(result => result.status === 'rejected')
-    setCheckResult(failure ? 'Couldn’t finish checking. Try again.'
-      : results[0].value?.release_discovery_unavailable ? '' : 'Checked just now')
     pending.current = false
     setPhase('idle')
-    return results[0].status === 'fulfilled' ? results[0].value : null
+    return body
   }
 
   async function execute({ preview, ...plan }, kind) {

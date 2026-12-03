@@ -123,6 +123,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let rebuild = { state: 'idle' }
   let holdStatus
+  let holdCheck
   let holdCancel
   let holdRebuild
   let holdSend
@@ -183,7 +184,10 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       if (holdResolver) { const held = holdResolver; holdResolver = null; return held }
       return reply({ chat_id: id })
     }
-    if (path === '/platform/check') return reply(platform.available || platform.unfinished_update ? platform : { state: 'up_to_date' })
+    if (path === '/platform/check') {
+      if (holdCheck) { const held = holdCheck; holdCheck = null; return held }
+      return reply(platform.available || platform.unfinished_update ? platform : { state: 'up_to_date' })
+    }
     if (path.startsWith('/platform/update-preview?')) {
       if (holdPreview) { const held = holdPreview; holdPreview = null; return held }
       return reply({
@@ -305,6 +309,11 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       holdCancel = new Promise(resolve => { release = resolve })
       return (response = reply({}, 204)) => release(response)
     },
+    holdCheck: () => {
+      let release
+      holdCheck = new Promise(resolve => { release = resolve })
+      return (body, status) => release(reply(resolverFixtureStatus(body), status))
+    },
     holdStatus: () => {
       let release
       holdStatus = new Promise(resolve => { release = resolve })
@@ -379,6 +388,40 @@ test('an older Cancel acknowledgment cannot remove a newer observed preparation'
   const outage = holdStatus()
   await act(async () => { acknowledge(); outage({}, 503) })
   assert.equal(update().platform.unfinished_update.cancel_episode, next.unfinished_update.cancel_episode)
+})
+
+for (const status of [200, 503]) {
+  test(`an older Check response (${status}) cannot overwrite a newer resolver observation`, async () => {
+    const initial = { state: 'conflict', conflict_chat_id: 'repair-1' }
+    const current = preparedRestartStatus('b'.repeat(64))
+    const { holdCheck, setPlatform, update } = controllerFixture(initial)
+    await act(async () => {})
+    const finishCheck = holdCheck()
+    let check
+    await act(async () => { check = update().check() })
+    setPlatform(current)
+    await act(async () => { notifyChatRun('repair-1') })
+    assert.equal(update().platform.unfinished_update.restart_episode, current.unfinished_update.restart_episode)
+    await act(async () => { finishCheck(initial, status); await check })
+
+    assert.equal(update().platform.unfinished_update.restart_episode, current.unfinished_update.restart_episode)
+    assert.notEqual(update().platform.status_unavailable, true)
+    assert.equal(update().checkResult, '')
+  })
+}
+
+test('an older resolver status response cannot overwrite a newer Check', async () => {
+  const initial = { state: 'conflict', conflict_chat_id: 'repair-1' }
+  const current = preparedRestartStatus('b'.repeat(64))
+  const { holdStatus, setPlatform, update } = controllerFixture(initial)
+  await act(async () => {})
+  const finishRead = holdStatus()
+  await act(async () => { notifyChatRun('repair-1') })
+  setPlatform(current)
+  await act(async () => { await update().check() })
+  await act(async () => { finishRead(initial) })
+
+  assert.equal(update().platform.unfinished_update.restart_episode, current.unfinished_update.restart_episode)
 })
 
 test('a newly created repair stays followed after its preview closes', async () => {
