@@ -34,6 +34,7 @@ none at all.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
 import sys
@@ -49,6 +50,8 @@ from app.platform_tools import (
   OPEN_PAGE_TOOL_NAME,
   OWNER_INPUT_TOOL_NAME,
 )
+
+_log = logging.getLogger(__name__)
 
 FENCE_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "mobius_fence.py"
 _BACKEND = FENCE_SCRIPT.parent.parent
@@ -840,7 +843,11 @@ async def stop_runs_outside_grant(db: Any, app_id: int) -> bool:
 async def stop_runs_not_under(db: Any, chats: Any, current: Any) -> bool:
   """Stop the running agent turns of the ``chats`` (a filter on chats) whose
   recorded grant is not ``current(db)``'s (None: none may run), through the
-  ordinary chat Stop. Returns False when a turn could not be stopped."""
+  ordinary chat Stop. Returns False when a turn could not be stopped.
+
+  A Stop that raises (a chat writer that does not acknowledge in time) counts
+  as not stopped, and the sweep goes on: one stuck chat must not leave the
+  others running with a reach they no longer have."""
   from app import chat_queue, models
   from app.chat import _stop_chat_for_locked
   from app.database import SessionLocal
@@ -862,9 +869,13 @@ async def stop_runs_not_under(db: Any, chats: Any, current: Any) -> bool:
         grant = current(state_db)
       if grant is not None and _run_grants.get(chat_id) == grant:
         continue
-      # Queued messages are the owner's intent, not this run's reach.
-      stopped, _receipt = await _stop_chat_for_locked(
-        chat_id, db=db, preserve_pending=True
-      )
+      try:
+        # Queued messages are the owner's intent, not this run's reach.
+        stopped, _receipt = await _stop_chat_for_locked(
+          chat_id, db=db, preserve_pending=True
+        )
+      except Exception:
+        _log.exception("Could not stop chat %s after its agent grant changed", chat_id)
+        stopped = False
     stopped_all = stopped_all and stopped
   return stopped_all

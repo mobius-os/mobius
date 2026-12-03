@@ -750,6 +750,82 @@ def test_revoking_consent_stops_the_apps_running_agents(
   assert stopped == [run.chat_id]
 
 
+def test_uninstalling_stops_the_apps_running_agents(
+  client, owner_token, db, monkeypatch
+):
+  from app import chat as chat_module
+  from app.runner_registry import registry
+
+  app = _local_app(db, "notes", _role("edit"))
+  _key, run = _agent_key_for(db, app, role="edit")
+  agent_roles.record_run_grant(run.chat_id, agent_roles.effective_grant(app))
+  stopped = []
+
+  async def stop(chat_id, db=None, **_kw):
+    stopped.append(chat_id)
+    return chat_module.ChatStopOutcome(True)
+
+  monkeypatch.setattr(chat_module, "_stop_chat_for_locked", stop)
+  monkeypatch.setattr(registry, "all_alive_chat_ids", lambda: {run.chat_id, "other"})
+  owner = {"Authorization": f"Bearer {owner_token}"}
+  assert client.delete(f"/api/apps/{app.id}", headers=owner).status_code == 204
+  assert stopped == [run.chat_id]
+
+
+def test_uninstall_returns_204_and_tries_every_run_when_a_stop_fails(
+  client, owner_token, db, monkeypatch
+):
+  """The uninstall is committed before its runs are stopped, so a Stop that
+  raises (a chat writer that never acknowledges) neither fails the request nor
+  leaves the app's other runs going."""
+  from app import chat as chat_module
+  from app.runner_registry import registry
+
+  app = _local_app(db, "notes", _role("edit"))
+  _agent_key_for(db, app, role="edit")
+  _agent_key_for(db, app, role="edit")
+  chats = {c.id for c in db.query(models.Chat).filter_by(created_by_app_id=app.id)}
+  assert len(chats) == 2
+  tried = []
+
+  async def stop_times_out(chat_id, db=None, **_kw):
+    tried.append(chat_id)
+    raise asyncio.TimeoutError
+
+  monkeypatch.setattr(chat_module, "_stop_chat_for_locked", stop_times_out)
+  monkeypatch.setattr(registry, "all_alive_chat_ids", lambda: chats)
+  owner = {"Authorization": f"Bearer {owner_token}"}
+  assert client.delete(f"/api/apps/{app.id}", headers=owner).status_code == 204
+  assert set(tried) == chats
+  db.refresh(app)
+  assert app.deleted_at is not None
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_raises_counts_as_not_stopped_and_the_sweep_continues(
+  owner_token, db, monkeypatch
+):
+  from app import chat as chat_module
+  from app.runner_registry import registry
+
+  app = _local_app(db, "notes", _role("read"))
+  _agent_key_for(db, app, role="read")
+  _agent_key_for(db, app, role="read")
+  chats = {c.id for c in db.query(models.Chat).filter_by(created_by_app_id=app.id)}
+  tried = []
+
+  async def first_fails(chat_id, db=None, **_kw):
+    tried.append(chat_id)
+    if len(tried) == 1:
+      raise RuntimeError("writer failed")
+    return chat_module.ChatStopOutcome(True)
+
+  monkeypatch.setattr(chat_module, "_stop_chat_for_locked", first_fails)
+  monkeypatch.setattr(registry, "all_alive_chat_ids", lambda: chats)
+  assert await agent_roles.stop_runs_outside_grant(db, app.id) is False
+  assert set(tried) == chats
+
+
 def test_dropping_an_accepted_role_asks_for_full_access(db):
   app = _local_app(db, "notes", _role("read"))
   app.manifest_url = "https://example.test/notes/mobius.json"
