@@ -2008,16 +2008,15 @@ async def patch_chat(
     # keys actually set on the chat are written, preserving any
     # other keys already in the global file.
     settings_obj = _coerce_agent_settings(chat.agent_settings_json) or {}
+    # Only the owner's own pick in her own chats seeds the next new chat: not
+    # an agent configuring one chat, and not an embedded chat, whose session
+    # may be an app's or a project member's. Model and provider are one
+    # picker choice, so both mirrors below follow this one rule.
+    owners_default_pick = principal.scope != "chat_embed" and is_owner_input_principal(principal)
     # An auto-resume/title/pin-only PATCH must not mirror this chat's old
     # model snapshot back into the global defaults. Only an actual picker
-    # mutation owns that side effect, and only the owner's own pick: an agent
-    # configuring one chat must not rewrite the default for later chats.
-    if (
-      principal.scope != "chat_embed"
-      and is_owner_input_principal(principal)
-      and settings_obj
-      and picker_settings_changed
-    ):
+    # mutation owns that side effect.
+    if owners_default_pick and settings_obj and picker_settings_changed:
       # Model + provider are one picker choice. Persist them in one atomic
       # shared-file update so concurrent chats cannot split the pair.
       mirror_patch = {"provider": chat.provider}
@@ -2034,7 +2033,7 @@ async def patch_chat(
     # PATCH actually represents a picker/provider choice. A title, pin, or
     # auto-resume-only PATCH on a historical chat must not change which
     # provider the next new chat inherits.
-    if is_owner_input_principal(principal) and not body.by_agent and chat.provider:
+    if owners_default_pick and not body.by_agent and chat.provider:
       if target_provider is not None or picker_settings_changed:
         owner = db.query(models.Owner).first()
         if owner is not None:

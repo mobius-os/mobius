@@ -2952,6 +2952,8 @@ async def apply_project_changeset(
     raise HTTPException(status_code=409, detail={
       "code": "move_blocked", "message": f"{exc.path} already exists. Nothing was changed.", "path": exc.path,
     }) from None
+  except project_mutations.AuthorMayNotWrite:
+    raise HTTPException(403, "You can no longer edit this project. Nothing was changed.") from None
   _publish_landed(db, project.id, outcomes)
   return {"txn_id": txn_id, "outcomes": [{
     "path": o.path, "result": o.result, "revision": o.revision,

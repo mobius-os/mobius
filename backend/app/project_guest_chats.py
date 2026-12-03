@@ -47,6 +47,24 @@ _EVENT_CHAT_KEYS = ("chatId", "chat_id", "senderChatId")
 _EVENT_CHAT_LIST_KEYS = ("chatIds", "recipientChatIds")
 
 
+def event_chat_ids(event: dict) -> set[str]:
+  """Every chat id a system event names."""
+  ids = {str(event[key]) for key in _EVENT_CHAT_KEYS if event.get(key)}
+  for key in _EVENT_CHAT_LIST_KEYS:
+    if isinstance(event.get(key), list):
+      ids.update(str(i) for i in event[key])
+  return ids
+
+
+def member_chat_ids(chat_ids: set[str]) -> set[str]:
+  """Which of these chats are members' own, in one query (no session needed)."""
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    return set(db.scalars(select(models.ProjectGuestChat.chat_id).where(
+      models.ProjectGuestChat.chat_id.in_(chat_ids),
+    )))
+
+
 def owner_event(event: dict, is_member) -> dict | None:
   """The system event as the owner's stream may see it: an event about a
   member's chat is dropped, and member chats are left out of a list of chats.

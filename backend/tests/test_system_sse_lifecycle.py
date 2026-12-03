@@ -233,7 +233,7 @@ async def test_system_stream_response_task_cancellation_unsubscribes(
 @pytest.mark.asyncio
 async def test_the_owners_stream_leaves_out_a_members_chats(monkeypatch):
   from app import project_guest_chats
-  monkeypatch.setattr(project_guest_chats, "is_member_chat", lambda chat_id: chat_id == "member-chat")
+  monkeypatch.setattr(project_guest_chats, "member_chat_ids", lambda ids: {i for i in ids if i == "member-chat"})
   broadcast, _db, response = await _build_system_stream(monkeypatch)
   iterator = response.body_iterator
   await iterator.__anext__()

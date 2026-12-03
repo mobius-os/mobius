@@ -90,7 +90,7 @@ class Workspace:
   meta: Path
   agent_name: str
   # Whose edits these are when the chat is a project member's own
-  # (``project_guest_chats.author_of``); otherwise the agent's.
+  # (``project_guest_chats.member_of``); otherwise the agent's.
   author_key: str | None = None
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
   project_cache: project_scan.RevisionCache = field(default_factory=project_scan.RevisionCache)
@@ -719,10 +719,15 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
   if not changes:
     _record_removals(ws, [], approved, [])
     return []
-  _txn, outcomes = await pm.apply_changeset(
-    project_id=ws.project_id, root=ws.root, changes=changes,
-    actor_key=ws.actor_key, display_name=ws.agent_name,
-  )
+  try:
+    _txn, outcomes = await pm.apply_changeset(
+      project_id=ws.project_id, root=ws.root, changes=changes,
+      actor_key=ws.actor_key, display_name=ws.agent_name,
+    )
+  except pm.AuthorMayNotWrite:
+    # A member's chat whose member may no longer edit (demoted or removed
+    # while it ran): their edits stay in this copy, unpublished.
+    return []
   sources = {dest: source for source, dest in renames.items()}
   for outcome in outcomes:
     if outcome.path in sources and outcome.result in (pm.APPLIED, pm.MERGED, pm.CLASH, pm.UNCHANGED):

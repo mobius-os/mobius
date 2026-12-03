@@ -387,3 +387,69 @@ def test_deleting_and_recovering_a_project_tells_the_owner_only_of_her_own_chats
   assert [c["id"] for c in client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()] == [private["id"]]
   again = client.post("/api/chats", headers=auth, json={"id": own})
   assert again.status_code == 200 and again.json()["id"] == own
+
+
+def test_a_demoted_or_removed_members_unpublished_edits_never_land(client, auth, db):
+  from app import agent_workspaces
+  from app.routes.projects import _project_root
+  project, sam_id, sam = _member(client, auth, name="Sam")
+  _p, kim_id, kim = _member(client, auth, name="Kim", project=project)
+  assert client.put(f"/api/projects/{project}/file?path=notes.md", headers=auth,
+                    json={"content": "plan\n", "expected_revision": None}).status_code == 200
+  db.expire_all()
+  root = _project_root(db.get(models.Project, project))
+
+  def workspace(member_headers):
+    ws = asyncio.run(agent_workspaces.prepare(_start(client, project, member_headers)["id"]))
+    assert ws is not None
+    return ws
+
+  sam_ws, kim_ws = workspace(sam), workspace(kim)
+  # Allowed: an editor's assistant publishes, credited to them.
+  (sam_ws.folder / "notes.md").write_text("plan\nsam was here\n")
+  asyncio.run(agent_workspaces.step(sam_ws, take_in=False))
+  assert (root / "notes.md").read_text() == "plan\nsam was here\n"
+
+  # Denied: edits made before a demotion or removal stay in the copy.
+  (sam_ws.folder / "notes.md").write_text("plan\nsam was here\nafter demotion\n")
+  (kim_ws.folder / "notes.md").write_text("plan\nkim after removal\n")
+  assert client.patch(f"/api/projects/{project}/members/{sam_id}", headers=auth, json={"role": "viewer"}).status_code == 200
+  assert client.delete(f"/api/projects/{project}/members/{kim_id}", headers=auth).status_code == 204
+  asyncio.run(agent_workspaces.step(sam_ws, take_in=False))
+  asyncio.run(agent_workspaces.step(kim_ws, take_in=False))
+  assert (root / "notes.md").read_text() == "plan\nsam was here\n"
+  assert (sam_ws.folder / "notes.md").read_text().endswith("after demotion\n")
+  db.expire_all()
+  actors = {row.actor_key for row in db.query(models.ProjectChange).filter_by(project_id=project)}
+  assert f"member:{kim_id}" not in actors
+
+
+def test_a_members_provider_switch_leaves_the_owners_default_alone(client, auth, db, monkeypatch):
+  from app import providers
+  monkeypatch.setattr(providers.CodexProvider, "check_auth", lambda self, d: None)
+  project, _member_id, sam = _member(client, auth)
+  chat = _start(client, project, sam)
+  _session, headers = _open(client, project, chat["id"], sam)
+  db.expire_all()
+  before = db.query(models.Owner).first().provider
+  switched = client.patch(f"/api/chats/{chat['id']}", headers=headers, json={"provider": "codex"})
+  assert switched.status_code == 200, switched.text
+  assert switched.json()["provider"] == "codex"
+  db.expire_all()
+  assert db.query(models.Owner).first().provider == before
+
+
+def test_the_owners_search_never_finds_a_members_chat(client, auth, db):
+  from app import transcript_rows
+  project, _member_id, sam = _member(client, auth)
+  member_chat = _start(client, project, sam)
+  owner_chat = client.post("/api/chats", headers=auth, json={}).json()["id"]
+  for chat_id in (member_chat["id"], owner_chat):
+    chat = db.get(models.Chat, chat_id)
+    transcript_rows.replace_all(db, chat, [{"role": "user", "content": "where do the zucchini go"}])
+    # Even unhidden from the drawer, a member's chat is not the owner's.
+    chat.agent_settings_json = {k: v for k, v in (chat.agent_settings_json or {}).items() if k != "drawer_hidden"}
+  db.commit()
+  found = {row["chat_id"] if "chat_id" in row else row["id"] for row in client.get("/api/chats/search?q=zucchini", headers=auth).json()}
+  assert owner_chat in found
+  assert member_chat["id"] not in found

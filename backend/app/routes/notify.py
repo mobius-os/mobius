@@ -370,13 +370,8 @@ async def stream_system_events(
       return chat_embed_session_is_active(embed_session_id)
 
     # Whether a chat is a member's is fixed when it is created, so each
-    # stream asks once per chat it hears about.
+    # stream asks once per chat it hears about, off the event loop.
     member_chats: dict[str, bool] = {}
-
-    def is_member_chat(chat_id: str) -> bool:
-      if chat_id not in member_chats:
-        member_chats[chat_id] = project_guest_chats.is_member_chat(chat_id)
-      return member_chats[chat_id]
 
     try:
       # Hello so the client knows the connection is live before any
@@ -401,7 +396,11 @@ async def stream_system_events(
           if str(event.get("chatId") or "") != embedded_chat_id:
             continue
         else:
-          event = project_guest_chats.owner_event(event, is_member_chat)
+          unknown = project_guest_chats.event_chat_ids(event) - member_chats.keys()
+          if unknown:
+            members = await asyncio.to_thread(project_guest_chats.member_chat_ids, unknown)
+            member_chats.update({chat_id: chat_id in members for chat_id in unknown})
+          event = project_guest_chats.owner_event(event, member_chats.__getitem__)
           if event is None:
             continue
         yield f"data: {json.dumps(event)}\n\n"
