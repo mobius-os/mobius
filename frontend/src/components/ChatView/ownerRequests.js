@@ -474,13 +474,14 @@ const ASKED_RESULT = /\\?"result\\?"\s*:\s*\\?"(\w+)/
 
 /** Whether the saved reply `msg` asked the owner something: one of its
  * owner_input calls added a request or reworded one (a new revision). */
-export function asksOwner(msg) {
+export function asksOwner(msg, openKeys = null) {
   if (msg?.role !== 'assistant' || !Array.isArray(msg.blocks)) return false
   return msg.blocks.some(block => {
     if (block?.type !== 'tool') return false
     const asked = ownerInputAsked(typeof block.input === 'string' || block.input == null ? block
       : { ...block, input: JSON.stringify(block.input) })
     if (!asked || (asked.op !== 'add' && asked.op !== 'update')) return false
+    if (openKeys && !openKeys.has(asked.key)) return false
     const output = typeof block.output === 'string' ? block.output : JSON.stringify(block.output ?? '')
     const result = output.match(ASKED_RESULT)?.[1]
     if (result) return result === 'created' || result === 'revised'

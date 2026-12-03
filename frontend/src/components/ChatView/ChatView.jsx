@@ -2,7 +2,7 @@ import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import {
-  isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, recordedRestartIds, ownerBlockPlace, ownerRequestsDrawn, ownerRequestsOf, recordPlaces, replyHostAt,
+  asksOwner, isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, recordedRestartIds, ownerBlockPlace, ownerRequestsDrawn, ownerRequestsOf, recordPlaces, replyHostAt,
   restartPressOutcome, withAsked, withOwnerBlock, withRecordsInPlace, withTraces,
 } from './ownerRequests.js'
 import {
@@ -6152,15 +6152,16 @@ export default function ChatView({
     : ownerRunKey ? new Map(ownerRequests.map(request => [String(request?.id), request])) : null
   if (ownerRunBegan.key !== ownerRunKey) setOwnerRunBegan({ key: ownerRunKey, ids: ownerRunIds })
   const ownerRequestsNow = ownerRequestsDrawn(ownerRequests, ownerRunIds)
+  const ownerOpenKeys = ownerRequestsNow.length ? new Set(ownerRequestsNow.map(request => request.key)) : null
   // Where the block of open requests sits (ownerBlockPlace): at rest, after
   // the reply that asked (or the end of the owner's last turn); while a turn
   // runs, where it was before that turn.
   const ownerBlockPlacing = {
     messages: displayedMessages,
     turnStarting,
-    isOwnerMessage: isOwnerUserMessage,
     runningRoot,
     rootOf: assistantReplyRoot,
+    asks: ownerOpenKeys ? msg => asksOwner(msg, ownerOpenKeys) : undefined,
   }
   const ownerBlockNatural = ownerBlockPlace(ownerBlockPlacing)
   // The owner wrote instead of answering on the block: while the turns their

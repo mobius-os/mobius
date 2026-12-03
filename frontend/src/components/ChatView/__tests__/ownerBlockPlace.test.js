@@ -44,6 +44,8 @@ test('a reply asks when its owner_input call added a request or reworded one', (
     input: { op: 'add', key: 'k' }, output: JSON.stringify({ content: [{ type: 'text', text: JSON.stringify({ result: 'created', key: 'k' }) }] }) }] }), true)
   assert.equal(asksOwner({ id: 'a', role: 'assistant', blocks: [{ type: 'tool', tool: 'Bash', input: 'owner_input add', output: '"result":"created"' }] }), false)
   assert.equal(asksOwner(owner('u1')), false)
+  assert.equal(asksOwner(asking('a', 'add', 'created'), new Set(['other'])), false)
+  assert.equal(asksOwner(asking('a', 'add', 'created'), new Set(['tone'])), true)
 })
 
 test('the last asking reply anchors through quiet and owner turns, until a later reply asks', () => {
@@ -53,6 +55,8 @@ test('the last asking reply anchors through quiet and owner turns, until a later
   assert.equal(ownerBlockHome(later, { rootOf, isOwnerMessage }), 1)
   assert.deepEqual(place(later, { isOwnerMessage }), { after: 1 })
   assert.deepEqual(place([...later, asking('h2')], { isOwnerMessage }), { after: 5 })
+  const secondRequest = [...asked, { ...reply('a2'), blocks: [askTool('add', 'created', 'other')] }]
+  assert.deepEqual(place(secondRequest, { asks: msg => asksOwner(msg, new Set(['tone'])) }), { after: 1 }, 'a later withdrawn request cannot move the still-open one')
   assert.deepEqual(place([...asked, owner('u2'), reply('r2:assistant:1')], { turnStarting: true, runningRoot: 'r2', isOwnerMessage }), { after: 1 })
   // Fresh opening before run metadata or a first row is available: the saved ask wins.
   assert.deepEqual(place([...asked, owner('u2'), reply('a2-live')], { turnStarting: true, isOwnerMessage }), { after: 1 })
