@@ -309,7 +309,7 @@ def test_only_an_editing_project_room_offers_the_removal_tools(tmp_path):
   def room(role):
     return ProjectRoom.for_run(
       AgentRole(role, ("ask",), ""), chat_dir=tmp_path / role, scratch=tmp_path / f"s-{role}",
-      storage_dir=tmp_path / f"files-{role}",
+      storage_dir=tmp_path / f"files-{role}", outbox=tmp_path / f"out-{role}",
     )
 
   assert set(DELETION_TOOL_NAMES) <= set(room("edit").control_tools)
