@@ -1236,9 +1236,9 @@ def test_review_stop_cascades_to_running_reviewer(setup, monkeypatch, goal_owned
     with SessionLocal() as other:
       other.get(models.Delegation, delegation_id).cancelled_at = datetime.now(UTC)
       other.commit()
-    return True
+    return delegations_mod._BRANCH_CANCELLED
   monkeypatch.setattr(app.chat, "_stop_chat_for_locked", stopped)
-  monkeypatch.setattr(delegations_mod, "cancel_delegation_execution", cancel_child)
+  monkeypatch.setattr(delegations_mod, "_cancel_branch", cancel_child)
   result = asyncio.run(routes.stop_review(1, row.id, db,
     Principal(owner=parent.owner, app_id=None)))
   assert result["stopped"] is parent_stops

@@ -18,6 +18,7 @@ and reach the next explicit turn through its ordinary context.
 """
 
 import asyncio
+from datetime import timedelta
 
 import pytest
 
@@ -29,6 +30,7 @@ from app.chat_writer import (
 )
 from app.timeutil import now_naive_utc
 from tests.test_delegation_questions import (  # noqa: F401  (schedules is a fixture)
+  PROMPT,
   _answer, _asked, _capture_activity_starts, _commit_answer_without_scheduling,
   _open_question_id, _queued_answers, _seed, _settle, _settled_helper, _status,
   _sweep_idle_queues, _waiting_at_gate, _wake_in_asking_root, schedules,
@@ -673,3 +675,238 @@ def test_an_explicit_cancel_records_no_stop_boundary(client, db, schedules):
 
   assert (_status(db, h1), _status(db, below)) == ("cancelled", "cancelled")
   assert (_boundary(db, h1), _boundary(db, below)) == (None, None)
+
+
+# --- Recovery, first runs and the walk itself ---------------------------------------
+
+
+def _park(db, row, run_id, nonce="approved"):
+  """End ``run_id`` in a due planned-restart park its chat opted into."""
+  chat_mod.discard_starting(row.child_chat_id)
+  remove_broadcast(row.child_chat_id)
+  db.expire_all()
+  run = db.get(models.ChatRun, run_id)
+  run.status = "parked"
+  run.park_reason = "restart"
+  run.restart_nonce = nonce
+  run.parked_until = now_naive_utc() - timedelta(minutes=1)
+  run.ended_at = now_naive_utc()
+  db.commit()
+
+
+def _sweep(db):
+  db.expire_all()
+  return asyncio.run(chat_mod.sweep_reset_parks(db, restart_authorization="approved"))
+
+
+def _held_and_free_grandchildren(client, db, suffix):
+  """Top -> H1 -> H2, stopped; G1 -> G2 under a chat nobody stopped."""
+  h1, _ = _settled_helper(client, db, f"held-{suffix}", "completed")
+  h2 = _seed(db, f"held-{suffix}-leaf", parent_id=h1.child_chat_id, parent_root=f"ask-held-{suffix}")
+  g1, _ = _settled_helper(client, db, f"free-{suffix}", "completed")
+  g2 = _seed(db, f"free-{suffix}-leaf", parent_id=g1.child_chat_id, parent_root=f"ask-free-{suffix}")
+  return h1, h2, g2
+
+
+def test_the_park_sweep_does_not_resume_a_held_helper(client, db, schedules):
+  # H2 outlived the Stop and was then parked by a planned restart; G2 is the
+  # same park under a chat nobody stopped.
+  h1, h2, g2 = _held_and_free_grandchildren(client, db, "park")
+  assert _stop(h1.parent_chat_id) == []
+  _park(db, h2, "ask-held-park-leaf")
+  _park(db, g2, "ask-free-park-leaf")
+  db.expire_all()
+  assert chat_mod.continuation_handoff_for_chat(db, h2.child_chat_id) == {
+    "kind": "recovery", "reason": "delegation_barrier",
+  }
+
+  _sweep(db)
+
+  assert [call["chat_id"] for call in schedules] == [g2.child_chat_id]
+  # The held park is left for a manual Resume, which is a decision.
+  db.expire_all()
+  assert delegations.latest_run(db, h2.child_chat_id).id == "ask-held-park-leaf"
+  assert db.get(models.ChatRun, "ask-held-park-leaf").status == "interrupted"
+  assert delegations.held_at_stop_boundary(db, db.get(models.Delegation, h2.id))
+  assert not delegations.delegation_recovery_allowed(
+    db, child_chat_id=h2.child_chat_id, initiated_by_app_id=None,
+  )
+
+
+def test_the_park_sweep_does_not_reattach_a_held_helpers_committed_successor(
+  client, db, monkeypatch,
+):
+  # Both parks were taken by an earlier sweep whose task creation failed, so
+  # each successor run is committed but has no process. Then H1's chat stops.
+  h1, h2, g2 = _held_and_free_grandchildren(client, db, "orphan")
+  _park(db, h2, "ask-held-orphan-leaf")
+  _park(db, g2, "ask-free-orphan-leaf")
+  scheduled = []
+
+  def schedule(**kwargs):
+    scheduled.append(kwargs["chat_id"])
+    chat_mod.discard_starting(kwargs["chat_id"])
+    return False
+
+  monkeypatch.setattr(chat_mod, "_schedule_continuation", schedule)
+  _sweep(db)
+  assert sorted(scheduled) == sorted([h2.child_chat_id, g2.child_chat_id])
+  successor = {
+    row.id: delegations.latest_run(db, row.child_chat_id).id for row in (h2, g2)
+  }
+  assert all(run_id.startswith(chat_mod._AUTO_RESUME_RUN_PREFIX) for run_id in successor.values())
+
+  assert _stop(h1.parent_chat_id) == []
+  assert _boundary(db, h2) == successor[h2.id]
+  scheduled.clear()
+  monkeypatch.setattr(
+    chat_mod, "_schedule_continuation", lambda **kw: scheduled.append(kw["chat_id"]) or True,
+  )
+  _sweep(db)
+
+  assert scheduled == [g2.child_chat_id]
+  db.expire_all()
+  assert not chat_mod.safe_auto_resume_startup_orphan(
+    db, db.get(models.Chat, h2.child_chat_id), db.get(models.ChatRun, successor[h2.id]),
+  )
+  for row in (h2, g2):
+    chat_mod.discard_starting(row.child_chat_id)
+
+
+def _unstarted(db, suffix, parent, parent_root):
+  """A helper of ``parent`` persisted with its startup intent, before any run."""
+  row = _seed(db, suffix, parent_id=parent.child_chat_id, parent_root=parent_root)
+  db.delete(db.get(models.ChatRun, f"ask-{suffix}"))
+  db.get(models.Delegation, row.id).startup_prompt = PROMPT
+  db.commit()
+  return row
+
+
+def test_a_helper_stopped_before_its_first_run_starts_only_once_its_parent_resumes(
+  client, db, schedules, monkeypatch,
+):
+  # Top -> H1 (settled) -> H3, spawned in H1's turn but not yet started.
+  h1, _ = _settled_helper(client, db, "prerun", "completed")
+  h3 = _unstarted(db, "prerun-child", h1, "ask-prerun")
+  started = []
+
+  async def start_turn(**kwargs):
+    started.append(kwargs["chat_id"])
+    return True
+
+  monkeypatch.setattr("app.chat_start.start_programmatic_chat_turn", start_turn)
+
+  assert _stop(h1.parent_chat_id) == []
+
+  assert _boundary(db, h3) == delegations.STOP_BEFORE_FIRST_RUN
+  assert _status(db, h3) == "starting"
+  db.expire_all()
+  assert chat_mod.programmatic_start_blocker(db, h3.child_chat_id) == "helper_stopped"
+  # Boot and the periodic repair both leave it, and keep its intent.
+  assert asyncio.run(delegations.reconcile_unstarted_delegations()) == 0
+  assert started == []
+  db.expire_all()
+  assert db.get(models.Delegation, h3.id).startup_prompt == PROMPT
+
+  # Resuming H1 (a follow-up starts a newer run) releases what it started.
+  _recovered(db, h1, "prerun-followup", "ask-prerun", "manual")
+  assert asyncio.run(delegations.reconcile_unstarted_delegations()) == 1
+  assert started == [h3.child_chat_id]
+
+
+def test_a_helper_started_below_a_running_helper_after_the_stop_is_not_held(
+  client, db, schedules, monkeypatch,
+):
+  # Top -> H1 (settled) -> H2, still running its own turn after the Stop,
+  # which then starts H4.
+  h1, _ = _settled_helper(client, db, "after", "completed")
+  h2 = _seed(db, "after-leaf", parent_id=h1.child_chat_id, parent_root="ask-after")
+  assert _stop(h1.parent_chat_id) == []
+  h4 = _unstarted(db, "after-new", h2, "ask-after-leaf")
+  started = []
+
+  async def start_turn(**kwargs):
+    started.append(kwargs["chat_id"])
+    return True
+
+  db.expire_all()
+  assert asyncio.run(delegations.ensure_delegation_started(
+    db, db.get(models.Delegation, h4.id), start_turn=start_turn,
+  )) is True
+  assert started == [h4.child_chat_id]
+  assert _boundary(db, h4) is None
+
+
+def test_a_nested_branch_that_does_not_stop_still_lets_its_siblings_stop(
+  client, db, schedules, monkeypatch,
+):
+  # Top -> W (working) -> A (working, its provider will not stop in time),
+  # B (working) and C (finished). A comes first.
+  w = _seed(db, "nest")
+  a = _seed(db, "nest-a", parent_id=w.child_chat_id, parent_root="ask-nest")
+  b = _seed(db, "nest-b", parent_id=w.child_chat_id, parent_root="ask-nest")
+  c = _finished_child(db, "nest-c", w, "ask-nest")
+  real_stop = chat_mod._stop_chat_for_locked
+
+  async def a_still_draining(chat_id, *args, **kwargs):
+    if chat_id == a.child_chat_id:
+      return chat_mod.ChatStopOutcome(False)
+    return await real_stop(chat_id, *args, **kwargs)
+
+  monkeypatch.setattr(chat_mod, "_stop_chat_for_locked", a_still_draining)
+  monkeypatch.setattr(chat_mod, "is_chat_running", lambda chat_id: chat_id == a.child_chat_id)
+
+  # W is not quiescent, so it is neither cancelled nor listed.
+  assert _stop(w.parent_chat_id) == []
+
+  assert [_status(db, row) for row in (w, a, b, c)] == [
+    "running", "running", "cancelled", "completed",
+  ]
+  assert [_boundary(db, row) for row in (w, a)] == ["ask-nest", "ask-nest-a"]
+  assert _boundary(db, b) == "ask-nest-b"
+  assert _boundary(db, c) == "ask-nest-c"
+
+
+def test_a_direct_helper_that_finishes_while_a_sibling_drains_is_not_reported_cancelled(
+  client, db, schedules, monkeypatch,
+):
+  # Top -> H1, H2, both working when the owner stops the top chat. H2's turn
+  # ends on its own while H1 is being stopped.
+  h1 = _seed(db, "drain-first")
+  h2 = _seed(db, "drain-second", parent_id=h1.parent_chat_id, parent_root=h1.parent_root_run_id)
+  real_finish = chat_mod._finish_run
+
+  async def h2_finishes_meanwhile(chat_id, *args, **kwargs):
+    if chat_id == h1.child_chat_id:
+      _settle(db, h2.child_chat_id, "ask-drain-second", text="Done on my own.")
+    return await real_finish(chat_id, *args, **kwargs)
+
+  monkeypatch.setattr(chat_mod, "_finish_run", h2_finishes_meanwhile)
+
+  assert _stop(h1.parent_chat_id) == [h1.id]
+
+  assert (_status(db, h1), _status(db, h2)) == ("cancelled", "completed")
+  assert db.get(models.Delegation, h2.id).cancelled_at is None
+  assert _boundary(db, h2) == "ask-drain-second"
+
+
+def test_an_explicit_retry_still_resumes_a_held_parked_helper(client, db, schedules):
+  h1, h2, _g2 = _held_and_free_grandchildren(client, db, "retry")
+  assert _stop(h1.parent_chat_id) == []
+  _park(db, h2, "ask-held-retry-leaf")
+  run = db.get(models.ChatRun, "ask-held-retry-leaf")
+  run.park_reason = "usage_limit"
+  run.parked_until = now_naive_utc() + timedelta(hours=1)
+  db.commit()
+
+  # Nothing automatic takes it; the parent's or owner's retry does.
+  assert not delegations.delegation_recovery_allowed(
+    db, child_chat_id=h2.child_chat_id, initiated_by_app_id=None,
+  )
+  assert asyncio.run(delegations.retry_limit_park(
+    db, db.get(models.Delegation, h2.id), run_token="ask-held-retry-leaf",
+  )) is True
+
+  assert [call["chat_id"] for call in schedules] == [h2.child_chat_id]
+  assert _boundary(db, h2) is None
+  chat_mod.discard_starting(h2.child_chat_id)

@@ -655,9 +655,10 @@ class Delegation(Base):
   # reached it. While that run is still the latest, the Stop holds: nothing
   # automatic may start the helper and its result does not wake its parent.
   # An explicit act (the parent's answer, a follow-up, the owner's message)
-  # starts a newer run, so this stops matching; nothing ever clears it. NULL
-  # means no Stop reached the helper, or it had no run to name. See
-  # delegations.held_at_stop_boundary.
+  # starts a newer run, so this stops matching; only an explicit retry of the
+  # same parked attempt clears it. NULL means no Stop reached the helper;
+  # delegations.STOP_BEFORE_FIRST_RUN means it had no run yet and is held with
+  # the helper above it. See delegations.held_at_stop_boundary.
   stop_boundary_run_id = Column(String(64), nullable=True, default=None)
   # Retired: source-attached contribution preparation jobs, started from the
   # chat Changes panel, belonged to the source chat without a ChatRun there.
