@@ -633,6 +633,40 @@ test('a parked same-chat twin cannot overwrite or resurrect the painted owner sn
   assert.equal(storedAnswer(), '', 'unmounting both owners does not resurrect it')
 })
 
+test('a twin that takes ownership cannot write its parked frame before catch-up', async () => {
+  await setup()
+  hook.unmount()
+  const painted = { onSettled: () => {}, current: () => hook.result.current.painted }
+  const parked = { onSettled: () => {}, current: () => hook.result.current.parked }
+  hook = renderHook(active => ({
+    painted: useStreamConnection('a', { transportActive: active, onCatchUpSettled: () => painted.onSettled() }),
+    parked: useStreamConnection('a', { transportActive: !active, onCatchUpSettled: () => parked.onSettled() }),
+  }), true)
+  await attachNewerFrame(painted)
+  hook.result.current.painted.clearStreamItems()
+  assert.equal(storedAnswer(), '')
+
+  // The other world is revealed: the twin owns the chat, but its frame is the
+  // one it parked with, older than the boundary that cleared the cache.
+  hook.rerender(false)
+  assert.equal(text(hook.result.current.parked.streamItems), 'The answer before interruption')
+  assert.equal(storedAnswer(), '', 'the outgoing owner hands off its cleared frame')
+  window.dispatchEvent(new Event('pagehide'))
+  window.dispatchEvent(new Event(BEFORE_SHELL_RELOAD_EVENT))
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  document.visibilityState = 'visible'
+  assert.equal(storedAnswer(), '', 'the parked frame is not authoritative yet')
+
+  // Its own catch-up makes the frame authoritative; lifecycle writes resume.
+  await attachNewerFrame(parked)
+  assert.equal(text(hook.result.current.parked.streamItems), 'Newer live answer')
+  hook.result.current.parked.disconnect()
+  writeStoredStreamSnapshot('a', { items: [], assistantMessageId: null })
+  window.dispatchEvent(new Event('pagehide'))
+  assert.equal(storedAnswer(), 'Newer live answer', 'the caught-up owner persists again')
+})
+
 test('an owner that is hidden hands its newest frame to storage and keeps it', async () => {
   const owner = { onSettled: () => {}, current: () => hook.result.current }
   await setup({ onCatchUpSettled: () => owner.onSettled() })

@@ -441,8 +441,16 @@ export default function useStreamConnection(chatId, {
   // retain a hidden twin of the same chat in the other workspace world; its
   // frozen frame would overwrite the live owner's newer one, or bring back a
   // turn the live owner's terminal boundary already cleared.
+  //
+  // Ownership alone is not enough: a twin that becomes painted still shows the
+  // frame it parked with, which may predate a boundary the previous owner
+  // already cleared. Its frame becomes authoritative again only once its own
+  // catch-up, terminal reconcile or stream retirement replaces it.
+  const frameAuthoritativeRef = useRef(transportActive)
   const persistLatestStreamSnapshot = useCallback(() => {
-    if (transportActiveRef.current) writeLatestStreamSnapshot()
+    if (transportActiveRef.current && frameAuthoritativeRef.current) {
+      writeLatestStreamSnapshot()
+    }
   }, [writeLatestStreamSnapshot])
   // Being hidden is this owner's last frame as the live owner, so hand it to
   // the cache now. A passive effect runs after ChatView's activation cleanup
@@ -451,7 +459,10 @@ export default function useStreamConnection(chatId, {
   useEffect(() => {
     const wasActive = wasTransportActiveRef.current
     wasTransportActiveRef.current = transportActive
-    if (wasActive && !transportActive) writeLatestStreamSnapshot()
+    if (wasActive && !transportActive) {
+      if (frameAuthoritativeRef.current) writeLatestStreamSnapshot()
+      frameAuthoritativeRef.current = false
+    }
   }, [transportActive, writeLatestStreamSnapshot])
 
   // Tracks setTimeout handles for reconnect attempts so unmount can
@@ -741,6 +752,8 @@ export default function useStreamConnection(chatId, {
   useEffect(() => {
     activeStreamChatIdRef.current = chatId
     const stored = readStoredStreamSnapshot(chatId)
+    // A frame read straight from the cache is only as current as the cache.
+    frameAuthoritativeRef.current = transportActiveRef.current
     latestItemsRef.current = stored.items
     lastGoodItemsRef.current = stored.items
     latestAssistantMessageIdRef.current = stored.assistantMessageId
@@ -926,6 +939,7 @@ export default function useStreamConnection(chatId, {
             onReconciled: (runtime) => {
               if (!isCurrent()) return
               reconciled = true
+              frameAuthoritativeRef.current = true
               abortRef.current = null
               wantsReconnectRef.current = runtime.running && !runtime.pendingQuestionId
               clearStoredStreamSnapshot(activeStreamChatIdRef.current)
@@ -1016,6 +1030,7 @@ export default function useStreamConnection(chatId, {
           _setStreamItems([])
         }
         setStreamAssistantMessageId(catchUpAssistantMessageId)
+        frameAuthoritativeRef.current = true
         catchUpItems = []
         isCatchUp = false
         catchUpStartedRef.current = false
@@ -2196,6 +2211,7 @@ export default function useStreamConnection(chatId, {
   // message that flashes and disappears.
   function clearStreamItems() {
     clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+    frameAuthoritativeRef.current = transportActiveRef.current
     // Semantic boundary: ChatView just copied the stream into `messages`
     // or retired the turn. Do not keep the last-good fallback alive, or a
     // later reconnect can restore already-promoted assistant text below a
