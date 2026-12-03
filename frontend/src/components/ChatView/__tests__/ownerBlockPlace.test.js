@@ -197,6 +197,15 @@ test('an owner message folds at the ask; a helper turn does not, and focus never
   assert.deepEqual(aside(asked, { ownerQueued: true }), { stepped: true, place: { after: 1 } })
 })
 
+test('queued and steered owner messages fold the block, but answer records and quiet carriers do not', () => {
+  const asked = [owner('u1'), asking('a1')]
+  const running = [...asked, wait('w'), reply('r2:assistant:1')]
+  assert.deepEqual(aside(running, { runningRoot: 'r2', ownerQueued: true }), { stepped: true, place: { after: 1 } })
+  assert.deepEqual(aside([...running, owner('steer'), reply('r2:assistant:2')], { runningRoot: 'r2' }), { stepped: true, place: { after: 1 } })
+  assert.deepEqual(aside(running, { runningRoot: 'r2' }), { stepped: false, place: { after: 1 } })
+  assert.deepEqual(aside([...asked, record('answer'), reply('r2:assistant:1')], { runningRoot: 'r2' }), { stepped: false, place: { after: 2 } })
+})
+
 test('only the owner’s own pending messages count', () => {
   assert.equal(isOwnerPendingMessage({ role: 'user', content: 'hi', cid: 'c1', queued: true }), true)
   for (const row of [
