@@ -3357,22 +3357,16 @@
   --brain-context: light-dark(#c65e43, #ff9879);
 }
 
-.chat__brain-usage {
+.chat__plus.chat__brain-usage {
   align-self: flex-end;
   color: var(--shell-secondary-ink);
-}
-@media (hover: hover) {
-  .chat__brain-usage:hover { color: light-dark(var(--text), white); }
-}
-.chat__brain-usage:focus-visible {
-  color: light-dark(var(--text), white);
 }
 .chat__brain-usage:focus { outline: none; }
 .chat__brain-usage:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat__plus.chat__brain-usage.chat__plus--active {
   background-color: color-mix(in srgb, var(--surface-2) 82%, transparent) !important;
   border-color: var(--accent);
-  color: var(--text);
+  color: var(--shell-secondary-ink);
 }
 
 /* ── Composer popover (Attach + Model picker) ────────── */
