@@ -1927,10 +1927,12 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0113_live_copy_columns",
     "0114_autopilot_owner_choices",
     "0115_owner_block_projection",
+    "0116_chat_embed_member_grants",
+    "0117_chat_agent_access",
     "0116_delegation_stop_boundary",
+    "0117_delegation_stop_resume",
   ]
   assert second == first
-
 
 
 @pytest.mark.parametrize("start", ["fresh", "schema_0013"])
@@ -1949,16 +1951,18 @@ def test_delegation_stop_boundary_exists_after_fresh_and_frozen_upgrade(tmp_path
   models.Base.metadata.create_all(bind=eng)
   run_migrations(eng)
   migrations._add_delegation_stop_boundary(eng)  # Idempotent on a crash retry.
+  migrations._add_delegation_stop_resume(eng)
 
-  assert "0116_delegation_stop_boundary" in {
+  assert {"0116_delegation_stop_boundary", "0117_delegation_stop_resume"} <= {
     row["version"] for row in schema_migration_history(eng)
   }
   assert migrations.mapped_schema_gaps(eng) == []
   columns = {
     column["name"]: column for column in inspect(eng).get_columns("delegations")
   }
-  assert columns["stop_boundary_run_id"]["nullable"] is True
-  assert columns["stop_boundary_run_id"]["default"] is None
+  for name in ("stop_boundary_run_id", "stop_resume_question_id"):
+    assert columns[name]["nullable"] is True
+    assert columns[name]["default"] is None
   eng.dispose()
 
 

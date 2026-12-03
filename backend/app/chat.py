@@ -604,10 +604,11 @@ def programmatic_start_blocker(
     return "manual_resume"
   # A parent's Stop holds a helper until someone resumes it. The parent's
   # answer to the helper's question is that resume, and the only one that
-  # arrives through this gate; it passes this hold and no other.
+  # arrives through this gate (directly, or queued after the Stop and started
+  # by the idle sweep); it passes this hold and no other.
   if not explicit_helper_answer:
-    from app.delegations import chat_held_at_stop_boundary
-    if chat_held_at_stop_boundary(db, chat_id):
+    from app.delegations import chat_stop_hold
+    if chat_stop_hold(db, chat_id) is not None:
       return "helper_stopped"
   return None
 
@@ -767,6 +768,8 @@ async def _finish_run_strict(
   run_token: str = "",
   terminal_status: str = "completed",
   end_reason: str | None = None,
+  *,
+  only_if_running: bool = False,
 ) -> None:
   """Strict terminal variant of `_finish_run`: surfaces a failed ack.
 
@@ -783,7 +786,8 @@ async def _finish_run_strict(
   No-op (no raise) when there's no chat_id — nothing to finish.
 
   `run_token` (when given) is the ending run's identity. Tokenless finishes are
-  reserved for lifecycle cleanup.
+  reserved for lifecycle cleanup. ``only_if_running`` closes the run only
+  while its row is still running (see `FinishRun`).
   """
   if not chat_id:
     return
@@ -793,6 +797,7 @@ async def _finish_run_strict(
       run_token=run_token,
       terminal_status=terminal_status,
       end_reason=end_reason,
+      only_if_running=only_if_running,
     )
   )
   await _await_ack(ack)
@@ -1339,6 +1344,11 @@ def notify_after_reconcile(db: Session, reconciled: list[str]) -> str | None:
   (the resumable note is already durable in the transcript regardless). Returns
   the notification id, or None when there was nothing to notify.
   """
+  # A project member's own chat is theirs to resume, not the owner's.
+  member_chats = {chat_id for (chat_id,) in db.query(models.ProjectGuestChat.chat_id).filter(
+    models.ProjectGuestChat.chat_id.in_(reconciled),
+  )} if reconciled else set()
+  reconciled = [chat_id for chat_id in reconciled if chat_id not in member_chats]
   if not reconciled:
     return None
   owner = db.query(models.Owner).first()
@@ -1493,6 +1503,25 @@ async def sweep_wedged_runs(db: Session) -> list[str]:
 _IDLE_PENDING_MIN_AGE_SECS = 120.0
 
 
+def _idle_queue_admission(
+  db: Session, chat_id: str, pending: list[dict], now_ms: int,
+) -> list[dict] | None:
+  """The queued rows the idle sweep may start now, or None.
+
+  The terminal drain's rule (``admitted_under_stop_hold``): while a parent's
+  Stop holds this helper, only the parent's answer accepted after that Stop,
+  which passes that hold and no other.
+  """
+  from app.delegations import admitted_under_stop_hold, chat_stop_hold
+  hold = chat_stop_hold(db, chat_id)
+  rows = admitted_under_stop_hold(pending, hold)
+  if not _pending_head_is_stale(rows, now_ms) or programmatic_start_blocker(
+    db, chat_id, explicit_helper_answer=hold is not None,
+  ):
+    return None
+  return rows
+
+
 def _pending_head_is_stale(
   pending: list[dict], now_ms: int,
 ) -> bool:
@@ -1575,7 +1604,7 @@ async def sweep_idle_pending_chats(db: Session) -> list[str]:
     # sweep_reset_parks (when the chat policy is enabled) or the user's own
     # next send. A terminal-looking queue alone cannot distinguish "crashed
     # drain" from "parked on purpose".
-    if programmatic_start_blocker(db, chat_id):
+    if _idle_queue_admission(db, chat_id, pending, now_ms) is None:
       continue
     claimed = False
     try:
@@ -1590,23 +1619,28 @@ async def sweep_idle_pending_chats(db: Session) -> list[str]:
             ).first()
             if chat is None:
               continue
-            pending = list(chat.pending_messages or [])
             from app.delegations import queued_answer_held
             from app.run_state import has_running_run
             if (
               has_running_run(db, chat_id)
-              or not _pending_head_is_stale(pending, now_ms)
-              or programmatic_start_blocker(db, chat_id)
-              or queued_answer_held(db, chat_id, pending)
+              or (admitted := _idle_queue_admission(
+                db, chat_id, list(chat.pending_messages or []), now_ms,
+              )) is None
+              or queued_answer_held(db, chat_id, admitted)
               or not mark_starting(chat_id)
             ):
               continue
             claimed = True
             run_token = alloc_run_token()
+            # `promote_pending_messages_locked`, marked as unattended.
+            from app.chat_writer import PromotePending, PromotePendingBlocked
+            result = await _await_ack(get_writer().submit(PromotePending(
+              chat_id=chat_id, run_token=run_token, unattended=True,
+            )))
+            if isinstance(result, PromotePendingBlocked):
+              raise chat_queue.PendingAdmissionBlocksPromotion(result)
             messages, next_user, session_id = (
-              await chat_queue.promote_pending_messages_locked(
-                db, chat_id, run_token,
-              )
+              result["history"], result["promoted"], result["session_id"],
             )
             if next_user is None:
               discard_starting(chat_id)
@@ -2980,6 +3014,8 @@ async def sweep_reset_parks(
       ) -> None:
         try:
           with SessionLocal() as notification_db:
+            if notification_db.get(models.ProjectGuestChat, chat_id) is not None:
+              return  # a project member's own chat; not the owner's to resume
             await push.notify_owner_async(
               notification_db,
               owner_id,
@@ -4588,6 +4624,31 @@ def turn_failure_block(error_text: str) -> dict:
   return {"type": "error", "message": error_text}
 
 
+def _run_parked_for(chat_id: str, run_token: str, park_reason: str) -> bool:
+  """True only when this exact run's row is durably parked for ``park_reason``.
+
+  Read failures count as not parked, so a caller never promises a recheck it
+  cannot confirm.
+  """
+  if not run_token:
+    return False
+  from app.database import SessionLocal
+  try:
+    with SessionLocal() as db:
+      run = db.get(models.ChatRun, run_token)
+      return bool(
+        run is not None
+        and run.chat_id == chat_id
+        and run.status == "parked"
+        and run.park_reason == park_reason
+      )
+  except Exception:
+    _get_logger().warning(
+      "could not confirm park chat_id=%s", chat_id, exc_info=True,
+    )
+    return False
+
+
 def _park_event(
   message: str,
   parked_until: datetime,
@@ -5516,38 +5577,57 @@ async def run_chat(
             parked_until=parked_until,
             park_reason=park_reason,
           ))
-          await _await_ack(ack)
-          recovered = True
-        except Exception:
+          # False without raising: the writer found the run no longer
+          # current and closed only its own row, so nothing was parked.
+          recovered = bool(await _await_ack(ack))
+        except Exception as recovery_error:
+          # A timed-out ack does not mean the park failed: the writer may still
+          # commit it, ahead of the fallback below in its FIFO queue.
           _get_logger().warning(
-            "admission-deferral recovery did not persist chat_id=%s "
-            "(reconciliation will repair)", chat_id, exc_info=True,
+            "admission-deferral recovery %s chat_id=%s",
+            "outcome unknown (writer may still commit)"
+            if isinstance(recovery_error, TimeoutError)
+            else "did not persist (reconciliation will repair)",
+            chat_id, exc_info=True,
           )
-      # Only THIS run may settle the chat's live broadcast. A Stop during the
-      # admission await may have handed the chat to a fresh turn; an unfenced
-      # error/done/mark_completed would cut the successor's stream short — the
-      # stale-terminal-write class fenced in _complete_turn (888551497) but
-      # previously unapplied on this path.
-      still_ours = run_gen is None or current_run_generation(chat_id) == run_gen
-      bc = get_broadcast(chat_id) if chat_id else None
-      if bc is not None and still_ours:
-        bc.publish(dict(pause))
-        _publish_done(bc, chat_id, run_token)
-        bc.mark_completed()
-      if chat_id and still_ours:
-        _publish_chat_run_finished(chat_id)
       if chat_id and not recovered:
         # The durable resumable pause could not persist; fall back to durably
-        # failing the run so it is never stranded 'running'.
+        # failing the run so it is never stranded 'running'. Fail it only while
+        # its row is still running: a park committed after its ack timed out
+        # must stay parked. When a successor already owns the chat, only this
+        # run's own row closes; the successor's chat state is left alone.
         try:
           await _finish_run_strict(
             chat_id, run_token or "", terminal_status="failed",
+            only_if_running=True,
           )
         except Exception:
           _get_logger().warning(
             "admission-deferral FinishRun fallback did not persist chat_id=%s "
             "(reconciliation will repair)", chat_id, exc_info=True,
           )
+        else:
+          # The writer applies commands in order, so once the fallback is
+          # acknowledged the row shows whether a timed-out park committed.
+          recovered = _run_parked_for(chat_id, run_token or "", park_reason)
+      # Only THIS run may settle the chat's live broadcast. A Stop during the
+      # admission await may have handed the chat to a fresh turn; an unfenced
+      # error/done/mark_completed would cut the successor's stream short — the
+      # stale-terminal-write class fenced in _complete_turn (888551497) but
+      # previously unapplied on this path. Promise the scheduled recheck only
+      # for a confirmed park; otherwise nothing will recheck the turn.
+      still_ours = run_gen is None or current_run_generation(chat_id) == run_gen
+      bc = get_broadcast(chat_id) if chat_id else None
+      if bc is not None and still_ours:
+        bc.publish(dict(pause) if recovered else _pause_note(
+          f"This turn could not start because Möbius is short on {park_reason}, "
+          "and its automatic continuation could not be confirmed. Your message "
+          f"is saved; resume it once {park_reason} is available.",
+        ))
+        _publish_done(bc, chat_id, run_token)
+        bc.mark_completed()
+      if chat_id and still_ours:
+        _publish_chat_run_finished(chat_id)
     else:
       # The failure is saved into the transcript, not only broadcast: a live
       # event alone flashes past and reloads as an unanswered message, leaving
@@ -6365,11 +6445,12 @@ async def _run_chat_impl_with_db(
   # A shared project's chats run in the same room (app.project_agent_access).
   room_app = room_role = room_project = None
   if chat_row is not None and chat_row.created_by_app_id is not None:
-    from app.agent_roles import confined_role_for_app, effective_grant, record_run_grant
+    from app.agent_roles import confined_role_for_chat, effective_grant, record_run_grant
     room_app = db.get(models.App, chat_row.created_by_app_id)
-    room_role = confined_role_for_app(room_app)
+    # The chat's own narrower access, if the app started it with one.
+    room_role = confined_role_for_chat(room_app, chat_row)
     # A change of the app's grant stops this run (stop_runs_outside_grant).
-    record_run_grant(chat_id, effective_grant(room_app))
+    record_run_grant(chat_id, effective_grant(room_app, chat_row))
   elif chat_row is not None and chat_row.project_id is not None and run_policy is None:
     from app import project_agent_access
     from app.agent_roles import record_run_grant
@@ -6702,6 +6783,16 @@ async def _run_chat_impl_with_db(
   run_browser = BrowserLineage.of(run_lineage.browser_grant_id)
   require_live(db, run_browser, owner.id)
 
+  from app import project_guest_chats
+  may_start, room_member = project_guest_chats.turn_author(
+    db, chat_id, confined=room_role is not None,
+  )
+  if not may_start:
+    return await _end_turn_before_start(
+      bc, chat_id, run_token, run_gen, db,
+      error_message="This chat can no longer run: its author no longer works in this project.",
+    )
+
   if run_policy is not None and room_role is None:
     # A shared project's agents run in its room (project_agent_access),
     # which cannot start helpers. A helper started while the project was
@@ -6811,11 +6902,12 @@ async def _run_chat_impl_with_db(
   app_room = None
   if room_role is not None:
     from app.agent_roles import Room
-    from app.generated_files import chat_folder
+    from app.generated_files import chat_folder, output_dir
     from app.project_agent_access import ProjectRoom
     app_room = (ProjectRoom if room_project is not None else Room).for_run(
       room_role, chat_dir=chat_folder(settings.data_dir, chat_id),
       scratch=scratch,
+      outbox=output_dir(settings.data_dir, chat_id, create=True),
       # A project's room works on the project's folder.
       storage_dir=Path(app_context_env["PROJECT_ROOT"]) if room_project is not None
       else Path(app_context_env.get("APP_STORAGE_DIR")
@@ -6930,6 +7022,7 @@ async def _run_chat_impl_with_db(
       system_prompt = project_agent_access.system_prompt(
         room_role, project_name=room_project.name, room=app_room,
         context=app_context_block, custom=custom_prompt,
+        member=room_member.display_name if room_member is not None else None,
       )
     elif app_room is not None:
       # Derived from the role every turn, never snapshotted: a role the owner

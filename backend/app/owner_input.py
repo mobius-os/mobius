@@ -46,6 +46,9 @@ def publish_owner_input_changed(
   }
   if question_id is not _QUESTION_ID_UNSET:
     event["questionId"] = question_id
+  from app import project_guest_chats
+  if project_guest_chats.is_member_chat(chat_id):
+    return  # a project member answers in their own chat; the owner never sees it
   get_system_broadcast().publish(event)
 
 
@@ -92,8 +95,8 @@ async def notify_owner_input_card(
 
   with SessionLocal() as db:
     owner_id = db.query(models.Owner.id).scalar()
-    if owner_id is None:
-      return
+    if owner_id is None or db.get(models.ProjectGuestChat, chat_id) is not None:
+      return  # a project member's own chat is not the owner's to answer
     await push.notify_owner_async(
       db,
       owner_id,

@@ -127,6 +127,14 @@ class DelegationIntent:
   title: str | None = None
 
 
+def _parent_agent_access(db, intent: DelegationIntent):
+  """The parent app chat's narrower access, which its helpers inherit."""
+  if intent.app_id is None:
+    return None
+  parent = db.get(models.Chat, intent.parent_chat_id)
+  return getattr(parent, "agent_access", None)
+
+
 # Helper chats created before helpers had titles carry this generated name.
 _UNTITLED_HELPER_CHAT_PREFIX = "Delegation · "
 
@@ -396,6 +404,8 @@ def create_or_attach_delegation(
     auto_resume_on_restart=True,
     auto_resume_on_limit=False,
     created_by_app_id=intent.app_id,
+    # A helper never reaches more than the chat that started it.
+    agent_access=_parent_agent_access(db, intent),
   )
   db.add_all((child, row))
   try:
@@ -1118,9 +1128,11 @@ async def queue_helper_answer(
 
   The answer is the parent's explicit resume. A parent's Stop records its
   hold under this same transition lock, so the hold read here is exact: an
-  answer accepted after that Stop carries its record, and the held helper's
-  drain starts this row (and no older one); an answer accepted before it
-  stays queued with the rest.
+  answer accepted after that Stop is recorded as the helper's resume, and the
+  held helper's unattended start (its drain, or the idle sweep after an
+  interrupt) admits this row and no older one (``admitted_under_stop_hold``).
+  An answer accepted before that Stop, or before a later one, stays queued
+  with the rest.
   """
   from app import chat_queue
   from app.chat_writer import AppendPending, await_ack, get_writer
@@ -1136,10 +1148,10 @@ async def queue_helper_answer(
           or current.status != "running"
         ):
           return False
-        held = db.get(models.Delegation, row.id)
-        resumes = (
-          held.stop_boundary_run_id if held_at_stop_boundary(db, held) else None
-        )
+        held = chat_stop_hold(db, row.child_chat_id)
+        if held is not None:
+          held.stop_resume_question_id = question.id
+          db.commit()
       await await_ack(get_writer().submit(AppendPending(
         chat_id=row.child_chat_id,
         run_token="",
@@ -1152,7 +1164,6 @@ async def queue_helper_answer(
           "continuation_reason": HELPER_ANSWER_REASON,
         },
         initiated_by_app_id=row.app_id,
-        resumes_stop_boundary=resumes,
       )))
       return True
 
@@ -3066,12 +3077,34 @@ def held_at_stop_boundary(db: Session, row: models.Delegation | None) -> bool:
   )
 
 
-def chat_held_at_stop_boundary(db: Session, chat_id: str) -> bool:
-  """Whether this chat is a helper that a parent's Stop still holds."""
-  return held_at_stop_boundary(db, db.query(models.Delegation).filter(
+def chat_stop_hold(db: Session, chat_id: str) -> models.Delegation | None:
+  """The helper row a parent's Stop still holds for this chat, or None."""
+  row = db.query(models.Delegation).filter(
     models.Delegation.child_chat_id == chat_id,
     models.Delegation.stop_boundary_run_id.is_not(None),
-  ).first())
+  ).first()
+  return row if held_at_stop_boundary(db, row) else None
+
+
+def admitted_under_stop_hold(
+  rows: list, held: models.Delegation | None,
+) -> list:
+  """The queued rows an unattended start may admit for this helper.
+
+  The terminal drain and the idle sweep share this rule: with no hold every
+  row; while a parent's Stop holds the helper, only the parent's answer
+  accepted after its latest Stop (``stop_resume_question_id``). The writer
+  claims that answer in the commit that starts it, and a later Stop clears
+  it first (``_record_stop_boundary``), so the two are ordered on the row.
+  """
+  if held is None:
+    return list(rows)
+  from app.continuations import helper_answer_question_id
+  resume = held.stop_resume_question_id
+  return [
+    row for row in rows
+    if resume is not None and helper_answer_question_id(row) == resume
+  ]
 
 
 def _record_stop_boundary(db: Session, row: models.Delegation) -> None:
@@ -3080,10 +3113,19 @@ def _record_stop_boundary(db: Session, row: models.Delegation) -> None:
   The caller holds the helper's transition lock, which every turn start in
   its chat takes, including the first (``ensure_delegation_started``), so that
   run is exact. A helper with no run yet records ``STOP_BEFORE_FIRST_RUN``.
+
+  An answer accepted since an earlier Stop no longer resumes the helper. Its
+  record is cleared in its own commit before the latest run is read: a start
+  that claimed it committed first, so that run is the one recorded here, and
+  any later claim fails. With nothing to clear, a repeated Stop writes
+  nothing.
   """
   from app.run_state import latest_run
   if row.cancelled_at is not None:
     return
+  if row.stop_resume_question_id is not None:
+    row.stop_resume_question_id = None
+    db.commit()
   latest = latest_run(db, row.child_chat_id)
   boundary = latest.id if latest is not None else STOP_BEFORE_FIRST_RUN
   if row.stop_boundary_run_id != boundary:

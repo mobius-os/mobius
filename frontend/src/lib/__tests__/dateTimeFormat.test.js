@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { apiDate, formatDateTime, formatTime, parseApiTimestamp } from '../dateTimeFormat.js'
+import { apiDate, formatDateTime, formatTime, ordinal, parseApiTimestamp } from '../dateTimeFormat.js'
 
 test('shared Möbius dates use ordinal day, short month, year, and 24-hour local time', () => {
   assert.equal(formatDateTime(new Date(2026, 8, 11, 15, 7)), '11th Sep 2026, 15:07')
@@ -38,4 +38,9 @@ test('API timestamps without a zone are UTC, and an explicit zone is kept', () =
   assert.equal(apiDate('2026-09-09T12:00:00').toISOString(), '2026-09-09T12:00:00.000Z')
   assert.equal(apiDate(Date.UTC(2026, 8, 9)).getTime(), Date.UTC(2026, 8, 9))
   assert.equal(apiDate('not a date'), null)
+})
+
+test('day numbers read as ordinals, with 11th to 13th as the exceptions', () => {
+  assert.deepEqual([1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 28].map(ordinal),
+    ['1st', '2nd', '3rd', '4th', '11th', '12th', '13th', '21st', '22nd', '23rd', '28th'])
 })

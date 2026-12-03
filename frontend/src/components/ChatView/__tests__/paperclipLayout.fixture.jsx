@@ -13,6 +13,7 @@ const json = (value, status = 200) => new Response(JSON.stringify(value), {
 const params = new URLSearchParams(location.search)
 const paneCount = Math.max(1, Math.min(3, Number(params.get('panes') || 1)))
 const withHelper = params.get('helper') === '1'
+const withoutRequests = params.get('requests') === '0'
 const now = Date.now()
 const iso = offset => new Date(now - offset).toISOString()
 const CHAT_IDS = ['chat-secret-alpha', 'chat-secret-beta', 'chat-secret-gamma']
@@ -50,7 +51,7 @@ const detail = chatId => {
     ...chats.find(chat => chat.id === chatId), messages, offset: 0, total: messages.length,
     run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null,
     goal: null, handoff: null, pending_messages: [], pending_question_id: null,
-    waits: [], background_helpers: helper(chatId), owner_requests: requestsOf(chatId), running: false,
+    waits: [], background_helpers: helper(chatId), owner_requests: withoutRequests ? [] : requestsOf(chatId), running: false,
   }
 }
 const runtime = chatId => {

@@ -1061,9 +1061,6 @@ class AppendPending(_Command):
   # Answers to open requests (`owner_input_requests.stage_owner_answers`),
   # recorded in the same commit that queues this continuation.
   owner_answers: list | None = None
-  # The Stop record of a held helper that this parent's answer resumes; the
-  # held helper's turn-end drain starts only rows that carry it.
-  resumes_stop_boundary: str | None = None
 
 
 @dataclass
@@ -1163,6 +1160,9 @@ class PromotePending(_Command):
   # the turn, so a refused or empty promotion leaves the queue as it was.
   owner_send: bool = False
   restore_archived: bool = False
+  # The idle sweep: like the terminal drain, an unattended start, so a
+  # parent's Stop hold admits only the answer accepted after that Stop.
+  unattended: bool = False
 
 
 @dataclass
@@ -1389,6 +1389,13 @@ class FinishRun(_Command):
   terminal_status: str = "completed"
   # Why an "interrupted" finish happened (models.RUN_END_REASONS).
   end_reason: str | None = None
+  # Close the exact run only while its row is still 'running', and touch the
+  # shared chat (failure mark, question/assistant owner, project activity,
+  # owner requests) only while that run is still current. The fallback behind
+  # a RecoverWedgedRun park uses this: a park the writer committed late stays
+  # parked, and a park that really failed closes its own row without
+  # disturbing a successor. Stop and deletion keep the default.
+  only_if_running: bool = False
 
 
 @dataclass
@@ -5233,9 +5240,6 @@ class ChatWriterActor:
       new_msg["_browser_grant_id"] = cmd.browser_grant_id
     new_msg.pop("_owner_input_at", None)
     new_msg.pop("_agent_input", None)
-    new_msg.pop("_resumes_stop_boundary", None)
-    if cmd.resumes_stop_boundary:
-      new_msg["_resumes_stop_boundary"] = cmd.resumes_stop_boundary
     _stamp_past_owner_requests(db, cmd.chat_id, new_msg, cmd.owner_input)
     if cmd.owner_input:
       new_msg["_owner_input_at"] = datetime.now(UTC).isoformat()
@@ -5862,27 +5866,21 @@ class ChatWriterActor:
     if activation_wait_id is not None:
       db.rollback()
       return PromotePendingBlocked("activation", wait_id=activation_wait_id)
-    # A parent's Stop holds this helper. Its own turn ending is not a resume:
-    # the drain starts no Goal settlement and no queued row, except the
-    # parent's answer accepted after that Stop (marked with its record by
-    # `queue_helper_answer`). Every other row stays queued for the explicit
-    # act that resumes the helper.
-    held_boundary = None
-    if cmd.ending_run_token and not cmd.owner_send:
-      from app.delegations import held_at_stop_boundary
-      helper = db.query(models.Delegation).filter(
-        models.Delegation.child_chat_id == cmd.chat_id,
-        models.Delegation.stop_boundary_run_id.is_not(None),
-      ).first()
-      if held_at_stop_boundary(db, helper):
-        held_boundary = helper.stop_boundary_run_id
-        if not any(
-          row.get("_resumes_stop_boundary") == held_boundary
-          for row in chat.pending_messages or []
-        ):
-          session_id = chat.session_id
-          db.rollback()
-          return {"history": [], "promoted": None, "session_id": session_id}
+    # A parent's Stop holds this helper. Its own turn ending, or the idle
+    # sweep after an interrupt, is not a resume: nothing starts (no queued
+    # row, no Goal settlement) except the parent's answer accepted after its
+    # latest Stop (`admitted_under_stop_hold`). Every other row stays queued
+    # for the explicit act that resumes the helper.
+    from app.delegations import admitted_under_stop_hold, chat_stop_hold
+    stop_hold = None
+    if (cmd.ending_run_token or cmd.unattended) and not cmd.owner_send:
+      stop_hold = chat_stop_hold(db, cmd.chat_id)
+      if stop_hold is not None and not admitted_under_stop_hold(
+        chat.pending_messages or [], stop_hold,
+      ):
+        session_id = chat.session_id
+        db.rollback()
+        return {"history": [], "promoted": None, "session_id": session_id}
     pending = list(chat.pending_messages or [])
     # `/goal clear` and a retired automatic-Goal control are never runnable.
     from app.continuations import is_retired_goal_handoff
@@ -5928,15 +5926,12 @@ class ChatWriterActor:
     # only unheld rows run, unless this is the owner's empty Send.
     if cmd.owner_send:
       runnable = release_holds(runnable, datetime.now(UTC).isoformat())
-    pool = [row for row in runnable if not row.get("held")]
-    if held_boundary is not None:
-      pool = [
-        row for row in pool
-        if row.get("_resumes_stop_boundary") == held_boundary
-      ]
+    pool = admitted_under_stop_hold(
+      [row for row in runnable if not row.get("held")], stop_hold,
+    )
     if not pool:
       settlement = (
-        self._settle_unhanded_goal(db, chat, cmd) if held_boundary is None
+        self._settle_unhanded_goal(db, chat, cmd) if stop_hold is None
         else None
       )
       if settlement is not None:
@@ -5944,6 +5939,22 @@ class ChatWriterActor:
       if (retired_control or rejected_changed) and not _commit_or_rollback(db):
         raise _PersistFailed("PromotePending could not retire stale control")
       return {"history": [], "promoted": None, "session_id": chat.session_id}
+    if stop_hold is not None:
+      # Claim the answer's resume in this commit. A later Stop clears it in
+      # its own commit first, so one of the two wins on the row: a lost claim
+      # starts nothing, and a won one is the run that Stop then records.
+      claimed = db.query(models.Delegation).filter(
+        models.Delegation.id == stop_hold.id,
+        models.Delegation.stop_resume_question_id
+        == stop_hold.stop_resume_question_id,
+      ).update(
+        {models.Delegation.stop_resume_question_id: None},
+        synchronize_session=False,
+      )
+      if not claimed:
+        session_id = chat.session_id
+        db.rollback()
+        return {"history": [], "promoted": None, "session_id": session_id}
     existing = transcript_rows.read_all(db, chat)
     from app.continuations import (
       continuation_reason,
@@ -5979,7 +5990,6 @@ class ChatWriterActor:
     agent_pending.pop("_owner_input_at", None)
     agent_pending.pop("_agent_input", None)
     agent_pending.pop("_past_request_card", None)
-    agent_pending.pop("_resumes_stop_boundary", None)
     durable_run_token = (
       product_result_run_token(cmd.chat_id, agent_pending) or cmd.run_token
     )
@@ -6599,23 +6609,34 @@ class ChatWriterActor:
       raise _PersistFailed(
         f"invalid terminal ChatRun status: {cmd.terminal_status!r}"
       )
+    if cmd.only_if_running and not cmd.run_token:
+      raise _PersistFailed("FinishRun only_if_running requires a run token")
 
     owner = self._run_token_owner.get(cmd.chat_id)
     run = None
     run_changed = False
+    # Whether this finish may change state shared with a successor turn.
+    touches_chat = True
     if cmd.run_token:
       run = db.query(ChatRun).filter(
         ChatRun.id == cmd.run_token,
         ChatRun.chat_id == cmd.chat_id,
       ).first()
-      if run is not None and run.status in models.NONTERMINAL_RUN_STATUSES:
+      if cmd.only_if_running:
+        can_finish = run is not None and run.status == "running"
+        touches_chat = self._run_is_current(db, run, owner, cmd.run_token)
+      else:
+        can_finish = (
+          run is not None and run.status in models.NONTERMINAL_RUN_STATUSES
+        )
+      if can_finish:
         run.status = cmd.terminal_status
         if cmd.terminal_status == "interrupted":
           run.end_reason = cmd.end_reason
         run.ended_at = datetime.now(UTC)
         run.restart_nonce = None
         run_changed = True
-        if cmd.terminal_status == "failed":
+        if cmd.terminal_status == "failed" and touches_chat:
           from app.chat_failure_activity import mark_failed
           mark_failed(
             db,
@@ -6632,7 +6653,7 @@ class ChatWriterActor:
     # closed that exact run. Otherwise a delayed FinishRun from predecessor A
     # could erase successor B's question/assistant owner. Tokenless lifecycle
     # cleanup intentionally retires all work, including on a soft-deleted row.
-    should_retire_surface = not cmd.run_token or run_changed
+    should_retire_surface = not cmd.run_token or (run_changed and touches_chat)
     if should_retire_surface:
       from app.models import Chat, ProjectWorkClaim
       from app.project_activity import append_project_change
@@ -6722,7 +6743,13 @@ class ChatWriterActor:
           display_name=chat.title or "Project agent",
         )
         changed = True
-    if run_changed and chat is not None and chat.deleted_at is None and chat.pending_question_id is None:
+    if (
+      should_retire_surface
+      and run_changed
+      and chat is not None
+      and chat.deleted_at is None
+      and chat.pending_question_id is None
+    ):
       from app.owner_input_requests import stage_shown, restart_requirement_for_recovery
       try:
         # A broken projection must not roll back the terminal run itself.
@@ -6760,20 +6787,12 @@ class ChatWriterActor:
       raise _PersistFailed("parked RecoverWedgedRun cannot be failed")
 
     owner = self._run_token_owner.get(cmd.chat_id)
-    owner_is_ours = not (
-      cmd.run_token and owner is not None and owner != cmd.run_token
-    )
     changed = False
     run = db.query(ChatRun).filter(
       ChatRun.id == cmd.run_token,
       ChatRun.chat_id == cmd.chat_id,
     ).first()
-    run_is_current = bool(
-      run is not None
-      and run.status == "running"
-      and owner_is_ours
-      and self._run_is_latest(db, run)
-    )
+    run_is_current = self._run_is_current(db, run, owner, cmd.run_token)
     parks = cmd.parked_until is not None and run_is_current
     if run is not None and run.status == "running":
       if parks:
@@ -7101,6 +7120,16 @@ class ChatWriterActor:
   def _run_is_latest(db, run) -> bool:
     from app.run_state import run_is_latest
     return run_is_latest(db, run)
+
+  def _run_is_current(self, db, run, owner, run_token: str) -> bool:
+    """True while ``run`` is still running, latest, and not fenced by another
+    run's in-process owner token."""
+    return bool(
+      run is not None
+      and run.status == "running"
+      and not (run_token and owner is not None and owner != run_token)
+      and self._run_is_latest(db, run)
+    )
 
   @staticmethod
   def _commit_snapshot(db, snapshot: dict):
@@ -7659,7 +7688,6 @@ def _pending_messages_for_transcript(
     msg.pop("_owner_authored", None)
     msg.pop("_owner_input_at", None)
     msg.pop("_agent_input", None)
-    msg.pop("_resumes_stop_boundary", None)
     msg.pop("held", None)
     # Preserve an explicit cid, or stamp the legacy fallback before changing
     # ts so queue identity stays byte-identical across promotion.

@@ -1035,11 +1035,222 @@ def test_a_held_helper_runs_the_answer_given_after_the_stop_and_keeps_older_rows
   # older row stays queued, and the answer's run lifts the hold.
   assert disposition is TerminalDisposition.CONTINUATION_PROMOTED
   assert next_user["_consumed_cids"] == [answer_cid]
-  assert "_resumes_stop_boundary" not in next_user
   assert queued == [f"note-{suffix}"]
   assert db.get(models.ChatRun, question.answer_run_id).status == "running"
-  transcript = transcript_rows.history(db.get(models.Chat, h2.child_chat_id))
-  assert not any("_resumes_stop_boundary" in message for message in transcript)
+  # The run claimed the answer's resume in the commit that started it.
+  assert _resume(db, h2) is None
+  assert chat_mod.programmatic_start_blocker(db, h2.child_chat_id) is None
+  chat_mod.discard_starting(h2.child_chat_id)
+
+
+def _held_and_answered(client, owner_token, db, suffix):
+  """Top -> H1 (settled) -> H2, held by the top's Stop while it runs in its
+  asking root, with an older row queued and then the parent's answer."""
+  h1, _ = _settled_helper(client, db, suffix, "completed")
+  h2, question_id = _asked(
+    client, owner_token, db, f"{suffix}-leaf",
+    parent_id=h1.child_chat_id, parent_root=f"ask-{suffix}",
+  )
+  question = db.get(models.DelegationQuestion, question_id)
+  wake = f"{suffix}-wake"
+  _wake_in_asking_root(db, h2, wake, question.root_run_id)
+  _queue_note(db, h2, f"note-{suffix}")
+  assert _stop(h1.parent_chat_id) == []
+  response = _answer(client, owner_token, h2, "Use sqlite.", question_id)
+  assert response.status_code == 202, response.text
+  assert response.json()["answer_queued"] is True
+  assert _resume(db, h2) == question_id
+  return h1, h2, question, wake
+
+
+def _resume(db, row):
+  db.expire_all()
+  return db.get(models.Delegation, row.id).stop_resume_question_id
+
+
+def _queue(db, row):
+  db.expire_all()
+  chat = db.get(models.Chat, row.child_chat_id)
+  return chat.pending_messages or [], chat.pending_revision
+
+
+async def _stop_while_the_drain_waits_on_the_writer(chat_id, ending, parent_chat_id):
+  """The held helper's drain has submitted its admission; the writer has not
+  run it when the parent's Stop arrives, and runs it only after the Stop
+  returned."""
+  from app.chat_writer import Barrier, PromotePending
+  writer = get_writer()
+  writer.pause_for_test()
+  # The consumer passes its gate once more; this lets it reach the gate.
+  writer.submit(Barrier()).result(timeout=5)
+  try:
+    drain = asyncio.create_task(chat_mod._drain_and_release(
+      None, chat_id, None, f"next-{ending}",
+      ending_run_token=ending, ending_status="completed",
+    ))
+    for _ in range(500):
+      if any(isinstance(cmd, PromotePending) for cmd in list(writer._q.queue)):
+        break
+      await asyncio.sleep(0.01)
+    else:
+      raise AssertionError("the drain never submitted its admission")
+    stopped = await delegations.stop_helpers_under(parent_chat_id)
+    assert not drain.done()
+  finally:
+    writer.resume_for_test()
+  next_user, _messages, _session, disposition = await drain
+  return stopped, next_user, disposition
+
+
+@pytest.mark.parametrize("writer", ["ready", "delayed"])
+def test_a_stop_after_the_answer_withdraws_its_resume_and_keeps_every_row(
+  client, owner_token, db, schedules, writer,
+):
+  h1, h2, question, wake = _held_and_answered(
+    client, owner_token, db, f"restopped-{writer}",
+  )
+  answer_cid = delegations.helper_answer_continuation_id(question.id)
+  note = f"note-restopped-{writer}"
+  _reply(db, h2, wake, "Still waiting.")
+
+  if writer == "delayed":
+    # The drain's admission is already in the writer's queue when the Stop
+    # arrives, and the writer runs it only after the Stop returned. The
+    # Stop needs no writer, and the admission it overtook starts nothing.
+    stopped, next_user, disposition = asyncio.run(
+      _stop_while_the_drain_waits_on_the_writer(
+        h2.child_chat_id, wake, h1.parent_chat_id,
+      ),
+    )
+    assert stopped == []
+  else:
+    # A second Stop before the answer started: it is no resume any more.
+    assert _stop(h1.parent_chat_id) == []
+    assert _resume(db, h2) is None
+    rows, revision = _queue(db, h2)
+    assert [row["cid"] for row in rows] == [note, answer_cid]
+    # Stopping again with nothing authorized in between changes nothing.
+    assert _stop(h1.parent_chat_id) == []
+    assert _queue(db, h2) == (rows, revision)
+    next_user, disposition = _drain(h2.child_chat_id, wake)
+
+  assert next_user is None
+  assert disposition is TerminalDisposition.EMPTY_TERMINAL_CLEARED
+  assert schedules == []
+  assert _boundary(db, h2) == wake
+  assert _resume(db, h2) is None
+  assert [row["cid"] for row in _queue(db, h2)[0]] == [note, answer_cid]
+  assert db.get(models.ChatRun, question.answer_run_id) is None
+  assert chat_mod.programmatic_start_blocker(db, h2.child_chat_id) == "helper_stopped"
+
+
+def test_a_stop_after_the_answer_started_records_that_run(
+  client, owner_token, db, schedules,
+):
+  # The admission commits first: the answer's run is the one the Stop holds.
+  h1, h2, question, wake = _held_and_answered(client, owner_token, db, "started")
+  _reply(db, h2, wake, "Still waiting.")
+  next_user, disposition = _drain(h2.child_chat_id, wake)
+  assert disposition is TerminalDisposition.CONTINUATION_PROMOTED
+  assert _resume(db, h2) is None
+
+  assert _stop(h1.parent_chat_id) == []
+
+  assert _boundary(db, h2) == question.answer_run_id
+  assert [row["cid"] for row in _queue(db, h2)[0]] == ["note-started"]
+  chat_mod.discard_starting(h2.child_chat_id)
+
+
+def _provider_admitted(chat_id, run_token):
+  """The durable gate every provider entry crosses (`AdmitProviderExecution`)."""
+  from app.chat_writer import AdmitProviderExecution
+  try:
+    get_writer().submit(AdmitProviderExecution(
+      chat_id=chat_id, run_token=run_token,
+    )).result(timeout=5)
+  except Exception:
+    return False
+  return True
+
+
+def test_a_stop_after_the_answer_claimed_its_run_keeps_it_from_its_provider(
+  client, owner_token, db, schedules,
+):
+  h1, h2, question, wake = _held_and_answered(client, owner_token, db, "claimed")
+  # The drain claims the answer and commits its run; nothing has launched it.
+  _reply(db, h2, wake, "Still waiting.")
+  next_user, disposition = _drain(h2.child_chat_id, wake)
+  assert disposition is TerminalDisposition.CONTINUATION_PROMOTED
+  answer_run = next_user["_run_token"]
+  assert answer_run == question.answer_run_id
+
+  # A Stop of H1 now reaches H2 as a working direct helper: it is cancelled
+  # and reported, and the launch that follows finds no run it may enter.
+  assert _stop(h1.child_chat_id) == [h2.id]
+
+  db.expire_all()
+  run = db.get(models.ChatRun, answer_run)
+  assert run.status == "stopped"
+  assert run.provider_execution_admitted is False
+  assert not _provider_admitted(h2.child_chat_id, answer_run)
+  assert schedules == []
+
+
+def test_top_stop_keeps_a_claimed_nested_answer_outside_its_cancellation_scope(
+  client, owner_token, db, schedules,
+):
+  h1, h2, question, wake = _held_and_answered(client, owner_token, db, "nested-claim")
+  _reply(db, h2, wake, "Still waiting.")
+  next_user, disposition = _drain(h2.child_chat_id, wake)
+  assert disposition is TerminalDisposition.CONTINUATION_PROMOTED
+  answer_run = next_user["_run_token"]
+  assert answer_run == question.answer_run_id
+
+  # H1 settled before the top chat stopped. Stop records a hold through H1,
+  # but it has never cancelled an already-claimed H2 run below that helper.
+  assert _stop(h1.parent_chat_id) == []
+  db.expire_all()
+  run = db.get(models.ChatRun, answer_run)
+  assert run.status == "running"
+  assert run.provider_execution_admitted is False
+  assert _provider_admitted(h2.child_chat_id, answer_run)
+
+
+@pytest.mark.parametrize("hold", [None, "restart", "restopped"])
+def test_the_idle_sweep_after_an_interrupt_runs_only_the_answer_given_after_the_stop(
+  client, owner_token, db, schedules, monkeypatch, hold,
+):
+  suffix = f"swept-{hold}"
+  h1, h2, question, wake = _held_and_answered(client, owner_token, db, suffix)
+  answer_cid = delegations.helper_answer_continuation_id(question.id)
+  # The turn ends without its drain (a crash); boot leaves the queue alone.
+  chat_mod.discard_starting(h2.child_chat_id)
+  remove_broadcast(h2.child_chat_id)
+  chat_mod.reconcile_startup_chats(db)
+  db.expire_all()
+  assert db.get(models.ChatRun, wake).status == "interrupted"
+  if hold == "restart":
+    # Any other hold still keeps the answer queued.
+    db.get(models.ChatRun, wake).park_reason = "restart"
+    db.commit()
+  elif hold == "restopped":
+    assert _stop(h1.parent_chat_id) == []
+
+  started = _sweep_idle_queues(monkeypatch)
+
+  queued = [row["cid"] for row in _queue(db, h2)[0]]
+  if hold is not None:
+    assert started == [] and schedules == []
+    assert queued == [f"note-{suffix}", answer_cid]
+    assert db.get(models.ChatRun, question.answer_run_id) is None
+    return
+  assert started == [h2.child_chat_id]
+  assert [call["next_user"]["_consumed_cids"] for call in schedules] == [[answer_cid]]
+  assert [call["next_user"]["_run_token"] for call in schedules] == [
+    question.answer_run_id,
+  ]
+  assert queued == [f"note-{suffix}"]
+  assert db.get(models.ChatRun, question.answer_run_id).status == "running"
   assert chat_mod.programmatic_start_blocker(db, h2.child_chat_id) is None
   chat_mod.discard_starting(h2.child_chat_id)
 
