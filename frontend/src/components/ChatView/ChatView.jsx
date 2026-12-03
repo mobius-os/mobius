@@ -6142,19 +6142,20 @@ export default function ChatView({
     ? assistantReplyRoot({ role: 'assistant', id: activeAssistantMessageId || streamAssistantMessageId })
     : null
   // The requests open when the run in progress here began (keyed by its
-  // reply), read once this view has its authoritative transcript. The block
-  // draws only those until that run is over here (ownerRequestsDrawn): one a
-  // turn's end shows just before its done arrives is first drawn at the end
-  // of the reply that asked it, never for a moment where the block held its
-  // place during the run.
+  // reply), as they were then, read once this view has its authoritative
+  // transcript. The block draws only those until that run is over here
+  // (ownerRequestsDrawn): one the run asks or rewords is first drawn, in its
+  // new wording, at the end of the reply that asked it, never for a moment
+  // where the block held its place during the run.
   const ownerRunKey = turnStarting && activationSettled ? `${chatId}\n${runningRoot ?? ''}` : null
   const [ownerRunBegan, setOwnerRunBegan] = useState(() => ({ key: null, ids: null }))
   const ownerRunIds = ownerRunBegan.key === ownerRunKey ? ownerRunBegan.ids
-    : ownerRunKey ? new Set(ownerRequests.map(request => String(request?.id))) : null
+    : ownerRunKey ? new Map(ownerRequests.map(request => [String(request?.id), request])) : null
   if (ownerRunBegan.key !== ownerRunKey) setOwnerRunBegan({ key: ownerRunKey, ids: ownerRunIds })
   const ownerRequestsNow = ownerRequestsDrawn(ownerRequests, ownerRunIds)
-  // Where the block of open requests sits (ownerBlockPlace): at the end at
-  // rest; while a turn runs, where the conversation ended before it.
+  // Where the block of open requests sits (ownerBlockPlace): at rest, after
+  // the reply that asked (or the end of the owner's last turn); while a turn
+  // runs, where it was before that turn.
   const ownerBlockPlacing = {
     messages: displayedMessages,
     matches: (msg, i, key) => messageMatchesKey(msg, offset + i, key),
@@ -6163,16 +6164,18 @@ export default function ChatView({
     // A chooser opened from the block keeps the owner in it while it is open.
     engaged: ownerBlockEngaged || ownerAnswerFiles.picking,
     isTurnStart: msg => isOwnerUserMessage(msg) || isContinuationMessage(msg),
+    isOwnerMessage: isOwnerUserMessage,
     runningRoot,
     rootOf: assistantReplyRoot,
   }
   const ownerBlockNatural = ownerBlockPlace(ownerBlockPlacing)
-  // The owner wrote instead of answering on the block, or a turn they did not
-  // start by answering on it runs (a wait, a helper's result): while it runs
-  // or is queued the block steps aside, at its place, into one folded line,
-  // unless the owner is in it; it is offered again, live, at the end once
-  // those turns are over. Derived from the transcript, the queue and what
-  // this view sent, so a reload mid-turn shows the same.
+  // The owner wrote instead of answering on the block: while the turns their
+  // messages start run or are queued, the block steps aside, at its place,
+  // into one folded line, unless the owner is in it; it is offered again,
+  // live, at the end once those turns are over. A turn they did not start (a
+  // wait, a helper's result) or that their answer started writes below it,
+  // live. Derived from the transcript and the queue, so a reload mid-turn
+  // shows the same.
   // A window detached from the latest rows cannot tell; it keeps what it knew.
   const ownerAside = hasUnloadedNewer ? ownerAsideRef.current?.chatId === chatId : ownerBlockAside({
     messages: displayedMessages,
@@ -6180,11 +6183,17 @@ export default function ChatView({
     turnStarting,
     ownerQueued: !queueHeld && pendingQueue.pendingMessages.some(isOwnerPendingMessage),
     isOwnerMessage: isOwnerUserMessage,
-    answering: ownerBlockHeldCids.length > 0,
     engaged: ownerBlockEngaged || ownerAnswerFiles.picking,
   })
   const { moves: ownerBlockMoves, after: ownerBlockAfter } = ownerAside
     ? ownerBlockPlace({ ...ownerBlockPlacing, aside: true }) : ownerBlockNatural
+  // Each answer record is drawn where its block was (recordPlaces); a block
+  // placed after a record follows it there.
+  const ownerRecordPlaces = recordPlaces(displayedMessages, ownerBlockPlacing)
+  // A window detached from the latest rows is not where the block rests: it
+  // is the end of what is loaded.
+  const ownerBlockAt = ownerBlockMoves && hasUnloadedNewer ? null
+    : ownerBlockAfter == null ? null : ownerRecordPlaces.get(ownerBlockAfter) ?? ownerBlockAfter
   const ownerAsideNow = ownerAside
     ? (ownerAsideRef.current?.chatId === chatId ? ownerAsideRef.current : { chatId, id: Date.now().toString(36), asked: [] })
     : null
@@ -6195,7 +6204,7 @@ export default function ChatView({
     // nor one this view has not read yet (its first, empty commit): a turn
     // running when the chat opens places the block by its own rows instead.
     if (hasUnloadedNewer || !activationSettled) return
-    const at = ownerBlockMoves ? displayedMessages.length - 1 : ownerBlockAfter
+    const at = ownerBlockAfter
     if (at == null) return
     // Remembered at rest, and wherever a turn placed it, so an owner still in
     // the block when that turn ends keeps it there.
@@ -6402,16 +6411,14 @@ export default function ChatView({
     after: trace.key === null ? -1 : displayedMessages.findIndex((msg, i) => messageMatchesKey(msg, offset + i, trace.key)),
     found: trace.key === null || displayedMessages.some((msg, i) => messageMatchesKey(msg, offset + i, trace.key)),
     node: <AsideTrace key={`owner-aside:${trace.id}`} rowKey={`owner-aside:${trace.id}`} asked={trace.asked} onInternalNav={internalNav} />,
-  })).filter(trace => trace.found)
-  // At rest the block follows the last row, inside its message.
-  const ownerBlockAt = ownerBlockAfter ?? (ownerBlockMoves && !turnStarting && !hasUnloadedNewer && displayedMessages.length
-    ? displayedMessages.length - 1 : null)
+    // Never beside the live block that draws what it lists (a queued message
+    // withdrawn before its turn left the block where it was).
+  })).filter(trace => trace.found && (ownerAside || trace.after !== ownerBlockAt))
   if (ownerAsideTrace && ownerBlockAt != null) ownerTraceRows.push({ after: ownerBlockAt, node: ownerAsideTrace })
   // What the chat places after a reply (the block, an answered block, the
   // line one left) is part of that message, as the request card was: the
   // reply's footer (time, Copy, Branch, References) follows them, drawn apart
   // after the last of them (AssistantReply's footerPart).
-  const ownerRecordPlaces = recordPlaces(displayedMessages, assistantReplyRoot)
   // The block counts while it draws something: open requests, or answers
   // this view still shows as sent.
   const ownerBlockShows = (!ownerRequestsHidden && ownerRequestsNow.length > 0) || ownerBlockHeldCids.length > 0
@@ -6688,7 +6695,7 @@ export default function ChatView({
               />
             </li>
           )]
-          }), assistantReplyRoot), ownerTraceRows), ownerBlockAt, ownerBlock, ownerFooterRows),
+          }), ownerBlockPlacing), ownerTraceRows), ownerBlockAt, ownerBlock, ownerFooterRows),
           ...(activeMirrorMsgIdx < 0 && activeAssistantSurface
             ? [activeAssistantSurface]
             : []),

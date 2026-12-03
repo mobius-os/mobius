@@ -1,10 +1,12 @@
-/* The owner-requests block's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
+/* The owner-requests panel's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
+import { ownerInputAsked } from './toolActivityLabel.js'
+import { toolBlockFailed } from './toolResultFormat.js'
 
 // The chat's open requests (`owner_requests`) are the server's projection;
 // `local` is this tab's part: drafts, the files attached to them (`files`,
 // the upload chips, each grouped by its request id), what it sent or pressed,
 // and refusals.
-// Every entry the block draws has exactly one of these states.
+// Every entry the panel draws has exactly one of these states.
 export const OFFERED = 'offered' // open, nothing typed or picked
 export const DRAFTED = 'drafted' // open, with an answer for this revision
 export const UPDATED = 'updated' // open, with a draft typed for an older revision
@@ -83,7 +85,7 @@ function openState(request, local) {
 }
 
 /**
- * What the block shows: `entries` in place order, each `{ id, index, request,
+ * What the panel shows: `entries` in place order, each `{ id, index, request,
  * state, answer, files, note }`, and the shared Submit's `{ visible, ready,
  * count, total, label }`. `answer` and `files` are what the entry shows as
  * picked, typed and attached: the draft while open, what was sent once sent. An entry this tab settled stays where
@@ -466,80 +468,146 @@ function pastRecords(messages, after) {
   return after
 }
 
+// What an owner_input call did, from its saved result; a call whose result
+// is not readable counts by its op unless it failed.
+const ASKED_RESULT = /\\?"result\\?"\s*:\s*\\?"(\w+)/
+
+/** Whether the saved reply `msg` asked the owner something: one of its
+ * owner_input calls added a request or reworded one (a new revision). */
+export function asksOwner(msg) {
+  if (msg?.role !== 'assistant' || !Array.isArray(msg.blocks)) return false
+  return msg.blocks.some(block => {
+    if (block?.type !== 'tool') return false
+    const asked = ownerInputAsked(typeof block.input === 'string' || block.input == null ? block
+      : { ...block, input: JSON.stringify(block.input) })
+    if (!asked || (asked.op !== 'add' && asked.op !== 'update')) return false
+    const output = typeof block.output === 'string' ? block.output : JSON.stringify(block.output ?? '')
+    const result = output.match(ASKED_RESULT)?.[1]
+    if (result) return result === 'created' || result === 'revised'
+    return block.status !== 'running' && !toolBlockFailed(block)
+  })
+}
+
+/**
+ * The row the block of open requests follows at rest, in the conversation
+ * `messages` up to row `upTo` (by default all of it): the end of the last
+ * turn that the owner started (their message, or an answer's record) or
+ * whose reply asked them something (`asks`). A turn neither did (a helper's
+ * result, a wait, a continuation or scheduled run) writes below the block
+ * and never moves it, so the block stays after the reply that asked while
+ * the same requests are open; only a later reply that adds or rewords one,
+ * or the owner carrying the conversation on, takes it further down. Derived
+ * from the saved rows alone, so a reload or another tab draws it at the same
+ * place. With no such turn among the rows given (they begin after it), the
+ * end. -1 is before every row.
+ */
+export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf, isOwnerMessage, asks = asksOwner }) {
+  const anchors = msg => isAnswerRecord(msg) || isOwnerMessage(msg) || asks(msg)
+  let end = upTo
+  let i = upTo
+  while (i >= 0) {
+    const msg = messages[i]
+    const root = rootOf(msg)
+    if (!root) {
+      // A row of no run: the owner's message or an answer's record anchors
+      // here; a continuation's carrier or another hidden row is quiet.
+      if (anchors(msg)) return end
+      i -= 1
+      if (msg?.role === 'user') end = i
+      continue
+    }
+    // A run: its rows (steers inside it included), then what started it.
+    const first = messages.findIndex(other => rootOf(other) === root)
+    for (let j = first; j <= i; j += 1) if (anchors(messages[j])) return end
+    let start = first - 1
+    while (start >= 0 && messages[start]?.role === 'user') {
+      if (anchors(messages[start])) return end
+      start -= 1
+    }
+    i = start
+    end = start
+  }
+  return upTo
+}
+
 /**
  * Where the block of open requests sits in the conversation `messages`.
  * At rest (no turn starting or running, and the owner not in the block:
- * focus inside it or a press held on it) it is the end, `{ moves: true,
- * after: null }`, and the caller remembers the last row as `rest`. While a
- * turn runs it sits where the conversation ended before that turn, after the
- * records of answers given there, so the turn writes below it: before the
- * first row of the running run (`rootOf(msg) === runningRoot`), which holds
- * however the turn started (a message, a queued message right after another
- * turn, an answer) and wherever it was opened; until that run has a row, after
- * the remembered row (`matches(msg, i, rest)`, any identity the row carries).
- * When the turn ends it moves to the new end, but not while the owner is in
- * it: it stays after the row it followed (`rest`). `rest` is undefined when
- * nothing was remembered: a turn then places it before its last starting
- * message (`isTurnStart`). `after` is the index of the row the block follows
- * (-1: before every row), or null for the end.
+ * focus inside it or a press held on it) it is its home (ownerBlockHome),
+ * `{ moves: true, after }`, and the caller remembers that row as `rest`.
+ * While a turn runs it stays where it was before that turn, so the turn
+ * writes below it: at the home of the conversation before the first row of
+ * the running run (`rootOf(msg) === runningRoot`), which holds however the
+ * turn started (a message, a queued message right after another turn, an
+ * answer, nothing of the owner's) and wherever it was opened; until that run
+ * has a row, after the remembered row (`matches(msg, i, rest)`, any identity
+ * the row carries). When the turn ends it goes to its new home, but not while
+ * the owner is in it: it stays after the row it followed (`rest`). `rest` is
+ * undefined when nothing was remembered: a turn then places it before its
+ * last starting message (`isTurnStart`). `after` is the index of the row the
+ * block follows (-1: before every row), or null for the end.
  */
-export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged, aside = false, isTurnStart, runningRoot = null, rootOf = () => null }) {
+export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged, aside = false, isTurnStart, runningRoot = null, rootOf = () => null, isOwnerMessage = isTurnStart, asks = asksOwner }) {
+  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, isOwnerMessage, asks })
   // A block stepped aside (ownerBlockAside) keeps the place it had when the
   // owner wrote, through every turn their messages start.
   if (aside && rest !== undefined) {
     const at = rest === null ? -1 : messages.findIndex((msg, i) => matches(msg, i, rest))
     if (rest === null || at >= 0) return { moves: false, after: pastRecords(messages, at) }
   }
-  if (!turnStarting && !engaged && !aside) return { moves: true, after: null }
+  if (!turnStarting && !engaged && !aside) return { moves: true, after: messages.length ? home(messages.length - 1) : null }
   const first = runningRoot ? messages.findIndex(msg => rootOf(msg) === runningRoot) : -1
-  if (first >= 0) return { moves: false, after: beforeTurn(messages, first) }
+  if (first >= 0) return { moves: false, after: home(beforeTurn(messages, first)) }
   let after = null
   if (rest !== undefined) {
     after = rest === null ? -1 : messages.findIndex((msg, i) => matches(msg, i, rest))
     if (rest !== null && after < 0) after = null
   } else if (turnStarting) {
     const start = messages.findLastIndex(msg => isTurnStart(msg))
-    after = start >= 0 ? start - 1 : null
+    after = start >= 0 ? home(start - 1) : null
   }
   return { moves: false, after: after == null ? null : pastRecords(messages, after) }
 }
 
 /**
  * The requests the block draws, of the chat's open `requests`. While a run is
- * in progress in this view, `began` holds the ids open when it began, and the
- * block draws only those: it holds the place it had then (ownerBlockPlace),
- * so a request opened since, which a turn's end shows just before that run is
- * over here, waits until it is, and is first drawn where it belongs, at the
- * end of the reply that asked it, not for a moment where the block was.
- * `began` is null when no run is in progress: every request is drawn.
+ * in progress in this view, `began` holds those open when it began (by id),
+ * and the block draws only those, as they were then: it holds the place it
+ * had then (ownerBlockPlace), so a request opened or reworded since, which a
+ * turn's end shows, waits until that run is over here and is drawn where it
+ * belongs, at the end of the reply that asked it, in one change, not first
+ * where the block was. One closed since leaves at once. `began` is null when
+ * no run is in progress: every request is drawn as it is.
  */
 export function ownerRequestsDrawn(requests, began) {
   if (!began) return requests
-  const drawn = requests.filter(request => began.has(String(request?.id)))
-  return drawn.length === requests.length ? requests : drawn
+  const drawn = []
+  for (const request of requests) {
+    const was = began.get(String(request?.id))
+    if (was) drawn.push(was.revision === request.revision ? request : was)
+  }
+  return drawn.length === requests.length && drawn.every((request, i) => request === requests[i]) ? requests : drawn
 }
 
 /**
  * Whether the block steps aside, at its place, into one folded line: as the
- * request-list card did once anything but the owner's answer on it carried
- * the conversation on below it. A message of the owner's is queued or
- * steering in this view (`ownerQueued`), or a turn is starting or running
- * (`turnStarting`) and either one of their messages follows the block's place
- * (`after`, as ownerBlockPlace gives it without stepping aside), or the turn
- * is not the owner's answer on the block: a wait, a helper's result, a
- * scheduled run. A turn the owner's answer started keeps it live: this view
- * still shows answers it sent as sent (`answering`), or an answer's record is
- * the row the block follows. So does the owner being in it (`engaged`: focus
- * inside or a press held), whatever started the turn, so nothing vanishes
- * under their finger. Display only: no request is settled.
+ * request-list card did once the owner carried the conversation on below it
+ * instead of answering. A message of the owner's is queued or steering in
+ * this view (`ownerQueued`), or a turn is starting or running
+ * (`turnStarting`) and one of their messages follows the block's place
+ * (`after`, as ownerBlockPlace gives it without stepping aside). A turn the
+ * owner did not start (a wait, a helper's result, a scheduled run) or that
+ * their answer on the block started writes below it, live. So does the owner
+ * being in it (`engaged`: focus inside or a press held), whatever started the
+ * turn, so nothing vanishes under their finger. Display only: no request is
+ * settled.
  */
-export function ownerBlockAside({ messages, after, turnStarting, ownerQueued = false, isOwnerMessage, answering = false, engaged = false }) {
+export function ownerBlockAside({ messages, after, turnStarting, ownerQueued = false, isOwnerMessage, engaged = false }) {
   if (engaged) return false
   if (ownerQueued) return true
   if (!turnStarting || after == null) return false
   for (let i = after + 1; i < messages.length; i += 1) if (isOwnerMessage(messages[i])) return true
-  if (answering) return false
-  return !isAnswerRecord(messages[after])
+  return false
 }
 
 /** A pending (queued or steering) row that is the owner's own message and
@@ -584,28 +652,31 @@ export function withTraces(rows, traces) {
 }
 
 /**
- * Where each answer record is drawn (index of the row it follows), for the
- * records sent while a run was writing (`answered_during_run`): before that
- * run's first row, the place its block had then. Other records stay where
- * they are, which is where their block was.
+ * Where each answer record is drawn (index of the row it follows): where its
+ * block was when it was sent. That is the block's home (ownerBlockHome) in
+ * the conversation before the record, or, for a record sent while a run was
+ * writing (`answered_during_run`), before that run's first row. A record
+ * already there stays where it is; one sent after another goes after it.
  */
-export function recordPlaces(messages, rootOf) {
+export function recordPlaces(messages, { rootOf, isOwnerMessage, asks = asksOwner }) {
   const places = new Map()
   messages.forEach((msg, i) => {
-    const run = isAnswerRecord(msg) && typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
-    if (!run) return
-    const first = messages.findIndex(other => rootOf(other) === run)
-    if (first < 0 || first > i) return
-    const target = beforeTurn(messages, first)
-    if (target < i) places.set(i, target)
+    if (!isAnswerRecord(msg)) return
+    const run = typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
+    const first = run ? messages.findIndex(other => rootOf(other) === run) : -1
+    const before = first >= 0 && first < i ? beforeTurn(messages, first) : i - 1
+    const home = ownerBlockHome(messages, { upTo: before, rootOf, isOwnerMessage, asks })
+    // After a record drawn elsewhere: after it, where it is drawn.
+    const target = places.get(home) ?? home
+    if (target < i - 1) places.set(i, target)
   })
   return places
 }
 
 /** The transcript's rows (one array per message) with each answer record
  * moved to its place (recordPlaces). */
-export function withRecordsInPlace(messages, rows, rootOf) {
-  const places = recordPlaces(messages, rootOf)
+export function withRecordsInPlace(messages, rows, placing) {
+  const places = recordPlaces(messages, placing)
   if (!places.size) return rows
   const placed = [...rows]
   for (const [i, target] of places) {
