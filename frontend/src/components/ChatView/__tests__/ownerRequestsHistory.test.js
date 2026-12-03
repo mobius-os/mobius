@@ -179,3 +179,13 @@ test('the owner_input tool row expands to what the agent asked', () => {
   assert.match(opened, /Publish[\s\S]*Post them now\.[\s\S]*Not now/)
   assert.doesNotMatch(opened, /<textarea|<input|role="radio"/, 'read-only: the panel is where it is answered')
 })
+
+test('a lone unanswered request is not counted as one more', () => {
+  const html = renderToStaticMarkup(createElement(AnsweredBlock, {
+    answers: [{ key: 'tone', kind: 'question', prompt: 'How formal?', selected: ['Plain'], chosen: ['0'],
+      asked: { id: 'r-tone', kind: 'question', prompt: 'How formal?', options: [{ id: '0', label: 'Plain' }] } }],
+    unanswered: [{ id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] }],
+  }))
+  assert.match(html, /Asked, not answered here/)
+  assert.doesNotMatch(html, /1 more asked/)
+})
