@@ -35,9 +35,10 @@ for (let i = 0; i < 8; i += 1) {
 }
 messages.push({ role: 'user', id: 'u-ask', cid: 'c-ask', ts: now - 600000, content: 'Please get them ready and published.' })
 messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: now - 580000, blocks: [
-  { type: 'tool', tool: 'WebSearch', status: 'done', input: { query: 'release notes style guide' }, sources: [
-    { url: 'https://example.com/style-guide', title: 'Release notes style guide' },
-    { url: 'https://docs.example.org/changelog', title: 'Changelog conventions' }] },
+  { type: 'activity', activity_id: '17:0:2', message_index: 17, start: 0, end: 2,
+    entries: [{ idx: 0, item: { type: 'tool', tool: 'WebSearch', status: 'done' } },
+      { idx: 1, item: { type: 'tool', tool: 'mcp__mobius_control__owner_input', status: 'done' } }],
+    tool_count: 2 },
   { type: 'text', content: 'The notes are ready and match the style guide. Three things are yours; they are below.' },
 ] })
 

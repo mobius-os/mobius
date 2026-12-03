@@ -65,6 +65,16 @@ test('an idle answer record returns to its own asking run after quiet turns', ()
   assert.equal(recordPlaces([{ ...record('legacy'), owner_block_run_id: 'unloaded' }], { rootOf }).size, 0)
 })
 
+test('the open-block cue observes its mounted row and lives in the floating overlay', () => {
+  const view = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
+  const panel = readFileSync(new URL('../OwnerRequestsPanel.jsx', import.meta.url), 'utf8')
+  assert.match(view, /ownerRequestOffscreen = useOffscreenNudge\(/)
+  assert.match(view, /rowNodeRef=\{ownerRequestRef\}/)
+  assert.match(view, /className="chat__floating-actions"[\s\S]*?ownerRequestNudgeShown/)
+  assert.match(view, /!turnActive && ownerRequestOffscreen/)
+  assert.match(panel, /ref=\{publishRow\}/)
+})
+
 test('the last asking reply anchors through quiet and owner turns, until a later reply asks', () => {
   const isOwnerMessage = msg => msg.role === 'user' && !msg.hidden && msg.kind !== 'continuation'
   const asked = [owner('u1'), asking('a1')]
