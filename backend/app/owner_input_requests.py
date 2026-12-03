@@ -441,7 +441,7 @@ def record_request(
 
   def revise() -> tuple[models.OwnerInputRequest, str]:
     return revise_request(db, chat_id=chat_id, ref=key, spec=changes, blocks=blocks,
-                          goal_id=goal_id)
+                          goal_id=goal_id, run_id=run_id)
 
   if open_request_by_key(db, chat_id, key) is not None:
     return revise()
@@ -450,7 +450,8 @@ def record_request(
   require_can_add(db, chat_id, normalized)
   row = models.OwnerInputRequest(
     id=str(uuid.uuid4()), chat_id=chat_id, goal_id=goal_id,
-    created_by_run_id=run_id, key=key, revision=1,
+    created_by_run_id=run_id, last_asked_run_id=run_id,
+    last_asked_at=now_naive_utc(), key=key, revision=1,
     spec_json=normalized, blocks_json=normalized_blocks, status="open",
   )
   db.add(row)
@@ -468,6 +469,7 @@ def record_request(
 def revise_request(
   db: Session, *, chat_id: str, ref: str,
   spec: dict[str, Any] | None = None, blocks: Any = None, goal_id: str | None = None,
+  run_id: str | None = None,
 ) -> tuple[models.OwnerInputRequest, str]:
   """Revise an open request; the row and `revised` or `unchanged`.
 
@@ -491,7 +493,8 @@ def revise_request(
     if spec != row.spec_json:
       _require_not_consuming(db, row, chat_id)
       _require_distinct_prompt(db, row.chat_id, spec, except_id=row.id)
-      values.update(spec_json=spec, revision=row.revision + 1)
+      values.update(spec_json=spec, revision=row.revision + 1,
+                    last_asked_run_id=run_id, last_asked_at=now_naive_utc())
     if blocks is not None:
       normalized_blocks = normalize_blocks(blocks, task_ids=task_ids)
       if normalized_blocks != (row.blocks_json or {}):
@@ -1215,7 +1218,8 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
 
   spec = row.spec_json
   kind = request_kind(spec)
-  entry: dict[str, Any] = {"id": row.id, "key": row.key, "kind": kind, "revision": row.revision}
+  entry: dict[str, Any] = {"id": row.id, "key": row.key, "kind": kind, "revision": row.revision,
+                            "asked_run_id": row.last_asked_run_id}
   if kind == SECRET:
     secure = spec["secure_input"]
     return {**entry, "prompt": secure["title"],

@@ -1917,6 +1917,9 @@ class OwnerInputRequest(Base):
   chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), nullable=False)
   goal_id = Column(String(64), nullable=True)
   created_by_run_id = Column(String(64), nullable=True)
+  # The reply group that last materially asked/reworded this revision.
+  last_asked_run_id = Column(String(64), nullable=True)
+  last_asked_at = Column(DateTime, nullable=True)
   key = Column(String(80), nullable=False)
   # Bumps on every material edit; an answer names the revision it was given
   # against so it can never apply to a changed request.

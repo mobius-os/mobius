@@ -59,6 +59,10 @@ def test_re_adding_an_open_key_revises_it_instead_of_duplicating(client, chat, r
   # An identical retry is not a new revision; a changed prompt is.
   assert retried["open"][0]["revision"] == 1
   assert revised["open"][0]["revision"] == 2
+  with SessionLocal() as session:
+    row = session.get(models.OwnerInputRequest, first["open"][0]["id"])
+    assert row.last_asked_run_id == f"input-{chat.id}"
+    assert row.last_asked_at is not None
 
 
 def test_changing_only_what_a_request_blocks_keeps_its_revision(client, chat, run_auth):
@@ -81,6 +85,23 @@ def test_update_states_only_the_change_and_keeps_the_rest(client, chat, run_auth
   assert updated["options"] == ["Staging", "Production"]
   assert updated["multiple"] is True
   assert updated["revision"] == 2
+
+
+def test_material_revision_moves_asking_run_but_bookkeeping_does_not(client, chat, db, run_auth):
+  first = inputs.edit(client, chat.id, run_auth, op="add", key="release-target", **CHOICE).json()["open"][0]
+  row, result = requests.revise_request(
+    db, chat_id=chat.id, ref="release-target", spec={"prompt": "Which target now?"},
+    run_id="rt-later",
+  )
+  assert result == "revised" and row.last_asked_run_id == "rt-later"
+  asked_at = row.last_asked_at
+  row, result = requests.revise_request(
+    db, chat_id=chat.id, ref="release-target", blocks={"work": "Now deploy"},
+    run_id="rt-bookkeeping",
+  )
+  assert result == "revised" and row.last_asked_run_id == "rt-later"
+  assert row.last_asked_at == asked_at
+  assert row.id == first["id"]
 
 
 # A character outside the Basic Multilingual Plane is stored escaped, twelve
@@ -397,6 +418,7 @@ async def test_answering_some_requests_leaves_the_rest_answerable_now_and_again(
       "selected": ["Staging"], "chosen": ["0"], "asked": asked_choice}],
   ], key=str)
   typed = next(m for m in carried if m["owner_answers"][0]["key"] == "tone")
+  assert all(m["owner_block_run_id"] == f"input-{chat.id}" for m in carried)
   assert "Wrote (their own words, not a choice):\n  > Casual" in typed["content"]
   # The first answer left the rest of its block open: kept, folded, with it.
   picked = next(m for m in carried if m["owner_answers"][0]["key"] == "release-target")

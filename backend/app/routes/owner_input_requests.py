@@ -93,7 +93,7 @@ def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princi
       # An update states only what changes; unstated content is kept.
       row, result = requests.revise_request(
         db, chat_id=chat_id, ref=body.key, spec=spec or None, blocks=body.blocks,
-        goal_id=run.goal_id,
+        goal_id=run.goal_id, run_id=run.id,
       )
       return _result(db, chat_id, result, row, revision=True)
     if body.op == "resolve":
