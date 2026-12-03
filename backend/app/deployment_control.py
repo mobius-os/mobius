@@ -1124,6 +1124,7 @@ async def request_reviewed_rebuild(
   current_sha: str,
   target_sha: str,
   image_digest: str | None,
+  resolver_chat_id: str | None = None,
 ) -> RebuildStatus | platform_update.PlatformApplyResult:
   """Keep an admitted source-and-container update one coherent operation."""
   started = asyncio.Event()
@@ -1133,7 +1134,7 @@ async def request_reviewed_rebuild(
     current_sha=current_sha,
     target_sha=target_sha,
     image_digest=image_digest,
-    started=started,
+    started=started, resolver_chat_id=resolver_chat_id,
   ))
   try:
     return await asyncio.shield(task)
@@ -1163,6 +1164,7 @@ async def _request_reviewed_rebuild_transaction(
   target_sha: str,
   image_digest: str | None,
   started: asyncio.Event,
+  resolver_chat_id: str | None = None,
 ) -> RebuildStatus | platform_update.PlatformApplyResult:
   """Drive the container rebuild bound to an owner-reviewed update target.
 
@@ -1249,6 +1251,12 @@ async def _request_reviewed_rebuild_transaction(
     platform_update.reviewed_prepared_replacement, plan_id=plan_id,
     current_sha=current_sha, target_sha=target_sha, image_digest=image_digest,
   )
+  if resolver_chat_id is not None and (
+    selection is None or selection.record.get("resolver_chat_id") != resolver_chat_id
+  ):
+    # No normal-plan fallback: the resolver is finishing its own staged
+    # answer, not preparing or binding a different update.
+    raise platform_update.PlatformUpdateError("resolver_attempt_changed")
   needs_preparation = selection is None
   if selection is not None:
     started.set()

@@ -10448,6 +10448,57 @@ async def test_overlay_finish_answers_on_admission_and_outlives_its_caller(
 
 
 @pytest.mark.asyncio
+async def test_old_resolver_cannot_finish_a_new_attempt_at_the_same_release(finish_env, monkeypatch):
+  origin, platform = finish_env
+  served, target, _ = _park_resolved_line_a_conflict(platform, origin)
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "original-resolver", flag["overlay"])
+  pending = pu.unfinished_update(platform)
+  pu.cancel_unfinished_update(platform, cancel_episode=pending["cancel_episode"])
+
+  parked = pu.reconcile_clone(platform)
+  assert parked.status == "conflict" and parked.target_sha == target
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "current-resolver", flag["overlay"])
+  worktree = Path(parked.overlay["worktree"])
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'RESOLVED'"))
+  _git(worktree, "add", "backend/app/main.py")
+  changed = pu.unfinished_update(platform)
+  progress = pu.platform_update_progress()
+  with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+    await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+    )
+  with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+    await _owned_finish()
+  assert pu.unfinished_update(platform) == changed
+  assert pu.platform_update_progress() == progress
+
+  started, release, _calls = _gate_local_tests(monkeypatch)
+  try:
+    admitted = await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+    )
+    assert admitted["active"]
+    assert await asyncio.to_thread(started.wait, 30)
+    with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+      await pu.finish_platform_overlay_update(
+        target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+      )
+  finally:
+    release.set()
+  assert (await _owned_finish())["result"] == "prepared"
+  assert pu.read_prepared_update()["resolver_chat_id"] == "current-resolver"
+  assert _served_sha(platform) == served
+
+  replay = await pu.finish_platform_overlay_update(
+    target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+  )
+  assert replay["plan_id"] == admitted["plan_id"]
+  assert replay["result"] == "prepared"
+
+
+@pytest.mark.asyncio
 async def test_an_untouched_candidate_is_removed_without_a_recovery_ref(
   finish_env,
 ):

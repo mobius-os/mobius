@@ -1935,6 +1935,53 @@ async def test_a_host_helper_without_request_nonces_must_be_reinstalled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("binding", [None, "another-resolver", "current-resolver"])
+@pytest.mark.parametrize("deployment", ["self_hosted", "railway"])
+async def test_resolver_replacement_requires_its_own_prepared_answer(monkeypatch, binding, deployment):
+  target = "b" * 40
+  record = {**_prepared_record(target), "resolver_chat_id": binding}
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: deployment)
+  monkeypatch.setattr(
+    dc.platform_update, "reviewed_prepared_replacement",
+    lambda **_: dc.platform_update.PreparedReplacement(record, "owned-publication"),
+  )
+  requests = []
+
+  async def request(*args, **kwargs):
+    requests.append(kwargs["prepared_episode"])
+    return {"state": "queued"}
+
+  monkeypatch.setattr(dc, "_request_self_hosted_rebuild", request)
+  monkeypatch.setattr(dc, "_request_managed_rebuild", request)
+  if binding == "current-resolver":
+    result = await dc.request_reviewed_rebuild(
+      db=None, plan_id="p", current_sha="a" * 40, target_sha=target,
+      image_digest=_TEST_DIGEST, resolver_chat_id="current-resolver",
+    )
+    assert result["state"] == "queued" and requests == ["owned-publication"]
+  else:
+    with pytest.raises(dc.platform_update.PlatformUpdateError, match="resolver_attempt_changed"):
+      await dc.request_reviewed_rebuild(
+        db=None, plan_id="p", current_sha="a" * 40, target_sha=target,
+        image_digest=_TEST_DIGEST, resolver_chat_id="current-resolver",
+      )
+    assert not requests
+
+
+@pytest.mark.asyncio
+async def test_resolver_cannot_use_an_ordinary_rebuild_plan_to_create_a_new_attempt(monkeypatch):
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "reviewed_prepared_replacement", lambda **_: None)
+  monkeypatch.setattr(dc.platform_update, "reviewed_container_rebuild_plan",
+                      lambda **_: pytest.fail("the resolver must not use normal Apply admission"))
+  with pytest.raises(dc.platform_update.PlatformUpdateError, match="resolver_attempt_changed"):
+    await dc.request_reviewed_rebuild(
+      db=None, plan_id="p", current_sha="a" * 40, target_sha="b" * 40,
+      image_digest=None, resolver_chat_id="old-resolver",
+    )
+
+
+@pytest.mark.asyncio
 async def test_finish_restarts_instead_of_replacing_when_the_target_image_runs(
   monkeypatch,
 ):

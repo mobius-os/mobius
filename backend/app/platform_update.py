@@ -277,6 +277,7 @@ class PlatformUpdateProgress(TypedDict):
   # An overlay finish's outcome once it ended: ``prepared``, ``updated``,
   # ``conflict`` or ``rolled_back``. None while it runs and when it failed.
   result: NotRequired[str | None]
+  resolver_chat_id: NotRequired[str | None]
 
 
 class UnfinishedUpdate(TypedDict):
@@ -631,6 +632,7 @@ def platform_update_progress() -> PlatformUpdateProgress:
           _OVERLAY_FINISH if payload.get("operation") == _OVERLAY_FINISH
           else "apply"
         ),
+        resolver_chat_id=payload.get("resolver_chat_id") or None,
         result=(
           payload.get("result")
           if payload.get("result") in _OVERLAY_FINISH_RESULTS
@@ -651,6 +653,7 @@ def _set_update_progress(
   image_digest: str | None = None,
   operation: Literal["apply", "overlay_finish"] = "apply",
   result: str | None = None,
+  resolver_chat_id: str | None = None,
 ) -> None:
   """Publish one phase transition from either the event loop or worker thread."""
   with _PROGRESS_LOCK:
@@ -665,6 +668,7 @@ def _set_update_progress(
       updated_at=time.time(),
       operation=operation,
       result=result,
+      resolver_chat_id=resolver_chat_id,
     )
     _atomic_write_text(
       UPDATE_PROGRESS_PATH,
@@ -745,6 +749,7 @@ def _retire_dead_progress() -> str | None:
     image_digest=progress["image_digest"],
     active=False,
     operation=progress.get("operation") or "apply",
+    resolver_chat_id=progress.get("resolver_chat_id"),
     error=(
       # Nothing retries it. Its parked resolution stays parked until a finish
       # completes, so status says whether finishing it again is still owed.
@@ -3628,6 +3633,7 @@ class PreparedUpdate(TypedDict):
   # included), or the update alone when a resolver merged the late edits
   # back later; that answer is resolver work, not boot state.
   booted_tree: str | None
+  resolver_chat_id: NotRequired[str | None]
 
 
 @dataclass(frozen=True)
@@ -3675,6 +3681,7 @@ def _read_prepared_publication() -> tuple[PreparedUpdate | None, str | None]:
     protocol=record.get("protocol") if isinstance(record.get("protocol"), int) else 0,
     restore=record.get("restore") if isinstance(record.get("restore"), dict) else None,
     booted_tree=record.get("booted_tree") or None,
+    resolver_chat_id=record.get("resolver_chat_id") or None,
   ), episode
 
 
@@ -3776,6 +3783,7 @@ def _prepare(
   repo: Path, *, snapshot: str, prepared: str, target: str,
   image_digest: str | None, checkout: Path,
   progress: Callable[[PlatformUpdatePhase], None] | None = None,
+  resolver_chat_id: str | None = None,
 ) -> PreparedUpdate:
   """Check a finished update on its frozen copy and record it for the swap.
 
@@ -3826,6 +3834,7 @@ def _prepare(
     local_tests=local_report,
     late_committed=None, replayed=None, replayed_boot=None, operation=None,
     protocol=BOOT_PROTOCOL, restore=None, booted_tree=None,
+    resolver_chat_id=resolver_chat_id,
   )
   _write_prepared_update(record)
   if progress is None:
@@ -3840,6 +3849,7 @@ def _prepare_committed(
   repo: Path, *, snapshot: str, prepared: str, target: str,
   image_digest: str | None,
   progress: Callable[[PlatformUpdatePhase], None] | None = None,
+  resolver_chat_id: str | None = None,
 ) -> PreparedUpdate:
   """``_prepare`` the committed ``prepared`` in a temporary worktree."""
   with tempfile.TemporaryDirectory(prefix="mobius-prepared-") as tmp:
@@ -3849,6 +3859,7 @@ def _prepare_committed(
       return _prepare(
         repo, snapshot=snapshot, prepared=prepared, target=target,
         image_digest=image_digest, checkout=checkout, progress=progress,
+        resolver_chat_id=resolver_chat_id,
       )
     finally:
       app_git.remove_overlay_worktree(repo, checkout)
@@ -5425,6 +5436,7 @@ def _continue_parked_resolution(
     _prepare_committed(
       repo, snapshot=source, prepared=committed, target=target,
       image_digest=parked.get("image_digest"), progress=progress,
+      resolver_chat_id=flag.get("chat_id"),
     )
     keep_candidate()
     app_git.remove_overlay_worktree(repo, worktree)
@@ -7001,9 +7013,10 @@ def _apply_platform_update_sync(
 
 @dataclass
 class _OverlayFinishTask:
-  """The one overlay finish this process owns: its release and admission."""
+  """The one overlay finish this process owns: its release, caller and admission."""
 
   target_sha: str
+  resolver_chat_id: str | None
   admitted: asyncio.Future
   task: asyncio.Task
 
@@ -7025,6 +7038,8 @@ def _overlay_finish_id(flag: dict, parked: dict, answer: str) -> str:
     )),
     "replay" if parked.get("replay") else "", answer,
   ])
+  if flag.get("chat_id"):
+    material += f"\0resolver:{flag['chat_id']}"
   return hashlib.sha256(material.encode()).hexdigest()
 
 
@@ -7034,6 +7049,7 @@ def _finish_overlay_operation_sync(
   retry_operation_id: str | None,
   repo: Path,
   admitted: Callable[[PlatformUpdateProgress], None],
+  resolver_chat_id: str | None = None,
 ) -> PlatformUpdateProgress:
   """Admit, then own one overlay finish under the cross-process lock.
 
@@ -7046,6 +7062,22 @@ def _finish_overlay_operation_sync(
   """
   with contextlib.ExitStack() as held:
     _enter_reconcile_flock_briefly(held)
+    _require_no_reviewed_restart()
+    flag = _read_conflict_flag() or {}
+    parked = flag.get("overlay") or {}
+    if resolver_chat_id is not None and (
+      resolver_chat_id != flag.get("chat_id") or target_sha != flag.get("upstream")
+    ):
+      # A completed operation can answer a lost reply only for its own chat,
+      # and only if there is no replacement park to finish instead.
+      latest = platform_update_progress()
+      if (not flag and latest.get("operation") == _OVERLAY_FINISH
+          and latest.get("resolver_chat_id") == resolver_chat_id
+          and latest["target_sha"] == target_sha and not latest["active"]
+          and retry_operation_id is None):
+        return latest
+      raise PlatformUpdateError("resolver_attempt_changed")
+    bound_chat = flag.get("chat_id")
     # This process holds the Apply lock, so taking the reconcile lock did not
     # retire a record a dead process left active. Nothing else owns it now;
     # retire it so a crashed finish is never silently run again.
@@ -7057,8 +7089,6 @@ def _finish_overlay_operation_sync(
     # Retiring it just ended them; nothing could start more since.
     if latest["plan_id"] != retired:
       _end_finish_test_processes(latest["plan_id"])
-    flag = _read_conflict_flag() or {}
-    parked = flag.get("overlay") or {}
     if parked.get("mode") != "net":
       if (
         retry_operation_id is None
@@ -7076,10 +7106,12 @@ def _finish_overlay_operation_sync(
         "/api/platform/status and finish the release it names."
       )
     operation_id = _overlay_finish_id(flag, parked, answer)
-    # The id alone identifies the record: an older image's boot retires it
-    # without ``operation``, and a sha256 over this namespace never equals an
-    # Apply plan id.
-    recorded = latest["plan_id"] == operation_id
+    # A recorded finish belongs to the same frozen answer and resolver.
+    # Older boots can omit ``operation``; an Apply id is in a separate namespace.
+    recorded = (
+      latest["plan_id"] == operation_id
+      and latest.get("resolver_chat_id") == bound_chat
+    )
     if retry_operation_id is not None:
       if retry_operation_id != operation_id:
         raise PlatformUpdateError(
@@ -7108,6 +7140,7 @@ def _finish_overlay_operation_sync(
       _set_update_progress(
         phase, plan_id=operation_id, target_sha=target_sha,
         image_digest=image_digest, active=True, operation=_OVERLAY_FINISH,
+        resolver_chat_id=bound_chat,
       )
 
     publish(PlatformUpdatePhase.PREPARING)
@@ -7121,6 +7154,7 @@ def _finish_overlay_operation_sync(
       _set_update_progress(
         PlatformUpdatePhase.FAILED, plan_id=operation_id, target_sha=target_sha,
         image_digest=image_digest, active=False, operation=_OVERLAY_FINISH,
+        resolver_chat_id=bound_chat,
         error=str(exc)[-_ERROR_EXCERPT_CHARS:] or exc.__class__.__name__,
       )
       raise
@@ -7130,6 +7164,7 @@ def _finish_overlay_operation_sync(
       else PlatformUpdatePhase.BLOCKED if known else PlatformUpdatePhase.FAILED,
       plan_id=operation_id, target_sha=target_sha, image_digest=image_digest,
       active=False, operation=_OVERLAY_FINISH,
+      resolver_chat_id=bound_chat,
       result=result if known else None,
       # A rollback keeps its cause, as Apply records it; an ``error`` outcome
       # (an incomplete transition boot recovery owns) keeps its own.
@@ -7162,6 +7197,7 @@ async def finish_platform_overlay_update(
   target_sha: str,
   retry_operation_id: str | None = None,
   repo: Path = PLATFORM_REPO,
+  resolver_chat_id: str | None = None,
 ) -> PlatformUpdateProgress:
   """Start or join the backend-owned finish of the parked resolution.
 
@@ -7171,11 +7207,14 @@ async def finish_platform_overlay_update(
   Apply and reconcile locks, ignores its caller leaving, and reports through
   ``/api/platform/update-progress``. A request while it runs for the same
   release joins it. If the process dies, the next lock holder or progress
-  read retires the record as failed; nothing replays it.
+  read retires the record as failed; nothing replays it. An agent may only
+  start or join the finish of the park bound to its authenticated chat.
   """
   global _overlay_finish_task
   running = _overlay_finish_task
   if running is not None and not running.task.done():
+    if resolver_chat_id is not None and resolver_chat_id != running.resolver_chat_id:
+      raise PlatformUpdateError("resolver_attempt_changed")
     if running.target_sha != target_sha:
       raise PlatformUpdateError("platform_update_in_progress")
     await asyncio.shield(running.admitted)
@@ -7208,7 +7247,7 @@ async def finish_platform_overlay_update(
         progress = await run_settled(
           _finish_overlay_operation_sync, target_sha=target_sha,
           retry_operation_id=retry_operation_id, repo=repo,
-          admitted=admit_from_worker,
+          admitted=admit_from_worker, resolver_chat_id=resolver_chat_id,
         )
     except BaseException as exc:
       # Only shutdown cancels this task; before admission nothing changed.
@@ -7232,7 +7271,7 @@ async def finish_platform_overlay_update(
 
   task = asyncio.create_task(own())
   task.add_done_callback(report)
-  _overlay_finish_task = _OverlayFinishTask(target_sha, admitted, task)
+  _overlay_finish_task = _OverlayFinishTask(target_sha, resolver_chat_id, admitted, task)
   return await asyncio.shield(admitted)
 
 
@@ -7406,7 +7445,9 @@ FINISH_UPDATE_INSTRUCTIONS = (
   "finish this same update yourself; the owner's request to resolve it "
   "covers that. Read `mapi '/api/platform/update-preview?intent=finish'`: it "
   "names the prepared release and never offers a newer one. Stop if its "
-  "`target_sha` does not match the release this chat was asked to finish. If "
+  "`target_sha` does not match the release this chat was asked to finish. "
+  "The controller only allows this chat to rebuild its own prepared answer. "
+  "If it reports that this attempt changed, stop; do not request a different plan. If "
   "`activation.required_actions` includes `image_rebuild`, POST its "
   "`plan_id`, `current_sha`, `target_sha` and `image_digest` to "
   "`/api/platform/rebuild`: the prepared update is swapped in at that "
@@ -7436,7 +7477,7 @@ def _overlay_finish_instructions(target_sha: str) -> str:
     "not edit the candidate or `/data/platform` until it ends: candidate "
     "edits are not part of it (any are set aside under `recovery_refs` in "
     "`/api/platform/status`). A refusal (409) changed nothing; fix what it "
-    "names, or, when another update task holds it, repeat the same request "
+    "names (if this repair attempt changed, stop), or, when another update task holds it, repeat the same request "
     "shortly. Repeating the request joins a running finish or returns the "
     "recorded outcome; it never runs one twice. If the reply is still "
     "`active`, declare a wait with condition owner `Möbius platform "
@@ -7575,6 +7616,33 @@ def _conflict_units_guidance(overlay: dict) -> str:
   return "Conflicted paths by local unit:\n" + "\n".join(lines) + "\n\n"
 
 
+_PLATFORM_RESOLVER_MESSAGE_KIND = "platform_update_resolver"
+
+
+def is_platform_resolver_chat(db: Session, chat_id: str | None) -> bool:
+  """Recognize the resolver lane, including chats started before it was tagged.
+
+  The old generated opening can only narrow a caller's actions. It never
+  grants authority; the prepared record must still prove the same chat.
+  """
+  if not chat_id:
+    return False
+  from app import transcript_rows
+
+  opening = transcript_rows.at(db, chat_id, 0)
+  if not isinstance(opening, dict) or opening.get("role") != "user":
+    return False
+  if opening.get("kind") == _PLATFORM_RESOLVER_MESSAGE_KIND:
+    return True
+  content = opening.get("content")
+  return isinstance(content, str) and content.startswith((
+    "The platform update compared the final local source with the reviewed upstream source once.",
+    "The owner asked you to finish a platform update that was predicted to overlap local changes.",
+    "Möbius just finished a platform update. Edits made on the previous version",
+    "This platform update conflict was recorded by an older updater ",
+  ))
+
+
 async def spawn_platform_conflict_chat(
   db: Session,
   conflict_paths: list[str],
@@ -7621,6 +7689,7 @@ async def spawn_platform_conflict_chat(
       title=title,
       content=content,
       provider=provider,
+      message_kind=_PLATFORM_RESOLVER_MESSAGE_KIND,
     )
   finally:
     try:

@@ -698,7 +698,53 @@ def test_overlay_finish_answers_admission_with_its_operation(client, auth, monke
   assert response.status_code == 202
   assert response.json()["plan_id"] == "b" * 64
   assert response.json()["operation"] == "overlay_finish"
-  assert captured == {"target_sha": "a" * 40, "retry_operation_id": "b" * 64}
+  assert captured == {"target_sha": "a" * 40, "retry_operation_id": "b" * 64, "resolver_chat_id": None}
+
+
+def _resolver_agent_headers(db, chat_id: str, opening: dict) -> dict[str, str]:
+  from app import auth, models
+  from app.chat_writer import create_chat
+
+  db.add(create_chat(id=chat_id, title="Renamed repair chat", messages=[{"role": "user", **opening}]))
+  owner = db.query(models.Owner).filter_by(username="test").one()
+  db.commit()
+  token = auth.create_access_token({"sub": "test", "agent_chat": chat_id}, token_epoch=owner.token_epoch)
+  return {"Authorization": f"Bearer {token}"}
+
+
+def test_overlay_finish_admission_uses_the_authenticated_resolver_chat(client, auth, db, monkeypatch):
+  headers = _resolver_agent_headers(db, "resolver-agent", {"content": "Finish the bound update."})
+
+  async def finish(**request):
+    assert request["resolver_chat_id"] == "resolver-agent"
+    raise platform_update.PlatformUpdateError("resolver_attempt_changed")
+
+  monkeypatch.setattr(platform_update, "finish_platform_overlay_update", finish)
+  response = client.post("/api/platform/overlay-finish", headers=headers, json={"target_sha": "a" * 40})
+  assert response.status_code == 409
+  assert response.json()["detail"]["code"] == "resolver_attempt_changed"
+
+
+@pytest.mark.parametrize(("opening", "restricted"), [
+  ({"kind": "platform_update_resolver", "content": "Resolve the update."}, True),
+  ({"content": "The platform update compared the final local source with the reviewed upstream source once."
+                " Stage your changes and POST /api/platform/overlay-finish."}, True),
+  ({"content": "Please review this update."}, False),
+])
+def test_reviewed_rebuild_preserves_the_resolver_lane_after_its_chat_was_renamed(
+  client, auth, db, monkeypatch, opening, restricted,
+):
+  headers = _resolver_agent_headers(db, "repair-agent", opening)
+  seen = []
+
+  async def rebuild(**request):
+    seen.append(request.get("resolver_chat_id"))
+    return {"state": "queued"}
+
+  monkeypatch.setattr(deployment_control, "request_reviewed_rebuild", rebuild)
+  response = client.post("/api/platform/rebuild", headers=headers, json=_REVIEWED_REBUILD)
+  assert response.status_code == 202
+  assert seen == ["repair-agent" if restricted else None]
 
 
 def test_overlay_finish_refusal_names_its_reason(client, auth, monkeypatch):

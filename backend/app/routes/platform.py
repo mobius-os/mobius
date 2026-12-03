@@ -92,6 +92,9 @@ _PLAN_ERROR_MESSAGES = {
   "update_candidate_changed": (
     "The update waiting to finish has changed. Check its status before cancelling."
   ),
+  "resolver_attempt_changed": (
+    "This repair chat is not tied to the current update attempt. Return to Updates to review it."
+  ),
   "reviewed_restart_in_progress": (
     "Möbius is already restarting. Check Updates when it comes back."
   ),
@@ -354,6 +357,7 @@ async def rebuild_reviewed_platform_update(
   request: PlatformApplyIn,
   db: Session = Depends(get_db),
   owner: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  principal: Principal = Depends(get_owner_principal),
 ):
   """Rebuild the container for the reviewed update target.
 
@@ -379,6 +383,7 @@ async def rebuild_reviewed_platform_update(
       "code": "controller_auth_unavailable",
       "message": "The Host controller credential could not be refreshed.",
     }) from exc
+  resolver_chat_id = principal.chat_id if platform_update.is_platform_resolver_chat(db, principal.chat_id) else None
   try:
     return await deployment_control.request_reviewed_rebuild(
       db=db,
@@ -386,6 +391,7 @@ async def rebuild_reviewed_platform_update(
       current_sha=request.current_sha,
       target_sha=request.target_sha,
       image_digest=request.image_digest,
+      **({"resolver_chat_id": resolver_chat_id} if resolver_chat_id else {}),
     )
   except platform_update.PlatformUpdateError as exc:
     raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
@@ -482,6 +488,7 @@ class PlatformOverlayFinishIn(BaseModel):
 async def finish_platform_overlay_update(
   request: PlatformOverlayFinishIn,
   _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  principal: Principal = Depends(get_owner_principal),
 ) -> PlatformUpdateProgress:
   """Start or join the backend-owned finish of a staged parked resolution.
 
@@ -493,6 +500,7 @@ async def finish_platform_overlay_update(
     return await platform_update.finish_platform_overlay_update(
       target_sha=request.target_sha,
       retry_operation_id=request.retry_operation_id,
+      resolver_chat_id=principal.chat_id,
     )
   except PlatformUpdateError as exc:
     code = str(exc)
