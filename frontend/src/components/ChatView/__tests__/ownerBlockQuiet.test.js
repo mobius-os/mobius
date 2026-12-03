@@ -188,7 +188,11 @@ for (const [device, viewport, mobile] of SIZES) {
 
   test(`The offscreen asking block keeps its footer nudge through a quiet turn (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '', async page => {
-      await page.evaluate(() => { document.querySelector('.owner-requests-row').closest('.chat__scroll').scrollTop = 0 })
+      await page.locator('.owner-requests-row').scrollIntoViewIfNeeded()
+      const scroller = page.locator('.owner-requests-row').locator('xpath=ancestor::*[contains(@class,"chat__scroll")][1]')
+      const box = await scroller.boundingBox()
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+      await page.mouse.wheel(0, -4000)
       const nudge = page.getByRole('button', { name: /Möbius is waiting for your answer/ })
       await nudge.waitFor({ timeout: 5000 })
       await page.evaluate(() => window.turn.start())
