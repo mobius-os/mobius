@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, project_guest_chats
 from app.streaming import ClosingStreamingResponse
 from app.broadcast import get_broadcast, get_system_broadcast, publish_system_event
 from app.database import get_db
@@ -369,6 +369,15 @@ async def stream_system_events(
       last_embed_auth_check = now_mono
       return chat_embed_session_is_active(embed_session_id)
 
+    # Whether a chat is a member's is fixed when it is created, so each
+    # stream asks once per chat it hears about.
+    member_chats: dict[str, bool] = {}
+
+    def is_member_chat(chat_id: str) -> bool:
+      if chat_id not in member_chats:
+        member_chats[chat_id] = project_guest_chats.is_member_chat(chat_id)
+      return member_chats[chat_id]
+
     try:
       # Hello so the client knows the connection is live before any
       # real event arrives. EventSource clients ignore unknown types
@@ -388,8 +397,13 @@ async def stream_system_events(
         except asyncio.TimeoutError:
           yield ": keepalive\n\n"
           continue
-        if embedded_chat_id is not None and str(event.get("chatId") or "") != embedded_chat_id:
-          continue
+        if embedded_chat_id is not None:
+          if str(event.get("chatId") or "") != embedded_chat_id:
+            continue
+        else:
+          event = project_guest_chats.owner_event(event, is_member_chat)
+          if event is None:
+            continue
         yield f"data: {json.dumps(event)}\n\n"
     finally:
       broadcast.unsubscribe(queue)

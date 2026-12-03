@@ -2462,7 +2462,9 @@ async def recover_project(
       "projectId": str(project.id),
       "chatIds": [str(chat.id) for chat in chats],
     })
-    response = _project_response(project, chats)
+    # Members' chats come back with the project, but the owner is told only
+    # of her own (the system stream leaves theirs out of the events too).
+    response = _project_response(project, _live_project_chat_rows(db, project.id))
     if completed_at is not None:
       response["completed_at"] = completed_at
     return response

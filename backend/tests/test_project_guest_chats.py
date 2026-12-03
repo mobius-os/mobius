@@ -353,3 +353,37 @@ def test_only_the_member_deletes_their_chat_and_the_owner_cannot_recover_it(clie
   own = _owner_chat(db, project)
   assert client.delete(f"/api/chats/{own}", headers=auth).status_code == 204
   assert client.post(f"/api/chats/{own}/recover", headers=auth).status_code == 200
+
+
+def test_deleting_and_recovering_a_project_tells_the_owner_only_of_her_own_chats(client, auth, db, monkeypatch):
+  from app import project_guest_chats
+  from app.broadcast import get_system_broadcast
+  project, _member_id, sam = _member(client, auth)
+  private = _start(client, project, sam)
+  _used(db, private["id"])
+  own = client.post(f"/api/projects/{project}/chats", headers=auth, json={}).json()["id"]
+  published = []
+  monkeypatch.setattr(get_system_broadcast(), "publish", published.append)
+
+  assert client.delete(f"/api/projects/{project}", headers=auth).status_code == 204
+  recovered = client.post(f"/api/projects/{project}/recover", headers=auth)
+  assert recovered.status_code == 200, recovered.text
+  # The member's chat comes back with the project, unseen by the owner.
+  db.expire_all()
+  assert db.get(models.Chat, private["id"]).deleted_at is None
+  assert [c["id"] for c in recovered.json()["chats"]] == [own]
+  # The events name it, and the owner's stream leaves it out of every one.
+  assert private["id"] in str(published)
+  seen = [e for e in (project_guest_chats.owner_event(e, project_guest_chats.is_member_chat) for e in published) if e]
+  assert private["id"] not in str(seen)
+  assert {"chat_deleted", "chat_recovered", "project_deleted", "project_recovered"} <= {e["type"] for e in seen}
+  assert own in str(seen)
+  # Knowing its id doesn't get her the chat through an idempotent create.
+  taken = client.post("/api/chats", headers=auth, json={"id": private["id"]})
+  assert taken.status_code == 409, taken.text
+  assert private["id"] not in taken.text
+  assert client.get(f"/api/chats/{private['id']}", headers=auth).status_code == 404
+  # Still allowed: the member reads their chat, and the owner's own create-by-id is idempotent.
+  assert [c["id"] for c in client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()] == [private["id"]]
+  again = client.post("/api/chats", headers=auth, json={"id": own})
+  assert again.status_code == 200 and again.json()["id"] == own

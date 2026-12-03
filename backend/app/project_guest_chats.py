@@ -8,7 +8,8 @@ owner's models; ``models.ProjectGuestChat`` says whose it is:
 - the member opens it in the ordinary embedded chat, through a chat embed
   grant that names them (``routes/project_guest_chats``); to everyone else,
   the owner and her agents included, it does not exist
-  (``resource_access.get_active_chat_or_404``, ``exclude``);
+  (``resource_access.get_active_chat_or_404``, ``exclude``, and
+  ``owner_event`` for the owner's live event stream);
 - its agent edits the project, credited to them (``member_of``), so only a
   member who may edit writes in it (``may_write``), and its turns run only
   while they still may and the project stays confined (``chat.py``);
@@ -39,6 +40,26 @@ def is_member_chat(chat_id: str) -> bool:
   from app.database import SessionLocal
   with SessionLocal() as db:
     return row(db, chat_id) is not None
+
+
+# System-event keys that name one chat, and keys that list several.
+_EVENT_CHAT_KEYS = ("chatId", "chat_id", "senderChatId")
+_EVENT_CHAT_LIST_KEYS = ("chatIds", "recipientChatIds")
+
+
+def owner_event(event: dict, is_member) -> dict | None:
+  """The system event as the owner's stream may see it: an event about a
+  member's chat is dropped, and member chats are left out of a list of chats.
+  ``is_member(chat_id)`` answers for one chat id."""
+  for key in _EVENT_CHAT_KEYS:
+    chat_id = event.get(key)
+    if chat_id and is_member(str(chat_id)):
+      return None
+  for key in _EVENT_CHAT_LIST_KEYS:
+    ids = event.get(key)
+    if isinstance(ids, list) and any(is_member(str(i)) for i in ids):
+      event = {**event, key: [i for i in ids if not is_member(str(i))]}
+  return event
 
 
 def member_of(db: Session, chat_id: str) -> models.ProjectMember | None:

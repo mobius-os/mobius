@@ -31,6 +31,7 @@ from app import (
   chat_search,
   drawer_pins,
   models,
+  project_guest_chats,
   providers,
   questions,
   schemas,
@@ -1457,6 +1458,16 @@ def list_agent_lifecycle(
   }
 
 
+def _existing_chat_for_owner(db: Session, chat_id: str) -> models.Chat | None:
+  """The chat a client-supplied id already names, live or deleted, for an
+  idempotent create. A project member's chat is not the owner's to have: its
+  id is taken, but to her that chat does not exist."""
+  existing = db.query(models.Chat).filter(models.Chat.id == chat_id).first()
+  if existing is not None and project_guest_chats.row(db, chat_id) is not None:
+    raise HTTPException(status_code=409, detail="chat id is unavailable")
+  return existing
+
+
 @router.post("", dependencies=[Depends(reject_cross_site)])
 def create_chat(
   body: ChatCreate,
@@ -1479,7 +1490,7 @@ def create_chat(
       uuid.NAMESPACE_URL,
       f"mobius:error-repair:{body.recovery_request_id}",
     ))
-    existing = db.query(models.Chat).filter(models.Chat.id == chat_id).first()
+    existing = _existing_chat_for_owner(db, chat_id)
     if existing is not None:
       if existing.deleted_at is not None:
         raise HTTPException(status_code=409, detail="repair chat was deleted")
@@ -1489,7 +1500,7 @@ def create_chat(
       chat_id = str(uuid.UUID(str(body.id)))
     except (ValueError, AttributeError, TypeError):
       raise HTTPException(status_code=422, detail="invalid chat id")
-    existing = db.query(models.Chat).filter(models.Chat.id == chat_id).first()
+    existing = _existing_chat_for_owner(db, chat_id)
     if existing is not None:
       if existing.deleted_at is not None:
         raise HTTPException(status_code=409, detail="chat id was deleted")
@@ -1532,7 +1543,7 @@ def create_chat(
       # returns the row that won the race instead of failing.
       if not body.recovery_request_id and not body.id:
         raise
-      existing = db.query(models.Chat).filter(models.Chat.id == chat_id).first()
+      existing = _existing_chat_for_owner(db, chat_id)
       if existing is None or existing.deleted_at is not None:
         raise
       return _chat_create_response(existing, db)
