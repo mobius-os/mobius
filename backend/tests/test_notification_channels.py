@@ -21,7 +21,9 @@ def sent(monkeypatch):
   monkeypatch.setattr(notification_channels, "_post", lambda url, payload: posts.append((url, payload)))
   monkeypatch.setattr(
     notification_channels, "send_later",
-    lambda targets, message: notification_channels._deliver_all(targets, message),
+    lambda selected, message: [
+      notification_channels._deliver_copy(item.channel_id, message) for item in selected
+    ],
   )
   return posts
 
@@ -275,7 +277,8 @@ def queued(monkeypatch, sent):
   def release():
     sent.clear()
     for ids, message in waiting:
-      notification_channels._deliver_all(ids, message)
+      for item in ids:
+        notification_channels._deliver_copy(item.channel_id, message)
     return sent
   return release
 

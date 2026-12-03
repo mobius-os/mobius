@@ -1,0 +1,263 @@
+"""Notification copies wait per channel: a slow service delays only its own channel.
+
+Every send here is a fake ``_post`` in the test process; nothing leaves it.
+"""
+
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from app import models, notification_channels as channels
+
+SLACK = "https://hooks.slack.com/services/T000/B000/slowsecret"
+OTHERS = [f"https://hooks.slack.com/services/T00{i}/B00{i}/fastsecret{i}" for i in range(1, 10)]
+
+
+class Gate:
+  """A fake service per link: records posts, and can hold one link's sends."""
+
+  def __init__(self):
+    self.posts = []
+    self.held = set()
+    self.entered = threading.Event()
+    self.release = threading.Event()
+    self.lock = threading.Lock()
+
+  def post(self, url, payload):
+    if url in self.held:
+      self.entered.set()
+      assert self.release.wait(10), "test never released the held service"
+    with self.lock:
+      self.posts.append((url, payload))
+
+  def to(self, url):
+    with self.lock:
+      return [payload for posted, payload in self.posts if posted == url]
+
+
+@pytest.fixture
+def gate(monkeypatch):
+  gate = Gate()
+  monkeypatch.setattr(channels, "validate_url_safe", lambda url: (url, "host", "host"))
+  monkeypatch.setattr(channels, "_post", gate.post)
+  yield gate
+  gate.release.set()
+  _drain()
+
+
+def _drain(timeout=10):
+  deadline = time.monotonic() + timeout
+  while channels._QUEUES:
+    assert time.monotonic() < deadline, f"queues never drained: {list(channels._QUEUES)}"
+    time.sleep(0.01)
+
+
+def _add(client, auth, url, **body):
+  response = client.post("/api/channels", headers=auth, json={"url": url, **body})
+  assert response.status_code == 201, response.text
+  return response.json()
+
+
+def _message(n, source_id="1"):
+  return channels.Message(
+    title=f"Notification {n}", body=f"text {n}", url="https://mobius.test/shell/",
+    notification_id=f"n{n}", source_type="app", source_id=source_id,
+  )
+
+
+def _selected(db, source_id="1"):
+  owner = db.query(models.Owner).one()
+  return channels.channels_for(db, owner.id, "app", source_id)
+
+
+def _wait_until(predicate, timeout=10):
+  deadline = time.monotonic() + timeout
+  while not predicate():
+    assert time.monotonic() < deadline
+    time.sleep(0.01)
+
+
+def test_a_slow_channel_does_not_hold_up_the_others(client, auth, db, gate):
+  _add(client, auth, SLACK)
+  for url in OTHERS:
+    _add(client, auth, url)
+  gate.held.add(SLACK)
+
+  selected = _selected(db)
+  for n in range(3):
+    channels.send_later(selected, _message(n))
+
+  # Nine channels get all three copies while the tenth service still hangs.
+  _wait_until(lambda: all(len(gate.to(url)) == 3 for url in OTHERS))
+  assert gate.to(SLACK) == []
+  gate.release.set()
+  _drain()
+  assert len(gate.to(SLACK)) == 3
+
+
+def test_overflow_becomes_one_exact_title_only_count_and_waiting_stays_bounded(
+  client, auth, db, gate,
+):
+  channel = _add(client, auth, SLACK, include_body=True)
+  gate.held.add(SLACK)
+  selected = _selected(db)
+  channels.send_later(selected, _message(0))
+  assert gate.entered.wait(5)
+  for n in range(1, 35):
+    channels.send_later(selected, _message(n))
+
+  queue = channels._QUEUES[channel["id"]]
+  assert len(queue.waiting) == channels._WAITING_PER_CHANNEL
+  assert queue.count == 34 - channels._WAITING_PER_CHANNEL
+  gate.release.set()
+  _drain()
+
+  texts = [payload["text"] for payload in gate.to(SLACK)]
+  assert len(texts) == 1 + 1 + channels._WAITING_PER_CHANNEL
+  assert texts[0].startswith("*Notification 0*")
+  # The count goes out next, title only, linking to Möbius rather than to any one item.
+  assert texts[1].startswith("*24 more notifications are in Möbius*")
+  assert "weren't copied one by one" in texts[1]
+  assert "|Open in Möbius>" in texts[1]
+  assert [text.split("\n")[0] for text in texts[2:]] == [f"*Notification {n}*" for n in range(1, 11)]
+  assert channels._QUEUES == {}
+
+
+def test_counts_are_exact_under_concurrent_producers(client, auth, db, gate):
+  channel = _add(client, auth, SLACK)
+  gate.held.add(SLACK)
+  selected = _selected(db)
+  channels.send_later(selected, _message(0))
+  assert gate.entered.wait(5)
+  with ThreadPoolExecutor(max_workers=16) as pool:
+    list(pool.map(lambda n: channels.send_later(selected, _message(n)), range(1, 81)))
+
+  queue = channels._QUEUES[channel["id"]]
+  assert len(queue.waiting) + queue.count == 80
+  gate.release.set()
+  _drain()
+  assert gate.to(SLACK)[1]["text"].startswith("*70 more notifications are in Möbius*")
+
+
+def test_counts_and_waiting_copies_take_turns_under_sustained_overflow():
+  queue = channels._ChannelQueue()
+  queue.waiting.extend(_message(n) for n in range(3))
+  queue.count = 5
+  kinds = []
+  for _ in range(3):
+    step = channels._take_step(queue)
+    kinds.append(step[0])
+    channels._count_overflow(queue, None)  # more keep arriving
+  assert kinds == ["count", "copy", "count"]
+
+
+def test_a_count_under_a_changed_app_choice_is_reported_not_sent(client, auth, db, gate):
+  channel = _add(client, auth, SLACK, app_ids=[1])
+  gate.held.add(SLACK)
+  selected = _selected(db)
+  channels.send_later(selected, _message(0))
+  assert gate.entered.wait(5)
+  for n in range(1, 15):
+    channels.send_later(selected, _message(n))
+  assert client.patch(f"/api/channels/{channel['id']}", headers=auth, json={"app_ids": [2]}).status_code == 200
+  gate.release.set()
+  _drain()
+
+  # Only the first copy went; the waiting ones no longer match, and no number
+  # that might count another app's notifications is sent.
+  assert len(gate.to(SLACK)) == 1
+  db.expire_all()
+  row = db.get(models.NotificationChannel, channel["id"])
+  assert row.last_error == (
+    "4 notifications weren't copied here because the channel's settings changed "
+    "while they waited; they are in Möbius."
+  )
+
+
+def test_no_count_goes_to_a_channel_that_stopped_copying(client, auth, db, gate):
+  channel = _add(client, auth, SLACK)
+  gate.held.add(SLACK)
+  selected = _selected(db)
+  channels.send_later(selected, _message(0))
+  assert gate.entered.wait(5)
+  for n in range(1, 13):
+    channels.send_later(selected, _message(n))
+  client.patch(f"/api/channels/{channel['id']}", headers=auth, json={"copy_notifications": False})
+  gate.release.set()
+  _drain()
+  assert len(gate.to(SLACK)) == 1
+
+
+def test_two_app_choices_are_never_merged_into_one_count():
+  queue = channels._ChannelQueue()
+  for _ in range(3):
+    channels._count_overflow(queue, ("1",))
+  for _ in range(2):
+    channels._count_overflow(queue, ("1", "2"))
+  assert (queue.count, queue.count_apps, queue.unattributable) == (2, ("1", "2"), 3)
+
+
+def test_a_failed_count_says_how_many_were_not_copied(client, auth, db, gate, monkeypatch):
+  channel = _add(client, auth, SLACK)
+  gate.held.add(SLACK)
+  selected = _selected(db)
+  channels.send_later(selected, _message(0))
+  assert gate.entered.wait(5)
+  for n in range(1, 13):
+    channels.send_later(selected, _message(n))
+  real = gate.post
+
+  def refuse_counts(url, payload):
+    real(url, payload)
+    if "more notification" in payload["text"]:
+      raise channels._DeliveryError("The service answered 500.")
+
+  monkeypatch.setattr(channels, "_post", refuse_counts)
+  gate.release.set()
+  _drain()
+  activity = client.get(f"/api/channels/{channel['id']}/activity", headers=auth).json()
+  errors = [item.get("error") for item in (activity if isinstance(activity, list) else activity["items"])]
+  assert "2 notifications weren't copied here. The service answered 500." in errors
+
+
+def test_a_removed_channels_waiting_copies_go_with_it(client, auth, db, gate):
+  channel = _add(client, auth, SLACK)
+  gate.held.add(SLACK)
+  selected = _selected(db)
+  channels.send_later(selected, _message(0))
+  assert gate.entered.wait(5)
+  for n in range(1, 15):
+    channels.send_later(selected, _message(n))
+  assert client.delete(f"/api/channels/{channel['id']}", headers=auth).status_code == 204
+  # A producer still holding the old selection queues once more after removal.
+  channels.send_later(selected, _message(99))
+  gate.release.set()
+  _drain()
+  assert len(gate.to(SLACK)) == 1  # only the send already in flight
+  assert channels._QUEUES == {}
+
+
+def test_the_pool_holds_at_most_one_job_per_channel(client, auth, db, gate):
+  _add(client, auth, SLACK)
+  gate.held.add(SLACK)
+  selected = _selected(db)
+  for n in range(200):
+    channels.send_later(selected, _message(n))
+  assert gate.entered.wait(5)
+  assert channels._SENDS._work_queue.qsize() == 0  # its one job is the send in flight
+  assert len(channels._QUEUES) == 1
+
+
+def test_shutdown_refusal_keeps_nothing_and_says_so(client, auth, db, gate, monkeypatch, caplog):
+  _add(client, auth, SLACK)
+  stopped = ThreadPoolExecutor(max_workers=1)
+  stopped.shutdown()
+  monkeypatch.setattr(channels, "_SENDS", stopped)
+  with caplog.at_level(logging.WARNING, logger=channels.logger.name):
+    channels.send_later(_selected(db), _message(0))
+  assert channels._QUEUES == {}
+  assert "1 copies not sent at shutdown" in caplog.text
+  assert gate.posts == []
