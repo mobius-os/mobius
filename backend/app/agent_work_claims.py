@@ -480,6 +480,7 @@ class ReleasedClaim:
 
 
 _DELETED_OWNER_OUTCOME = "Owning chat was deleted before this action completed."
+STOPPED_HELPER_OUTCOME = "Owning helper was stopped before this action completed."
 
 
 def _stage_settle(
@@ -546,7 +547,7 @@ def _open_claims_for_chat(db: Session, chat_id: str):
 
 
 def stage_release_claims_for_chat(
-  db: Session, chat_id: str,
+  db: Session, chat_id: str, *, outcome: str = _DELETED_OWNER_OUTCOME,
 ) -> list[ReleasedClaim]:
   """Release a deleted chat's unfinished exact actions in the caller's txn.
 
@@ -554,17 +555,20 @@ def stage_release_claims_for_chat(
   action. Deleting the chat ends both responsibilities: followers may reclaim
   the action, while completed claims remain untouched as idempotency history.
   The caller commits the release atomically with the chat tombstone and then
-  nudges exact-Goal dependency delivery.
+  nudges exact-Goal dependency delivery. A stopped helper can never act again
+  either, so its cancellation releases its claims the same way with its own
+  ``outcome``; its chat still exists, so notices addressed to it stay open.
   """
-  _unresolved_transfer_notices(db).filter(
-    models.AgentWorkClaimRevocation.recipient_chat_id == chat_id,
-  ).update({models.AgentWorkClaimRevocation.outcome: "recipient_deleted",
-            models.AgentWorkClaimRevocation.closed_at: now_naive_utc()},
-           synchronize_session=False)
+  if outcome == _DELETED_OWNER_OUTCOME:
+    _unresolved_transfer_notices(db).filter(
+      models.AgentWorkClaimRevocation.recipient_chat_id == chat_id,
+    ).update({models.AgentWorkClaimRevocation.outcome: "recipient_deleted",
+              models.AgentWorkClaimRevocation.closed_at: now_naive_utc()},
+             synchronize_session=False)
   released = [
     settled for row in _open_claims_for_chat(db, chat_id)
     if (settled := _stage_settle(
-      db, row, complete=False, outcome=_DELETED_OWNER_OUTCOME,
+      db, row, complete=False, outcome=outcome,
     )) is not None
   ]
   db.flush()
@@ -763,6 +767,13 @@ def finish_work(
     )
   if row.owner_chat_id != chat_id:
     raise ValueError("Only the current claim owner can finish or release it.")
+  if row.released_at is not None and not release:
+    # Followers already saw the release and may have reclaimed the action.
+    raise ValueError(
+      "This claim was already released, so it cannot be recorded as completed: "
+      f"{claim_text(row.outcome, row.work_key, 'outcome')} Claim it again "
+      "before finishing it."
+    )
   if not release and row.completed_at is None and row.released_at is None:
     from app.owner_input_requests import require_approval_answered
     require_approval_answered(db, chat_id, key)

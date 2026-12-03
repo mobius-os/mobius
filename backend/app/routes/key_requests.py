@@ -117,13 +117,13 @@ async def request_key(
 
 async def _save_key_card(
   chat_id: str, payload: dict, principal: Principal, db: Session, *,
-  closing_message: str | None = None,
+  closing_message: str | None = None, identity_payload: dict | None = None,
 ) -> dict:
   """Save the key card before its receipt, once per identical ask in a turn."""
   # An identical retry in the same physical turn addresses the same card,
   # including when the first HTTP response was lost after commit.
   question_id = str(uuid5(NAMESPACE_URL, json.dumps(
-    [chat_id, principal.run_id, payload], sort_keys=True,
+    [chat_id, principal.run_id, identity_payload if identity_payload is not None else payload], sort_keys=True,
   )))
   async with chat_queue.get_transition_lock(chat_id):
     async with chat_queue.get_lock(chat_id):
@@ -177,3 +177,52 @@ def _receipt(state: str, question_id: str) -> dict:
       "chat as Allow or Not now. Do not poll or wait on a process."
     ),
   }
+
+
+@router.post("/{chat_id}/deletion-confirmation", dependencies=[Depends(reject_cross_site)])
+async def request_deletion_confirmation(
+  chat_id: str,
+  principal: Principal = Depends(get_agent_run_principal),
+  db: Session = Depends(get_db),
+):
+  """Save the platform-authored shared-project removal card."""
+  from app import agent_workspaces, deletion_cards
+  workspace = agent_workspaces.active(chat_id)
+  paths = agent_workspaces.held_deletions(workspace) if workspace is not None else []
+  if not paths:
+    raise HTTPException(409, detail="No removals are waiting for the owner's OK.")
+  action = deletion_cards.deletion_action(paths, agent_workspaces.deletion_digest(paths))
+  receipt = await _save_key_card(
+    chat_id, deletion_cards.deletion_card_payload(paths, agent_workspaces.removed_earlier(workspace)),
+    principal, db, identity_payload={"type": "confirm_deletions", "digest": action["digest"]},
+  )
+  deletion_cards.remember(receipt["question_id"], chat_id, action)
+  return receipt
+
+
+@router.post("/{chat_id}/deletion-confirmation/{question_id}/settle", dependencies=[Depends(reject_cross_site)])
+async def settle_deletions(
+  chat_id: str, question_id: str,
+  principal: Principal = Depends(get_agent_run_principal),
+  db: Session = Depends(get_db),
+):
+  """Carry out only the owner's tap on this exact saved card, once."""
+  from app import agent_workspaces, deletion_cards
+  if principal.chat_id != chat_id:
+    raise HTTPException(403, detail="Agent run belongs to another chat.")
+  chat = get_active_chat_for_principal(db, chat_id, principal)
+  card = questions.saved_question(chat, question_id)
+  db.close()
+  if card is None:
+    raise HTTPException(404, detail="No removal card with that id in this chat.")
+  choice = deletion_cards.chosen(card, question_id, chat_id)
+  if choice is None:
+    raise HTTPException(403, detail="The owner has not answered this card with a choice, so nothing changed.")
+  workspace = agent_workspaces.active(chat_id)
+  if workspace is None:
+    raise HTTPException(409, detail="This chat is not working in a shared project's workspace now.")
+  action, option = choice
+  try:
+    return await deletion_cards.settle_deletions(question_id, workspace, action, option)
+  except deletion_cards.AlreadySettled as done:
+    raise HTTPException(409, detail={"message": "This card was already carried out.", "result": done.record})

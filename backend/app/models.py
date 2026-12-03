@@ -2682,6 +2682,12 @@ class ContributionAutopilot(Base):
   # Capped audit log (newest last, trimmed to 30 entries): each entry is
   # {attention_key, run_id, started_at, finished_at, outcome, summary, head_sha}.
   rounds_json = Column(JSON, nullable=True, default=None)
+  # The owner's own answers to the choices an escalation handed back, resolved
+  # at Resume (contribution_choices.resolve_picks). The next round's brief
+  # carries them once, then they are cleared. Held here, not in the ledger,
+  # because the agent-writable ledger must not be able to put words in the
+  # owner's mouth.
+  owner_choices_json = Column(JSON, nullable=True, default=None)
   created_at = Column(DateTime, default=lambda: now_naive_utc())
   updated_at = Column(DateTime, default=lambda: now_naive_utc())
 

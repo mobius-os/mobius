@@ -121,6 +121,7 @@ projects_router = _load("projects")
 project_copies_router = _load("project_copies")
 project_handle_invites_router = _load("project_handle_invites")
 project_clashes_router = _load("project_clashes")
+project_agent_router = _load("project_agent")
 live_copy_source_router = _load("live_copy_source")
 project_change_stream_router = _load("project_change_stream")
 live_copies_router = _load("live_copies")
@@ -195,6 +196,7 @@ __all__ = [
   "project_copies_router",
   "project_handle_invites_router",
   "project_clashes_router",
+  "project_agent_router",
   "live_copy_source_router",
   "project_change_stream_router",
   "live_copies_router",

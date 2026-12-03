@@ -261,6 +261,28 @@ def test_deletions_travel_both_ways(client, auth, db, shared):
   assert not (_root(db, shared["local"]) / "notes.txt").exists()
 
 
+def test_a_folder_this_copy_cannot_list_is_not_deleted_from_the_shared_project(client, auth, db, shared):
+  src = _root(db, shared["local"]) / "src"
+  src.chmod(0o300)  # searchable, not listable
+  try:
+    sync(shared["local"])
+  finally:
+    src.chmod(0o755)
+  assert (_root(db, shared["remote"]) / "src/app.js").exists()
+
+
+def test_a_manifest_with_an_unlistable_folder_is_not_complete(client, auth, db, shared):
+  # A copy reads a file missing from a complete manifest as deleted there.
+  bob = _member_headers(db, shared)
+  src = _root(db, shared["remote"]) / "src"
+  src.chmod(0o300)
+  try:
+    manifest = client.get(f"/api/projects/{shared['remote']}/live-copy/manifest", headers=bob).json()
+  finally:
+    src.chmod(0o755)
+  assert "src/app.js" not in manifest["files"] and manifest["complete"] is False
+
+
 def test_a_deletion_never_discards_an_edit_from_the_other_side(client, auth, db, shared):
   _write(client, auth, shared["remote"], "notes.txt", "owner kept editing\n",
          project_versions.revision_of(b"one\ntwo\nthree\n"))

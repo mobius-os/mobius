@@ -59,7 +59,7 @@
   border: 1px solid var(--border);
   border-radius: 8px;
   outline: none;
-  background: var(--surface-2, rgba(128,128,128,.1));
+  background: var(--surface-2);
   color: var(--text);
   font: inherit;
   font-size: 14px;

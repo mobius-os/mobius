@@ -228,6 +228,73 @@ def test_deleting_owner_releases_only_unfinished_exact_action(db):
   assert reclaimed["owner_chat_id"] == second.id
 
 
+def test_stopping_a_helper_releases_its_unfinished_exact_action(db, monkeypatch):
+  """A stopped helper can never finish or release its claim itself, and no
+  other chat may; cancellation releases it so a follower can take it over."""
+  import asyncio
+  import hashlib
+  from app import agent_coordination, delegations
+
+  owner, first, second = _fixture(db)
+  key = "github:mobius-os/mobius:pr:4242:merge"
+  helper_chat = create_chat(id="claim-helper", title="Helper", messages=[])
+  db.add(helper_chat)
+  db.flush()
+  db.add_all([
+    models.Delegation(
+      id="claim-helper-row", parent_chat_id=first.id,
+      parent_root_run_id="claim-run-first", task_key="merge",
+      child_chat_id=helper_chat.id, provider="claude", model="claude-sonnet-4-6",
+      scope="write", cwd="/data",
+      prompt_sha256=hashlib.sha256(b"Merge").hexdigest(),
+    ),
+    models.ChatRun(id="claim-run-helper", root_run_id="claim-run-helper",
+                   chat_id=helper_chat.id, status="running", provider="claude"),
+  ])
+  db.commit()
+  helper_claim = claim_work(db, owner_id=owner.id, chat_id=helper_chat.id,
+    run_id="claim-run-helper", work_key=key, summary="Merge the reviewed PR")
+  assert helper_claim["state"] == "claimed" and helper_claim["owner_goal_id"] is None
+  follower = claim_work(db, owner_id=owner.id, chat_id=second.id,
+    run_id="claim-run-second", work_key=key, summary="Merge the reviewed PR")
+  assert follower["follow_status"] == "followed"
+  nudged = []
+  monkeypatch.setattr(agent_coordination, "schedule_claim_settlement", nudged.append)
+
+  assert asyncio.run(delegations.cancel_delegation_execution("claim-helper-row")) is True
+
+  db.expire_all()
+  row = db.query(models.AgentWorkClaim).one()
+  assert row.released_at is not None and "helper was stopped" in row.outcome
+  assert db.query(models.GoalDependency).one().outcome_json["kind"] == "released"
+  assert helper_chat.id in nudged
+  reclaimed = claim_work(db, owner_id=owner.id, chat_id=second.id,
+    run_id="claim-run-second", work_key=key, summary="Take over the released action")
+  assert reclaimed["state"] == "claimed" and reclaimed["owner_chat_id"] == second.id
+
+
+def test_completing_an_already_released_claim_is_refused(db):
+  """A completion that arrives after release must not report success while
+  dropping its outcome; repeating the release stays an idempotent replay."""
+  from app.agent_work_claims import stage_settle_goal_claims
+
+  owner, first, second = _fixture(db)
+  key = "github:mobius-os/mobius:pr:77:merge"
+  claim_work(db, owner_id=owner.id, chat_id=first.id, run_id="claim-run-first",
+             work_key=key, summary="Merge PR 77")
+  stage_settle_goal_claims(db, chat_id=first.id, goal_id="claim-goal-first",
+                           status="completed", result="Shipped")
+  db.commit()
+
+  with pytest.raises(ValueError, match="already released"):
+    finish_work(db, owner_id=owner.id, chat_id=first.id, work_key=key,
+                outcome="Merged as 0b44dc9d", release=False)
+  replay = finish_work(db, owner_id=owner.id, chat_id=first.id, work_key=key,
+                       outcome="Not done", release=True)
+  assert replay["state"] == "released"
+  assert "Merged" not in db.query(models.AgentWorkClaim).one().outcome
+
+
 # --- Claims settle with their owner's Goal -------------------------------
 
 KEY = "github:mobius-os/mobius:pr:1079:3134e050:merge"

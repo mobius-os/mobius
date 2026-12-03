@@ -384,6 +384,10 @@ class AgentKey:
       )
       rules += [(methods, rf"/api/storage/apps(-list)?/{self.app_id}(/.*)?")]
     chat = re.escape(self.chat) if self.chat else "(?!)"
+    if self.project:
+      # A project's room adds the routes of its own copy and tools.
+      from app.project_agent_access import room_routes
+      rules += room_routes(self, chat)
     for name in sorted(self.tools & set(TOOLS)):
       rules += [
         (frozenset({m}), p.replace("{chat}", chat)) for m, p in TOOLS[name].routes

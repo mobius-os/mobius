@@ -5341,12 +5341,17 @@ async def run_chat(
     # A prior turn may still be releasing this chat's browser resources.
     async with _browser_lifecycle_lock(chat_id):
       pass
-    disposition = await _run_chat_impl(
-      messages, chat_id=chat_id, session_id=session_id,
-      provider_id=provider_id, run_gen=run_gen,
-      attachments=attachments, timezone=timezone, viewport=viewport,
-      run_token=run_token,
-    )
+    # In a shared project the agent works in its own copy and publishes
+    # through the project's write path (agent_workspaces). (Imported here:
+    # the project modules import this one.)
+    from app import agent_workspaces
+    async with agent_workspaces.session(chat_id):
+      disposition = await _run_chat_impl(
+        messages, chat_id=chat_id, session_id=session_id,
+        provider_id=provider_id, run_gen=run_gen,
+        attachments=attachments, timezone=timezone, viewport=viewport,
+        run_token=run_token,
+      )
     runtime_settled = True
   except asyncio.CancelledError:
     raise
@@ -6145,10 +6150,20 @@ async def _refuse_room_provider(
 
   Running it unconfined instead would hand it more than its role.
   """
-  error_message = (
-    f"{subject} agents run confined, which {provider_name} does not support. "
-    "Choose Claude, Codex or Möbius models for this chat."
+  return await _end_turn_before_start(
+    bc, chat_id, run_token, run_gen, db,
+    error_message=(
+      f"{subject} agents run confined, which {provider_name} does not support. "
+      "Choose Claude, Codex or Möbius models for this chat."
+    ),
   )
+
+
+async def _end_turn_before_start(
+  bc, chat_id: str, run_token: str | None, run_gen: int | None, db, *,
+  error_message: str,
+) -> chat_queue.TerminalDisposition:
+  """End a turn that must not start, showing why."""
   bc.publish({"type": "error", "message": error_message})
   disposition = await _terminal_setup_error_cleanup(
     chat_id, run_token or "", run_gen, error_message=error_message,
@@ -6571,6 +6586,25 @@ async def _run_chat_impl_with_db(
   require_live(db, run_browser, owner.id)
 
   if run_policy is not None and room_role is None:
+    # A shared project's agents run in its room (project_agent_access),
+    # which cannot start helpers. A helper started while the project was
+    # private would otherwise keep the owner's whole reach over files
+    # collaborators now write, so it ends here instead.
+    from app import project_agent_access
+    parent = db.query(models.Delegation.parent_chat_id).filter(
+      models.Delegation.id == run_policy.delegation_id,
+    ).scalar()
+    parent_project = db.query(models.Project).join(
+      models.Chat, models.Chat.project_id == models.Project.id,
+    ).filter(models.Chat.id == parent).first() if parent else None
+    if parent_project is not None and project_agent_access.role_for(db, parent_project) is not None:
+      return await _end_turn_before_start(
+        bc, chat_id, run_token, run_gen, db,
+        error_message=(
+          "This helper's project is shared now, so its agents work only in the "
+          "project's own chats. Continue the work there."
+        ),
+      )
     from app.delegations import delegation_execution_token
     agent_token = delegation_execution_token(
       db, run_policy, run_id=run_token,
@@ -6661,7 +6695,8 @@ async def _run_chat_impl_with_db(
   if room_role is not None:
     from app.agent_roles import Room
     from app.generated_files import chat_folder
-    app_room = Room.for_run(
+    from app.project_agent_access import ProjectRoom
+    app_room = (ProjectRoom if room_project is not None else Room).for_run(
       room_role, chat_dir=chat_folder(settings.data_dir, chat_id),
       scratch=scratch,
       # A project's room works on the project's folder.

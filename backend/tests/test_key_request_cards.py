@@ -513,3 +513,94 @@ def test_a_key_ask_names_the_parts_the_owner_pastes(client, chat, agent_run, aut
   assert asked.status_code == 200, asked.text
   [request] = client.get("/api/keys", headers=auth).json()["requests"]
   assert [part["name"] for part in request["parts"]] == ["user", "pass"]
+# -- a locked key: the Unlock card ---------------------------------------------
+
+UNLOCK_PASSWORD = "correct horse battery"
+
+
+def _unlock_answer(client, chat, auth, qid, option):
+  label = {"allow": "Unlock", "deny": "Not now"}[option]
+  return client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={
+    "content": f"- key: {label}", "hidden": True, "answers": {"key": label},
+    "selected_options": {"key": [option]}, "question_id": qid,
+  })
+
+
+def _locked_nasa(vault, monkeypatch):
+  from tests.test_keys_routes import kv
+  monkeypatch.setattr(kv, "LOCK_KDF", {"name": "argon2id", "iterations": 1, "lanes": 1, "memory_kib": 8})
+  vault.set_lock_password({"password": UNLOCK_PASSWORD}, actor="owner")
+  vault.put_key("nasa", {"value": DUMMY, "inject": {"type": "query", "name": "api_key"},
+                         "grants": {"apps": [], "agents": True, "sites": [APOD]}})
+  assert vault.list_keys()[0]["locked"], "a new key starts locked once a password is set"
+
+
+def test_a_locked_key_the_agent_may_use_asks_the_owner_on_an_unlock_card(
+  client, chat, auth, agent_run, vault, monkeypatch,
+):
+  _locked_nasa(vault, monkeypatch)
+  asked = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK)
+  assert asked.status_code == 200, asked.text
+  receipt = asked.json()
+  assert receipt["state"] == "waiting_for_owner" and receipt["answer"]["status"] == "locked"
+  marker, [card] = _card(chat.id)
+  assert marker == receipt["question_id"]
+  assert card["key_request"] == {"unlock": True, "id": "unlock:nasa", "key": "nasa",
+                                 "reason": ASK["reason"], "sites": [APOD]}
+  assert [o["label"] for o in card["questions"][0]["options"]] == ["Unlock", "Not now"]
+  qid = receipt["question_id"]
+  # Unlock counts only once the vault shows the key open.
+  early = _unlock_answer(client, chat, auth, qid, "allow")
+  assert early.status_code == 409 and "still locked" in early.text
+  unlocked = client.post("/api/keys/nasa/unlock", headers=auth, json={"password": UNLOCK_PASSWORD})
+  assert unlocked.status_code == 200, unlocked.text
+  assert _unlock_answer(client, chat, auth, qid, "allow").status_code == 202
+  marker, [card] = _card(chat.id)
+  assert marker is None and card["answers"] == {"key": "Unlock"}
+  assert UNLOCK_PASSWORD not in str(card)
+
+
+def test_not_now_leaves_a_locked_key_locked(client, chat, auth, agent_run, vault, monkeypatch):
+  _locked_nasa(vault, monkeypatch)
+  qid = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK).json()["question_id"]
+  assert _unlock_answer(client, chat, auth, qid, "deny").status_code == 202
+  assert vault.list_keys()[0]["unlocked_until"] is None
+
+
+def test_an_unlocked_key_answers_without_a_card(client, chat, agent_run, vault, monkeypatch):
+  _locked_nasa(vault, monkeypatch)
+  vault.unlock_key("nasa", UNLOCK_PASSWORD, actor="owner")
+  asked = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK)
+  assert asked.json() == {"state": "answered_without_card", "answer": {"status": "granted", "key": "nasa"}}
+
+
+def test_a_new_key_pasted_on_a_card_is_confirmed_with_the_vault_password(
+  client, chat, auth, agent_run, vault, monkeypatch,
+):
+  from tests.test_keys_routes import kv
+  monkeypatch.setattr(kv, "LOCK_KDF", {"name": "argon2id", "iterations": 1, "lanes": 1, "memory_kib": 8})
+  vault.set_lock_password({"password": UNLOCK_PASSWORD}, actor="owner")
+  qid = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK).json()["question_id"]
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  answer = {"ticket": request["ticket"], "sites": request["sites"], "value": DUMMY,
+            "inject": {"type": "query", "name": "api_key"}}
+  for password in (None, "not the password"):
+    refused = client.post("/api/keys/requests/agent-nasa/approve", headers=auth,
+                          json={**answer, **({"password": password} if password else {})})
+    assert refused.status_code == 403, refused.text
+  assert vault.list_keys() == []
+  approved = client.post("/api/keys/requests/agent-nasa/approve", headers=auth,
+                         json={**answer, "password": UNLOCK_PASSWORD})
+  assert approved.status_code == 200, approved.text
+  [saved] = vault.list_keys()
+  assert saved["locked"] is True and saved["unlocked_until"], "confirmed with the password: open for the hour"
+  assert _answer(client, chat, auth, qid, "allow").status_code == 202
+
+
+def test_unlock_is_refused_for_a_key_deleted_while_its_card_waited(client, chat, auth, agent_run, vault, monkeypatch):
+  _locked_nasa(vault, monkeypatch)
+  qid = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK).json()["question_id"]
+  vault.revoke_key("nasa")
+  refused = _unlock_answer(client, chat, auth, qid, "allow")
+  assert refused.status_code == 409 and "no longer exists" in refused.text
+  assert _unlock_answer(client, chat, auth, qid, "deny").status_code == 202
