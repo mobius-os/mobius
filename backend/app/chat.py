@@ -4479,6 +4479,31 @@ def turn_failure_block(error_text: str) -> dict:
   return {"type": "error", "message": error_text}
 
 
+def _run_parked_for(chat_id: str, run_token: str, park_reason: str) -> bool:
+  """True only when this exact run's row is durably parked for ``park_reason``.
+
+  Read failures count as not parked, so a caller never promises a recheck it
+  cannot confirm.
+  """
+  if not run_token:
+    return False
+  from app.database import SessionLocal
+  try:
+    with SessionLocal() as db:
+      run = db.get(models.ChatRun, run_token)
+      return bool(
+        run is not None
+        and run.chat_id == chat_id
+        and run.status == "parked"
+        and run.park_reason == park_reason
+      )
+  except Exception:
+    _get_logger().warning(
+      "could not confirm park chat_id=%s", chat_id, exc_info=True,
+    )
+    return False
+
+
 def _park_event(
   message: str,
   parked_until: datetime,
@@ -5419,19 +5444,6 @@ async def run_chat(
             else "did not persist (reconciliation will repair)",
             chat_id, exc_info=True,
           )
-      # Only THIS run may settle the chat's live broadcast. A Stop during the
-      # admission await may have handed the chat to a fresh turn; an unfenced
-      # error/done/mark_completed would cut the successor's stream short — the
-      # stale-terminal-write class fenced in _complete_turn (888551497) but
-      # previously unapplied on this path.
-      still_ours = run_gen is None or current_run_generation(chat_id) == run_gen
-      bc = get_broadcast(chat_id) if chat_id else None
-      if bc is not None and still_ours:
-        bc.publish(dict(pause))
-        _publish_done(bc, chat_id, run_token)
-        bc.mark_completed()
-      if chat_id and still_ours:
-        _publish_chat_run_finished(chat_id)
       if chat_id and not recovered:
         # The durable resumable pause could not persist; fall back to durably
         # failing the run so it is never stranded 'running'. Fail it only while
@@ -5448,6 +5460,28 @@ async def run_chat(
             "admission-deferral FinishRun fallback did not persist chat_id=%s "
             "(reconciliation will repair)", chat_id, exc_info=True,
           )
+        else:
+          # The writer applies commands in order, so once the fallback is
+          # acknowledged the row shows whether a timed-out park committed.
+          recovered = _run_parked_for(chat_id, run_token or "", park_reason)
+      # Only THIS run may settle the chat's live broadcast. A Stop during the
+      # admission await may have handed the chat to a fresh turn; an unfenced
+      # error/done/mark_completed would cut the successor's stream short — the
+      # stale-terminal-write class fenced in _complete_turn (888551497) but
+      # previously unapplied on this path. Promise the scheduled recheck only
+      # for a confirmed park; otherwise nothing will recheck the turn.
+      still_ours = run_gen is None or current_run_generation(chat_id) == run_gen
+      bc = get_broadcast(chat_id) if chat_id else None
+      if bc is not None and still_ours:
+        bc.publish(dict(pause) if recovered else _pause_note(
+          f"This turn could not start because Möbius is short on {park_reason}, "
+          "and its automatic continuation could not be confirmed. Your message "
+          f"is saved; resume it once {park_reason} is available.",
+        ))
+        _publish_done(bc, chat_id, run_token)
+        bc.mark_completed()
+      if chat_id and still_ours:
+        _publish_chat_run_finished(chat_id)
     else:
       # The failure is saved into the transcript, not only broadcast: a live
       # event alone flashes past and reloads as an unanswered message, leaving

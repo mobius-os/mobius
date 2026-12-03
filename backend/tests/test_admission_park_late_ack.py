@@ -21,11 +21,30 @@ def _run(token):
 
 
 def _defer_admission(monkeypatch, cid):
-  create_broadcast(cid)
+  """Defer admission and return the error events the turn broadcasts live."""
+  bc = create_broadcast(cid)
+  errors = []
+  publish = bc.publish
+
+  def record(event):
+    if event.get('type') == 'error':
+      errors.append(event)
+    return publish(event)
+  monkeypatch.setattr(bc, 'publish', record)
 
   async def defer(*_args, **_kwargs):
-    raise chat_mod.AgentTurnDeferred('storage still short', resource='storage')
+    raise chat_mod.AgentTurnDeferred(
+      'Storage is short. It will continue automatically.', resource='storage',
+    )
   monkeypatch.setattr(chat_mod, '_admit_run', defer)
+  return errors
+
+
+def _assert_no_recheck_promised(errors):
+  """A pause that did not save must not tell the owner a recheck is due."""
+  assert len(errors) == 1
+  assert 'pause' not in errors[0] and errors[0].get('resumable') is True
+  assert 'continue automatically' not in errors[0]['message']
 
 
 def _turn(cid):
@@ -47,7 +66,7 @@ async def test_park_held_in_writer_beats_timed_out_ack_fallback(monkeypatch):
     user_msg={'role': 'user', 'content': 'queued follow-up', 'ts': 2,
               'cid': 'queued-follow-up'},
   )).result(timeout=5)
-  _defer_admission(monkeypatch, cid)
+  errors = _defer_admission(monkeypatch, cid)
   writer = get_writer()
   original_dispatch = writer._dispatch
   park_held = threading.Event()
@@ -91,6 +110,11 @@ async def test_park_held_in_writer_beats_timed_out_ack_fallback(monkeypatch):
   assert acks == 2
   status, reason, due = _run(token)
   assert status == 'parked' and reason == 'storage' and due is not None
+  # The park was confirmed after all, so the live card promises its recheck.
+  assert len(errors) == 1
+  assert errors[0]['pause']['kind'] == 'storage'
+  assert 'continue automatically' in errors[0]['message']
+  assert errors[0]['pause']['check_at'] == due.replace(tzinfo=UTC).isoformat()
   with SessionLocal() as db:
     chat = db.get(models.Chat, cid)
     assert [m['cid'] for m in chat.pending_messages] == ['queued-follow-up']
@@ -104,7 +128,7 @@ async def test_park_held_in_writer_beats_timed_out_ack_fallback(monkeypatch):
 def test_park_that_really_failed_still_fails_the_run(monkeypatch):
   cid = 'admission-park-really-failed'
   _seed(cid)
-  _defer_admission(monkeypatch, cid)
+  errors = _defer_admission(monkeypatch, cid)
   writer = get_writer()
 
   class RefusePark:
@@ -115,6 +139,20 @@ def test_park_that_really_failed_still_fails_the_run(monkeypatch):
   monkeypatch.setattr(chat_mod, 'get_writer', lambda: RefusePark())
   asyncio.run(_turn(cid))
   assert _run(f'rt-{cid}') == ('failed', None, None)
+  _assert_no_recheck_promised(errors)
+
+
+def test_park_and_fallback_outcomes_unknown_promise_no_recheck(monkeypatch):
+  """Both acks time out: nothing confirms the park, so no recheck is shown."""
+  cid = 'admission-park-outcome-unknown'
+  _seed(cid)
+  errors = _defer_admission(monkeypatch, cid)
+
+  async def ack_times_out(ack):
+    raise asyncio.TimeoutError('ack deadline elapsed')
+  monkeypatch.setattr(chat_mod, '_await_ack', ack_times_out)
+  asyncio.run(_turn(cid))
+  _assert_no_recheck_promised(errors)
 
 
 def _finish(cid, token, status='failed', **kwargs):
@@ -189,7 +227,7 @@ def test_park_that_really_failed_behind_a_successor_leaves_chat_idle(monkeypatch
   cid = 'admission-park-failed-successor'
   old, successor = f'rt-{cid}', f'new-{cid}'
   _seed(cid)
-  _defer_admission(monkeypatch, cid)
+  errors = _defer_admission(monkeypatch, cid)
   writer = get_writer()
 
   class SuccessorThenRefusePark:
@@ -201,6 +239,7 @@ def test_park_that_really_failed_behind_a_successor_leaves_chat_idle(monkeypatch
   monkeypatch.setattr(chat_mod, 'get_writer', lambda: SuccessorThenRefusePark())
   asyncio.run(_turn(cid))
   _assert_successor_untouched_then_idle(cid, old, successor)
+  _assert_no_recheck_promised(errors)
 
 
 def test_running_only_finish_requires_a_run_token():
