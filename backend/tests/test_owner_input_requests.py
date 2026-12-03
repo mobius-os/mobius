@@ -8,7 +8,7 @@ from app import models, owner_input_requests as requests
 from app.chat_writer import StartTurn, create_chat, get_writer
 from app.database import SessionLocal
 from tests import owner_input_fixtures as inputs
-from tests.owner_input_fixtures import no_wake  # noqa: F401
+from tests.owner_input_fixtures import isolated_restart_source, no_wake  # noqa: F401
 
 
 CHOICE = {
@@ -1163,6 +1163,9 @@ async def test_registered_startup_recovery_shows_interrupted_revision_and_restar
 
   later = inputs.start_run(db, chat.id, "rt-registered-interrupted")
   assert inputs.edit(client, chat.id, later, op="update", key="wording", prompt="New?").status_code == 200
+  # A restart request needs a restart-loadable boot, which a test run has none of.
+  monkeypatch.delenv("MOBIUS_BOOT_ID", raising=False)
+  monkeypatch.setattr("app.restart_ledger.current_boot_id", lambda: "boot-before-crash")
   assert inputs.edit(client, chat.id, later, op="add", key="restart", kind="restart").status_code == 200
   with SessionLocal() as session:
     session.get(models.ChatRun, "rt-registered-interrupted").status = "failed"
