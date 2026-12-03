@@ -1021,16 +1021,34 @@ def sweep_review_lifecycles(db) -> int:
   return review_settle.sweep(db, facts_of)
 
 
-def _settled_vectors(db, row, chat, last, settle, has_next_move) -> dict[str, dict]:
+def _settled_vectors(db, row, chat, last, settle, has_next_move, confirm_next_move=None) -> dict[str, dict]:
   """Each item's review vector, after writing what the clock and the chat moved when `settle`.
 
-  The write comes first, so the view built next already shows it.
+  The write comes first, so the view built next already shows it. `has_next_move` may be the list's
+  candidate snapshot, which a handoff made after it was taken can outdate. A "no next move" it gave is
+  only a display hint: before a write rests on it (a dead chat, an hour gone quiet), `confirm_next_move`
+  asks the exact projection once, so only rows about to change pay for the exact check.
   """
   at = review_settle.now()
-  facts = _chat_facts(row, chat, last, has_next_move) if review_settle.has_live(row, at) else {}
+  facts = {}
+  if review_settle.has_live(row, at):
+    answers = []
+    def asked():
+      answers.append(has_next_move())
+      return answers[-1]
+    facts = _chat_facts(row, chat, last, asked)
+    if settle and confirm_next_move and answers and not answers[-1] and _would_settle(row, facts, at):
+      facts = _chat_facts(row, chat, last, confirm_next_move)
   if settle:
     review_settle.settle_safely(db, row, facts, at)
   return review_settle.run_vectors(row, facts, at)
+
+
+def _would_settle(row, facts, at) -> bool:
+  """Whether settling with these facts would write any item (the same test `settle_run` makes first)."""
+  saved, started = row.outcomes_json or {}, review_settle.started_at(row)
+  return any(review_settle.item_change(saved.get(reviews.key(target), {}), started, facts, at) is not None
+             for target in row.targets_json)
 
 
 def _decorate_items(row, value, vectors) -> None:
@@ -1069,12 +1087,25 @@ def _run_view(db, row, *, context_app_id=None, settle=False, handoff_for=None):
   chat = db.get(models.Chat, row.chat_id)
   last = _last_run(db, row)
 
-  @cache
-  def has_next_move():
-    return (handoff_for(chat)["kind"] != "none" if handoff_for is not None
-            else _has_next_move(db, chat))
+  exact = {}
 
-  vectors = _settled_vectors(db, row, chat, last, settle, has_next_move)
+  def confirm_next_move():
+    if "moves" not in exact:
+      exact["moves"] = _has_next_move(db, chat)
+    return exact["moves"]
+
+  @cache
+  def listed_next_move():
+    return handoff_for(chat)["kind"] != "none"
+
+  def has_next_move():
+    # Once the exact projection was asked, the view says what the write rested on.
+    if handoff_for is None or exact:
+      return confirm_next_move()
+    return listed_next_move()
+
+  vectors = _settled_vectors(db, row, chat, last, settle, has_next_move,
+                             confirm_next_move if handoff_for is not None else None)
   value = reviews.view(row)
   _decorate_items(row, value, vectors)
   if (row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY):

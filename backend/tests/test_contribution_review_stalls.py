@@ -375,6 +375,41 @@ def test_list_counts_a_shown_owner_request_as_the_next_move(setup, monkeypatch):
   assert (run["state"], run["execution_state"]) == ("reviewing", "completed")
 
 
+def test_a_handoff_made_after_the_list_took_its_candidates_is_not_written_as_a_dead_chat(setup, monkeypatch):
+  """The list's candidate set is a snapshot: a Wait armed before the row settles must not be written over as CHAT_ENDED."""
+  db, row, principal = setup
+  end_chat(db, "completed", ended_minutes_ago=10)
+  collect, exact = routes._listed_chat_handoffs, []
+
+  def handoff_after_candidates(db_, chat_ids):
+    handoff_for = collect(db_, chat_ids)  # this chat is no candidate yet
+    def armed_since(_db, chat):
+      exact.append(chat.id)
+      return {"kind": "automatic", "reason": "wait"}
+    monkeypatch.setattr(routes, "_chat_handoff", armed_since)
+    return handoff_for
+
+  monkeypatch.setattr(routes, "_listed_chat_handoffs", handoff_after_candidates)
+  run = routes.list_reviews(1, db, principal, view="summary")["runs"][0]
+  assert exact == [row.chat_id]  # asked once, only because a write would have rested on "no next move"
+  assert stored(db, row) == {}
+  assert review_state(run["items"][0]) == "REVIEWING"
+  assert (run["state"], run["execution_state"]) == ("reviewing", "completed")
+
+
+def test_a_list_read_that_writes_nothing_keeps_the_snapshot_and_asks_no_exact_handoff(setup, monkeypatch):
+  """The confirmation is paid only by a row about to change, so a quiet list keeps its query cost."""
+  db, row, principal = setup
+  end_chat(db, "completed", ended_minutes_ago=10)
+  routes.list_reviews(1, db, principal)  # the stall is written once (confirmed: nothing moves it)
+  assert review_state(stored(db, row)) == "STALLED"
+  monkeypatch.setattr(routes, "_chat_handoff", lambda *_: pytest.fail(
+    "A list read that writes nothing must not ask for the exact handoff of a quiet chat."))
+  for shape in ("full", "summary"):
+    run = routes.list_reviews(1, db, principal, view=shape)["runs"][0]
+    assert review_state(run["items"][0]) == "STALLED"
+
+
 def test_a_long_review_with_a_helper_still_working_is_not_stalled_by_the_hour(setup, monkeypatch):
   db, row, _ = setup
   aged(db, row, 600)
