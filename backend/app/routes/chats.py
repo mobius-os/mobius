@@ -676,11 +676,11 @@ def _chat_message_matches_key(
 def _question_anchor_index(messages, anchor_key):
   """Locate the nested card without hydrating every historical message.
 
-  Converted transcripts search nested JSON in storage and return one scalar
-  coordinate. Legacy bodies are already resident; live overlays stay dominant.
+  Saved rows are searched as nested JSON in storage, returning one scalar
+  coordinate; an in-memory list is scanned. Live overlays stay dominant.
   """
   from app.chat_transcript import MaterializedHistory
-  if not isinstance(messages, MaterializedHistory) or messages.history.legacy is not None:
+  if not isinstance(messages, MaterializedHistory):
     return next((index for index, message in enumerate(messages)
       if _chat_message_matches_key(message, index, anchor_key)), None)
   if messages.live is not None and _chat_message_matches_key(messages.live, 0, anchor_key):
