@@ -248,9 +248,7 @@
   border-radius: 0;
   font-size: 15px;
   line-height: 1.6;
-}
-.qcard.owner-requests .owner-requests__own--on .qcard__input {
-  font-weight: 600;
+  font-weight: 400;
 }
 /* A reply a pick set aside stays where it was, muted and struck on one line
    (the height the entry keeps once the pick is sent): it is not sent while
