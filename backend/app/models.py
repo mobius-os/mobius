@@ -293,6 +293,10 @@ class Chat(Base):
   # carries the queue, so a browser can ignore a list older than one it has
   # already seen.
   pending_revision = Column(Integer, nullable=False, default=0, server_default="0")
+  # An app chat started with less reach than its app's role
+  # ({"scope", "allow_tools"}; agent_roles.confined_role_for_chat). Set once
+  # at creation and never changed; None runs with the app's own access.
+  agent_access = Column(JSON, nullable=True, default=None)
   uploads = Column(JSON, nullable=False, default=list)
   deleted_at = Column(DateTime, nullable=True, default=None)
   session_id = Column(String(128), nullable=True, default=None)
@@ -1011,8 +1015,8 @@ class ChatEmbedGrant(Base):
   so revocation/expiry and the live app/chat bindings are enforced on every
   request instead of trusting browser frame metadata.
 
-  This is a new table, so ``create_all`` creates it on existing installations
-  without an ALTER migration.
+  Migration ``0116`` rebuilt it when project members became embedders; its
+  rows only ever hold short-lived sessions.
   """
 
   __tablename__ = "chat_embed_grants"
@@ -1021,8 +1025,16 @@ class ChatEmbedGrant(Base):
   # older exchange must never supersede a newer successfully exchanged grant.
   id = Column(Integer, primary_key=True, autoincrement=True)
   token_hash = Column(String(64), nullable=False, unique=True, index=True)
-  app_id = Column(Integer, ForeignKey("apps.id"), nullable=False, index=True)
-  app_nonce = Column(String(64), nullable=False)
+  # Who embeds the chat: an app (``app_id`` with its install nonce), or a
+  # project member opening their own or a shared member chat
+  # (``project_member_id``; ``project_guest_chats``). Exactly one is set; a
+  # removed member's row is revoked, so it never needs an epoch of its own.
+  app_id = Column(Integer, ForeignKey("apps.id"), nullable=True, index=True)
+  app_nonce = Column(String(64), nullable=True)
+  project_member_id = Column(
+    String(64), ForeignKey("project_members.id", ondelete="CASCADE"),
+    nullable=True, index=True,
+  )
   chat_id = Column(
     String(64), ForeignKey("chats.id"), nullable=False, index=True
   )
@@ -1634,6 +1646,30 @@ class ProjectMember(Base):
   # @handle (their own Möbius may then keep a live copy); a link invitee has
   # none.
   handle = Column(String(32), nullable=True, default=None)
+
+
+class ProjectGuestChat(Base):
+  """A project chat that belongs to a member, not to the owner.
+
+  The chat is an ordinary ``chats`` row of the project, reached only through
+  its member's embedded chat (``project_guest_chats``), and it runs in the
+  project's agent room like every chat of a shared project, so a member's
+  words never reach an agent holding the owner's whole Möbius. It is private
+  to them until they share it (``shared_at``); everyone else in the project
+  may then read it, and only its author writes in it. A new table, so
+  ``create_all`` adds it.
+  """
+
+  __tablename__ = "project_guest_chats"
+
+  chat_id = Column(
+    String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True,
+  )
+  member_id = Column(
+    String(64), ForeignKey("project_members.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  shared_at = Column(DateTime, nullable=True, default=None)
 
 
 class ProjectInvite(Base):

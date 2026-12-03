@@ -179,7 +179,7 @@ export default function useOwnerAnswerFiles({ onUnplaced }) {
   }, [])
 
   const input = (
-    <input ref={bindInput} id={inputId} type="file" multiple data-owner-answer-files="" tabIndex={-1} aria-hidden="true"
+    <input ref={bindInput} id={inputId} type="file" multiple data-owner-answer-files="" data-attach="owner-answer" tabIndex={-1} aria-hidden="true"
       aria-label="Attach files to your answer" style={VISUALLY_HIDDEN} onChange={onChange} onFocus={onFocus} />
   )
   return { input, inputId, attachControl, pick, attachRef, picking, closedAtOnce }

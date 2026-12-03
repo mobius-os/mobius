@@ -2458,7 +2458,11 @@ function makeEmbedAuthorizationHandoff({ mint, post, onAttemptError = () => {}, 
 	};
 }
 const EMBED_BOOTSTRAP_TIMEOUT_MS = 15e3;
-function makeChat({ appId, getToken, storage }) {
+const APP_EMBED_URLS = {
+	capability: (chatId) => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+	sessions: (chatId, instanceId) => `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`
+};
+function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 	const CONTROL_TIMEOUT_MS = 2e4;
 	let controlSequence = 0;
 	const pendingControls = /* @__PURE__ */ new Map();
@@ -2546,7 +2550,7 @@ function makeChat({ appId, getToken, storage }) {
 		if (!res.ok) throw new Error(`window.mobius.chat: update failed (${res.status})`);
 	}
 	async function mintEmbedCapability(chatId, instanceId) {
-		const res = await appChatFetch(`/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`, {
+		const res = await appChatFetch(embedUrls.capability(chatId), {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ instance_id: instanceId })
@@ -2559,7 +2563,7 @@ function makeChat({ appId, getToken, storage }) {
 	async function revokeEmbed(chatId, instanceId) {
 		if (!chatId || !instanceId) return;
 		try {
-			await appChatFetch(`/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`, { method: "DELETE" });
+			await appChatFetch(embedUrls.sessions(chatId, instanceId), { method: "DELETE" });
 		} catch (e) {}
 	}
 	async function scopedChatError(method, summary, res) {

@@ -134,7 +134,7 @@ async def stop_runs_outside_grant(db: Any, project_id: str) -> bool:
   from app import models
   from app.agent_roles import stop_runs_not_under
 
-  def current(state_db: Any) -> str | None:
+  def current(state_db: Any, _chat_id: str) -> str | None:
     return grant(state_db, state_db.get(models.Project, project_id))
 
   return await stop_runs_not_under(db, models.Chat.project_id == project_id, current)
@@ -161,11 +161,13 @@ def sharing_changed(project_id: str) -> None:
 
 
 def system_prompt(
-  role: AgentRole, *, project_name: str, room: Room, context: str, custom: str | None
+  role: AgentRole, *, project_name: str, room: Room, context: str, custom: str | None,
+  member: str | None = None,
 ) -> str:
   """The whole system prompt of a confined project agent. Like an app's room
   agent it gets no constitution, recent chats or Memory, only its reach and
-  the project's own context (instructions, knowledge)."""
+  the project's own context (instructions, knowledge). ``member`` names the
+  project member whose own chat this is (``project_guest_chats``)."""
   reach = {
     "read": f"You can read this project's files in {room.data}, but not change them.",
     "write": f"You can read and change this project's files in {room.data}.",
@@ -178,6 +180,12 @@ def system_prompt(
     "everything else are blocked by the system. You cannot install packages. "
     + tools_prompt(role, room)
   )
+  if member:
+    prompt += (
+      f"\n\nYou are talking with {member}, a member of this project, in their "
+      "own chat; the project's owner does not read it. Your questions and "
+      f"approval requests go to {member}."
+    )
   if context and role.spec.data is not None:
     prompt += "\n\n" + context.strip()
   if custom:

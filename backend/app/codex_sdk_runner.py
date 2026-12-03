@@ -1815,15 +1815,12 @@ async def _run_codex_sdk_turn(
         base_instructions = skill.read_text(encoding="utf-8")
       except OSError:
         base_instructions = None
-  if app_room is not None:
-    # A confined app agent's room cannot reach the chat's deliverables folder.
-    base_instructions = f"{(base_instructions or '').rstrip()}\n"
-  else:
-    deliverable_instruction = generated_files.delivery_instruction(generated_dir)
-    base_instructions = (
-      f"{base_instructions.rstrip()}\n\n{deliverable_instruction}\n"
-      if base_instructions else deliverable_instruction + "\n"
-    )
+  # A confined app agent's room reaches the deliverables inbox too (Room.outbox).
+  deliverable_instruction = generated_files.delivery_instruction(generated_dir)
+  base_instructions = (
+    f"{base_instructions.rstrip()}\n\n{deliverable_instruction}\n"
+    if base_instructions else deliverable_instruction + "\n"
+  )
 
   env = dict(base_env)
   env["MOBIUS_COORDINATION_ENABLED"] = (

@@ -14,6 +14,7 @@ of recent sends. The webhook link is a credential (anyone holding it can
 post), so it is stored encrypted and never returned.
 """
 
+import asyncio
 import base64
 import hashlib
 import logging
@@ -21,7 +22,6 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from http.cookiejar import CookieJar, DefaultCookiePolicy
 from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.config import get_settings
 from app.database import SessionLocal
-from app.net_utils import validate_url_safe
+from app.net_utils import pinned_client, validate_url_safe
 from app.timeutil import now_naive_utc
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,9 @@ KIND_NAMES = {
   "slack": "Slack", "discord": "Discord", "ntfy": "ntfy", "webhook": "Webhook",
 }
 _TIMEOUT = httpx.Timeout(10.0)
+# The whole HTTP exchange. Per-step timeouts restart on every byte, so a server
+# that answers a byte at a time could otherwise hold a send worker for minutes.
+_SEND_DEADLINE = 15.0
 _BODY_MAX = 500
 # A post is written on purpose, so it may say more than a notification copy.
 POST_TEXT_MAX = 3000
@@ -250,19 +253,29 @@ class _DeliveryError(Exception):
 
 
 def _post(url: str, payload: dict) -> None:
-  """POST JSON to a public address, pinned to the address that was checked."""
+  """POST JSON to a public address, pinned to the address that was checked.
+
+  Runs on a worker or route thread, never on an event loop. Name resolution
+  (in ``validate_url_safe``) happens first and is not under ``_SEND_DEADLINE``;
+  only the HTTP exchange is.
+  """
   pinned_url, host_header, sni_host = validate_url_safe(url)
-  with httpx.Client(
-    follow_redirects=False, timeout=_TIMEOUT,
-    cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
-  ) as client:
-    response = client.post(
-      pinned_url, json=payload,
-      headers={"Host": host_header, "User-Agent": "Mobius-Notifications/1"},
-      extensions={"sni_hostname": sni_host},
-    )
-  if response.status_code >= 300:
-    raise _DeliveryError(f"The service answered {response.status_code}.")
+  status = asyncio.run(_post_status(pinned_url, host_header, sni_host, payload))
+  if status >= 300:
+    raise _DeliveryError(f"The service answered {status}.")
+
+
+async def _post_status(pinned_url: str, host_header: str, sni_host: str, payload: dict) -> int:
+  async with asyncio.timeout(_SEND_DEADLINE):
+    async with pinned_client(timeout=_TIMEOUT) as client:
+      # Only the status is used. Never read the body: a remote server could
+      # stream it without end and hold the worker or grow memory.
+      async with client.stream(
+        "POST", pinned_url, json=payload,
+        headers={"Host": host_header, "User-Agent": "Mobius-Notifications/1"},
+        extensions={"sni_hostname": sni_host},
+      ) as response:
+        return response.status_code
 
 
 def deliver(target: Target, message: Message) -> str | None:
@@ -278,7 +291,7 @@ def deliver(target: Target, message: Message) -> str | None:
     return str(exc.detail)[:300]
   except _DeliveryError as exc:
     return str(exc)
-  except httpx.TimeoutException:
+  except (httpx.TimeoutException, TimeoutError):
     return "The service didn't answer in time."
   except httpx.RequestError:
     return "The service couldn't be reached."

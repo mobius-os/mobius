@@ -1386,6 +1386,13 @@ class FinishRun(_Command):
   terminal_status: str = "completed"
   # Why an "interrupted" finish happened (models.RUN_END_REASONS).
   end_reason: str | None = None
+  # Close the exact run only while its row is still 'running', and touch the
+  # shared chat (failure mark, question/assistant owner, project activity,
+  # owner requests) only while that run is still current. The fallback behind
+  # a RecoverWedgedRun park uses this: a park the writer committed late stays
+  # parked, and a park that really failed closes its own row without
+  # disturbing a successor. Stop and deletion keep the default.
+  only_if_running: bool = False
 
 
 @dataclass
@@ -6581,23 +6588,34 @@ class ChatWriterActor:
       raise _PersistFailed(
         f"invalid terminal ChatRun status: {cmd.terminal_status!r}"
       )
+    if cmd.only_if_running and not cmd.run_token:
+      raise _PersistFailed("FinishRun only_if_running requires a run token")
 
     owner = self._run_token_owner.get(cmd.chat_id)
     run = None
     run_changed = False
+    # Whether this finish may change state shared with a successor turn.
+    touches_chat = True
     if cmd.run_token:
       run = db.query(ChatRun).filter(
         ChatRun.id == cmd.run_token,
         ChatRun.chat_id == cmd.chat_id,
       ).first()
-      if run is not None and run.status in models.NONTERMINAL_RUN_STATUSES:
+      if cmd.only_if_running:
+        can_finish = run is not None and run.status == "running"
+        touches_chat = self._run_is_current(db, run, owner, cmd.run_token)
+      else:
+        can_finish = (
+          run is not None and run.status in models.NONTERMINAL_RUN_STATUSES
+        )
+      if can_finish:
         run.status = cmd.terminal_status
         if cmd.terminal_status == "interrupted":
           run.end_reason = cmd.end_reason
         run.ended_at = datetime.now(UTC)
         run.restart_nonce = None
         run_changed = True
-        if cmd.terminal_status == "failed":
+        if cmd.terminal_status == "failed" and touches_chat:
           from app.chat_failure_activity import mark_failed
           mark_failed(
             db,
@@ -6614,7 +6632,7 @@ class ChatWriterActor:
     # closed that exact run. Otherwise a delayed FinishRun from predecessor A
     # could erase successor B's question/assistant owner. Tokenless lifecycle
     # cleanup intentionally retires all work, including on a soft-deleted row.
-    should_retire_surface = not cmd.run_token or run_changed
+    should_retire_surface = not cmd.run_token or (run_changed and touches_chat)
     if should_retire_surface:
       from app.models import Chat, ProjectWorkClaim
       from app.project_activity import append_project_change
@@ -6704,7 +6722,13 @@ class ChatWriterActor:
           display_name=chat.title or "Project agent",
         )
         changed = True
-    if run_changed and chat is not None and chat.deleted_at is None and chat.pending_question_id is None:
+    if (
+      should_retire_surface
+      and run_changed
+      and chat is not None
+      and chat.deleted_at is None
+      and chat.pending_question_id is None
+    ):
       from app.owner_input_requests import stage_shown, restart_requirement_for_recovery
       try:
         # A broken projection must not roll back the terminal run itself.
@@ -6742,20 +6766,12 @@ class ChatWriterActor:
       raise _PersistFailed("parked RecoverWedgedRun cannot be failed")
 
     owner = self._run_token_owner.get(cmd.chat_id)
-    owner_is_ours = not (
-      cmd.run_token and owner is not None and owner != cmd.run_token
-    )
     changed = False
     run = db.query(ChatRun).filter(
       ChatRun.id == cmd.run_token,
       ChatRun.chat_id == cmd.chat_id,
     ).first()
-    run_is_current = bool(
-      run is not None
-      and run.status == "running"
-      and owner_is_ours
-      and self._run_is_latest(db, run)
-    )
+    run_is_current = self._run_is_current(db, run, owner, cmd.run_token)
     parks = cmd.parked_until is not None and run_is_current
     if run is not None and run.status == "running":
       if parks:
@@ -7083,6 +7099,16 @@ class ChatWriterActor:
   def _run_is_latest(db, run) -> bool:
     from app.run_state import run_is_latest
     return run_is_latest(db, run)
+
+  def _run_is_current(self, db, run, owner, run_token: str) -> bool:
+    """True while ``run`` is still running, latest, and not fenced by another
+    run's in-process owner token."""
+    return bool(
+      run is not None
+      and run.status == "running"
+      and not (run_token and owner is not None and owner != run_token)
+      and self._run_is_latest(db, run)
+    )
 
   @staticmethod
   def _commit_snapshot(db, snapshot: dict):
