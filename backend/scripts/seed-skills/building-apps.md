@@ -1231,8 +1231,9 @@ service.
 
 An app can charge for one of its actions. The creator publishes the price
 once from their own Möbius with
-`PUT /api/identity/credits/prices/<app>/<action>` `{price_micro}`; 1 credit =
-1,000,000 micro. Another owner's copy pays for each call from its **own
+`PUT /api/identity/credits/prices/<app>/<action>` `{price_micro}`. One credit
+is one unit of the paired ledger's currency (one pound on a `gbp` ledger), and
+1 credit = 1,000,000 micro. Another owner's copy pays for each call from its **own
 service**, never its frame. Its manifest lists every `"<seller>/<app>"` it pays
 for, which the owner sees at install, and a charge to anything else is refused
 with `seller_not_allowed`: `"permissions": { "spend_credits": ["ana/prompts"] }`.
@@ -1247,16 +1248,21 @@ const res = await fetch(`${process.env.API_BASE_URL}/api/identity/credits/charge
 ```
 
 Read the price first (`GET /api/identity/credits/prices/<seller>?app_slug=<app>`;
-`spend_credits` covers this read), show it to the owner, and send it as
-`max_price_micro`; a higher current price refuses with `price_changed`. Reuse
-one `idempotency_key` per call so a retry never pays twice. An upstream 5xx,
+`spend_credits` covers this read). Its answer carries `currency`, the paired
+ledger's lowercase ISO code such as `"gbp"`, next to `prices`. Show the price
+to the owner in that currency (400,000 micro on `gbp` is £0.40, never "0.40
+credits" or dollars), and send it as `max_price_micro`; a higher current
+price refuses with `price_changed`. Reuse one `idempotency_key` per call so a
+retry never pays twice. An upstream 5xx,
 transport failure or unreadable receipt answers 503 `charge_outcome_unknown`:
 the service may still have charged. Retry with the same key, never a new one;
 the client never retries automatically. Do the paid work only after a 200,
 and explain each refusal by its `detail.code`: `not_paired`
 (the owner has not connected credits yet), `insufficient_credits`, `price_changed`,
 `price_not_found`, `price_unreadable` (the creator's price could not be read;
-nothing was asked or charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
+nothing was asked or charged), `currency_unreadable` (502 from the price read
+or a charge: the ledger's currency could not be read, so nothing was asked or
+charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
 (the credits service refused the key; the owner needs to pair again).
 The key is scoped to your app, so another app's identical key never replays
 your charge.

@@ -1518,6 +1518,26 @@ def test_an_unreadable_price_refuses_without_asking(
   assert _charges_upstream(paired) == []
 
 
+@pytest.mark.parametrize("balance", [
+  {"balance": "4.00"},
+  {"balance": "4.00", "currency": None},
+  {"balance": "4.00", "currency": "GBP"},
+], ids=["missing", "null", "uppercase"])
+def test_an_unreadable_currency_refuses_the_price_and_the_charge(
+  client, auth, db, paired, real_payments, balance,
+):
+  """With no readable ledger currency, no price is shown and no Pay is asked."""
+  app = _app(db, "payer")
+  headers = _as(db, app, "private")
+  paired.answers["balance"] = (200, balance)
+  read = client.get("/api/identity/credits/prices/ana?app_slug=prompts", headers=headers)
+  assert read.status_code == 502 and read.json()["detail"]["code"] == "currency_unreadable"
+  refused = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert refused.status_code == 502 and refused.json()["detail"]["code"] == "currency_unreadable"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert _charges_upstream(paired) == []
+
+
 def test_a_charge_before_pairing_refuses_without_asking(client, auth, db, service, real_payments):
   app = _app(db, "payer")
   refused = client.post("/api/identity/credits/charges", json=CHARGE,
