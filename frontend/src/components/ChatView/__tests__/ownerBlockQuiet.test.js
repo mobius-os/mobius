@@ -186,6 +186,19 @@ for (const [device, viewport, mobile] of SIZES) {
     })
   })
 
+  test(`The offscreen asking block keeps its footer nudge through a quiet turn (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '', async page => {
+      await page.evaluate(() => { document.querySelector('.owner-requests-row').closest('.chat__scroll').scrollTop = 0 })
+      const nudge = page.getByRole('button', { name: /Möbius is waiting for your answer/ })
+      await nudge.waitFor({ timeout: 5000 })
+      await page.evaluate(() => window.turn.start())
+      await page.evaluate(() => window.turn.text('A helper is continuing below. '))
+      await nudge.waitFor({ timeout: 5000 })
+      await page.evaluate(() => window.turn.end())
+      await nudge.waitFor({ timeout: 5000 })
+    })
+  })
+
   for (const [what, act, ids, prompt] of [
     ['adds a second request', 'ask', 'r-tone,r-publish', null],
     ['rewords the open request', 'revise', 'r-tone', 'How formal should the release notes and'],

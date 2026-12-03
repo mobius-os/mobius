@@ -5805,6 +5805,12 @@ export default function ChatView({
     scrollRef, hasPendingResume, resumeCardEl,
   )
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
+  // An open owner-input block stays at its asking reply through quiet turns;
+  // when that reply scrolls away, its own row publishes the nudge target.
+  const [ownerBlockEl, ownerBlockRef] = useNudgeTargetRef()
+  const ownerBlockNudgeArmed = ownerRequests.length > 0 && !ownerRequestsHidden && !hasPendingQuestion
+  const ownerBlockOffscreen = useOffscreenNudge(scrollRef, ownerBlockNudgeArmed, ownerBlockEl)
+  const ownerBlockNudgeShown = ownerBlockNudgeArmed && ownerBlockOffscreen
   // An app block the owner still has to act on (a prepared change waiting to
   // be sent, say) gets the same cue once it has scrolled away. A running turn
   // or an open question comes first: the block is not the next step then.
@@ -5859,6 +5865,7 @@ export default function ChatView({
     }
   }, [hasUnloadedNewer, followLatest, chatId, queryClient, applyMessagesToView])
   const offscreenControlsVisible = questionNudgeShown
+    || ownerBlockNudgeShown
     || blockNudgeShown
     || resumeNudgeShown
     || jumpToLatestVisible
@@ -6367,6 +6374,7 @@ export default function ChatView({
       onHeldAnswers={setOwnerBlockHeldCids}
       onRescue={rescueOwnerDraft}
       onConfirmClosed={confirmOwnerRequestsClosed}
+      onRowRef={ownerBlockRef}
       attachControl={ownerAnswerFiles.attachControl}
       attachRef={ownerAnswerFiles.attachRef}
       attachClosedAtOnce={ownerAnswerFiles.closedAtOnce}
@@ -6783,6 +6791,18 @@ export default function ChatView({
                       )}
                     >
                       Möbius asked you something — tap to answer
+                    </button>
+                  )}
+                  {ownerBlockNudgeShown && (
+                    <button
+                      type="button"
+                      className="chat__question-nudge"
+                      {...composerAdjacentActionProps(
+                        () => revealPendingQuestion(ownerBlockEl),
+                        { activateOnTouchEnd: true },
+                      )}
+                    >
+                      Möbius is waiting for your answer — tap to answer
                     </button>
                   )}
                   {blockNudgeShown && (
