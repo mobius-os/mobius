@@ -7496,6 +7496,31 @@ def _add_live_copy_columns(eng) -> None:
       conn.execute(text("CREATE INDEX IF NOT EXISTS ix_project_changes_txn_id ON project_changes (txn_id)"))
 
 
+def _add_owner_block_projection(eng) -> None:
+  """Existing chats and secure receipts gain durable owner projection state.
+
+  The owner_input_requests table is new in this proposal, so create_all
+  supplies its shown-spec columns; the pre-existing chats and secure-receipt
+  tables need additive upgrades. Safe to retry after an interrupted migration.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if "chats" not in tables:
+    return
+  have = {column["name"] for column in inspector.get_columns("chats")}
+  receipt_columns = ({column["name"] for column in inspector.get_columns("saved_secure_inputs")}
+                     if "saved_secure_inputs" in tables else set())
+  with eng.begin() as conn:
+    if "saved_secure_inputs" in tables and "settlement_json" not in receipt_columns:
+      conn.execute(text("ALTER TABLE saved_secure_inputs ADD COLUMN settlement_json JSON"))
+    if "owner_block_run_id" not in have:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN owner_block_run_id VARCHAR(64)"))
+    if "owner_requests_version" not in have:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN owner_requests_version INTEGER NOT NULL DEFAULT 0"))
+
+
 def _add_autopilot_owner_choices(eng) -> None:
   """Room for the owner's answers to a hand-back; every existing grant has none."""
   from sqlalchemy import inspect as sa_inspect, text
@@ -7647,6 +7672,7 @@ _SCHEMA_MIGRATIONS = (
   ("0112_project_change_base_revision", _add_project_change_base_revision),
   ("0113_live_copy_columns", _add_live_copy_columns),
   ("0114_autopilot_owner_choices", _add_autopilot_owner_choices),
+  ("0115_owner_block_projection", _add_owner_block_projection),
 )
 
 

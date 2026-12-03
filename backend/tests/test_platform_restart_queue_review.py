@@ -157,6 +157,45 @@ def test_same_root_database_orphan_is_not_delivery_ownership(monkeypatch):
     assert db.get(models.Chat, chat_id).pending_question_id is not None
 
 
+def test_an_activation_carrier_that_was_not_queued_leaves_the_wait_owed(monkeypatch):
+  """The attach succeeded but its result carrier failed to queue: the wait is
+  not claimed as delivered, and the next sweep queues the carrier once."""
+  from app import chat as chat_mod, chat_steering, chat_waits
+  from app.broadcast import create_broadcast
+  from app.chat_event_sink import ChatEventSink, register_active_sink, unregister_active_sink
+  cid = "live-attachment-carrier-lost"
+  _, wait_id, root, _ = _install(cid, status="met", queued=True)
+  with SessionLocal() as db:
+    run = db.get(models.ChatRun, root)
+    run.status = "running"
+    run.ended_at = None
+    db.commit()
+  sink = ChatEventSink(create_broadcast(cid), cid, run_token=root)
+  register_active_sink(cid, sink)
+  monkeypatch.setattr(chat_mod, "is_chat_running", lambda _: True)
+  monkeypatch.setattr(chat_steering, "has_live_steerable_turn", lambda *_: False)
+  real = chat_writer.AppendPending
+
+  class failing(real):
+    def __init__(self, *args, **kwargs):
+      raise RuntimeError("writer unavailable")
+
+  carrier = f"activation-result-{wait_id}"
+  try:
+    monkeypatch.setattr(chat_writer, "AppendPending", failing)
+    assert asyncio.run(chat_waits._deliver_resume(wait_id)) is False
+    with SessionLocal() as db:
+      pending = db.get(models.Chat, cid).pending_messages or []
+      assert not any(row.get("cid") == carrier for row in pending)
+    monkeypatch.setattr(chat_writer, "AppendPending", real)
+    assert asyncio.run(chat_waits._deliver_resume(wait_id)) is True
+  finally:
+    unregister_active_sink(cid, sink)
+  with SessionLocal() as db:
+    pending = db.get(models.Chat, cid).pending_messages or []
+    assert [row.get("cid") for row in pending].count(carrier) == 1
+
+
 @pytest.mark.parametrize("settled_by", ["answer", "external_activation"])
 @pytest.mark.parametrize("snapshot_kind", ["history", "live"])
 def test_stale_snapshots_preserve_settlement_even_without_forged_yes(monkeypatch, settled_by, snapshot_kind):
@@ -258,9 +297,49 @@ def test_active_sink_attaches_activation_once_without_a_second_runner(monkeypatc
   finally:
     unregister_active_sink(cid, sink)
   with SessionLocal() as db:
-    assert db.get(models.ChatWait, wait_id).resume_delivered_at is not None
+    wait = db.get(models.ChatWait, wait_id)
+    assert wait.resume_delivered_at is not None
     assert db.query(models.ChatRun).filter(models.ChatRun.chat_id == cid).count() == 1
-    assert [m["content"] for m in db.get(models.Chat, cid).pending_messages] == ["B"]
+    # The running recovery started without the activation result; it is
+    # queued for it ahead of B (no steerable provider turn here), once.
+    pending = db.get(models.Chat, cid).pending_messages
+    assert [m["content"] for m in pending] == [activation_notice(wait, "met"), "B"]
+    assert pending[0]["cid"] == f"activation-result-{wait_id}"
+    assert pending[0]["hidden"] is True and pending[0]["kind"] == "platform_activation_result"
+
+
+def test_attached_activation_is_steered_into_the_running_recovery(monkeypatch):
+  """A restart that resumed the interrupted turn by itself still hands that
+  turn the activation result, as the normal path's continuation carries it."""
+  from app import chat as chat_mod, chat_steering, chat_waits
+  from app.broadcast import create_broadcast
+  from app.chat_event_sink import ChatEventSink, register_active_sink, unregister_active_sink
+  cid = "live-attachment-steer"
+  _, wait_id, root, _ = _install(cid, status="met", queued=True)
+  with SessionLocal() as db:
+    run = db.get(models.ChatRun, root)
+    run.status = "running"
+    run.ended_at = None
+    db.commit()
+  sink = ChatEventSink(create_broadcast(cid), cid, run_token=root)
+  register_active_sink(cid, sink)
+  monkeypatch.setattr(chat_mod, "is_chat_running", lambda _: True)
+  monkeypatch.setattr(chat_steering, "has_live_steerable_turn", lambda *_: True)
+  steered = []
+
+  async def steer(provider, chat_id, content, user_msgs, consume):
+    steered.append((chat_id, content, [m["cid"] for m in user_msgs], consume))
+    return True
+
+  monkeypatch.setattr(chat_steering, "steer_into_active_turn", steer)
+  try:
+    assert asyncio.run(chat_waits._deliver_resume(wait_id)) is True
+  finally:
+    unregister_active_sink(cid, sink)
+  carrier = f"activation-result-{wait_id}"
+  with SessionLocal() as db:
+    notice = activation_notice(db.get(models.ChatWait, wait_id), "met")
+  assert steered == [(cid, notice, [carrier], [carrier])]
 
 
 @pytest.mark.parametrize("settled_by", ["answer", "external_activation"])
