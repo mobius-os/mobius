@@ -28,6 +28,11 @@ for (let i = 0; i < 12; i += 1) {
 const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
+if (carried) messages.find(message => message.id === 'a11').blocks.push({
+  type: 'tool', tool: 'mcp__mobius_control__owner_input', tool_use_id: 'ask-tone', status: 'done',
+  input: JSON.stringify({ op: 'add', key: tone.key, prompt: tone.prompt, options: tone.options }),
+  output: JSON.stringify({ result: 'created', key: tone.key }),
+})
 const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
