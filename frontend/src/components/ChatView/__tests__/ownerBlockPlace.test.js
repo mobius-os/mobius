@@ -48,6 +48,23 @@ test('a reply asks when its owner_input call added a request or reworded one', (
   assert.equal(asksOwner(asking('a', 'add', 'created'), new Set(['tone'])), true)
 })
 
+test('compact replies keep the block at the server-stamped asking run, not visible tool rows', () => {
+  const messages = [owner('u1'), reply('rt-ask'), owner('u2'), reply('rt-quiet')]
+  assert.deepEqual(place(messages, { askingRuns: new Set(['rt-ask']) }), { after: 1 })
+  assert.deepEqual(place([...messages, reply('rt-new:assistant:1'), reply('rt-new:assistant:2')],
+    { askingRuns: new Set(['rt-ask', 'rt-new']) }), { after: 5 })
+  assert.deepEqual(place(messages, { askingRuns: new Set() }), { after: 3 },
+    'no open stamped request must not revive a stale tool ask')
+})
+
+test('an idle answer record returns to its own asking run after quiet turns', () => {
+  const messages = [owner('u1'), reply('rt-ask'), owner('u2'), reply('rt-quiet'),
+    { ...record('ans'), owner_block_run_id: 'rt-ask' }]
+  assert.deepEqual(withRecordsInPlace(messages, messages.map(msg => [msg.id]), { rootOf }).flat(),
+    ['u1', 'rt-ask', 'ans', 'u2', 'rt-quiet'])
+  assert.equal(recordPlaces([{ ...record('legacy'), owner_block_run_id: 'unloaded' }], { rootOf }).size, 0)
+})
+
 test('the last asking reply anchors through quiet and owner turns, until a later reply asks', () => {
   const isOwnerMessage = msg => msg.role === 'user' && !msg.hidden && msg.kind !== 'continuation'
   const asked = [owner('u1'), asking('a1')]

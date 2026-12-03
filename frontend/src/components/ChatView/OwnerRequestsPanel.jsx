@@ -1,6 +1,6 @@
 /* The chat's open owner requests as one block in the conversation, and the read-only record of it an answer leaves where it was asked. */
 
-import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { Paperclip } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
@@ -108,6 +108,7 @@ function newCid() {
 export default function OwnerRequestsPanel({
   chatId, requests, hidden = false, turnActive, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
   onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
+  rowNodeRef,
   recordedRestarts = [],
 }) {
   const [saved] = useState(() => {
@@ -133,6 +134,7 @@ export default function OwnerRequestsPanel({
   useLayoutEffect(() => { onHeldAnswers?.(heldCids ? heldCids.split('\n') : []) }, [heldCids]) // eslint-disable-line react-hooks/exhaustive-deps -- reported per change
   // Whether the owner is in the block: focus inside it, or a press held on it.
   const rowRef = useRef(null)
+  const publishRow = useCallback(node => { rowRef.current = node; rowNodeRef?.(node) }, [rowNodeRef])
   const pressRef = useRef(false)
   const engagedRef = useRef(false)
   const focusedEntryRef = useRef(null)
@@ -346,7 +348,7 @@ export default function OwnerRequestsPanel({
     // Keyed like a transcript row so the scroll controller can hold the
     // reader's place on it, by entry (data-anchor-entries): the entry worked
     // in, or the one at the top of the view.
-    <li ref={rowRef} className="chat__msg chat__msg--assistant owner-requests-row" data-key={OWNER_REQUESTS_ROW_KEY} data-anchor-entries=""
+    <li ref={publishRow} className="chat__msg chat__msg--assistant owner-requests-row" data-key={OWNER_REQUESTS_ROW_KEY} data-anchor-entries=""
       onFocus={onRowFocus} onBlur={onRowBlur} onPointerDown={onRowPointerDown}>
     <section className="qcard qcard--grouped owner-requests" aria-label="What the agent needs from you">
       <div className="qcard__questions">

@@ -41,14 +41,14 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
   { type: 'text', content: 'The notes are ready and match the style guide. Three things are yours; they are below.' },
 ] })
 
-const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
+const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, asked_run_id: 'a-ask', action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
-const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
+const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, asked_run_id: 'a-ask', prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
-const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, prompt: 'What should the announcement be called?', options: [] }
+const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, asked_run_id: 'a-ask', prompt: 'What should the announcement be called?', options: [] }
 let open = [publish, tone, title]
 let running = false
 
@@ -112,7 +112,8 @@ window.fetch = async (input, options = {}) => {
       .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context, options: entry.options }))
     const row = {
       role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
-      ts: Date.now(), cid: body.cid, owner_answers: answers, ...(unanswered.length ? { owner_unanswered: unanswered } : {}),
+      ts: Date.now(), cid: body.cid, owner_answers: answers, owner_block_run_id: 'a-ask',
+      ...(unanswered.length ? { owner_unanswered: unanswered } : {}),
     }
     messages.push(row)
     open = open.filter(entry => !ids.has(entry.id))

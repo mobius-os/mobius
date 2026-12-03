@@ -491,8 +491,8 @@ export function asksOwner(msg, openKeys = null) {
 
 /** Last saved reply that added or revised an open request. With its ask row
  * outside the loaded window, retain the end fallback. */
-export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = () => null, asks = asksOwner }) {
-  for (let i = upTo; i >= 0; i -= 1) if (asks(messages[i])) {
+export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = () => null, asks = asksOwner, askingRuns = null }) {
+  for (let i = upTo; i >= 0; i -= 1) if (askingRuns ? askingRuns.has(rootOf(messages[i])) : asks(messages[i])) {
     const root = rootOf(messages[i])
     if (!root) return i
     for (let end = upTo; end > i; end -= 1) if (rootOf(messages[end]) === root) return end
@@ -504,8 +504,8 @@ export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = 
 /** A saved ask fixes the block's place, independently of focus and this tab's
  * render history. During a run, exclude that run's rows until it completes so
  * a new ask changes content and place in the same commit. */
-export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null, asks = asksOwner }) {
-  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, asks })
+export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null, asks = asksOwner, askingRuns = null }) {
+  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, asks, askingRuns })
   if (!turnStarting) return { after: messages.length ? home(messages.length - 1) : null }
   const first = runningRoot ? messages.findIndex(msg => rootOf(msg) === runningRoot) : -1
   // A fresh tab may know a run is starting before it knows its first row.
@@ -598,16 +598,22 @@ export function withTraces(rows, traces) {
 
 /**
  * Where each answer record is drawn (index of the row it follows), for the
- * records sent while a run was writing (`answered_during_run`): before that
- * run's first row, the place its block had then. Every other record stays
- * where it is saved, after the conversation as it was when it was sent. A
- * record's place is never inferred from the replies' tool rows: the
- * conversation a view loads may not carry them (the compact form omits some),
- * and a record must not move with what happens to be loaded or open.
+ * An answer record carries the asking run of its block. Its saved position
+ * is the fallback for older records or when that reply is outside this page.
  */
 export function recordPlaces(messages, { rootOf }) {
   const places = new Map()
   messages.forEach((msg, i) => {
+    if (!isAnswerRecord(msg)) return
+    const askedRun = typeof msg.owner_block_run_id === 'string' ? msg.owner_block_run_id : null
+    if (askedRun) {
+      let target = -1
+      for (let j = 0; j < i; j += 1) if (rootOf(messages[j]) === askedRun) target = j
+      if (target >= 0 && target < i - 1) {
+        places.set(i, places.get(target) ?? target)
+        return
+      }
+    }
     const run = isAnswerRecord(msg) && typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
     if (!run) return
     const first = messages.findIndex(other => rootOf(other) === run)

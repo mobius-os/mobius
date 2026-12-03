@@ -21,10 +21,10 @@ const chats = [{
   running: false, has_messages: true, provider: 'claude', model: null,
 }]
 const para = 'The changelog lists every merged change since the winter release, grouped by area, and the style guide asks for short sentences, plain words and product names in full. '
-const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
+const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, asked_run_id: 'a-ask', prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
-const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
+const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, asked_run_id: null, action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
@@ -40,7 +40,12 @@ for (let i = 0; i < 6; i += 1) {
 messages.push({ role: 'user', id: 'u-ask', cid: 'c-ask', ts: now - 600000, content: 'Get the notes ready; ask me what you need.' })
 messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: now - 580000, blocks: [
   { type: 'text', content: 'The notes are drafted. A helper is checking the links; one thing is yours, below.' },
-  ownerInput('ask-tone', { op: 'add', key: 'tone', prompt: tone.prompt, options: tone.options }, 'created'),
+  // Two contiguous activity blocks compact to one summary; no owner_input
+  // tool row survives the actual compact=1 detail projection.
+  { type: 'activity', activity_id: '13:1:3', message_index: 13, start: 1, end: 3,
+    entries: [{ idx: 1, item: { type: 'thinking' } },
+      { idx: 2, item: { type: 'tool', tool: 'mcp__mobius_control__owner_input', status: 'done', tool_use_id: 'ask-tone' } }],
+    tool_count: 1 },
 ] })
 let open = [tone]
 let running = false
@@ -99,12 +104,12 @@ window.turn = {
     send({ type: 'text', content, text_item_id: `t-${runId}` })
   },
   ask() {
-    open = [...open.filter(entry => entry.id !== publish.id), publish]
+    open = [...open.filter(entry => entry.id !== publish.id), { ...publish, asked_run_id: runId }]
     tool({ op: 'add', key: 'publish', kind: 'approval', prompt: publish.prompt, options: publish.options }, 'created')
     changed()
   },
   revise() {
-    const revised = { ...tone, revision: tone.revision + 1, prompt: 'How formal should the release notes and the announcement read?' }
+    const revised = { ...tone, revision: tone.revision + 1, asked_run_id: runId, prompt: 'How formal should the release notes and the announcement read?' }
     open = open.map(entry => (entry.id === tone.id ? revised : entry))
     tool({ op: 'update', key: 'tone', prompt: revised.prompt }, 'revised')
     changed()

@@ -2,7 +2,7 @@ import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import {
-  asksOwner, isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, recordedRestartIds, ownerBlockPlace, ownerRequestsDrawn, ownerRequestsOf, recordPlaces, replyHostAt,
+  isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, recordedRestartIds, ownerBlockPlace, ownerRequestsDrawn, ownerRequestsOf, recordPlaces, replyHostAt,
   restartPressOutcome, withAsked, withOwnerBlock, withRecordsInPlace, withTraces,
 } from './ownerRequests.js'
 import {
@@ -5805,6 +5805,14 @@ export default function ChatView({
     scrollRef, hasPendingResume, resumeCardEl,
   )
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
+  const [ownerRequestEl, ownerRequestRef] = useNudgeTargetRef()
+  const ownerRequestOffscreen = useOffscreenNudge(
+    scrollRef, ownerRequests.length > 0 && !ownerRequestsHidden, ownerRequestEl,
+  )
+  // Never introduce a new visual cue during the protected Submit→first-text
+  // interval; the existing floating lane remains geometry-neutral at rest.
+  const ownerRequestNudgeShown = ownerRequests.length > 0 && !ownerRequestsHidden
+    && !turnActive && ownerRequestOffscreen
   // An app block the owner still has to act on (a prepared change waiting to
   // be sent, say) gets the same cue once it has scrolled away. A running turn
   // or an open question comes first: the block is not the next step then.
@@ -5827,7 +5835,7 @@ export default function ChatView({
     // navigation affordance until either the pin hands off or the reader
     // scrolls into an ordinary anchor.
     awayFromTail: awayFromLatest && !following && !pinning,
-    questionNudgeShown,
+    questionNudgeShown: questionNudgeShown || ownerRequestNudgeShown,
     resumeNudgeShown,
   })
   const followLatestIncludingUnloaded = useCallback(async () => {
@@ -5859,6 +5867,7 @@ export default function ChatView({
     }
   }, [hasUnloadedNewer, followLatest, chatId, queryClient, applyMessagesToView])
   const offscreenControlsVisible = questionNudgeShown
+    || ownerRequestNudgeShown
     || blockNudgeShown
     || resumeNudgeShown
     || jumpToLatestVisible
@@ -6152,15 +6161,16 @@ export default function ChatView({
     : ownerRunKey ? new Map(ownerRequests.map(request => [String(request?.id), request])) : null
   if (ownerRunBegan.key !== ownerRunKey) setOwnerRunBegan({ key: ownerRunKey, ids: ownerRunIds })
   const ownerRequestsNow = ownerRequestsDrawn(ownerRequests, ownerRunIds)
-  const ownerOpenKeys = ownerRequestsNow.length ? new Set(ownerRequestsNow.map(request => request.key)) : null
-  // The latest saved reply that added/revised a still-open request anchors
-  // the aggregate, independent of focus, this tab's history and quiet turns.
+  // The server stamps each request with the run that last materially asked it.
+  // Compact detail can hide the owner_input tool row, so never read tool
+  // output to place the live block.
+  const ownerAskingRuns = new Set(ownerRequestsNow.map(request => request.asked_run_id).filter(Boolean))
   const ownerBlockPlacing = {
     messages: displayedMessages,
     turnStarting,
     runningRoot,
     rootOf: assistantReplyRoot,
-    asks: ownerOpenKeys ? msg => asksOwner(msg, ownerOpenKeys) : undefined,
+    askingRuns: ownerAskingRuns,
   }
   const ownerBlockNatural = ownerBlockPlace(ownerBlockPlacing)
   // The owner wrote instead of answering on the block: while the turns their
@@ -6370,6 +6380,7 @@ export default function ChatView({
       attachControl={ownerAnswerFiles.attachControl}
       attachRef={ownerAnswerFiles.attachRef}
       attachClosedAtOnce={ownerAnswerFiles.closedAtOnce}
+      rowNodeRef={ownerRequestRef}
       collapsed={ownerAside}
       recordedRestarts={ownerRecordedRestarts}
     />
@@ -6783,6 +6794,18 @@ export default function ChatView({
                       )}
                     >
                       Möbius asked you something — tap to answer
+                    </button>
+                  )}
+                  {ownerRequestNudgeShown && (
+                    <button
+                      type="button"
+                      className="chat__question-nudge"
+                      {...composerAdjacentActionProps(
+                        () => revealPendingQuestion(ownerRequestEl),
+                        { activateOnTouchEnd: true },
+                      )}
+                    >
+                      Question waiting above — tap to view
                     </button>
                   )}
                   {blockNudgeShown && (

@@ -25,15 +25,16 @@ for (let i = 0; i < 12; i += 1) {
   messages.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: now - 3000000 + i * 60000, content: `Draft part ${i + 1} of the release notes, please.` })
   messages.push({ role: 'assistant', id: `a${i}`, ts: now - 2990000 + i * 60000, run_ended_ts: now - 2980000 + i * 60000, blocks: [{ type: 'text', content: para + para + para }] })
 }
-const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
+const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, asked_run_id: 'a11', prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
 if (carried) messages.find(message => message.id === 'a11').blocks.push({
-  type: 'tool', tool: 'mcp__mobius_control__owner_input', tool_use_id: 'ask-tone', status: 'done',
-  input: JSON.stringify({ op: 'add', key: tone.key, prompt: tone.prompt, options: tone.options }),
-  output: JSON.stringify({ result: 'created', key: tone.key }),
+  type: 'activity', activity_id: '23:1:3', message_index: 23, start: 1, end: 3,
+  entries: [{ idx: 1, item: { type: 'thinking' } },
+    { idx: 2, item: { type: 'tool', tool: 'mcp__mobius_control__owner_input', status: 'done', tool_use_id: 'ask-tone' } }],
+  tool_count: 1,
 })
-const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
+const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, asked_run_id: 'a-run', action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
