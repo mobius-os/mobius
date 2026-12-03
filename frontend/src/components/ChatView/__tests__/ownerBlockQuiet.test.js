@@ -274,3 +274,41 @@ for (const [device, viewport, mobile] of SIZES) test(`A fresh tab mid-revision s
   assert.ok(original.previous?.startsWith(ASKED), JSON.stringify(original))
   assert.ok(!original.prompt?.includes('announcement'), JSON.stringify(original))
 })
+
+test('mixed-run requests keep one anchor through B then A answers, with records in answer order (desktop)', { skip }, async () => {
+  const [, viewport] = SIZES[1]
+  await withPage(viewport, false, '&mixed=1', async page => {
+    const order = () => page.evaluate(() => {
+      const rows = [...document.querySelectorAll('.chat__list > li')]
+      return rows.filter(row => row.classList.contains('owner-requests-record') || row.classList.contains('owner-requests-row'))
+        .map(row => ({ kind: row.classList.contains('owner-requests-record') ? 'record' : 'live',
+          index: rows.indexOf(row), text: row.textContent, ids: [...row.querySelectorAll('[data-request-id]')].map(node => node.dataset.requestId) }))
+    })
+    const start = await order()
+    assert.equal(start.length, 1)
+    assert.deepEqual(start[0].ids, ['r-tone', 'r-publish'])
+    const firstAt = start[0].index
+    await page.evaluate(() => [...document.querySelectorAll('.owner-requests-row [data-request-id="r-publish"] [role="radio"]')]
+      .find(node => node.textContent.includes('Publish')).click())
+    await page.evaluate(() => document.querySelector('.owner-requests-row .qcard__submit').click())
+    await page.waitForFunction(() => document.querySelector('.owner-requests-row [data-request-id="r-publish"]')?.dataset.state === 'sent', null, { timeout: 10000 })
+    assert.equal((await order())[0].index, firstAt, 'partial submit does not retreat to A')
+    await pause(page, 500)
+    await page.evaluate(() => window.turn.end())
+    await page.waitForFunction(() => document.querySelectorAll('.owner-requests-record').length === 1, null, { timeout: 10000 })
+    const afterB = await order()
+    assert.deepEqual(afterB.map(row => row.kind), ['record', 'live'])
+    assert.equal(afterB[0].index, firstAt)
+    assert.deepEqual(afterB[1].ids, ['r-tone'])
+    await page.locator('.owner-requests-row [data-request-id="r-tone"] textarea').fill('Plain and friendly')
+    await page.evaluate(() => document.querySelector('.owner-requests-row .qcard__submit').click())
+    await page.waitForFunction(() => document.querySelector('.owner-requests-row [data-request-id="r-tone"]')?.dataset.state === 'sent', null, { timeout: 10000 })
+    await pause(page, 500)
+    await page.evaluate(() => window.turn.end())
+    await page.waitForFunction(() => document.querySelectorAll('.owner-requests-record').length === 2, null, { timeout: 10000 })
+    const afterA = await order()
+    assert.deepEqual(afterA.map(row => row.kind), ['record', 'record'])
+    assert.ok(afterA[0].text.includes('Publish the release notes'), 'B record remains first')
+    assert.ok(afterA[1].text.includes('How formal'), 'A record follows B')
+  })
+})

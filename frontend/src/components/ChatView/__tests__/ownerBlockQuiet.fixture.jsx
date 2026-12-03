@@ -14,6 +14,7 @@ const json = (value, status = 200) => new Response(JSON.stringify(value), {
 })
 const params = new URLSearchParams(location.search)
 const CHAT = 'quiet'
+const mixed = params.get('mixed') === '1'
 const now = Date.now()
 const iso = offset => new Date(now - offset).toISOString()
 const chats = [{
@@ -47,7 +48,7 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
       { idx: 2, item: { type: 'tool', tool: 'mcp__mobius_control__owner_input', status: 'done', tool_use_id: 'ask-tone' } }],
     tool_count: 1 },
 ] })
-let open = [tone]
+let open = mixed ? [{ ...tone, created_by_run_id: 'a5' }, { ...publish, created_by_run_id: 'a-ask' }] : [tone]
 let pendingOpen = null
 let blockRunId = 'a-ask'
 let requestsVersion = 1
@@ -186,7 +187,7 @@ window.fetch = async (input, options = {}) => {
     messages.push(row)
     open = open.filter(entry => !ids.has(entry.id))
     requestsVersion += 1
-    runId = 'a-answer'
+    runId = `a-answer-${turns + 1}`
     reply = ''
     tools = []
     running = true
