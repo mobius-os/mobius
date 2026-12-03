@@ -317,7 +317,7 @@ export default function DrawerAppsStrip({
     const measure = () => {
       // Measure the section (not the row, whose width we set below); the row's
       // 4px side padding is not room for a tile.
-// TILE, GAP and the padding mirror Drawer.css: read them as rendered
+      // TILE, GAP and the padding mirror Drawer.css: read them as rendered
       // (the desktop density copy inside the dense shell).
       const tile = dpx(TILE, { even: true })
       const gap = dpx(GAP)
@@ -328,7 +328,7 @@ export default function DrawerAppsStrip({
       // The collapsed row grows and shrinks in whole-icon steps, always ending
       // half-way through the next icon, so resizing the sidebar never slides a
       // partial icon along the faded edge.
-const full = Math.max(1, Math.floor((width - tile / 2) / (tile + gap)))
+      const full = Math.max(1, Math.floor((width - tile / 2) / (tile + gap)))
       setRowWidth(full * (tile + gap) + tile / 2 + pad)
       setVisibleCount(full)
       updateEdges()

@@ -47,9 +47,10 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, 48px);
   grid-auto-rows: 48px;
-  /* Fixed grid: same spacing at every width. */
-  gap: 10px;
-  justify-content: start;
+  gap: 8px;
+  /* Distribute spare space across a full row without shrinking tap targets
+     or stretching the final incomplete row. */
+  justify-content: space-between;
   padding: 0 4px;
 }
 
@@ -64,6 +65,12 @@
   touch-action: pan-x pan-y;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
+  /* Each edge fades over as many pixels as the row can still scroll that way
+     (capped by updateIconStripEdges), so the fade grows and shrinks continuously. */
+  --fade-start: 0px;
+  --fade-end: 0px;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
 }
 .icon-strip__grid--row::-webkit-scrollbar { display: none; }
 .icon-strip__grid--row > li {
@@ -97,6 +104,25 @@
   font-size: 15px;
 }
 
+/* A surface-colored halo separates the status mark from the artwork. */
+.icon-strip__dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--icon-strip-base, var(--bg));
+  display: grid;
+  place-items: center;
+}
+.icon-strip__dot::after {
+  content: "";
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
 /* Tile name label above the hovered / keyboard-focused icon. It lives in the
    section, outside the scrolling row, so the row is never clipped around it
    and every pixel of the row (gaps included) still scrolls. */

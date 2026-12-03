@@ -2,17 +2,19 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import './IconStrip.css'
+import { dpx } from '../../lib/desktopDensity.js'
 
 // Keep in step with the shared grid and row in IconStrip.css.
 export const ICON_STRIP_TILE = 48
-export const ICON_STRIP_GAP = 10
-export const ICON_STRIP_PADDING = 8
+export const ICON_STRIP_GAP = 8
+const ICON_STRIP_FADE = 40
 
-export function iconStripColumns(width) {
-  const available = width - ICON_STRIP_PADDING
-  return Math.max(1, Math.floor(
-    (available + ICON_STRIP_GAP) / (ICON_STRIP_TILE + ICON_STRIP_GAP),
-  ))
+export function updateIconStripEdges(row) {
+  const fade = dpx(ICON_STRIP_FADE)
+  const start = Math.max(0, Math.min(fade, row.scrollLeft))
+  const end = Math.max(0, Math.min(fade, row.scrollWidth - row.clientWidth - row.scrollLeft))
+  row.style.setProperty('--fade-start', `${start}px`)
+  row.style.setProperty('--fade-end', `${end}px`)
 }
 
 export function IconStripToggle({ expanded, controls, onToggle }) {

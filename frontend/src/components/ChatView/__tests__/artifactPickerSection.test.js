@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { act, createElement, useState } from 'react'
+import { createElement, useState } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import ArtifactPickerSection from '../ArtifactPickerSection.jsx'
@@ -20,15 +20,14 @@ const page = {
   version: 3,
 }
 
-test('one artifact preserves its count and opens directly', () => {
+test('one artifact still opens directly from its full-width row', () => {
   const opened = []
   const view = mount(createElement(ArtifactPickerSection, {
     artifacts: [reflection],
     onOpenArtifact: artifact => opened.push(artifact.key),
   }))
   try {
-    assert.match(view.container.textContent, /Latest artifacts1/)
-    assert.ok(view.container.querySelector('[aria-label="1 total artifact"]'))
+    assert.equal(view.container.querySelector('h2'), null)
     assert.equal(view.container.querySelector('[aria-expanded]'), null)
     const row = view.container.querySelector('button')
     assert.match(row.textContent, /Reflection/)
@@ -52,17 +51,11 @@ test('the horizontal strip contains apps and documents in their original order',
   assert.match(html, /composer-popover__document-tile/)
 })
 
-test('Show all wraps overflowing tiles without opening one; each tile opens its own artifact', () => {
+test('Show all reveals a named list even when the icons already fit', () => {
   const previousObserver = globalThis.ResizeObserver
-  let resize
-  let observed
-  let width = 60
   globalThis.ResizeObserver = class {
-    constructor(callback) { resize = callback }
     observe(row) {
-      observed = row
-      Object.assign(row, { clientWidth: width, scrollWidth: 114, scrollLeft: 0 })
-      resize()
+      Object.assign(row, { clientWidth: 300, scrollWidth: 300, scrollLeft: 0 })
     }
     disconnect() {}
   }
@@ -84,20 +77,28 @@ test('Show all wraps overflowing tiles without opening one; each tile opens its 
     const toggle = () => container.querySelector('[aria-expanded]')
     assert.match(toggle().textContent, /Show all/)
     assert.equal(toggle().getAttribute('aria-controls'), row.id)
+    const artwork = [...row.querySelectorAll('.icon-strip__icon')].map(icon => icon.outerHTML)
+    const firstButton = row.querySelector('button')
+    const firstIcon = row.querySelector('.icon-strip__icon')
     click(toggle())
     assert.equal(toggle().getAttribute('aria-expanded'), 'true')
     assert.match(toggle().textContent, /Show less/)
-    assert.ok(row.matches('.icon-strip__grid--expanded'))
+    assert.ok(row.matches('.composer-popover__artifact-list'))
+    const names = [...row.querySelectorAll('.composer-popover__row-title')]
+    assert.deepEqual(names.map(node => node.textContent), ['Reflection', 'Launch plan'])
+    assert.deepEqual([...row.querySelectorAll('.icon-strip__icon')].map(icon => icon.outerHTML), artwork)
+    assert.equal(row.querySelector('button'), firstButton, 'first artifact button stays mounted')
+    assert.equal(row.querySelector('.icon-strip__icon'), firstIcon, 'first artwork stays mounted')
     assert.deepEqual(opened, [])
 
-    click(container.querySelector('[aria-label="Launch plan, document, version 3"]'))
+    click(names[1].closest('button'))
     assert.deepEqual(opened, ['artifact:plan'])
     assert.equal(toggle().getAttribute('aria-expanded'), 'true')
 
     click(toggle())
     assert.ok(row.matches('.icon-strip__grid--row'))
-    act(() => { width = 300; observed.clientWidth = width; resize() })
-    assert.equal(toggle(), null, 'Show all is not needed when all the tiles fit')
+    assert.equal(toggle().getAttribute('aria-expanded'), 'false')
+    assert.equal(row.querySelector('.icon-strip__icon'), firstIcon)
     click(container.querySelector('[aria-label="Reflection, app"]'))
     assert.deepEqual(opened, ['artifact:plan', 'app:8'])
   } finally {

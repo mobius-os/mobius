@@ -148,8 +148,10 @@ export default function ComposerPopover({
       chatId,
       { signal, request: apiFetch, relatedApps: appArtifacts },
     ),
-    enabled: Boolean(open && !embedded && chatReady && artifactsAppId && chatId),
-    staleTime: 0,
+    // Load with the chat, not with the menu: opening the picker should not
+    // insert artifacts after the rest of the menu has already painted.
+    enabled: Boolean(!embedded && chatReady && artifactsAppId && chatId),
+    staleTime: 30_000,
   })
   // Changes is informational, so its summary is read only while the menu
   // that shows it is open.
