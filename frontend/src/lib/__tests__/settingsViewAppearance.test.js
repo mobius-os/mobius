@@ -190,14 +190,6 @@ test('Settings omits historical container diagnostics but keeps current action e
   assert.match(requests, /if \(!reconnect\) return/)
 })
 
-test('status failures project unknown rather than retaining an unchecked current claim', () => {
-  assert.match(requests, /platformStatusUnavailable/)
-  assert.match(requests, /if \(!response\.ok\)/)
-  assert.match(requests, /refreshPlatform[\s\S]*responseBody\(await api\.platform\.status\(\)\)/)
-  assert.match(requests, /if \(!preserveCurrentOnFailure\) setPlatform\(current => platformStatusUnavailable\(current\)\)/)
-  assert.match(requests, /results\[0\]\.status === 'rejected'[\s\S]*platformStatusUnavailable\(current\)/)
-})
-
 test('provider rows keep six-dot background priority without reorder chrome', () => {
   assert.match(providerPage, /settings-bg-row__effort-visual[\s\S]*settings-bg-row__effort-dot/)
   assert.match(providerPage, /efforts=\{efforts\}[\s\S]*onEffortChange=\{onEffortChange\}/)

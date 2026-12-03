@@ -10448,6 +10448,38 @@ async def test_overlay_finish_answers_on_admission_and_outlives_its_caller(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("existing_workspace", [True, False])
+async def test_repeated_apply_keeps_a_chat_only_when_it_reuses_the_existing_park(
+  finish_env, existing_workspace,
+):
+  origin, platform = finish_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "original-resolver", flag["overlay"])
+  before = pu._read_conflict_flag()
+  if not existing_workspace:
+    pu.app_git.remove_overlay_worktree(platform, worktree)
+    assert not worktree.exists()
+
+  result = await pu.apply_platform_update(None, **_apply_plan(served, target, platform))
+  assert result["state"] == "conflict"
+  after = pu._read_conflict_flag()
+  assert after["upstream"] == target
+  if existing_workspace:
+    assert after == before
+    assert result["chat_id"] == "original-resolver"
+  else:
+    assert after["resolver_episode"] != before["resolver_episode"]
+    assert after["chat_id"] is None and result["chat_id"] is None
+    with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+      await pu.finish_platform_overlay_update(
+        target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+      )
+    with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+      await _owned_finish()
+
+
+@pytest.mark.asyncio
 async def test_old_resolver_cannot_finish_a_new_attempt_at_the_same_release(finish_env, monkeypatch):
   origin, platform = finish_env
   served, target, _ = _park_resolved_line_a_conflict(platform, origin)

@@ -6907,7 +6907,6 @@ def _apply_platform_update_sync(
       )
 
     try:
-      existing_conflict = _read_conflict_flag() or {}
       res = _reconcile_under_lock(
         repo,
         target_ref=target_sha,
@@ -6934,24 +6933,18 @@ def _apply_platform_update_sync(
         activation = record_current_activation(res.new_sha)
         state = _state_for_activation(activation)
       elif res.status == "conflict":
-        # Keep the resolver gated behind the owner's next click. A conflict pass
-        # rewrites the flag with target + paths, so preserve a previously opened
-        # chat only when it belongs to this same target.
-        target = res.target_sha or existing_conflict.get("upstream")
-        existing_chat_id = (
-          existing_conflict.get("chat_id")
-          if target and existing_conflict.get("upstream") == target
-          else None
-        )
-        chat_id = existing_chat_id
-        paths = res.conflict_paths or existing_conflict.get("paths") or []
-        current_flag = _read_conflict_flag() or {}
-        # A repeated Apply can return the parked conflict without touching its
-        # candidate. Do not republish the same binding and invalidate its episode.
-        if (not current_flag or current_flag.get("upstream") != target
-            or current_flag.get("paths") != paths or current_flag.get("chat_id") != existing_chat_id
-            or current_flag.get("overlay") != res.overlay):
-          _write_conflict_flag(target, paths, existing_chat_id, overlay=res.overlay)
+        # Reconcile owns the park. The current flag may be the work it reused
+        # or a new candidate it just parked. Never copy a chat from the
+        # predecessor by target SHA: the release need not change.
+        flag = _read_conflict_flag() or {}
+        target = res.target_sha or flag.get("upstream")
+        matched = flag if flag.get("upstream") == target else {}
+        chat_id = matched.get("chat_id")
+        paths = res.conflict_paths or matched.get("paths") or []
+        # A repeated Apply that found the existing park must not republish it
+        # and invalidate the episode shown in Settings.
+        if not matched or matched.get("paths") != paths or matched.get("overlay") != res.overlay:
+          _write_conflict_flag(target, paths, chat_id, overlay=res.overlay)
         state = PlatformUpdateState.CONFLICT
       elif res.status == "rolled_back":
         state = PlatformUpdateState.ROLLED_BACK

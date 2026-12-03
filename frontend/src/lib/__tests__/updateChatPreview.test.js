@@ -390,6 +390,32 @@ test('an older Cancel acknowledgment cannot remove a newer observed preparation'
   assert.equal(update().platform.unfinished_update.cancel_episode, next.unfinished_update.cancel_episode)
 })
 
+for (const read of ['status', 'check']) {
+  test(`a current ${read} failure no longer offers the previous release as available`, async () => {
+    const { button, view, settings, holdStatus, holdCheck, update } = controllerFixture({
+      state: 'available', available: true,
+    })
+    await act(async () => {})
+    assert.ok(button('Review update'))
+    if (read === 'check') {
+      const failCheck = holdCheck()
+      await act(async () => {
+        const check = update().check()
+        failCheck({}, 503)
+        await check
+      })
+    } else {
+      const failStatus = holdStatus()
+      view.rerender(settings(true, true, 'failed-status'))
+      await act(async () => { failStatus({}, 503) })
+    }
+
+    assert.equal(update().platform.status_unavailable, true)
+    assert.equal(button('Review update'), undefined)
+    assert.ok(view.container.textContent.includes('Update status unavailable'))
+  })
+}
+
 for (const status of [200, 503]) {
   test(`an older Check response (${status}) cannot overwrite a newer resolver observation`, async () => {
     const initial = { state: 'conflict', conflict_chat_id: 'repair-1' }
