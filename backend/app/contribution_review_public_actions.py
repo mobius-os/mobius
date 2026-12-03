@@ -1,6 +1,7 @@
 """Public review admission, dispatch, and its immutable evidence receipt."""
 import asyncio
 import json
+import logging
 import subprocess
 import uuid
 from fastapi import HTTPException
@@ -9,6 +10,8 @@ from app.decision_cards import fence_owner
 from app.contribution_errors import ContributionSubmitError
 from app import contribution_review_public as public
 from app.github_connection import _github_connection_transaction
+
+log = logging.getLogger(__name__)
 
 
 def arm_public_review(db, row, item_key, target, outcome, marker, authorize):
@@ -89,7 +92,17 @@ async def post_public_review(db, row, item_key, target, outcome, principal, cwd,
         return existing
       # Reservation can itself wait for the DB writer. Re-prove before dispatch;
       # save_effect_outcome settles only this marker, never another attempt.
-      refusal = await _public_target_refusal(gh, cwd, target)
+      try:
+        refusal = await _public_target_refusal(gh, cwd, target)
+      except BaseException:
+        # Still before the only public write, so this attempt certainly sent
+        # nothing; its own reservation must not stay held as if it might have.
+        try:
+          _persist_public_result(db, row, item_key, marker,
+            public.DispatchResult.not_dispatched("The request ended before anything was posted."))
+        except Exception:  # The reservation stays held; the original exit still wins.
+          log.exception("Could not settle a public review that ended before dispatch")
+        raise
       if refusal:
         return {**outcome, "public_review": {"state": "not_dispatched", "marker": marker, "summary": refusal}}
     # There is no await between the final authority check and settled dispatch.
@@ -97,12 +110,34 @@ async def post_public_review(db, row, item_key, target, outcome, principal, cwd,
       authorize()
     except HTTPException as exc:
       return {**outcome, "public_review": {"state": "not_dispatched", "marker": marker, "summary": str(exc.detail)}}
-    result = await settled.run_settled(public.post_review, gh, cwd, target, body)
-    receipt = {"marker": marker, "state": {"confirmed": "posted", "unknown": "unknown",
-                         "not_dispatched": "not_dispatched"}[result.state]}
-    if result.receipt:
-      receipt.update(result.receipt)
-    if result.reason:
-      receipt["summary"] = result.reason
-    return {**outcome, "public_review": receipt}
+    # A caller cancelled during the post still records what GitHub answered.
+    result = await settled.settle(
+      asyncio.to_thread(public.post_review, gh, cwd, target, body),
+      what="Public review dispatch",
+      abandoned=lambda task: _persist_public_result(db, row, item_key, marker, task.result()))
+    return {**outcome, "public_review": _receipt(marker, result)}
+
+
+def _receipt(marker, result):
+  receipt = {"marker": marker, "state": {"confirmed": "posted", "unknown": "unknown",
+                       "not_dispatched": "not_dispatched"}[result.state]}
+  if result.receipt:
+    receipt.update(result.receipt)
+  if result.reason:
+    receipt["summary"] = result.reason
+  return receipt
+
+
+def _persist_public_result(db, row, item_key, marker, result):
+  """Settle only this attempt's own unresolved receipt, on the refreshed item.
+
+  Callers save the receipt this module returns; this is for a caller that
+  was cancelled and so returns nothing.
+  """
+  def apply(current):
+    saved = current.get("public_review") or {}
+    if saved.get("marker") != marker or saved.get("state") not in {"posting", "unknown"}:
+      return None
+    return {**current, "public_review": {**saved, **_receipt(marker, result)}}
+  reviews.save_effect_outcome(db, row, item_key, apply)
 
