@@ -1113,3 +1113,52 @@ def test_generation_mismatch_does_not_clear_newer_starting(db):
   # Cleanup.
   registry.discard_starting(chat_id)
   registry.forget(chat_id)
+
+
+def test_queued_attachment_edit_adds_files_in_place_and_claims_them(client, db, auth, chat):
+  path = f"/api/chats/{chat.id}"
+  for name in ("first.png", "new.png"):
+    up = client.post(
+      f"{path}/uploads", files=[("files", (name, io.BytesIO(b"image"), "image/png"))],
+      headers=auth,
+    )
+    assert up.status_code < 300, up.text
+  old_attachment = {"name": "first.png", "size": 5, "mime_type": "image/png"}
+  db.refresh(chat)
+  chat.pending_messages = [
+    {"role": "user", "content": "before", "ts": 100, "cid": "edit", "attachments": [old_attachment]},
+    {"role": "user", "content": "next", "ts": 200, "cid": "sibling"},
+  ]
+  db.commit()
+
+  patch = f"{path}/pending/edit"
+  refused = client.patch(patch, headers=auth, json={
+    "content": "do not save", "add_attachments": ["new.png", "missing.png"],
+  })
+  assert refused.status_code == 409
+  db.refresh(chat)
+  assert chat.pending_messages[0]["content"] == "before"
+  assert next(item for item in chat.uploads if item["name"] == "new.png")["claimed"] is False
+
+  request = {"content": "before", "add_attachments": ["new.png"]}
+  first = client.patch(patch, headers=auth, json=request)
+  assert first.status_code == 200, first.text
+  payload = first.json()
+  retry = client.patch(patch, headers=auth, json=request)
+  assert retry.json() == payload
+  edited, sibling = payload["pending_messages"]
+  assert (edited["cid"], edited["ts"], sibling["cid"]) == ("edit", 100, "sibling")
+  assert edited["attachments"] == [old_attachment, {"name": "new.png", "size": 5, "mime_type": "image/png"}]
+  assert "new.png" in edited["content"]
+  assert edited["content"].count("attached to this message") == 2
+
+  db.refresh(chat)
+  assert next(item for item in chat.uploads if item["name"] == "new.png")["claimed"] is True
+
+
+def test_unmaterialized_outbox_file_cannot_be_sent_as_caption_only(client, auth, chat):
+  refused = client.post(
+    f"/api/chats/{chat.id}/messages", headers=auth,
+    json={"cid": "stale-client", "content": "caption", "attachments": ["awaiting-upload"]},
+  )
+  assert refused.status_code == 422
