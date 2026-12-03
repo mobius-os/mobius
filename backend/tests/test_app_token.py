@@ -407,6 +407,39 @@ def test_cross_app_storage_write_when_both_sides_permit(client, owner_token):
   assert r.status_code == 200
 
 
+def test_cross_app_storage_refused_once_target_is_uninstalled(
+  client, owner_token,
+):
+  """Uninstalling ends sharing: another app cannot reach the preserved tree,
+  while the owner keeps it for recovery."""
+  owner = {"Authorization": f"Bearer {owner_token}"}
+  caller_id = _create_app(client, owner_token, "caller", cross="write")
+  caller = {"Authorization": f"Bearer {_make_app_token(client, owner_token, caller_id)}"}
+  target_id = _create_app(client, owner_token, "target", share="write")
+  assert client.put(
+    f"/api/storage/apps/{target_id}/data.json",
+    json={"content": '{"k": 1}'}, headers=owner,
+  ).status_code == 204
+  assert client.delete(f"/api/apps/{target_id}", headers=owner).status_code == 204
+
+  base = f"/api/storage/apps/{target_id}"
+  assert client.get(f"{base}/data.json", headers=caller).status_code == 404
+  assert client.get(
+    f"/api/storage/apps-list/{target_id}/", headers=caller,
+  ).status_code == 404
+  assert client.put(
+    f"{base}/planted.json", json={"content": '"x"'}, headers=caller,
+  ).status_code == 404
+  assert client.delete(f"{base}/data.json", headers=caller).status_code == 404
+  assert client.post(
+    f"{base}/move", json={"from": "data.json", "to": "moved.json"}, headers=caller,
+  ).status_code == 404
+  # The owner still reaches the preserved data during the recovery window.
+  r = client.get(f"{base}/data.json", headers=owner)
+  assert r.status_code == 200
+  assert r.json()["content"] == '{"k": 1}'
+
+
 def test_app_token_can_access_own_storage_regardless_of_share(
   client, owner_token,
 ):

@@ -1911,6 +1911,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0112_project_change_base_revision",
     "0113_live_copy_columns",
     "0114_autopilot_owner_choices",
+    "0115_embed_delegation_lineage",
   ]
   assert second == first
 
@@ -5132,3 +5133,26 @@ def test_project_trust_upgrade_pins_imported_repositories_and_trusts_none(tmp_pa
       "SELECT id, github_repository FROM projects WHERE trusted_at IS NULL"
     )).all())
   assert rows == {"imported": "owner/app", "odd": None, "blank": None}
+
+
+def test_embed_delegation_lineage_columns_added_idempotently(tmp_path):
+  """An existing chat_embed_grants table gains the nullable agent-lineage and
+  acceptance columns; old rows read as owner-opened with no acceptance, and a
+  crash retry changes nothing."""
+  eng = create_engine(f"sqlite:///{tmp_path / 'embed-lineage.db'}")
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE chat_embed_grants (id INTEGER PRIMARY KEY, token_hash VARCHAR(64), "
+      "browser_grant_id VARCHAR(64), browser_session_id VARCHAR(64))"
+    ))
+    conn.execute(text("INSERT INTO chat_embed_grants (id, token_hash) VALUES (1, 'old')"))
+  migrations._add_embed_delegation_lineage(eng)
+  migrations._add_embed_delegation_lineage(eng)
+  columns = {c["name"] for c in inspect(eng).get_columns("chat_embed_grants")}
+  assert {"delegation_id", "delegation_chat", "via_agent_chat", "consent_id"} <= columns
+  with eng.connect() as conn:
+    row = conn.execute(text(
+      "SELECT delegation_id, delegation_chat, via_agent_chat, consent_id FROM chat_embed_grants"
+    )).one()
+  assert tuple(row) == (None, None, None, None)
+  eng.dispose()

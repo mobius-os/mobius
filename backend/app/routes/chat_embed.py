@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
-from app import auth, browser_access, models
+from app import app_consent, auth, browser_access, models
 from app.browser_access import BrowserLineage
 from app.config import get_settings
 from app.database import get_db
@@ -113,6 +113,13 @@ def mint_embed_capability(
     owner_epoch=principal.owner.token_epoch,
     browser_grant_id=principal.browser_grant_id,
     browser_session_id=principal.browser.session_id if principal.browser else None,
+    # Keep the minting token's agent lineage (auth.create_app_token): the
+    # session must stay that helper's or agent's, never clean owner input.
+    delegation_id=principal.delegation_id,
+    delegation_chat=principal.delegation_chat,
+    via_agent_chat=principal.via_agent_chat,
+    # The app token was already matched to this acceptance (_enforce_app_scope).
+    consent_id=app_consent.session_id(app),
     role="participant",
     operations_json=list(PARTICIPANT_OPERATIONS),
     expires_at=expires_at,
@@ -162,6 +169,7 @@ def exchange_embed_capability(
     or owner.token_epoch != grant.owner_epoch
     or app is None
     or app.token_nonce != grant.app_nonce
+    or not app_consent.session_valid(app, grant.consent_id)
     or chat is None
     or chat.created_by_app_id != grant.app_id
   ):
@@ -230,6 +238,9 @@ def exchange_embed_capability(
     "instance_id": grant.instance_id,
     "role": grant.role,
     "operations": list(grant.operations_json or []),
+    "delegation_id": grant.delegation_id,
+    "delegation_chat": grant.delegation_chat,
+    "via_agent_chat": grant.via_agent_chat,
   }
   db.commit()
 
@@ -245,6 +256,9 @@ def exchange_embed_capability(
     operations=claims["operations"],
     expires_delta=SESSION_TTL,
     browser=browser,
+    delegation_id=claims["delegation_id"],
+    delegation_chat=claims["delegation_chat"],
+    via_agent_chat=claims["via_agent_chat"],
   )
   return {
     "token": token,
