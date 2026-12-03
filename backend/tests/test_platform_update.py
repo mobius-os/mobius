@@ -818,6 +818,35 @@ def test_old_finish_cannot_swap_a_new_preparation_of_the_same_release(clone_env,
   )
 
 
+@pytest.mark.asyncio
+async def test_apply_cannot_reopen_the_conflict_while_reviewed_restart_drains(clone_env, monkeypatch):
+  origin, platform = clone_env
+  served, target, _ = _park_resolved_line_a_conflict(platform, origin)
+  preview = pu.platform_update_preview(platform, target_sha=target)
+  assert pu.continue_platform_overlay_update(platform) == "prepared"
+  prepared = pu.read_prepared_update()
+  episode = pu.unfinished_update(platform)["restart_episode"]
+  monkeypatch.setattr(restart_util, "_RESTART_ADMITTED", False)
+  monkeypatch.setattr(restart_util, "_REVIEWED_RESTART_ADMITTED", False)
+
+  async def admit_restart_during_apply_preflight():
+    # Finish wins after Apply begins but before it takes the write lock.
+    pu.admit_reviewed_restart(episode)
+
+  progress_before = pu.current_update_progress()
+  with pytest.raises(pu.PlatformUpdateError, match="reviewed_restart_in_progress"):
+    await pu.apply_platform_update(
+      None, plan_id=preview["plan_id"], current_sha=served, target_sha=target,
+      repo=platform, verify_admission=admit_restart_during_apply_preflight,
+    )
+
+  assert pu.current_update_progress() == progress_before
+  assert pu.unfinished_update(platform)["restart_episode"] == episode
+  assert _served_sha(platform) == served
+  assert pu.swap_in_prepared_update(cutover=False, repo=platform, restart_episode=episode)
+  assert _served_sha(platform) == prepared["prepared"]
+
+
 def test_a_parked_resolution_can_be_cancelled_before_its_swap(clone_env):
   """The owner's exit from a resolver that cannot finish: nothing is live yet."""
   origin, platform = clone_env

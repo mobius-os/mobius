@@ -4096,6 +4096,12 @@ def _clearable_legacy_episode(repo: Path, flag: dict) -> str | None:
   return flag.get("resolver_episode")
 
 
+def _require_no_reviewed_restart() -> None:
+  """Protect the admitted preparation while Finish drains; caller holds the reconcile lock."""
+  if reviewed_update_restart_in_progress():
+    raise PlatformUpdateError("reviewed_restart_in_progress")
+
+
 def _assert_cancel_selection(repo: Path, episode: str | None) -> None:
   pending = unfinished_update(repo)
   if pending is None:
@@ -4104,8 +4110,7 @@ def _assert_cancel_selection(repo: Path, episode: str | None) -> None:
     raise PlatformUpdateError("prepared_update_swapped")
   if not episode or pending.get("cancel_episode") != episode:
     raise PlatformUpdateError("update_candidate_changed")
-  if reviewed_update_restart_in_progress():
-    raise PlatformUpdateError("reviewed_restart_in_progress")
+  _require_no_reviewed_restart()
 
 
 def cancel_candidate_binding(
@@ -5824,11 +5829,10 @@ def _reviewed_restart_publication(episode: str) -> PreparedUpdate | None:
 
 
 def admit_reviewed_restart(episode: str) -> None:
-  """Admit Finish and Cancel in publication order, not in click order.
+  """Reserve the exact preparation in publication order, not click order.
 
-  A prepared update's own image can install it during boot. Once Finish
-  wins the lock, Cancel must not replace that candidate during the drain.
-  The swap itself also rechecks the publication under the same lock.
+  Once Finish wins the lock, competing Apply and Cancel cannot replace
+  the candidate during drain. The swap rechecks it under the same lock.
   """
   with _reconcile_flock(blocking=False):
     if _reviewed_restart_publication(episode) is None:
@@ -6864,6 +6868,7 @@ def _apply_platform_update_sync(
 ) -> PlatformApplyResult:
   """Own reconcile through terminal progress under one cross-process lock."""
   with _reconcile_flock():
+    _require_no_reviewed_restart()
     if require_no_replacement:
       prepared = read_prepared_update()
       if prepared is not None and prepared["operation"] is not None:

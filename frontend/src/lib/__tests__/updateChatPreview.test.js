@@ -123,6 +123,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let rebuild = { state: 'idle' }
   let holdStatus
+  let holdCancel
   let holdRebuild
   let holdSend
   let holdCreate
@@ -159,6 +160,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       assert.equal(options.method, 'DELETE')
       assert.equal(path.split('=')[1], platform.unfinished_update.cancel_episode)
       platform = { state: 'up_to_date' }
+      if (holdCancel) { const held = holdCancel; holdCancel = null; return held }
       return reply({}, 204)
     }
     if (path.startsWith('/platform/unfinished-update?legacy_episode=')) {
@@ -252,13 +254,13 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
   }
   const hostRef = { current: null }
   let update
-  function Controller({ active }) {
-    update = usePlatformUpdates({ active, chooseAgent: chooseResolverAgent })
+  function Controller({ active, refreshToken }) {
+    update = usePlatformUpdates({ active, refreshToken, chooseAgent: chooseResolverAgent })
     return h(PlatformUpdatesView, { update, active, previewHostRef: hostRef, onOpenChat: id => opened.push(id) })
   }
-  const settings = (shown, active = true) => h(QueryClientProvider, { client },
+  const settings = (shown, active = true, refreshToken) => h(QueryClientProvider, { client },
     h('div', { ref: node => { if (node) node.clientWidth = 1400; hostRef.current = node } },
-      h('div', { className: 'settings' }, shown && h(Controller, { active }))))
+      h('div', { className: 'settings' }, shown && h(Controller, { active, refreshToken }))))
   const view = mount(settings(true))
   return { view, settings, client, update: () => update, calls, opened, repairRequests, sentRepairs, prompts, missingChats,
     setPlatform: value => { platform = { checked_target_sha: reviewedTarget, ...value } },
@@ -298,6 +300,11 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       holdRebuild = new Promise(resolve => { release = resolve })
       return (body, status) => release(reply(body, status))
     },
+    holdCancel: () => {
+      let release
+      holdCancel = new Promise(resolve => { release = resolve })
+      return () => release(reply({}, 204))
+    },
     holdStatus: () => {
       let release
       holdStatus = new Promise(resolve => { release = resolve })
@@ -305,6 +312,51 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     },
     button: label => view.container.querySelectorAll('button').find(node => node.textContent === label) }
 }
+
+function preparedRestartStatus(episode) {
+  return {
+    state: 'up_to_date', release_discovery_unavailable: true,
+    unfinished_update: {
+      target_sha: reviewedTarget, stage: 'finish', action: 'restart', cancellable: true,
+      cancel_episode: episode, restart_episode: episode,
+    },
+  }
+}
+
+test('an acknowledged Cancel retires the exact controls during a status outage', async () => {
+  const selected = preparedRestartStatus('a'.repeat(64))
+  const { view, settings, button, holdStatus, update } = controllerFixture(selected)
+  await act(async () => {})
+  const staleRead = holdStatus()
+  view.rerender(settings(true, true, 'before-cancel'))
+  await act(async () => {})
+  const outage = holdStatus()
+  assert.ok(button('Restart to finish'))
+  click(button('Cancel update'))
+  await act(async () => { outage({}, 503) })
+  await act(async () => { staleRead(selected) })
+
+  assert.ok(view.container.textContent.includes('Update status unavailable'))
+  assert.equal(update().platform.unfinished_update, null)
+  assert.equal(button('Cancel update'), undefined)
+  assert.equal(button('Restart to finish'), undefined)
+})
+
+test('an older Cancel acknowledgment cannot remove a newer observed preparation', async () => {
+  const selected = preparedRestartStatus('a'.repeat(64))
+  const next = preparedRestartStatus('b'.repeat(64))
+  const { view, settings, button, setPlatform, holdCancel, holdStatus, update } = controllerFixture(selected)
+  await act(async () => {})
+  const acknowledge = holdCancel()
+  click(button('Cancel update'))
+  setPlatform(next)
+  view.rerender(settings(true, true, 'next-preparation'))
+  await act(async () => {})
+  assert.equal(update().platform.unfinished_update.cancel_episode, next.unfinished_update.cancel_episode)
+  const outage = holdStatus()
+  await act(async () => { acknowledge(); outage({}, 503) })
+  assert.equal(update().platform.unfinished_update.cancel_episode, next.unfinished_update.cancel_episode)
+})
 
 test('a newly created repair stays followed after its preview closes', async () => {
   const { view, button, calls, setPlatform } = controllerFixture({ state: 'conflict' })

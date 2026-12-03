@@ -800,6 +800,20 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         return false
       }
       await responseBody(await api.platform.cancelUnfinishedUpdate(episode))
+      // The reply proves only this episode was discarded, not what followed
+      // it. Retire its controls even if the status refresh is unavailable,
+      // and never paint an older in-flight read over the confirmed discard.
+      if (latestPlatform.current?.unfinished_update?.cancel_episode === episode) {
+        observedPlatformRead.current = ++platformRead.current
+        setConfirmedResolver(null)
+        setRepairStatusUnverified(true)
+        publishPlatform(platformStatusUnavailable({
+          ...latestPlatform.current,
+          unfinished_update: null,
+          conflict_chat_id: null,
+          newer_updates_available: false,
+        }))
+      }
       return true
     } catch (cause) {
       setError(cause.message || 'Could not cancel this update.')
