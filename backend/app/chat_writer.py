@@ -5856,6 +5856,15 @@ class ChatWriterActor:
     if activation_wait_id is not None:
       db.rollback()
       return PromotePendingBlocked("activation", wait_id=activation_wait_id)
+    # A parent's Stop holds this helper. Its own turn ending is not a resume,
+    # so the drain starts nothing (no queued row, no Goal settlement) and the
+    # queue stays as it was for the explicit act that resumes the helper.
+    if cmd.ending_run_token and not cmd.owner_send:
+      from app.delegations import chat_held_at_stop_boundary
+      if chat_held_at_stop_boundary(db, cmd.chat_id):
+        session_id = chat.session_id
+        db.rollback()
+        return {"history": [], "promoted": None, "session_id": session_id}
     pending = list(chat.pending_messages or [])
     # `/goal clear` and a retired automatic-Goal control are never runnable.
     from app.continuations import is_retired_goal_handoff

@@ -23,8 +23,9 @@ from datetime import timedelta
 import pytest
 
 import app.chat as chat_mod
-from app import delegations, models
+from app import delegations, models, transcript_rows
 from app.broadcast import remove_broadcast
+from app.chat_queue import TerminalDisposition
 from app.chat_writer import (
   StartActivityContinuation, StartContinuationBlocked, get_writer,
 )
@@ -32,7 +33,7 @@ from app.timeutil import now_naive_utc
 from tests.test_delegation_questions import (  # noqa: F401  (schedules is a fixture)
   PROMPT,
   _answer, _asked, _capture_activity_starts, _commit_answer_without_scheduling,
-  _open_question_id, _queued_answers, _seed, _settle, _settled_helper, _status,
+  _drain, _open_question_id, _queued_answers, _seed, _settle, _settled_helper, _status,
   _sweep_idle_queues, _waiting_at_gate, _wake_in_asking_root, schedules,
 )
 
@@ -910,3 +911,131 @@ def test_an_explicit_retry_still_resumes_a_held_parked_helper(client, db, schedu
   assert [call["chat_id"] for call in schedules] == [h2.child_chat_id]
   assert _boundary(db, h2) is None
   chat_mod.discard_starting(h2.child_chat_id)
+
+
+# --- The held helper's own turn end ---------------------------------------------------
+
+
+def _queue_note(db, row, cid):
+  chat = db.get(models.Chat, row.child_chat_id)
+  chat.pending_messages = [
+    *(chat.pending_messages or []),
+    {"role": "user", "content": "A queued note.", "cid": cid, "ts": 1},
+  ]
+  db.commit()
+
+
+def _reply(db, row, run_id, text):
+  """The run's final reply, as its runner leaves it before the drain."""
+  db.expire_all()
+  chat = db.get(models.Chat, row.child_chat_id)
+  transcript_rows.replace_all(db, chat, [*transcript_rows.history(chat), {
+    "id": run_id, "role": "assistant", "blocks": [{"type": "text", "content": text}],
+  }])
+  db.commit()
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_a_held_helpers_own_turn_end_starts_nothing_and_keeps_its_queue(
+  client, db, schedules, monkeypatch, stopped,
+):
+  # Top -> H1 (settled) -> H2, still running below it when the owner stops
+  # the top chat. H2's queue has a row when its own turn ends afterwards.
+  suffix = f"drained-{stopped}"
+  h1, _ = _settled_helper(client, db, suffix, "completed")
+  h2 = _seed(db, f"{suffix}-leaf", parent_id=h1.child_chat_id, parent_root=f"ask-{suffix}")
+  ending = f"ask-{suffix}-leaf"
+  _queue_note(db, h2, f"note-{suffix}")
+  starts = _capture_activity_starts(monkeypatch)
+  if stopped:
+    assert _stop(h1.parent_chat_id) == []
+    assert _boundary(db, h2) == ending
+
+  _reply(db, h2, ending, "Done anyway.")
+  next_user, disposition = _drain(h2.child_chat_id, ending)
+
+  db.expire_all()
+  queued = [row["cid"] for row in db.get(models.Chat, h2.child_chat_id).pending_messages or []]
+  if not stopped:
+    assert next_user is not None and next_user["_consumed_cids"] == [f"note-{suffix}"]
+    assert disposition is TerminalDisposition.CONTINUATION_PROMOTED
+    assert queued == []
+    chat_mod.discard_starting(h2.child_chat_id)
+    return
+  # The run closed as it ended; no next run exists and the row stays queued.
+  assert next_user is None
+  assert disposition is TerminalDisposition.EMPTY_TERMINAL_CLEARED
+  assert queued == [f"note-{suffix}"]
+  assert [run.id for run in db.query(models.ChatRun).filter(
+    models.ChatRun.chat_id == h2.child_chat_id,
+  )] == [ending]
+  # Before any reconciliation, the helper reads as settled and still held.
+  assert _status(db, h2) == "completed"
+  assert chat_mod.programmatic_start_blocker(db, h2.child_chat_id) == "helper_stopped"
+  assert _sweep_idle_queues(monkeypatch) == []
+  _automatic_wakes(h2.child_chat_id, parents=(h1.child_chat_id,))
+  assert starts == [] and schedules == []
+  assert h2.id in _owed_result_ids(db, h1.child_chat_id, f"ask-{suffix}")
+
+  # A deliberate resume (a follow-up, the owner's message) starts a newer
+  # run; that run's own drain then runs the row that waited.
+  _recovered(db, h2, f"{suffix}-followup", ending, "manual")
+  _reply(db, h2, f"{suffix}-followup", "Follow-up done.")
+  next_user, disposition = _drain(h2.child_chat_id, f"{suffix}-followup")
+  assert disposition is TerminalDisposition.CONTINUATION_PROMOTED
+  assert next_user["_consumed_cids"] == [f"note-{suffix}"]
+  chat_mod.discard_starting(h2.child_chat_id)
+
+
+def test_a_held_helper_running_in_its_asking_root_does_not_queue_an_answer(
+  client, owner_token, db, schedules,
+):
+  # Top -> H1 (settled) -> H2, which asked H1 and runs again in that root.
+  h1, _ = _settled_helper(client, db, "asked-held", "completed")
+  h2, question_id = _asked(
+    client, owner_token, db, "asked-held-leaf",
+    parent_id=h1.child_chat_id, parent_root="ask-asked-held",
+  )
+  question = db.get(models.DelegationQuestion, question_id)
+  _wake_in_asking_root(db, h2, "asked-held-wake", question.root_run_id)
+  run = db.get(models.ChatRun, "asked-held-wake")
+  assert delegations.answer_may_queue(db, h2, run, question)
+
+  _stop(h1.parent_chat_id)
+
+  db.expire_all()
+  assert _boundary(db, h2) == "asked-held-wake"
+  # Its drain would start nothing, so the answer is refused rather than parked.
+  assert not delegations.answer_may_queue(
+    db, db.get(models.Delegation, h2.id), db.get(models.ChatRun, "asked-held-wake"),
+    db.get(models.DelegationQuestion, question_id),
+  )
+  chat_mod.discard_starting(h2.child_chat_id)
+
+
+@pytest.mark.parametrize("resume", ["running", "settled"])
+def test_a_resumed_parent_counts_a_helper_stopped_before_its_first_run_as_its_handoff(
+  client, db, schedules, resume,
+):
+  # Top -> H1 (settled) -> H3, spawned in H1's turn but not yet started.
+  h1, _ = _settled_helper(client, db, f"handoff-{resume}", "completed")
+  h3 = _unstarted(db, f"handoff-{resume}-child", h1, f"ask-handoff-{resume}")
+  assert _stop(h1.parent_chat_id) == []
+  assert _boundary(db, h3) == delegations.STOP_BEFORE_FIRST_RUN
+
+  def self_resuming():
+    db.expire_all()
+    return [
+      row.id for row, _status in
+      delegations._self_resuming_helper_rows(db, {h1.child_chat_id})
+    ]
+
+  assert self_resuming() == []
+
+  # A follow-up resumes H1; before any reconciliation starts H3, H1's
+  # projection already counts H3 as the work that will come back to it.
+  _recovered(db, h1, f"handoff-{resume}-followup", f"ask-handoff-{resume}", "manual")
+  if resume == "settled":
+    _settle(db, h1.child_chat_id, f"handoff-{resume}-followup", text="Waiting.")
+  assert not delegations.held_at_stop_boundary(db, db.get(models.Delegation, h3.id))
+  assert self_resuming() == [h3.id]

@@ -1155,8 +1155,12 @@ def answer_may_queue(
   Only the newest, unanswered question of a live helper whose latest run is
   still running in that question's own logical root (for example the wake
   that delivers the helper's own child result). A fresh follow-up root, a
-  parked/resuming/stopped run, or a cancelled helper keeps refusing.
+  parked/resuming/stopped run, or a cancelled helper keeps refusing, and so
+  does a helper a parent's Stop holds: its turn's drain starts nothing, so
+  the answer waits for that turn to settle and then starts it directly.
   """
+  if held_at_stop_boundary(db, row):
+    return False
   if not (
     run is not None and run.status == "running"
     and run.chat_id == row.child_chat_id
@@ -3015,11 +3019,14 @@ def not_held_at_stop_boundary():
   not use this: a held result stays owed to that next explicit turn.
 
   This names only the recorded run itself. A run that an automatic recovery
-  continued under a new id passes here, so whatever starts work rechecks the
-  selected rows with ``held_at_stop_boundary``.
+  continued under a new id passes here, and so does a helper reached before
+  its first run (``STOP_BEFORE_FIRST_RUN``), whose hold follows the helper
+  above it. Whatever starts work or projects a handoff rechecks the selected
+  rows with ``held_at_stop_boundary``.
   """
   return or_(
     models.Delegation.stop_boundary_run_id.is_(None),
+    models.Delegation.stop_boundary_run_id == STOP_BEFORE_FIRST_RUN,
     models.Delegation.stop_boundary_run_id != _latest_child_run_id(),
   )
 
