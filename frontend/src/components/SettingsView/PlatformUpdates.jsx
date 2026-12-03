@@ -330,6 +330,9 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           ? 'Taking longer than usual. Still checking; there is no need to restart again.'
           : 'The page will refresh when Möbius is ready.'}</p>
       )}
+      {platform?.release_discovery_unavailable && (
+        <p className="platform-updates__description" role="status">Couldn’t check for newer updates.</p>
+      )}
       {update.checkResult && <p className="platform-updates__description" role="status">{update.checkResult}</p>}
       {!review && !repairReason && !update.obsoleteReviewError && update.error && <Alert color="danger" variant="soft" description={update.error} />}
       {review && (

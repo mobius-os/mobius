@@ -543,7 +543,8 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
       publishPlatform(current => platformStatusUnavailable(current))
     }
     const failure = results.find(result => result.status === 'rejected')
-    setCheckResult(failure ? 'Couldn’t finish checking. Try again.' : 'Checked just now')
+    setCheckResult(failure ? 'Couldn’t finish checking. Try again.'
+      : results[0].value?.release_discovery_unavailable ? '' : 'Checked just now')
     pending.current = false
     setPhase('idle')
     return results[0].status === 'fulfilled' ? results[0].value : null

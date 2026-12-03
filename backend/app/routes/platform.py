@@ -163,6 +163,36 @@ async def _owner_status(read_status, *, principal: Principal, stall: bool = True
   return await asyncio.to_thread(with_stall)
 
 
+async def _managed_status(read_status, *, principal: Principal, stall: bool = True) -> PlatformStatus:
+  try:
+    release = await deployment_control.latest_official_release()
+  except deployment_control.DeploymentControlError as exc:
+    if exc.code != "controller_unavailable":
+      raise
+    # Release discovery is not evidence about the local preparation. Offer
+    # the exact local discard even if both managed reads are unavailable; do
+    # not fetch, infer an update target, or advertise a provider mutation.
+    status = await _owner_status(
+      platform_update.platform_status, principal=principal, stall=stall,
+      release_discovery_unavailable=True,
+    )
+    pending = status.get("unfinished_update")
+    episode = pending.get("cancel_episode") if pending and pending["cancellable"] else None
+    try:
+      local_discard = episode and await asyncio.to_thread(
+        platform_update.can_discard_restart_only_preparation, episode,
+      )
+    except platform_update.PlatformUpdateError:
+      local_discard = False
+    if not local_discard:
+      raise
+    status["release_discovery_unavailable"] = True
+    return status
+  return await _owner_status(
+    read_status, principal=principal, stall=stall, target_sha=release["build_sha"],
+  )
+
+
 @router.get("/status")
 async def get_platform_status(
   principal: Principal = Depends(get_owner_principal),
@@ -178,10 +208,7 @@ async def get_platform_status(
   process the moment the on-disk tree looks reconciled."""
   try:
     if platform_activation.deployment_kind() == "railway":
-      release = await deployment_control.latest_official_release()
-      return await _owner_status(
-        platform_update.platform_status, principal=principal, target_sha=release["build_sha"],
-      )
+      return await _managed_status(platform_update.platform_status, principal=principal)
     return await _owner_status(platform_update.platform_status, principal=principal)
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
@@ -206,14 +233,11 @@ async def check_platform_updates(
   """Owner-triggered "Check for updates": fetch origin, then return the fresh
   availability. `GET /status` is fetch-free (cheap), so this is the on-demand
   refresh. A failed check is a 503 so Settings cannot mistake stale tracking
-  data for an authoritative "No updates found" result."""
+  data for an authoritative "No updates found" result. The managed local-only
+  fallback explicitly marks release discovery as unavailable."""
   try:
     if platform_activation.deployment_kind() == "railway":
-      release = await deployment_control.latest_official_release()
-      return await _owner_status(
-        platform_update.check_for_updates, principal=principal, stall=False,
-        target_sha=release["build_sha"],
-      )
+      return await _managed_status(platform_update.check_for_updates, principal=principal, stall=False)
     return await _owner_status(platform_update.check_for_updates, principal=principal, stall=False)
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(

@@ -381,6 +381,8 @@ class PlatformStatus(TypedDict):
   # self-hosted check this is the freshly fetched origin/main; for a managed
   # deployment it is the verified image release selected by the controller.
   checked_target_sha: str | None
+  # Local update state is known, but the managed release could not be checked.
+  release_discovery_unavailable: NotRequired[bool]
   # Plain-language alias for the historical ``recorded_upstream_sha`` field.
   # This is the last successfully reconciled release, not the latest fetch.
   installed_release_sha: str | None
@@ -6207,6 +6209,7 @@ def platform_status(
   repo: Path = PLATFORM_REPO,
   *,
   target_sha: str | None = None,
+  release_discovery_unavailable: bool = False,
 ) -> PlatformStatus:
   """Compute update availability on demand (no daemon, no polling, no fetch).
 
@@ -6214,7 +6217,8 @@ def platform_status(
   self-hosted callers use ``origin/main``; managed deployments pass the exact
   GHCR release SHA so Settings never advertises a Git commit that has no
   deployable image. Conflict and rolled-back states take precedence over a bare
-  "available".
+  "available". A degraded managed read must not substitute a local Git ref
+  for the unknown published release.
   """
   local = _update_source_tip(repo)
   recovery_refs = (
@@ -6245,8 +6249,10 @@ def platform_status(
   image_build_applied = serves_image_release(
     repo, served_sha, image_sha, activation=activation,
   )
-  target = _rev(repo, target_sha) if target_sha else _latest_known_release(repo)
-  if not target and not target_sha:
+  target = None if release_discovery_unavailable else (
+    _rev(repo, target_sha) if target_sha else _latest_known_release(repo)
+  )
+  if not target and not target_sha and not release_discovery_unavailable:
     raise PlatformUpdateError("platform_target_unavailable")
   # Managed deployments may select a verified image release whose Git object
   # is not present in the persistent checkout yet. Preserve that exact selected
@@ -6267,7 +6273,7 @@ def platform_status(
   flag = _read_conflict_flag()
   prepared, prepared_episode = _read_prepared_publication()
   pending = _describe_unfinished_update(prepared, prepared_episode, flag)
-  if (pending is None and not activation["required_actions"]
+  if (not release_discovery_unavailable and pending is None and not activation["required_actions"]
       and prepared is None and upstream_sha):
     _archive_confirmed_update_resolver(repo, upstream_sha)
   pinned = pending["target_sha"] if pending else None
@@ -6320,7 +6326,7 @@ def platform_status(
     # A not-yet-landed target whose last apply failed (import probe or build).
     # Stale rollbacks whose target already landed were cleared above.
     state = PlatformUpdateState.ROLLED_BACK
-    available = True
+    available = not release_discovery_unavailable
   elif activation_state is not PlatformUpdateState.UP_TO_DATE:
     state = activation_state
   elif available:

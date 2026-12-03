@@ -8,6 +8,7 @@ import os
 import subprocess
 import threading
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import SimpleNamespace
 
 import httpx
@@ -2416,7 +2417,7 @@ async def test_apply_rechecks_the_host_inbox_after_acquiring_the_source_lock(tmp
     # The host bridge takes the same lock but does not bind a prepared update.
     with updater._reconcile_flock():
       (inbox / "request.json").write_text(json.dumps({
-        "version": 1, "expected_sha": "a" * 40, "nonce": "e" * 32,
+        "version": 1, "expected_sha": "a" * 40,
       }), encoding="utf-8")
 
   async def first_status_read():
@@ -2437,7 +2438,7 @@ def test_host_terminal_status_only_supersedes_its_exact_inbox_snapshot(tmp_path,
   control, inbox = _install_control(tmp_path, monkeypatch)
   release, nonce = "a" * 40, "e" * 32
   path = inbox / "request.json"
-  path.write_text(json.dumps({"version": 1, "expected_sha": release, "nonce": nonce}), encoding="utf-8")
+  path.write_text(json.dumps({"version": 2, "expected_sha": release, "nonce": nonce}), encoding="utf-8")
   # Seeing an inbox just before the helper publishes this terminal result
   # must not hide that result, but a new request for the same SHA still queues.
   _write_host_status(control, state="no_change", expected_sha=release,
@@ -2451,7 +2452,7 @@ def test_host_terminal_status_only_supersedes_its_exact_inbox_snapshot(tmp_path,
 def test_host_status_ignores_invalid_inbox_entries_without_blocking(tmp_path, monkeypatch, kind):
   control, inbox = _install_control(tmp_path, monkeypatch)
   path = inbox / "request.json"
-  record = json.dumps({"version": 1, "expected_sha": "a" * 40, "nonce": "e" * 32})
+  record = json.dumps({"version": 2, "expected_sha": "a" * 40, "nonce": "e" * 32})
   guard_fd = None
   if kind == "pipe":
     os.mkfifo(path)
@@ -2484,7 +2485,7 @@ async def test_apply_refuses_a_legacy_request_claimed_during_status_read(tmp_pat
   status_path = control / "status.json"
   request_path = inbox / "request.json"
   request_path.write_text(json.dumps({
-    "version": 1, "expected_sha": "a" * 40, "nonce": "e" * 32,
+    "version": 1, "expected_sha": "a" * 40,
   }), encoding="utf-8")
   read_text = Path.read_text
   claimed = False
@@ -2496,7 +2497,7 @@ async def test_apply_refuses_a_legacy_request_claimed_during_status_read(tmp_pat
       claimed = True
       # Match the real helper: publish queued status before taking the request.
       status_path.write_text(json.dumps({
-        **json.loads(old), "state": "queued", "request_nonce": "e" * 32,
+        **json.loads(old), "state": "queued", "expected_sha": "a" * 40, "request_nonce": None,
       }), encoding="utf-8")
       request_path.unlink()
     return old
@@ -2770,6 +2771,68 @@ async def test_railway_outage_allows_only_a_proven_local_discard(tmp_path, monke
     assert refused.value.code == "controller_unavailable"
     assert updater.PREPARED_UPDATE_PATH.exists()
   assert calls == [("GET", "status"), ("GET", "status")]
+
+
+@pytest.mark.parametrize(("method", "path"), [("GET", "status"), ("POST", "check")])
+@pytest.mark.parametrize("kind", ["restart_only", "legacy", "image"])
+def test_settings_retains_only_proven_local_cancel_during_account_service_outage(
+  client, auth, tmp_path, monkeypatch, method, path, kind,
+):
+  subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+  subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin", str(tmp_path)], check=True)
+  subprocess.run(
+    ["git", "-C", str(tmp_path), "-c", "user.name=test", "-c", "user.email=test@example.com",
+     "commit", "-q", "--allow-empty", "-m", "installed source"],
+    check=True,
+  )
+  target = "a" * 40
+  updater = _install_real_prepared_binding(tmp_path, monkeypatch, target)
+  updater._write_prepared_update({
+    **updater.read_prepared_update(),
+    "protocol": 0 if kind == "legacy" else updater.BOOT_PROTOCOL,
+    "requires_image": kind == "image",
+  })
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  monkeypatch.setattr(dc, "managed_cutover_ready", lambda: True)
+  for fn in ("platform_status", "can_discard_restart_only_preparation",
+             "cancel_candidate_binding", "cancel_unfinished_update"):
+    monkeypatch.setattr(updater, fn, partial(getattr(updater, fn), repo=tmp_path))
+  for flag in ("ROLLED_BACK_FLAG", "RESTART_NEEDED_FLAG"):
+    monkeypatch.setattr(updater, flag, tmp_path / flag)
+  # This is a local read, not a way to fetch or select a Railway release.
+  subprocess.run(["git", "-C", str(tmp_path), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                 check=True)
+  monkeypatch.setattr(updater, "_fetch", lambda *_args, **_kwargs: pytest.fail("must not fetch"))
+  calls = []
+
+  def unavailable(method, suffix):
+    calls.append((method, suffix))
+    assert method == "GET" and suffix in ("release", "status")
+    raise dc.DeploymentControlError("controller_unavailable", "Unavailable in this test.")
+
+  monkeypatch.setattr(dc, "_managed_request", unavailable)
+  response = client.request(method, f"/api/platform/{path}", headers=auth)
+  if kind != "restart_only":
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "controller_unavailable"
+    assert updater.PREPARED_UPDATE_PATH.exists()
+    return
+  assert response.status_code == 200, response.text
+  status = response.json()
+  assert status["release_discovery_unavailable"] is True
+  assert status["checked_target_sha"] is None
+  assert status["available"] is False
+  assert status["newer_updates_available"] is False
+  pending = status["unfinished_update"]
+  assert pending["target_sha"] == target
+  assert pending["cancellable"] is True
+  cancelled = client.delete(
+    "/api/platform/unfinished-update", headers=auth,
+    params={"cancel_episode": pending["cancel_episode"]},
+  )
+  assert cancelled.status_code == 204, cancelled.text
+  assert not updater.PREPARED_UPDATE_PATH.exists()
+  assert calls == [("GET", "release"), ("GET", "status"), ("GET", "status")]
 
 
 @pytest.mark.asyncio

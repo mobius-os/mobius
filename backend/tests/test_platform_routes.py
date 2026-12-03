@@ -426,6 +426,9 @@ def test_railway_status_does_not_call_unknown_release_current(
     unavailable,
   )
 
+  monkeypatch.setattr(platform_update, "platform_status",
+                      lambda **_kwargs: {"unfinished_update": None})
+
   response = client.get("/api/platform/status", headers=auth)
 
   assert response.status_code == 503
