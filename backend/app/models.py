@@ -1004,7 +1004,7 @@ class ChatEmbedGrant(Base):
   so revocation/expiry and the live app/chat bindings are enforced on every
   request instead of trusting browser frame metadata.
 
-  Migration ``0114`` rebuilt it when project members became embedders; its
+  Migration ``0115`` rebuilt it when project members became embedders; its
   rows only ever hold short-lived sessions.
   """
 

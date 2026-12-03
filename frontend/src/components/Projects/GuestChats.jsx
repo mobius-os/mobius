@@ -17,13 +17,17 @@ function guestChatsKey(projectId) {
   return ['projects', 'guest-chats', projectId]
 }
 
-export function GuestChatList({ projectId, canStart, onOpen, onError }) {
-  const queryClient = useQueryClient()
-  const [starting, setStarting] = useState(false)
-  const chats = useQuery({
+function useGuestChats(projectId) {
+  return useQuery({
     queryKey: guestChatsKey(projectId),
     queryFn: async () => jsonOrThrow(await api.projects.guestChats(projectId), 'Chats failed:'),
   })
+}
+
+export function GuestChatList({ projectId, canStart, onOpen, onError }) {
+  const queryClient = useQueryClient()
+  const [starting, setStarting] = useState(false)
+  const chats = useGuestChats(projectId)
 
   async function start() {
     setStarting(true)
@@ -63,7 +67,11 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack, onError }) {
   const mountRef = useRef(null)
   const onErrorRef = useRef(onError)
   onErrorRef.current = onError
-  const [shared, setShared] = useState(chat.shared)
+  // The chat as the list last saw it: the server titles a new chat from its
+  // first message and may retitle it when that turn ends, so the list is
+  // refetched on both and the header and Delete prompt follow it.
+  const chats = useGuestChats(projectId)
+  const current = chats.data?.find(row => row.id === chat.id) || chat
 
   useEffect(() => {
     const mount = mountRef.current
@@ -79,28 +87,30 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack, onError }) {
     })
     let handle = null
     let gone = false
-    embed({ mount, chatId: chat.id, picker: chat.mine && canWrite })
+    const refreshList = () => queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
+    embed({
+      mount, chatId: chat.id, picker: chat.mine && canWrite,
+      onMessageSent: refreshList, onTurnDone: refreshList,
+    })
       .then(opened => { if (gone) opened.destroy(); else handle = opened })
       .catch(cause => onErrorRef.current(cause?.message || 'Could not open the chat.'))
     return () => {
       gone = true
       handle?.destroy()
     }
-  }, [projectId, chat.id, chat.mine, canWrite])
+  }, [queryClient, projectId, chat.id, chat.mine, canWrite])
 
   async function change(patch) {
     try {
       await jsonOrThrow(await api.projects.updateGuestChat(projectId, chat.id, patch), 'Chat change failed:')
       await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-      return true
     } catch (cause) {
       onError(cause?.message || 'Could not change the chat.')
-      return false
     }
   }
 
   async function remove() {
-    if (!window.confirm(`Delete “${chat.title}”? It can’t be brought back.`)) return
+    if (!window.confirm(`Delete “${current.title}”? It can’t be brought back.`)) return
     try {
       const response = await api.projects.deleteGuestChat(projectId, chat.id)
       if (!response.ok) throw new Error('Could not delete the chat.')
@@ -115,10 +125,10 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack, onError }) {
     <section className="project-share__chat">
       <div className="project-share__chat-head">
         <button type="button" className="project-share__chat-back" onClick={onBack} aria-label="Back to the project"><ArrowLeft size={17} /></button>
-        <h2>{chat.title}</h2>
+        <h2>{current.title}</h2>
         {chat.mine && <>
-          <button type="button" onClick={async () => { if (await change({ shared: !shared })) setShared(!shared) }}>
-            {shared ? 'Stop sharing' : 'Share with the project'}
+          <button type="button" onClick={() => change({ shared: !current.shared })}>
+            {current.shared ? 'Stop sharing' : 'Share with the project'}
           </button>
           <button type="button" onClick={remove}>Delete</button>
         </>}
