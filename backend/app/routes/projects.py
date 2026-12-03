@@ -26,7 +26,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
 from app import (
-  app_consent, auth, chat_queue, drawer_pins, fs_locks, github_auth, models,
+  app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
+  github_auth, models,
   project_builders, project_mutations, project_versions, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
@@ -1574,6 +1575,11 @@ def _import_project_source(body: ProjectImport, db: Session):
       # Source pre-existed this operation and is never ours to clean up.
       raise
     db.refresh(project)
+    if body.kind == "app":
+      # The chats that already worked on this app belong with its Project.
+      if app_project_chats.file_app_chats(db, project, source_app):
+        db.commit()
+      return _project_response(project, _live_project_chat_rows(db, project.id))
     return _project_response(project)
 
 
