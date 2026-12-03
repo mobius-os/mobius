@@ -544,7 +544,8 @@ export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf, i
  * the row carries). When the turn ends it goes to its new home, but not while
  * the owner is in it: it stays after the row it followed (`rest`). `rest` is
  * undefined when nothing was remembered: a turn then places it before its
- * last starting message (`isTurnStart`). `after` is the index of the row the
+ * last starting message (`isTurnStart`), or at its home when a reply follows
+ * that message (a run nothing here started). `after` is the index of the row the
  * block follows (-1: before every row), or null for the end.
  */
 export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged, aside = false, isTurnStart, runningRoot = null, rootOf = () => null, isOwnerMessage = isTurnStart, asks = asksOwner }) {
@@ -563,8 +564,12 @@ export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged
     after = rest === null ? -1 : messages.findIndex((msg, i) => matches(msg, i, rest))
     if (rest !== null && after < 0) after = null
   } else if (turnStarting) {
+    // The run's start is the last starting message, unless a reply follows
+    // it: then that message started an earlier turn, and this run (a
+    // helper's result, say) has no row here yet.
     const start = messages.findLastIndex(msg => isTurnStart(msg))
-    after = start >= 0 ? home(start - 1) : null
+    const started = start >= 0 && !messages.slice(start + 1).some(msg => rootOf(msg))
+    after = started ? home(start - 1) : messages.length ? home(messages.length - 1) : null
   }
   return { moves: false, after: after == null ? null : pastRecords(messages, after) }
 }
