@@ -1061,3 +1061,19 @@ test('a chooser the browser closed at once shows its entry a hint, until it is a
     assert.equal(notes().length, 0, 'gone once the entry is submitted')
   } finally { view.panel.unmount() }
 })
+
+test('an older closure confirmation cannot rescue a newer shown draft', () => {
+  const view = mount([tone])
+  try {
+    type(view, 'How formal?', 'Casual')
+    view.show({ requests: [], requestsVersion: 2 })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 1, ids: [] } })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual', 'older server response cannot close it')
+    assert.deepEqual(view.rescued, [])
+    view.show({ confirmedClosed: { chatId: 'other-chat', version: 99, ids: [] } })
+    assert.deepEqual(view.rescued, [], 'another chat cannot close it')
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: [] } })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount() }
+})

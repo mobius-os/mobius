@@ -214,7 +214,8 @@ export default function OwnerRequestsPanel({
     const confirmedIds = confirmedClosed?.chatId === chatId && Number.isInteger(confirmedClosed.version)
       && confirmedClosed.version >= requestsVersion ? new Set(confirmedClosed.ids) : null
     const closed = gone.filter(id => !protectedIds.has(id) || (confirmedIds && !confirmedIds.has(id)
-      && confirmedClosed.version >= (checkingRef.current.get(id) ?? shownRef.current.get(id)?.version ?? 0)))
+      && confirmedClosed.version >= (checkingRef.current.get(id) ?? 0)
+      && confirmedClosed.version > (shownRef.current.get(id)?.version ?? 0)))
     const waiting = gone.filter(id => protectedIds.has(id) && !closed.includes(id))
     const needConfirm = waiting.some(id => !checkingRef.current.has(id))
     for (const id of waiting) if (!checkingRef.current.has(id)) checkingRef.current.set(id, requestsVersion)
