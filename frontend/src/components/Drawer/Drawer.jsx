@@ -16,6 +16,7 @@ import { api, reservePinnedIntent } from '../../api/client.js'
 import { appQueries, chatQueries, projectQueries } from '../../hooks/queries.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import {
+  ChatNavIcon,
   NewChatNavIcon,
   ProjectsNavIcon,
   SettingsNavIcon,
@@ -89,6 +90,10 @@ function readListTab() {
 
 function writeListTab(tab) {
   try { globalThis.localStorage?.setItem(LIST_TAB_KEY, tab) } catch {}
+}
+
+function drawerItemLabel(kind, name) {
+  return name?.trim() || (kind === 'chat' ? 'Untitled chat' : 'Unnamed app')
 }
 
 // Module-level constant so default Set props are stable across renders.
@@ -1542,7 +1547,8 @@ const DrawerRow = memo(function DrawerRow({
   drawerRowGesturesRef,
 }) {
   const id = item.id
-  const label = kind === 'chat' ? item.title : item.name
+  const name = kind === 'chat' ? item.title : item.name
+  const label = drawerItemLabel(kind, name)
   const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
   const { badgeLabel, attentionDot } = drawerRowUnread(kind, item, attention)
@@ -1618,10 +1624,10 @@ const DrawerRow = memo(function DrawerRow({
     const editor = (
       <InlineRenameInput
         className="drawer__rename-input"
-        initialValue={label}
+        initialValue={name}
         maxLength={drawerNameMaxLength(kind)}
         ariaLabel={variant === 'card' ? 'Rename app' : `Rename ${kind}`}
-        onSubmit={next => actions.submitRename(kind, id, label, next)}
+        onSubmit={next => actions.submitRename(kind, id, name, next)}
         onCancel={actions.cancelRename}
       />
     )
@@ -1910,6 +1916,11 @@ const DrawerRow = memo(function DrawerRow({
         {kind === 'app' && (
           <AppIcon item={item} label={label} className="drawer__app-icon" />
         )}
+        {kind === 'chat' && pinned && (
+          <span className="drawer__pin-chat-icon" aria-hidden="true">
+            <ChatNavIcon />
+          </span>
+        )}
         {/* Status dot. Sits before the text so the user's eye
             picks it up alongside the label rather than at the row's
             edge (where the pin lives). aria-label exposes the state. */}
@@ -1962,7 +1973,7 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const surface = menu?.surface || 'drawer'
   const pinned = !!item?.pinned_at
   const archived = kind === 'chat' && !!item?.archived_at
-  const label = item ? (kind === 'chat' ? item.title : item.name) : ''
+  const label = item ? drawerItemLabel(kind, kind === 'chat' ? item.title : item.name) : ''
 
   return (
     <DrawerItemActionMenu
