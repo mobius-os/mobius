@@ -2690,19 +2690,14 @@ class ChatWriterActor:
     # redeliverable.
     # A superseded save writes only its own row: the chat's live reply and
     # assistant identity stay with the newer run. Its run's first reply, saved
-    # for the first time, goes where that run began, before the newer turns.
-    place_at_ms = None
-    if (superseded and run is not None and run.started_at is not None
-        and terminal_snapshot.get("id") == run_token):
-      started_at = run.started_at
-      if started_at.tzinfo is None:
-        started_at = started_at.replace(tzinfo=UTC)
-      place_at_ms = (
-        started_at - datetime(1970, 1, 1, tzinfo=UTC)
-      ) // timedelta(milliseconds=1)
+    # for the first time, goes right after the owner rows that started it.
     outcome = finalize_response_outcome(
       db, chat_id, terminal_snapshot, commit=False,
-      claim_surface=not superseded, place_at_ms=place_at_ms,
+      claim_surface=not superseded,
+      origin_run=(
+        run_token
+        if superseded and terminal_snapshot.get("id") == run_token else None
+      ),
     )
     if outcome is _WriteOutcome.NOOP:
       # The sink only submits Finalize with non-empty blocks, so a NOOP here
@@ -4133,6 +4128,7 @@ class ChatWriterActor:
     if not resuming:
       _stamp_past_owner_requests(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
+      _stamp_started_run([cmd.user_msg], cmd.run_token)
       existing.append(cmd.user_msg)
     if not resuming:
       transcript_rows.append(db, chat, cmd.user_msg)
@@ -4558,6 +4554,7 @@ class ChatWriterActor:
     stored_rows = [] if control_only else _pending_messages_for_transcript(
       [source], existing,
     )
+    _stamp_started_run(stored_rows, cmd.run_token)
     try:
       history = [
         schemas.ChatMessage(
@@ -5970,6 +5967,7 @@ class ChatWriterActor:
     stored_messages = _pending_messages_for_transcript(
       promoted_group, existing,
     )
+    _stamp_started_run(stored_messages, durable_run_token)
     returned_promoted = {
       **agent_pending,
       "_run_token": durable_run_token,
@@ -7955,46 +7953,104 @@ def _ensure_unique_row_ts(db, chat, message: dict, pending: list | None = None) 
     message["ts"] = max_ts + 1
 
 
-def _insert_at_time(db, chat, message: dict, at_ms: int) -> bool:
-  """Insert `message` before the first row stamped after `at_ms`.
+# The run a transcript row started. A run start stamps the owner rows it
+# appends (an owner send, a promoted queue group, a continuation's source), so
+# a run's save can find where that run began from durable rows, without
+# comparing wall clocks with display ts.
+_STARTED_RUN_KEY = "_started_run"
+
+
+def _stamp_started_run(rows: list[dict], run_token: str) -> None:
+  for row in rows:
+    row[_STARTED_RUN_KEY] = run_token
+
+
+def _is_numeric_ts(ts) -> bool:
+  return isinstance(ts, (int, float)) and not isinstance(ts, bool)
+
+
+def _insert_after_origin(
+  db, chat, message: dict, run_token: str, reserved_ts=None,
+) -> bool:
+  """Insert `message` right after the owner rows that started `run_token`.
 
   A superseded run's reply saved for the first time belongs where that run
   began, before the turns that followed it, not after them. Its display ts
-  falls between its new neighbours, so ts-ordered clients agree with the
-  stored order. The ts are server stamps, so this is only trusted when they
-  split cleanly: every row from the insertion point on is stamped after
-  `at_ms`. Otherwise (no later row, a row out of ts order, or no free ts
-  between the neighbours) it returns False, writing nothing, and the caller
-  appends as before.
+  is the first free ms after every row before it and stays below every row
+  after it, never a queued row's ts or the newer run's reserved
+  `reserved_ts`, so ts-ordered clients agree with the stored order and no
+  existing identity changes. Without that anchor, a later row, numeric ts
+  after it or a free ms there, it returns False, writing nothing, and the
+  caller appends instead.
   """
-  def numeric(ts) -> bool:
-    return isinstance(ts, (int, float)) and not isinstance(ts, bool)
-
-  stamps = [row.get("ts") for row in transcript_rows.metadata(db, chat)]
-  index = next(
-    (i for i, ts in enumerate(stamps) if numeric(ts) and ts > at_ms), None,
-  )
-  if index is None or not all(numeric(ts) and ts > at_ms for ts in stamps[index:]):
+  messages = transcript_rows.read_all(db, chat)
+  anchor = next((
+    index for index in range(len(messages) - 1, -1, -1)
+    if isinstance(messages[index], dict)
+    and messages[index].get(_STARTED_RUN_KEY) == run_token
+  ), None)
+  if anchor is None or anchor == len(messages) - 1:
     return False
-  taken = {ts for ts in stamps[:index] if numeric(ts)} | {
-    row.get("ts") for row in chat.pending_messages or [] if isinstance(row, dict)
-  }
-  ts = at_ms
+  later = [row.get("ts") if isinstance(row, dict) else None
+           for row in messages[anchor + 1:]]
+  if not all(_is_numeric_ts(ts) for ts in later):
+    return False
+  earlier = [row.get("ts") for row in messages[:anchor + 1]
+             if isinstance(row, dict) and _is_numeric_ts(row.get("ts"))]
+  taken = {row.get("ts") for row in chat.pending_messages or []
+           if isinstance(row, dict)}
+  if _is_numeric_ts(reserved_ts):
+    taken.add(reserved_ts)
+  ts = int(max(earlier, default=0)) + 1
   while ts in taken:
     ts += 1
-  if ts >= min(stamps[index:]):
+  if ts >= min(later):
     return False
   message["ts"] = ts
-  messages = transcript_rows.read_all(db, chat)
   transcript_rows.replace_all(
-    db, chat, [*messages[:index], message, *messages[index:]],
+    db, chat, [*messages[:anchor + 1], message, *messages[anchor + 1:]],
   )
   return True
 
 
+def _append_in_ts_order(db, chat, message: dict) -> None:
+  """Append `message`, or insert it before older runs' late-saved replies.
+
+  A reply keeps the ts reserved when its run started. If a superseded run's
+  late save had to append after that reservation, this reply goes before
+  that row, so the stored order still rises with ts and neither row changes
+  identity. Every other row keeps its stored position.
+  """
+  ts = message.get("ts")
+  if not _is_numeric_ts(ts) or transcript_rows.max_timestamp(db, chat) <= ts:
+    transcript_rows.append(db, chat, message)
+    return
+  from app.chat_message_identity import assistant_message_run_id
+  run_id = assistant_message_run_id(message.get("id"))
+  rows = transcript_rows.metadata(db, chat)
+  index = len(rows)
+  while index:
+    row = rows[index - 1]
+    row_run = assistant_message_run_id(row.get("id"))
+    if not (
+      row.get("role") == "assistant" and row_run is not None
+      and row_run != run_id and _is_numeric_ts(row.get("ts"))
+      and row["ts"] > ts
+    ):
+      break
+    index -= 1
+  if index == len(rows):
+    transcript_rows.append(db, chat, message)
+    return
+  messages = transcript_rows.read_all(db, chat)
+  transcript_rows.replace_all(
+    db, chat, [*messages[:index], message, *messages[index:]],
+  )
+
+
 def _apply_last_assistant_message(
   db, chat_id: str, message: dict, *, commit: bool = True,
-  claim_surface: bool = True, place_at_ms: int | None = None,
+  claim_surface: bool = True, origin_run: str | None = None,
 ):
   """Core assistant-message write, returning a `_WriteOutcome`.
 
@@ -8006,9 +8062,10 @@ def _apply_last_assistant_message(
 
   By default the written message also claims the chat: its live reply is
   cleared and its identity becomes the active assistant. `claim_surface=False`
-  writes the row only, for a superseded run whose chat belongs to a newer run.
-  `place_at_ms` puts a first write at that time in the transcript instead of
-  at its end (see `_insert_at_time`).
+  writes the row only, for a superseded run whose chat belongs to a newer run;
+  its first write never takes the ts that newer run reserved for its reply.
+  `origin_run` puts that first write right after the owner rows that started
+  the run, instead of at the transcript's end (see `_insert_after_origin`).
   """
   if not chat_id:
     return _WriteOutcome.NOOP
@@ -8057,8 +8114,6 @@ def _apply_last_assistant_message(
       # same ms.
       message["ts"] = _next_row_ts(db, chat, list(chat.pending_messages or []))
     transcript_rows.update_at(db, chat, assistant_index, message)
-  elif place_at_ms is not None and _insert_at_time(db, chat, message, place_at_ms):
-    pass
   else:
     # First write of this turn's assistant message — stamp a ts greater
     # than every persisted AND queued message so the bridge gate and the
@@ -8072,9 +8127,26 @@ def _apply_last_assistant_message(
       or str(message_id) == str(live_id)
     )
     live_ts = live.get("ts") if live is not None and same_live_segment else None
-    message["ts"] = live_ts or _next_row_ts(
-      db, chat, list(chat.pending_messages or []))
-    transcript_rows.append(db, chat, message)
+    # A row that does not claim the chat leaves a newer run's reserved reply
+    # ts to that run.
+    reserved_ts = (
+      live.get("ts")
+      if not claim_surface and live is not None and not same_live_segment
+      else None
+    )
+    if origin_run is not None and _insert_after_origin(
+      db, chat, message, origin_run, reserved_ts,
+    ):
+      pass
+    elif live_ts:
+      message["ts"] = live_ts
+      _append_in_ts_order(db, chat, message)
+    else:
+      ts = _next_row_ts(db, chat, list(chat.pending_messages or []))
+      if _is_numeric_ts(reserved_ts) and ts <= reserved_ts:
+        ts = int(reserved_ts) + 1
+      message["ts"] = ts
+      transcript_rows.append(db, chat, message)
   if claim_surface:
     chat.live_assistant = None
     message_owner_id = _assistant_message_id(message)
@@ -8206,7 +8278,7 @@ def update_live_assistant(
 
 def finalize_response_outcome(
   db, chat_id: str, assistant_message: dict, *, commit: bool = True,
-  claim_surface: bool = True, place_at_ms: int | None = None,
+  claim_surface: bool = True, origin_run: str | None = None,
 ):
   """End-of-response cleanup, returning a `_WriteOutcome`.
 
@@ -8227,7 +8299,7 @@ def finalize_response_outcome(
   finalize_blocks(assistant_blocks)
   return _apply_last_assistant_message(
     db, chat_id, terminal_message, commit=commit, claim_surface=claim_surface,
-    place_at_ms=place_at_ms,
+    origin_run=origin_run,
   )
 
 

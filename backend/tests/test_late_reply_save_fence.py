@@ -292,71 +292,118 @@ def test_a_late_save_is_fenced_by_the_durable_run_not_the_owner_map():
     assert db.get(models.ChatRun, new).status == "running"
 
 
-# Server stamps decide the position only when they split cleanly around the
-# superseded run's start; these pin the tie and the fallback.
-_START_MS = 1_700_000_000_000
+# The position comes from the owner rows that started the run, never from
+# comparing its start time with display ts. Sends stamped ahead of the server
+# clock make the reserved reply ts follow the rows exactly, with no free ms.
+def _future_ms():
+  return int(time.time() * 1000) + 600_000
 
 
-def _pin_start(token, ms):
-  from datetime import UTC, datetime
-
-  with SessionLocal() as db:
-    db.get(models.ChatRun, token).started_at = datetime.fromtimestamp(ms / 1000, UTC)
-    db.commit()
-
-
-def _late_first_save(cid, old, new, *, first_ts, second_ts, extra_row=None):
-  from app import transcript_rows
-  from app.chat_writer import Finalize
-
-  _seed_chat(cid)
-  _start(cid, old, "first", first_ts)
-  _pin_start(old, _START_MS)
-  _start(cid, new, "second", second_ts)
-  if extra_row is not None:
-    _drain_actor()
-    with SessionLocal() as db:
-      transcript_rows.append(db, db.get(models.Chat, cid), extra_row)
-      db.commit()
-  before = _surface(cid)
-  _submit(Finalize(chat_id=cid, run_token=old, snapshot=_reply(old, "old reply")))
-  assert _surface(cid) == before
+def _stamps(cid):
   return {m.get("id") or m.get("cid"): m.get("ts") for m in _load(cid)["messages"]}
 
 
-def test_a_late_first_save_tied_with_its_own_message_takes_the_next_ms(client, auth):
-  """The run's own message carries the run's start ms: the reply takes the
-  next free ms and still sorts between the two owner messages."""
-  cid, old, new = "late-save-tie", "rt-tie-old", "rt-tie-new"
-  stamps = _late_first_save(
-    cid, old, new, first_ts=_START_MS, second_ts=_START_MS + 1000,
-  )
-  assert stamps[old] == _START_MS + 1
-  assert _reloaded(client, auth, cid) == [
-    ("user", "first"), ("assistant", "old reply"), ("user", "second"),
-  ]
+def test_a_late_first_save_with_no_free_ms_keeps_the_successors_reply_ts(
+  client, auth,
+):
+  """No ms is free between the two owner messages, and the running newer run
+  reserved the next one for its reply. The old reply appends past that
+  reservation instead of taking it. When the newer run saves, its reply keeps
+  the reserved ts and goes before the old reply, so after both saves and a
+  reload the stored order still rises with ts."""
+  from app.chat_writer import Finalize
 
-
-def test_a_late_first_save_without_a_free_ms_appends(client, auth):
-  """No ms is free between the neighbours, so the reply is not given a
-  colliding or out-of-order ts; it appends as before."""
   cid, old, new = "late-save-no-room", "rt-room-old", "rt-room-new"
-  _late_first_save(cid, old, new, first_ts=_START_MS, second_ts=_START_MS + 1)
+  first = _future_ms()
+  _seed_chat(cid)
+  _start(cid, old, "first", first)
+  _start(cid, new, "second", first + 1)
+  before = _surface(cid)
+  reserved = before[0]["ts"]
+  assert reserved == first + 2
+
+  _submit(Finalize(chat_id=cid, run_token=old, snapshot=_reply(old, "old reply")))
+
+  assert _surface(cid) == before
+  assert _stamps(cid)[old] == reserved + 1
   assert _reloaded(client, auth, cid) == [
     ("user", "first"), ("user", "second"), ("assistant", "old reply"),
   ]
 
+  _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
 
-def test_a_late_first_save_appends_when_stamps_do_not_split_cleanly(client, auth):
-  """A row after the newer message is stamped before the old run started
-  (for example a message queued earlier and promoted later). The stamps no
-  longer prove a position, so the reply appends as before."""
+  assert _surface(cid) == (None, new)
+  assert _stamps(cid)[new] == reserved
+  assert _reloaded(client, auth, cid) == [
+    ("user", "first"), ("user", "second"),
+    ("assistant", "new reply"), ("assistant", "old reply"),
+  ]
+
+
+def test_a_late_first_save_follows_its_message_when_start_bumped_its_ts(
+  client, auth,
+):
+  """An earlier row is stamped ahead of the server clock, so StartTurn bumps
+  the old run's message past it: every row is now stamped after the old run
+  began. The reply still goes right after its own message, before the newer
+  turn, and both runs' replies survive finalization and a reload in order."""
+  from app.chat_writer import Finalize, FinishRun
+
+  cid, early, old, new = "late-save-bumped", "rt-bump-early", "rt-bump-old", "rt-bump-new"
+  ahead = _future_ms()
+  _seed_chat(cid)
+  _start(cid, early, "zero", ahead)
+  _submit(FinishRun(chat_id=cid, run_token=early, terminal_status="stopped"))
+  _start(cid, old, "first", 1)
+  assert _stamps(cid)[f"{old}-cid"] == ahead + 1
+  _start(cid, new, "second", ahead + 1000)
+  before = _surface(cid)
+
+  _submit(Finalize(chat_id=cid, run_token=old, snapshot=_reply(old, "old reply")))
+
+  assert _surface(cid) == before
+  assert _stamps(cid)[old] == ahead + 2
+  assert _reloaded(client, auth, cid) == [
+    ("user", "zero"), ("user", "first"), ("assistant", "old reply"),
+    ("user", "second"),
+  ]
+
+  _submit(Finalize(chat_id=cid, run_token=new, snapshot=_reply(new, "new reply")))
+
+  assert _surface(cid) == (None, new)
+  assert _stamps(cid)[new] == before[0]["ts"]
+  assert _reloaded(client, auth, cid) == [
+    ("user", "zero"), ("user", "first"), ("assistant", "old reply"),
+    ("user", "second"), ("assistant", "new reply"),
+  ]
+
+
+def test_a_late_first_save_appends_when_a_later_row_breaks_the_ts_order(
+  client, auth,
+):
+  """A row after the newer message is stamped before the old run's message.
+  No ts can sit after that message and below every later row, so the reply
+  appends instead of renumbering anything."""
+  from app import transcript_rows
+  from app.chat_writer import Finalize
+
   cid, old, new = "late-save-unordered", "rt-order-old", "rt-order-new"
-  _late_first_save(
-    cid, old, new, first_ts=_START_MS - 10, second_ts=_START_MS + 100,
-    extra_row={"role": "user", "content": "queued", "cid": "queued-cid",
-               "ts": _START_MS - 5},
-  )
+  first = _future_ms()
+  _seed_chat(cid)
+  _start(cid, old, "first", first)
+  _start(cid, new, "second", first + 100)
+  _drain_actor()
+  with SessionLocal() as db:
+    transcript_rows.append(db, db.get(models.Chat, cid), {
+      "role": "user", "content": "queued", "cid": "queued-cid", "ts": first - 5,
+    })
+    db.commit()
+  before = _surface(cid)
+
+  _submit(Finalize(chat_id=cid, run_token=old, snapshot=_reply(old, "old reply")))
+
+  assert _surface(cid) == before
   assert [text for _role, text in _transcript(cid)] == [
     "first", "second", "queued", "old reply",
   ]
+  assert _stamps(cid)[old] > before[0]["ts"]
