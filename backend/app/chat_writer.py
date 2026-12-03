@@ -2638,11 +2638,24 @@ class ChatWriterActor:
     chat = _active_chat(db, chat_id)
     if chat is None:
       raise _PersistFailed("Finalize did not persist (noop)")
+    # A terminal save can reach the writer after a newer run started, or even
+    # finished (a stopped turn's teardown still preparing this save when the
+    # owner sent again). The reply is still kept, under its own identity, but
+    # the chat's live reply, assistant identity and question now belong to the
+    # newer run. The in-process owner names a run only while it is in flight,
+    # so the durable run order decides too.
+    owner = self._run_token_owner.get(chat_id)
+    run = db.get(models.ChatRun, run_token) if run_token else None
+    superseded = bool(run_token) and (
+      (owner is not None and owner != run_token)
+      or (run is not None and run.chat_id == chat_id
+          and not self._run_is_latest(db, run))
+    )
     # Native questions end with their provider turn. A continuation card is
     # deliberately handed off BY ending the turn, so keep its exact committed
     # marker. Never reconstruct it from an old snapshot: an early answer or
     # Stop may already have cleared it while the turn was finishing.
-    keeps_owner_handoff = any(
+    keeps_owner_handoff = superseded or any(
       block.get("type") == "question"
       and block.get("response_mode") == "continuation"
       and block.get("question_id") == chat.pending_question_id
@@ -2675,8 +2688,11 @@ class ChatWriterActor:
     # result that the provider accepted is consumed below in this SAME
     # transaction; a failed commit rolls both facts back and keeps the result
     # redeliverable.
+    # A superseded save writes only its own row: the chat's live reply and
+    # assistant identity stay with the newer run.
     outcome = finalize_response_outcome(
       db, chat_id, terminal_snapshot, commit=False,
+      claim_surface=not superseded,
     )
     if outcome is _WriteOutcome.NOOP:
       # The sink only submits Finalize with non-empty blocks, so a NOOP here
@@ -7931,6 +7947,7 @@ def _ensure_unique_row_ts(db, chat, message: dict, pending: list | None = None) 
 
 def _apply_last_assistant_message(
   db, chat_id: str, message: dict, *, commit: bool = True,
+  claim_surface: bool = True,
 ):
   """Core assistant-message write, returning a `_WriteOutcome`.
 
@@ -7939,6 +7956,10 @@ def _apply_last_assistant_message(
   on a transient lock).  The lenient sink path (`PersistTranscript`/
   `PersistError`) and `update_last_assistant_message` map NOOP to success; a
   must-persist command maps it to a raised ack.
+
+  By default the written message also claims the chat: its live reply is
+  cleared and its identity becomes the active assistant. `claim_surface=False`
+  writes the row only, for a superseded run whose chat belongs to a newer run.
   """
   if not chat_id:
     return _WriteOutcome.NOOP
@@ -8003,10 +8024,11 @@ def _apply_last_assistant_message(
     message["ts"] = live_ts or _next_row_ts(
       db, chat, list(chat.pending_messages or []))
     transcript_rows.append(db, chat, message)
-  chat.live_assistant = None
-  message_owner_id = _assistant_message_id(message)
-  if message_owner_id is not None:
-    chat.active_assistant_message_id = message_owner_id
+  if claim_surface:
+    chat.live_assistant = None
+    message_owner_id = _assistant_message_id(message)
+    if message_owner_id is not None:
+      chat.active_assistant_message_id = message_owner_id
   if not commit:
     return _WriteOutcome.APPLIED
   return (
@@ -8133,6 +8155,7 @@ def update_live_assistant(
 
 def finalize_response_outcome(
   db, chat_id: str, assistant_message: dict, *, commit: bool = True,
+  claim_surface: bool = True,
 ):
   """End-of-response cleanup, returning a `_WriteOutcome`.
 
@@ -8152,7 +8175,7 @@ def finalize_response_outcome(
     return _WriteOutcome.NOOP
   finalize_blocks(assistant_blocks)
   return _apply_last_assistant_message(
-    db, chat_id, terminal_message, commit=commit,
+    db, chat_id, terminal_message, commit=commit, claim_surface=claim_surface,
   )
 
 
