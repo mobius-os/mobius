@@ -1,28 +1,28 @@
-"""Run the previous release's own code against databases this release wrote.
+"""Run the previous release's own code against a database this release upgraded.
 
   python3 scripts/test-transcript-previous-code.py <previous-git-ref>
 
 A Docker-free companion to scripts/test-transcript-rollback.sh for a checkout
-that has the previous release in its history, run against the same two kinds
-of earlier release: the conversion's parent (``<conversion>^``, without
-message rows) and the newest release (which stores rows itself). It exports
-that release's backend, then alternates processes running each release's
+that has the previous release in its history. It exports that release's
+backend (release 1 of per-message transcript storage: rows plus the
+``chats.messages`` mirror), then alternates processes running each release's
 code on one disposable SQLite file; the previous release reads and writes
 through scripts/transcript_rollback_probe.py, as in the image proofs:
 
-1. this release creates the schema, seeds typed chats and converts them, then
-   leaves the database in each interesting state: mid-conversion (a chat the
-   previous release wrote and this one has not converted) and with a damaged
-   value converted to its placeholder;
-2. the previous release boots its own ``_init_db`` (create_all, migration
+1. the previous release creates its schema and seeds typed and bulk chats,
+   then the database is left as a rollback can leave it: one chat written
+   last by a release without rows (no conversion marker) and one damaged
+   legacy value, neither converted yet; it records what it reads;
+2. this release boots its schema (create_all, every migration): 0115 converts
+   those chats, keeps the damaged bytes and retires the column; every chat
+   must read exactly as the previous release read it (the damaged one as its
+   recovery placeholder);
+3. the previous release boots its own ``_init_db`` (create_all, migration
    ledger, mapped-schema check) and must find the database serviceable, read
-   every chat exactly as this release's rows hold it, then write: an append,
-   a new chat, a rename and a purge;
-3. this release must find unconverted exactly the mid-conversion chat and the
-   chats a release without rows changed or created (a release with rows
-   writes through them and leaves its chats converted), nothing left of the
-   purged chat, every transcript read (before converting) equal to the
-   previous release's view, and the same again after converting.
+   every chat exactly as this release does, then write: an append, a new
+   chat, a rename and a purge;
+4. this release must read everything the previous release wrote, exactly,
+   and nothing of the purged chat may remain.
 
 Prints one JSON report and exits non-zero on the first broken contract.
 """
@@ -39,7 +39,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / "scripts" / "transcript_rollback_probe.py"
 
-THIS_SEED = r'''
+PREVIOUS_SEED = r'''
 import json, sqlite3
 from app.database import Base, engine, SessionLocal
 from app.schema_migrations import run_migrations
@@ -59,19 +59,33 @@ with SessionLocal() as db:
                        messages=[{"role": "user", "content": f"q{i}", "ts": i}]))
   db.add(create_chat(id="damaged", title="Damaged", messages=[]))
   db.commit()
-  rows.append(db, "typed", {"role": "assistant", "id": "a2", "content": "appended by this release", "ts": 3})
+  rows.append(db, "typed", {"role": "assistant", "id": "a2", "content": "appended", "ts": 3})
   db.commit()
-path = engine.url.database
-with sqlite3.connect(path) as conn:
-  # Mid-conversion: written by the previous release, not yet converted here.
+with sqlite3.connect(engine.url.database) as conn:
+  # A release without rows wrote these last; the trigger drops their markers.
   conn.execute("UPDATE chats SET messages = ? WHERE id = 'bulk-0000'",
-               (json.dumps([{"role": "user", "content": "previous wrote this"}]),))
+               (json.dumps([{"role": "user", "content": "written without rows"}]),))
   conn.execute("UPDATE chats SET messages = ? WHERE id = 'damaged'", (b"{broken",))
 with SessionLocal() as db:
-  db.info[rows.WRITER_SESSION] = True
-  rows.convert(db, "damaged")
-  db.commit()
-print(json.dumps({"unconverted": rows.unconverted_count(SessionLocal())}))
+  view = {c.id: {"title": c.title, "messages": rows.read_all(db, c)} for c in db.query(models.Chat)}
+print(json.dumps({"unconverted": rows.unconverted_count(SessionLocal()), "view": view}))
+'''
+
+THIS_UPGRADE = r'''
+import json, sqlite3
+from app.database import Base, engine, SessionLocal
+from app.schema_migrations import mapped_schema_gaps, run_migrations
+from app import models, transcript_rows as rows
+Base.metadata.create_all(bind=engine)
+run_migrations(engine)
+with sqlite3.connect(engine.url.database) as conn:
+  columns = [row[1] for row in conn.execute("PRAGMA table_info(chats)")]
+  damage = {chat_id: bytes(raw).decode("latin-1")
+            for chat_id, raw in conn.execute("SELECT chat_id, raw FROM chat_transcript_damage")}
+with SessionLocal() as db:
+  view = {c.id: {"title": c.title, "messages": rows.read_all(db, c)} for c in db.query(models.Chat)}
+print(json.dumps({"legacy_column": "messages" in columns, "gaps": mapped_schema_gaps(engine),
+                  "damage": damage, "view": view}))
 '''
 
 PREVIOUS_BOOT = r'''
@@ -79,7 +93,7 @@ import json
 from app.main import _init_db
 boot = _init_db()
 assert boot.serviceable, boot
-print(json.dumps({"serviceable": True}))
+print(json.dumps({"serviceable": True, "schema_gaps": list(boot.schema_gaps)}))
 '''
 
 THIS_VIEW = r'''
@@ -88,45 +102,10 @@ from app.database import SessionLocal
 from app import models, transcript_rows as rows
 from sqlalchemy import text
 with SessionLocal() as db:
-  unconverted, after = [], None
-  while (after := rows.next_unconverted(db, after)) is not None:
-    unconverted.append(after)
   leftovers = {t: db.execute(text(f"SELECT COUNT(*) FROM {t} WHERE chat_id = :id"), {"id": sys.argv[1]}).scalar()
-               for t in ("chat_messages", "chat_search_entries", "chat_transcript_state", "chat_transcript_damage")}
-  # Before converting, readers serve each unconverted chat from its legacy value.
-  before = {c.id: {"title": c.title, "messages": rows.read_all(db, c)} for c in db.query(models.Chat)}
-  db.rollback()
-  db.info[rows.WRITER_SESSION] = True
-  for chat_id in list(unconverted):
-    rows.convert(db, chat_id)
-    db.commit()
+               for t in ("chat_messages", "chat_search_entries", "chat_transcript_damage")}
   view = {c.id: {"title": c.title, "messages": rows.read_all(db, c)} for c in db.query(models.Chat)}
-print(json.dumps({"unconverted": unconverted, "leftovers": leftovers, "view": view,
-                  "before": before}))
-'''
-
-THIS_MIRROR = r'''
-import json, sqlite3
-from app.database import engine
-differ = []
-with sqlite3.connect(engine.url.database) as conn:
-  for chat_id, raw in conn.execute("SELECT c.id, CAST(c.messages AS BLOB) FROM chats c "
-                                   "JOIN chat_transcript_state s ON s.chat_id = c.id"):
-    bodies = [b for (b,) in conn.execute(
-      "SELECT body FROM chat_messages WHERE chat_id = ? ORDER BY seq", (chat_id,))]
-    if bytes(raw) != ("[" + ", ".join(bodies) + "]").encode():
-      differ.append(chat_id)
-print(json.dumps({"differ": differ}))
-'''
-
-THIS_ROWS = r'''
-import json
-from app.database import SessionLocal
-from app import models, transcript_rows as rows
-with SessionLocal() as db:
-  converted = {c.id: {"title": c.title, "messages": rows.read_all(db, c)}
-               for c in db.query(models.Chat) if rows.is_converted(db, c.id)}
-print(json.dumps(converted))
+print(json.dumps({"leftovers": leftovers, "view": view}))
 '''
 
 
@@ -147,12 +126,12 @@ def canonical(view: dict) -> dict:
 def main(previous_ref: str) -> dict:
   work = Path(tempfile.mkdtemp(prefix="transcript-previous-"))
   try:
-    return _run_rounds(previous_ref, work)
+    return _run(previous_ref, work)
   finally:
     shutil.rmtree(work, ignore_errors=True)
 
 
-def _run_rounds(previous_ref: str, work: Path) -> dict:
+def _run(previous_ref: str, work: Path) -> dict:
   previous = work / "previous"
   previous.mkdir()
   archive = subprocess.run(["git", "-C", str(ROOT), "archive", previous_ref, "backend"],
@@ -165,34 +144,39 @@ def _run_rounds(previous_ref: str, work: Path) -> dict:
   this_backend, previous_backend = ROOT / "backend", previous / "backend"
   report = {"previous_ref": previous_ref}
 
-  report["seed"] = run(this_backend, env, "-c", THIS_SEED)
-  report["mirror_not_byte_exact"] = run(this_backend, env, "-c", THIS_MIRROR)["differ"]
-  expected = canonical(run(this_backend, env, "-c", THIS_ROWS))
-  run(previous_backend, env, "-c", PREVIOUS_BOOT)
+  seeded = run(previous_backend, env, "-c", PREVIOUS_SEED)
+  report["unconverted_before_upgrade"] = seeded["unconverted"]
+  upgraded = run(this_backend, env, "-c", THIS_UPGRADE)
+  report["legacy_column_after_upgrade"] = upgraded["legacy_column"]
+  report["schema_gaps_after_upgrade"] = upgraded["gaps"]
+  report["damage_kept"] = upgraded["damage"]
+  expected = dict(seeded["view"])
+  placeholder = upgraded["view"].get("damaged", {}).get("messages") or [{}]
+  expected["damaged"] = upgraded["view"].get("damaged")
+  report["damaged_reads_as_placeholder"] = placeholder[0].get("transcript_damage") is True
+  upgrade_mismatched = sorted(k for k, v in canonical(expected).items()
+                              if canonical(upgraded["view"]).get(k) != v)
+  report["upgrade_reads_every_chat_exactly"] = not upgrade_mismatched
+
+  report["previous_boot"] = run(previous_backend, env, "-c", PREVIOUS_BOOT)
   previous_view = run(previous_backend, env, str(PROBE), "dump")
+  previous_mismatched = sorted(k for k, v in canonical(upgraded["view"]).items()
+                               if canonical(previous_view).get(k) != v)
+  report["previous_reads_every_chat_exactly"] = not previous_mismatched
   wrote = run(previous_backend, env, str(PROBE), "write-old")
-  previous_after = run(previous_backend, env, str(PROBE), "dump")
-  seen = canonical(previous_view)
-  mismatched = sorted(k for k, v in expected.items() if seen.get(k) != v)
-  report["previous_reads_every_converted_chat_exactly"] = not mismatched
-  report["previous_sees_unconverted_legacy"] = previous_view["bulk-0000"]["messages"] == [
-    {"role": "user", "content": "previous wrote this"}]
   report["previous_wrote"] = wrote
+  previous_after = run(previous_backend, env, str(PROBE), "dump")
   returned = run(this_backend, env, "-c", THIS_VIEW, wrote["purged"])
-  report["unconverted_after_previous"] = returned["unconverted"]
   report["purge_leftovers"] = returned["leftovers"]
   report["nothing_lost"] = canonical(returned["view"]) == canonical(previous_after)
-  report["reads_exact_before_converting"] = (
-    canonical(returned["before"]) == canonical(previous_after))
-  report["mirror_not_byte_exact_after_return"] = run(this_backend, env, "-c", THIS_MIRROR)["differ"]
-  ok = (not mismatched and report["previous_sees_unconverted_legacy"]
-        and not report["mirror_not_byte_exact"] and not report["mirror_not_byte_exact_after_return"]
-        and returned["unconverted"] == sorted(["bulk-0000", *wrote["expect_unconverted"]])
-        and set(returned["leftovers"].values()) == {0} and report["nothing_lost"]
-        and report["reads_exact_before_converting"])
+  ok = (seeded["unconverted"] == 2 and not upgraded["legacy_column"] and not upgraded["gaps"]
+        and upgraded["damage"] == {"damaged": "{broken"} and report["damaged_reads_as_placeholder"]
+        and not upgrade_mismatched and not report["previous_boot"]["schema_gaps"]
+        and not previous_mismatched and wrote["expect_unconverted"] == []
+        and set(returned["leftovers"].values()) == {0} and report["nothing_lost"])
   report["ok"] = ok
-  if mismatched:
-    report["mismatched"] = mismatched[:5]
+  if upgrade_mismatched or previous_mismatched:
+    report["mismatched"] = (upgrade_mismatched + previous_mismatched)[:5]
   return report
 
 

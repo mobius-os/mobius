@@ -6,9 +6,6 @@ triggers keep it current for every writer in the same transaction as the
 change (schema_migrations._add_transcript_rows); search itself never writes.
 Which rows are prose is decided by transcript_rows.attributes. Drawer
 visibility is applied here, at query time, from the chat's current columns.
-
-The previous release's own ``chat_search_docs`` tables are left for that
-release, which reconciles them from ``updated_at`` after a rollback.
 """
 
 import heapq
@@ -126,14 +123,7 @@ def _snippet(
 
 
 def _candidate_rows(db: Session, fts_query: str):
-  """Stream FTS candidates of live chats, grouped by chat and position.
-
-  While the previous release's column exists, a chat's prose entries count
-  only once it is converted: the previous release may have replaced its
-  transcript since they were derived. Titles always count.
-  """
-  from app import transcript_rows
-
+  """Stream FTS candidates of live chats, grouped by chat and position."""
   return db.execute(
     sql(
       # Raw bytes: json_extract renders an escaped lone surrogate as bytes
@@ -145,12 +135,9 @@ def _candidate_rows(db: Session, fts_query: str):
       "JOIN chat_search_entries e ON e.id = chat_search_entries_fts.rowid "
       "JOIN chats chat ON chat.id = e.chat_id "
       "WHERE chat.deleted_at IS NULL AND chat_search_entries_fts MATCH :query "
-      "AND (e.seq < 0 OR :rows_authoritative OR EXISTS "
-      "(SELECT 1 FROM chat_transcript_state s WHERE s.chat_id = e.chat_id)) "
       "ORDER BY e.chat_id, e.seq"
     ).execution_options(stream_results=True, max_row_buffer=256),
-    {"query": fts_query,
-     "rows_authoritative": transcript_rows.rows_are_authority(db)},
+    {"query": fts_query},
   )
 
 
@@ -267,31 +254,6 @@ def _rank_results(rows, tokens: list[str], limit: int) -> list[dict]:
       "archived": result["archived"],
     })
   return output
-
-
-def unindexed_chat_count(db: Session) -> int:
-  """Drawer chats whose message text search will reach once converted.
-
-  Only live chats the owner's drawer shows count, since search never returns
-  any other chat. A chat whose conversion failed in this run is not waiting:
-  its message text stays unsearchable until a write converts it or a restart
-  retries it, and diagnostics (/api/debug/status, ``transcript_conversion``)
-  name it with its error.
-  """
-  from app import transcript_rows
-  from app.chat_writer import transcript_conversion_status
-
-  if transcript_rows.rows_are_authority(db):
-    return 0
-  failed = transcript_conversion_status["failed"]
-  return sum(
-    1 for chat_id, settings, app_id in db.execute(sql(
-      "SELECT c.id, c.agent_settings_json, c.created_by_app_id FROM chats c "
-      "WHERE c.deleted_at IS NULL AND NOT EXISTS "
-      "(SELECT 1 FROM chat_transcript_state s WHERE s.chat_id = c.id)"
-    ))
-    if chat_id not in failed and _in_owner_drawer(settings, app_id)
-  )
 
 
 def search(db: Session, raw_query: str, limit: int = 20) -> list[dict]:

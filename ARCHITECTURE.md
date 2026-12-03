@@ -1828,11 +1828,11 @@ foreign run authority, and native-question overlap.
 Transcripts are position-addressed `ChatMessage` rows; `transcript_rows.py`
 is the transaction-local read/write primitive. Optional message IDs never
 replace `(chat_id, seq)`. Creation goes through `chat_writer.create_chat`.
-While the previous release's `chats.messages` column exists, the commit hook
-in `transcript_rows.py` rewrites it from the rows of every chat changed in the
-transaction, so that release can always be rolled back to; chats it wrote are
-converted on demand or in the background, never before readiness. Search
-entries and purge cleanup are schema triggers. See
+The rows are each chat's only transcript copy: migration
+`0115_retire_transcript_mirror` converted any chat still without rows and
+retired the earlier whole-transcript `chats.messages` column, so a commit
+touches only the changed rows plus one small `has_messages`/`updated_at`
+update. Search entries and purge cleanup are schema triggers. See
 `TRANSCRIPT_STORAGE_DESIGN.md`.
 
 
