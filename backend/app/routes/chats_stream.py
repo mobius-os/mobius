@@ -2216,17 +2216,15 @@ async def _send_message_locked(
         "type": "chat_run_started",
         "chatId": chat_id,
       })
-      run_coro = run_chat(
-        msgs, chat_id=chat_id, session_id=session_id,
-        provider_id=provider, run_gen=start_gen,
-        attachments=body.attachments, timezone=body.timezone,
-        viewport=body.viewport, run_token=run_token,
+      spawn_chat_turn(
+        run_chat(
+          msgs, chat_id=chat_id, session_id=session_id,
+          provider_id=provider, run_gen=start_gen,
+          attachments=body.attachments, timezone=body.timezone,
+          viewport=body.viewport, run_token=run_token,
+        ),
+        chat_id=chat_id,
       )
-      try:
-        spawn_chat_turn(run_coro, chat_id=chat_id)
-      except BaseException:
-        run_coro.close()
-        raise
     else:
       # A Stop raced during the StartTurn commit: it bumped the generation,
       # cleared the marker, and released _starting. The user message is

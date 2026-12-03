@@ -56,6 +56,18 @@ async def test_cancellation_is_not_shielded_or_logged_as_failure(caplog):
   assert 'chat turn failed' not in caplog.text
 
 
+def test_scheduling_failure_closes_the_coroutine_and_propagates():
+  """Outside a running loop create_task raises; the turn must not leak."""
+  ran = []
+  async def turn():
+    ran.append(True)
+  coro = turn()
+  with pytest.raises(RuntimeError):
+    chat_turn_tasks.spawn_chat_turn(coro, chat_id='chat-unscheduled')
+  assert coro.cr_frame is None  # closed, so no "never awaited" warning
+  assert ran == [] and not chat_turn_tasks._live_turn_tasks
+
+
 def test_every_production_run_chat_admission_uses_retained_owner():
   """The HTTP send, programmatic start, and queued continuation share one owner."""
   import ast
