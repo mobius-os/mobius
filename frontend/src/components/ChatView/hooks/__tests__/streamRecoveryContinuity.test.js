@@ -6,7 +6,7 @@ import { verifyConnectivity } from '../../../../lib/connectivityStore.js'
 import { listIntents, outboxPrincipalKey } from '../../chatOutbox.js'
 import { renderHook } from './react-hook-shim.mjs'
 import useStreamConnection from '../../useStreamConnection.js'
-import { writeStoredStreamSnapshot, readStoredStreamSnapshot } from '../../streamSnapshotCache.js'
+import { writeStoredStreamSnapshot, readStoredStreamSnapshot, streamSnapshotKey } from '../../streamSnapshotCache.js'
 import { deriveChatSurfaceOwners } from '../../../Shell/chatSurfaceModel.js'
 import { BEFORE_SHELL_RELOAD_EVENT } from '../../../../lib/shellReloadEvents.js'
 
@@ -30,7 +30,7 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-async function setup(callbacks = {}, initialItems = [{ type: 'text', content: 'The answer before interruption' }]) {
+async function setup(callbacks = {}, initialItems = [{ type: 'text', content: 'The answer before interruption' }], initialAssistantId = 'assistant-a') {
   globalThis.window = Object.assign(new EventTarget(), { innerHeight: 800 })
   globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
   const values = new Map()
@@ -41,7 +41,7 @@ async function setup(callbacks = {}, initialItems = [{ type: 'text', content: 'T
   }
   writeStoredStreamSnapshot('a', {
     items: initialItems,
-    assistantMessageId: 'assistant-a',
+    assistantMessageId: initialAssistantId,
   })
   globalThis.fetch = async url => url === '/api/ready'
     ? Response.json({ ready: true, boot_id: 'recovery-fixture' })
@@ -752,15 +752,14 @@ test('an owner that is hidden hands its newest frame to storage and keeps it', a
 
 test('Stop confirmed after hide retires only its cached turn before remount', async () => {
   await setup()
-  const stoppedId = hook.result.current.latestAssistantMessageIdRef.current
-  const stoppedItems = hook.result.current.latestItemsRef.current
+  const stoppedTurnOwner = hook.result.current.streamTurnOwnerRef.current
   hook.rerender('a', false)
   hook.result.current.disconnect()
   assert.equal(storedAnswer(), 'The answer before interruption', 'hide preserves the partial while Stop awaits confirmation')
 
   hook.result.current.clearStreamItems()
   assert.equal(storedAnswer(), 'The answer before interruption', 'hidden local retirement alone does not evict storage')
-  hook.result.current.retireStoppedStreamSnapshot(stoppedId, stoppedItems)
+  hook.result.current.retireStoppedStreamSnapshot(stoppedTurnOwner)
   assert.equal(storedAnswer(), '', 'confirmed Stop evicts its stored partial')
   hook.unmount()
   hook = renderHook(chat => useStreamConnection(chat, { transportActive: false }), 'a')
@@ -769,8 +768,7 @@ test('Stop confirmed after hide retires only its cached turn before remount', as
 
 test('late hidden Stop preserves a newer same-chat twin snapshot', async () => {
   await setup()
-  const stoppedId = hook.result.current.latestAssistantMessageIdRef.current
-  const stoppedItems = hook.result.current.latestItemsRef.current
+  const stoppedTurnOwner = hook.result.current.streamTurnOwnerRef.current
   hook.rerender('a', false)
   hook.result.current.disconnect()
   writeStoredStreamSnapshot('a', {
@@ -778,11 +776,54 @@ test('late hidden Stop preserves a newer same-chat twin snapshot', async () => {
     assistantMessageId: 'assistant-next',
   })
   hook.result.current.clearStreamItems()
-  hook.result.current.retireStoppedStreamSnapshot(stoppedId, stoppedItems)
+  hook.result.current.retireStoppedStreamSnapshot(stoppedTurnOwner)
   assert.equal(storedAnswer(), 'New turn from painted twin')
   hook.unmount()
   hook = renderHook(chat => useStreamConnection(chat, { transportActive: false }), 'a')
   assert.equal(visibleAnswer(), 'New turn from painted twin')
+})
+
+test('Stop before first assistant identity retires the same turn after catch-up identifies it', async () => {
+  const settled = deferred()
+  await setup({ onCatchUpSettled: () => settled.resolve() }, [{ type: 'text', content: 'Early partial' }], null)
+  const owner = hook.result.current.streamTurnOwnerRef.current
+  let wire
+  globalThis.fetch = async (_url, options) => new Response(new ReadableStream({ start(controller) {
+    wire = controller
+    options.signal.addEventListener('abort', () => controller.close(), { once: true })
+  } }))
+  void hook.result.current.connectToStream(true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(hook.result.current.latestAssistantMessageIdRef.current, null)
+  wire.enqueue(new TextEncoder().encode('data: {"type":"stream_snapshot","assistant_message_id":"assistant-late","items":[{"type":"text","content":"Early partial"}]}\n\ndata: {"type":"catch_up_done"}\n\n'))
+  await settled.promise
+  assert.equal(hook.result.current.streamTurnOwnerRef.current, owner, 'first identity belongs to clicked turn')
+  hook.rerender('a', false)
+  hook.result.current.disconnect()
+  assert.equal(readStoredStreamSnapshot('a').assistantMessageId, 'assistant-late')
+  hook.result.current.clearStreamItems()
+  hook.result.current.retireStoppedStreamSnapshot(owner)
+  assert.equal(storedAnswer(), '')
+})
+
+test('late Stop cannot evict an id-less replacement with identical content', async () => {
+  await setup({}, [{ type: 'text', content: 'Same text' }], null)
+  const stoppedTurnOwner = hook.result.current.streamTurnOwnerRef.current
+  hook.result.current.clearStreamItems()
+  hook.result.current.attachStartedTurn()
+  hook.result.current.disconnect()
+  hook.rerender('a', false)
+  // A later turn paints the same prefix before it receives an assistant id.
+  const replacement = hook.result.current.streamTurnOwnerRef.current
+  assert.notEqual(replacement, stoppedTurnOwner)
+  sessionStorage.setItem(streamSnapshotKey('a'), JSON.stringify({
+    items: [{ type: 'text', content: 'Same text' }],
+    assistantMessageId: null,
+    turnOwner: replacement,
+  }))
+  assert.equal(storedAnswer(), 'Same text')
+  hook.result.current.retireStoppedStreamSnapshot(stoppedTurnOwner)
+  assert.equal(storedAnswer(), 'Same text')
 })
 
 test('repeated attachment shares a live stream but explicit Retry replaces it', async () => {

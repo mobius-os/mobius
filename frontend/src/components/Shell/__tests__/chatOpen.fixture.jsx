@@ -14,6 +14,9 @@ if (skewMs) {
 
 const live = new Set((new URLSearchParams(location.search).get('live') || '').split(',').filter(Boolean))
 const delayedStop = new URLSearchParams(location.search).has('delayedStop')
+const lateStreamId = new URLSearchParams(location.search).has('lateStreamId')
+let releaseStream
+const streamRelease = lateStreamId ? new Promise(resolve => { releaseStream = resolve }) : null
 let confirmStop
 const stopConfirmation = delayedStop ? new Promise(resolve => { confirmStop = resolve }) : null
 const now = Date.now()
@@ -77,6 +80,7 @@ window.fetch = async (input, options = {}) => {
   if (match) return json(runtimeOf(match[1]))
   if (liveStream) {
     const chatId = path.split('/')[3]
+    if (chatId === 'target' && streamRelease) await streamRelease
     const signal = options.signal || input?.signal
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     return new Response(new ReadableStream({ start(controller) {
@@ -112,6 +116,7 @@ window.chatOpen = {
   peek() { return requests.slice() },
   take() { return requests.splice(0) },
   confirmStop: () => confirmStop?.(),
+  releaseStream: () => releaseStream?.(),
 }
 
 const [{ default: App }, { createRoot }] = await Promise.all([

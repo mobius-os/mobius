@@ -1964,6 +1964,7 @@ export default function ChatView({
     latestItemsRef,
     streamAssistantMessageId,
     latestAssistantMessageIdRef,
+    streamTurnOwnerRef,
     isStreaming,
     isStreamingRef,
     connectionError,
@@ -4824,8 +4825,7 @@ export default function ChatView({
     // time; the guard clears in the finally.
     if (handlingStopRef.current) return
     handlingStopRef.current = true
-    const stoppedAssistantMessageId = latestAssistantMessageIdRef.current
-    const stoppedItems = latestItemsRef.current
+    const stoppedTurnOwner = streamTurnOwnerRef.current
     try {
       // Discard any refetch begun before Stop: it could land after the
       // partial is promoted below and overwrite it with older server state.
@@ -4915,9 +4915,9 @@ export default function ChatView({
       dispatchQuestionFollowHandoff({ type: 'cancelled' })
       disconnect({ clearStreaming: true })
       promoteStreamToMessages()
-      retireStoppedStreamSnapshot(stoppedAssistantMessageId, stoppedItems)
       setSending(false)
       setServerRunningLocalState(false)
+      retireStoppedStreamSnapshot(stoppedTurnOwner)
       // Stop has now been confirmed idle by server truth. Retire the durable
       // question barrier in both mounted state and the warm activation cache;
       // failed/timed-out Stop paths return above and intentionally retain it.
