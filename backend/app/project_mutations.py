@@ -279,7 +279,7 @@ async def apply_changeset(
   """``apply_changes`` under the project's source lock, once its author is
   confirmed to still be allowed to edit (``AuthorMayNotWrite``)."""
   async with fs_locks.source_dir_lock(str(root)):
-    if not await asyncio.to_thread(_may_still_write, project_id, actor_key):
+    if not await asyncio.to_thread(_may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
       raise AuthorMayNotWrite(actor_key)
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
