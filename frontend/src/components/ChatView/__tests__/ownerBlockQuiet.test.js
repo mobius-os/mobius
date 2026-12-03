@@ -201,7 +201,14 @@ for (const [device, viewport, mobile] of SIZES) {
       })
       assert.ok(offscreen.rowTop >= offscreen.viewBottom, `the reader scrolled above the block: ${JSON.stringify(offscreen)}`)
       const nudge = page.getByRole('button', { name: /Möbius is waiting for your answer/ })
-      await nudge.waitFor({ timeout: 5000 })
+      try { await nudge.waitFor({ timeout: 5000 }) } catch (error) {
+        const state = await page.evaluate(() => ({
+          buttons: [...document.querySelectorAll('.chat__offscreen-nudges button')].map(button => button.textContent),
+          row: !!document.querySelector('.owner-requests-row'),
+          connection: document.querySelector('.chat__connection-status')?.textContent ?? null,
+        }))
+        throw new Error(`offscreen owner block has no nudge: ${JSON.stringify({ offscreen, state })}`, { cause: error })
+      }
       await page.evaluate(() => window.turn.start())
       await page.evaluate(() => window.turn.text('A helper is continuing below. '))
       await nudge.waitFor({ timeout: 5000 })
