@@ -2181,6 +2181,45 @@ async def create_project_chat(
   return _project_chat_response(chat)
 
 
+@router.delete(
+  "/{project_id}/chats/{chat_id}/link", status_code=204,
+  dependencies=[Depends(reject_cross_site)],
+)
+async def unlink_project_chat(
+  project_id: str,
+  chat_id: str,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Take one of the owner's chats out of this project; the chat is kept.
+
+  It returns to her ordinary chats, its next turn runs without the project,
+  and deleting the project no longer deletes it. A chat filed by
+  ``app_project_chats`` is never filed again. A member's own chat is theirs,
+  so to the owner it is not in the project. A turn in progress keeps the
+  project it started with, so a running chat is refused until it stops.
+  """
+  async with serialize_project_lifecycle(project_id):
+    db.rollback()
+    async with chat_queue.get_transition_lock(chat_id):
+      with PROJECT_LIFECYCLE_LOCK:
+        project = _live_project(db, project_id)
+        chat = _owner_project_chats(db).filter(
+          models.Chat.id == chat_id,
+          models.Chat.project_id == project.id,
+        ).first()
+        if chat is None:
+          raise HTTPException(404, "Chat is not in this project.")
+        if is_chat_running(chat_id):
+          raise HTTPException(
+            409, "The chat is working; stop it before taking it out of the project.",
+          )
+        chat.project_id = None
+        project.updated_at = now_naive_utc()
+        db.commit()
+  return Response(status_code=204)
+
+
 @router.get("/{project_id}")
 def get_project(
   project_id: str,

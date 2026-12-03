@@ -1,4 +1,5 @@
 """Chats that work on an app are filed under the Project made from its source."""
+import hashlib
 import json
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,11 +19,27 @@ def _source(slug: str) -> Path:
   return root
 
 
-def _chat(db, chat_id, project_id=None):
-  chat = create_chat(id=chat_id, title=chat_id)
+def _chat(db, chat_id, project_id=None, **settings):
+  chat = create_chat(id=chat_id, title=chat_id, agent_settings_json=settings or None)
   chat.project_id = project_id
   db.add(chat)
   db.commit()
+
+
+def _helper(db, parent_id, child_id):
+  """A delegated helper chat, hidden from the owner's chat list as spawned."""
+  _chat(db, child_id, drawer_hidden=True, owner_visible=False)
+  db.add(models.Delegation(
+    id=f"delegation-{child_id}", parent_chat_id=parent_id,
+    parent_root_run_id=f"run-{parent_id}", task_key=child_id,
+    child_chat_id=child_id, provider="claude", scope="write", cwd="/data",
+    prompt_sha256=hashlib.sha256(child_id.encode()).hexdigest(),
+  ))
+  db.commit()
+
+
+def _take_out(client, auth, project_id, chat_id):
+  return client.delete(f"/api/projects/{project_id}/chats/{chat_id}/link", headers=auth)
 
 
 def _apply(client, auth, source: Path, chat_id: str, text: str) -> int:
@@ -69,8 +86,7 @@ def test_a_chats_first_update_files_it_and_later_ones_leave_it_where_it_is(clien
   assert _project_of(db, "new-builder") == project["id"]
 
   # The owner takes it out of the Project; its next update leaves it out.
-  db.get(models.Chat, "new-builder").project_id = None
-  db.commit()
+  assert _take_out(client, auth, project["id"], "new-builder").status_code == 204
   _apply(client, auth, source, "new-builder", "three")
   assert _project_of(db, "new-builder") is None
 
@@ -111,3 +127,91 @@ def test_an_app_claimed_by_two_projects_is_left_for_the_owner(client, auth, db):
   _chat(db, "unsure")
 
   assert app_project_chats.file_chat(db, "unsure", db.get(models.App, app_id)) is None
+
+
+def test_a_chat_taken_out_is_kept_when_the_project_is_deleted(client, auth, db):
+  source = _source("rescued-app")
+  _chat(db, "long-lived")
+  project = _import(client, auth, _apply(client, auth, source, "long-lived", "one"))
+  assert _project_of(db, "long-lived") == project["id"]
+
+  assert _take_out(client, auth, project["id"], "long-lived").status_code == 204
+  listed = client.get(f"/api/projects/{project['id']}/chats", headers=auth).json()
+  assert "long-lived" not in {chat["id"] for chat in listed}
+  assert client.delete(f"/api/projects/{project['id']}", headers=auth).status_code in (200, 204)
+
+  db.expire_all()
+  chat = db.get(models.Chat, "long-lived")
+  assert chat.deleted_at is None and chat.project_id is None
+
+
+def test_taking_a_chat_out_refuses_other_chats_and_a_working_chat(client, auth, db, monkeypatch):
+  source = _source("guarded-app")
+  _chat(db, "filed")
+  project = _import(client, auth, _apply(client, auth, source, "filed", "one"))
+  _chat(db, "elsewhere")
+
+  assert _take_out(client, auth, project["id"], "elsewhere").status_code == 404
+  assert _take_out(client, auth, project["id"], "missing").status_code == 404
+  assert client.delete(
+    f"/api/projects/{project['id']}/chats/filed/link",
+  ).status_code in (401, 403)
+
+  from app.routes import projects as project_routes
+  monkeypatch.setattr(project_routes, "is_chat_running", lambda chat_id: chat_id == "filed")
+  assert _take_out(client, auth, project["id"], "filed").status_code == 409
+  assert _project_of(db, "filed") == project["id"]
+
+
+def test_a_members_own_chat_cannot_be_taken_out_by_the_owner(client, auth, db):
+  source = _source("shared-app")
+  _chat(db, "first")
+  project = _import(client, auth, _apply(client, auth, source, "first", "one"))
+  _chat(db, "member-chat", project_id=project["id"])
+  member = models.ProjectMember(
+    id="member-1", project_id=project["id"], display_name="Sam", role="editor",
+  )
+  db.add(member)
+  db.add(models.ProjectGuestChat(chat_id="member-chat", member_id=member.id))
+  db.commit()
+
+  assert _take_out(client, auth, project["id"], "member-chat").status_code == 404
+  assert _project_of(db, "member-chat") == project["id"]
+
+
+def test_a_helpers_update_files_the_chat_that_started_it(client, auth, db):
+  source = _source("delegated-app")
+  _chat(db, "first")
+  project = _import(client, auth, _apply(client, auth, source, "first", "one"))
+  _chat(db, "owner-chat")
+  _helper(db, "owner-chat", "helper")
+  _helper(db, "helper", "nested-helper")
+
+  _apply(client, auth, source, "nested-helper", "two")
+
+  assert _project_of(db, "owner-chat") == project["id"]
+  assert _project_of(db, "helper") is None
+  assert _project_of(db, "nested-helper") is None
+  listed = client.get(f"/api/projects/{project['id']}/chats", headers=auth).json()
+  assert {"helper", "nested-helper"}.isdisjoint({chat["id"] for chat in listed})
+
+  # Taken out, it stays out when another of its helpers updates the app.
+  assert _take_out(client, auth, project["id"], "owner-chat").status_code == 204
+  _helper(db, "owner-chat", "later-helper")
+  _apply(client, auth, source, "later-helper", "three")
+  assert _project_of(db, "owner-chat") is None
+
+
+def test_making_a_project_files_a_helpers_parent_and_skips_hidden_chats(client, auth, db):
+  source = _source("panel-app")
+  _chat(db, "owner-chat")
+  _helper(db, "owner-chat", "builder-helper")
+  _chat(db, "panel-chat", drawer_hidden=True)
+  app_id = _apply(client, auth, source, "builder-helper", "one")
+  _apply(client, auth, source, "panel-chat", "two")
+
+  project = _import(client, auth, app_id)
+
+  assert _project_of(db, "owner-chat") == project["id"]
+  assert _project_of(db, "builder-helper") is None
+  assert _project_of(db, "panel-chat") is None
