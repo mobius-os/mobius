@@ -189,3 +189,13 @@ test('a lone unanswered request is not counted as one more', () => {
   assert.match(html, /Asked, not answered here/)
   assert.doesNotMatch(html, /1 more asked/)
 })
+
+test('a request closed without an answer leaves only the folded line', () => {
+  const closed = { id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] }
+  const one = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [], unanswered: [closed] }))
+  assert.match(one, /aria-expanded="false"[^>]*>[\s\S]*Asked, not answered here/)
+  assert.doesNotMatch(one, /qcard|owner-requests--record|Submitted|Your answers|What is it called\?/)
+  const two = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [], unanswered: [closed, { ...closed, id: 'r-tone' }] }))
+  assert.match(two, /2 asked, not answered here/)
+  assert.equal(renderToStaticMarkup(createElement(AnsweredBlock, { answers: [], unanswered: [] })), '')
+})

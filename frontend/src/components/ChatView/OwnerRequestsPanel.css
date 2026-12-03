@@ -461,7 +461,7 @@
   opacity: .7;
 }
 
-/* The record an answer leaves where its block was asked: the block, read-only. */
+/* Who answered, when the request's saved record has an answer. */
 .owner-requests__by {
   padding: 0 0 8px;
   color: var(--muted);
@@ -510,13 +510,13 @@
 @media (min-width: 1024px) {
   .chat__list { --owner-block-slot: 48px; }
 }
-.chat__list > :is(.owner-requests-row, .owner-requests-record) + .chat__reply.chat__reply--foot,
-.chat__list > :is(.owner-requests-row, .owner-requests-record)
+.chat__list > :is(.owner-requests-row, .owner-requests-record:not(.owner-requests-record--line)) + .chat__reply.chat__reply--foot,
+.chat__list > :is(.owner-requests-row, .owner-requests-record:not(.owner-requests-record--line))
   + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) {
   box-sizing: border-box;
   min-height: var(--owner-block-slot);
 }
-.chat__list > :is(.owner-requests-row, .owner-requests-record)
+.chat__list > :is(.owner-requests-row, .owner-requests-record:not(.owner-requests-record--line))
   + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) {
   display: flex;
   flex-direction: column;
@@ -526,7 +526,7 @@
   margin-block-start: calc(0px - var(--chat-list-gap));
   padding-top: 8px;
 }
-.chat__list > :is(.owner-requests-row, .owner-requests-record)
+.chat__list > :is(.owner-requests-row, .owner-requests-record:not(.owner-requests-record--line))
   + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) > .chat__msg-meta--start {
   display: none;
 }

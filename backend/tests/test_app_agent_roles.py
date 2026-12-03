@@ -401,6 +401,7 @@ def _room(tmp_path, role, *tools):
     chat_dir=tmp_path / "chat",
     scratch=tmp_path / "scratch",
     storage_dir=tmp_path / "apps" / "7",
+    outbox=tmp_path / "chat" / "deliverables" / "inbox",
   )
 
 

@@ -111,7 +111,7 @@ async function mount(page, { reject = false, acknowledgement = 'response', resta
   const composer = surface.getByRole('textbox', { name: 'Message Möbius…' })
   await composer.fill(draft)
   // The composer's picker, not the question card's own answer picker.
-  await surface.locator('form.chat__form input[type="file"]').setInputFiles({ name: 'draft-note.txt', mimeType: 'text/plain', buffer: Buffer.from('draft attachment') })
+  await surface.locator('form.chat__form input[data-attach="composer"]').setInputFiles({ name: 'draft-note.txt', mimeType: 'text/plain', buffer: Buffer.from('draft attachment') })
   const attachment = surface.getByRole('button', { name: 'Remove draft-note.txt' })
   await expect(attachment).toBeVisible()
   return { surface, card, composer, attachment, attempts, mutations, answerWrites: () => answerWrites, releaseMessage: () => releaseMessage?.(), streams: () => streams }
