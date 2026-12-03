@@ -418,12 +418,32 @@ async def test_answering_some_requests_leaves_the_rest_answerable_now_and_again(
       "selected": ["Staging"], "chosen": ["0"], "asked": asked_choice}],
   ], key=str)
   typed = next(m for m in carried if m["owner_answers"][0]["key"] == "tone")
-  assert all(m["owner_block_run_id"] == f"input-{chat.id}" for m in carried)
+  assert all("owner_block_run_id" not in m for m in carried), "legacy requests without a run stay saved"
   assert "Wrote (their own words, not a choice):\n  > Casual" in typed["content"]
   # The first answer left the rest of its block open: kept, folded, with it.
   picked = next(m for m in carried if m["owner_answers"][0]["key"] == "release-target")
   assert picked["owner_unanswered"] == [asked_tone]
   assert "owner_unanswered" not in typed
+
+
+@pytest.mark.asyncio
+async def test_idle_answer_keeps_the_asking_run_on_its_own_record(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  added = inputs.edit(client, chat.id, run_auth, op="add", key="tone",
+                      prompt="How formal should the changelog be?")
+  assert added.status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  with SessionLocal() as session:
+    shown = requests.owner_requests(session, session.get(models.Chat, chat_id))
+  assert shown[0]["asked_run_id"] == f"input-{chat.id}"
+  answer = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Casual"))
+  assert answer.status_code == 202
+  with SessionLocal() as session:
+    row = session.get(models.Chat, chat_id)
+    records = [msg for msg in [*inputs.transcript(chat_id)[1], *(row.pending_messages or [])]
+               if msg.get("owner_answers")]
+  assert len(records) == 1 and records[0]["owner_block_run_id"] == f"input-{chat.id}"
 
 
 @pytest.mark.asyncio
