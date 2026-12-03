@@ -10531,6 +10531,30 @@ async def test_old_resolver_cannot_finish_a_new_attempt_at_the_same_release(fini
 
 
 @pytest.mark.asyncio
+async def test_bound_resolver_can_join_a_finish_started_by_the_owner(finish_env, monkeypatch):
+  origin, platform = finish_env
+  _served, target, _ = _park_resolved_line_a_conflict(platform, origin)
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "current-resolver", flag["overlay"])
+  started, release, calls = _gate_local_tests(monkeypatch)
+  try:
+    owner = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+    assert await asyncio.to_thread(started.wait, 30)
+    bound = await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+    )
+    assert bound["plan_id"] == owner["plan_id"] and bound["active"]
+    with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+      await pu.finish_platform_overlay_update(
+        target_sha=target, repo=platform, resolver_chat_id="old-resolver",
+      )
+  finally:
+    release.set()
+  assert (await _owned_finish())["plan_id"] == owner["plan_id"]
+  assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_an_untouched_candidate_is_removed_without_a_recovery_ref(
   finish_env,
 ):

@@ -233,15 +233,20 @@ def _configured() -> bool:
   )
 
 
-def _normalize_status(
-  raw: dict[str, Any], *, expected_sha: str | None = None,
-) -> RebuildStatus:
-  state = str(raw.get("state") or "idle").strip().lower()
+def _validated_host_state(raw: dict[str, Any]) -> str:
+  state = str(raw.get("state") or "").strip().lower()
   if state not in _KNOWN_STATES:
     raise DeploymentControlError(
       "controller_invalid_response",
       "The host controller returned an unknown replacement state.",
     )
+  return state
+
+
+def _normalize_status(
+  raw: dict[str, Any], *, expected_sha: str | None = None,
+) -> RebuildStatus:
+  state = _validated_host_state(raw)
   operation_id = str(raw.get("operation_id") or "").strip() or None
   code = str(raw.get("code") or "").strip() or None
   message = str(raw.get("message") or "").strip() or None
@@ -472,8 +477,9 @@ def _read_host_status() -> dict[str, Any]:
       "controller_invalid_response",
       "The host controller returned unreadable replacement status.",
     )
-  reported_state = value.get("state")
-  if str(reported_state or "idle") not in (_ACTIVE_STATES | _UNRESOLVED_STATES):
+  reported_state = _validated_host_state(value)
+  value["state"] = reported_state
+  if reported_state not in (_ACTIVE_STATES | _UNRESOLVED_STATES):
     expected = str((pending or {}).get("expected_sha") or "")
     nonce = str((pending or {}).get("nonce") or "") or None
     if queued_at is not None and _SHA_RE.fullmatch(expected):
@@ -872,14 +878,28 @@ async def cancel_blocked_by_replacement(
   return False
 
 
+def _host_replacement_state_for_source_write() -> str:
+  """Read actual transaction evidence, independent of host write capability."""
+  for path in (_status_path(), _inbox_dir() / "request.json"):
+    try:
+      path.lstat()
+    except FileNotFoundError:
+      continue
+    except OSError as exc:
+      raise DeploymentControlError(
+        "controller_unavailable", "The host replacement status is unavailable.",
+      ) from exc
+    # A retired or read-only helper may still own a replacement. A queued
+    # request without readable status also cannot certify a safe source write.
+    return _read_host_status()["state"]
+  return "idle"
+
+
 async def _replacement_state_for_source_write() -> str:
   status = await read_rebuild_status()
-  if (not status["supported"] and status.get("deployment") == "self_hosted"
-      and await asyncio.to_thread(_status_path().is_file)):
-    # Read an existing transaction even when the helper is obsolete or the
-    # app has lost write access to its request inbox.
-    status = await asyncio.to_thread(_read_host_status)
-  return status.get("state", "idle")
+  if not status["supported"] and status.get("deployment") == "self_hosted":
+    return await asyncio.to_thread(_host_replacement_state_for_source_write)
+  return status["state"]
 
 
 def _require_source_apply_idle(state: str) -> None:
@@ -900,10 +920,8 @@ async def ensure_source_apply_allowed() -> None:
 
 def ensure_local_source_apply_allowed() -> None:
   """Called with the source lock held, shared with the host's queue writer."""
-  if platform_activation.deployment_kind() != "self_hosted":
-    return
-  if _status_path().is_file() or (_inbox_dir() / "request.json").exists():
-    _require_source_apply_idle(_read_host_status().get("state", "idle"))
+  if platform_activation.deployment_kind() == "self_hosted":
+    _require_source_apply_idle(_host_replacement_state_for_source_write())
 
 
 async def _cancel_replacement_evidence(

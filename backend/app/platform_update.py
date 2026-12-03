@@ -7006,10 +7006,9 @@ def _apply_platform_update_sync(
 
 @dataclass
 class _OverlayFinishTask:
-  """The one overlay finish this process owns: its release, caller and admission."""
+  """The one overlay finish this process owns: its release and admission."""
 
   target_sha: str
-  resolver_chat_id: str | None
   admitted: asyncio.Future
   task: asyncio.Task
 
@@ -7206,12 +7205,19 @@ async def finish_platform_overlay_update(
   global _overlay_finish_task
   running = _overlay_finish_task
   if running is not None and not running.task.done():
-    if resolver_chat_id is not None and resolver_chat_id != running.resolver_chat_id:
-      raise PlatformUpdateError("resolver_attempt_changed")
     if running.target_sha != target_sha:
       raise PlatformUpdateError("platform_update_in_progress")
-    await asyncio.shield(running.admitted)
-    return platform_update_progress()
+    admitted_progress = await asyncio.shield(running.admitted)
+    # The locked admission identifies the park's resolver, even when the
+    # owner requested Finish directly. The requester is not that evidence.
+    if resolver_chat_id is not None and resolver_chat_id != admitted_progress.get("resolver_chat_id"):
+      raise PlatformUpdateError("resolver_attempt_changed")
+    latest = platform_update_progress()
+    if latest["plan_id"] == admitted_progress["plan_id"]:
+      return latest
+    # A newer writer replaced the shared progress after this operation ended.
+    # Return this finish's terminal result, not the successor's progress.
+    return await asyncio.shield(running.task)
   if _APPLY_LOCK.locked():
     raise PlatformUpdateError("platform_update_in_progress")
   loop = asyncio.get_running_loop()
@@ -7264,7 +7270,7 @@ async def finish_platform_overlay_update(
 
   task = asyncio.create_task(own())
   task.add_done_callback(report)
-  _overlay_finish_task = _OverlayFinishTask(target_sha, resolver_chat_id, admitted, task)
+  _overlay_finish_task = _OverlayFinishTask(target_sha, admitted, task)
   return await asyncio.shield(admitted)
 
 

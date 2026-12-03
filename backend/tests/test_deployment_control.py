@@ -2428,6 +2428,50 @@ async def test_source_writes_see_host_recovery_without_inbox_write_access(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host_state", [{}, {"state": "unrecognized"}])
+@pytest.mark.parametrize("inbox_writable", [True, False])
+async def test_unknown_host_state_refuses_source_writes_even_when_host_is_read_only(
+  tmp_path, monkeypatch, host_state, inbox_writable,
+):
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  real_access = dc.os.access
+  monkeypatch.setattr(
+    dc.os, "access", lambda path, mode: inbox_writable if path == inbox else real_access(path, mode),
+  )
+  (control / "status.json").write_text(json.dumps(host_state), encoding="utf-8")
+
+  for action in (dc.ensure_source_apply_allowed, dc.ended_operation_for_cancel):
+    with pytest.raises(dc.DeploymentControlError, match="unknown replacement state") as exc:
+      await action()
+    assert exc.value.code == "controller_invalid_response"
+  assert await dc.cancel_blocked_by_replacement()
+  with pytest.raises(dc.DeploymentControlError, match="unknown replacement state"):
+    dc.ensure_local_source_apply_allowed()
+
+
+@pytest.mark.asyncio
+async def test_queued_host_request_requires_status_before_source_writes(tmp_path, monkeypatch):
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  (control / "status.json").unlink()
+  # No helper transaction is evidenced yet.
+  await dc.ensure_source_apply_allowed()
+  assert not await dc.cancel_blocked_by_replacement()
+  (inbox / "request.json").write_text(json.dumps({
+    "version": 1, "expected_sha": "a" * 40,
+  }), encoding="utf-8")
+
+  with pytest.raises(dc.DeploymentControlError, match="status is unavailable"):
+    await dc.ensure_source_apply_allowed()
+  with pytest.raises(dc.DeploymentControlError, match="status is unavailable"):
+    dc.ensure_local_source_apply_allowed()
+  assert await dc.cancel_blocked_by_replacement()
+
+
+@pytest.mark.asyncio
 async def test_stranded_railway_cancel_never_guesses_when_old_binding_has_no_proof(tmp_path, monkeypatch):
   target = "a" * 40
   operation = {"controller": "railway", "id": "replace_12345678"}
