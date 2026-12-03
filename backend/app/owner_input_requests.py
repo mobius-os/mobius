@@ -422,6 +422,21 @@ def require_can_add(db: Session, chat_id: str, spec: dict[str, Any]) -> None:
 CREATED, REVISED, UNCHANGED = "created", "revised", "unchanged"
 
 
+def _show_outside_run_if_idle(db: Session, chat_id: str, run_id: str | None) -> None:
+  """A platform edit without an asking run must not wait for a future turn."""
+  if run_id is not None:
+    return
+  chat = db.get(models.Chat, chat_id)
+  if chat is None or chat.pending_question_id is not None:
+    return
+  active = (db.query(models.ChatRun.id).filter(
+    models.ChatRun.chat_id == chat_id, models.ChatRun.status == "running").first())
+  if active:
+    return
+  if stage_shown(db, chat, run=None, restart_requirement=None, stopped=False):
+    db.commit()
+
+
 def record_request(
   db: Session, *, chat_id: str, run_id: str | None, goal_id: str | None,
   key: str, spec: dict[str, Any], blocks: Any = None,
@@ -462,6 +477,7 @@ def record_request(
     if open_request_by_key(db, chat_id, key) is None:
       raise
     return revise()
+  _show_outside_run_if_idle(db, chat_id, run_id)
   return row, CREATED
 
 
@@ -500,6 +516,8 @@ def revise_request(
     return values or None
 
   row, changed, _ = _edit_open(db, chat_id, ref, change)
+  if changed:
+    _show_outside_run_if_idle(db, chat_id, run_id)
   return row, REVISED if changed else UNCHANGED
 
 
@@ -563,6 +581,14 @@ def _edit_open(
   )
 
 
+def owner_record_fields(block_run_id: str | None, *, answers: list[dict] | None = None,
+                        unanswered: list[dict] | None = None) -> dict[str, Any]:
+  """The one safe stamp for owner settlement and non-owner closure records."""
+  return {**({"owner_answers": answers} if answers is not None else {}),
+          **({"owner_unanswered": unanswered} if unanswered else {}),
+          **({"owner_block_run_id": block_run_id} if block_run_id else {})}
+
+
 def _stage_unanswered_record(db: Session, chat_id: str, row: models.OwnerInputRequest) -> None:
   """Keep a shown request's non-owner closure as a durable, safe trace."""
   if row.shown_revision is None:
@@ -578,11 +604,17 @@ def _stage_unanswered_record(db: Session, chat_id: str, row: models.OwnerInputRe
     "continuation_reason": "owner_request_closed",
     "cid": f"owner-request-closed:{row.id}",
     "ts": int(now_naive_utc().timestamp() * 1000), "content": "",
-    "owner_answers": [], "owner_unanswered": [asked_entry(_entry(row, None, None))],
+    **owner_record_fields(block_run_id, answers=[], unanswered=[asked_entry(_entry(row, None, None))]),
   }
-  if block_run_id:
-    record["owner_block_run_id"] = block_run_id
   transcript_rows.append(db, chat, record)
+
+
+def set_pending_question_id(db: Session, chat: models.Chat, value: str | None) -> None:
+  """Change the barring card and the owner projection in one transaction."""
+  if chat.pending_question_id == value:
+    return
+  chat.pending_question_id = value
+  bump_owner_requests_version(db, chat.id)
 
 
 def bump_owner_requests_version(db: Session, chat_id: str) -> None:
@@ -1153,6 +1185,28 @@ def shows_owner_requests(db: Session, chat_id: str) -> bool:
   return bool(waiting_chat_ids(db, [chat_id]))
 
 
+def chats_with_unshown_requests(db: Session) -> list[str]:
+  """Chats with a newly created or revised open request not yet shown.
+
+  At boot these include revisions interrupted before the terminal show step;
+  recovery must show them before the owner can submit the current revision.
+  """
+  rows = (
+    db.query(models.OwnerInputRequest.chat_id)
+    .join(models.Chat, models.Chat.id == models.OwnerInputRequest.chat_id)
+    .filter(
+      models.OwnerInputRequest.status == "open",
+      (models.OwnerInputRequest.shown_revision.is_(None) |
+       (models.OwnerInputRequest.shown_revision != models.OwnerInputRequest.revision)),
+      models.Chat.deleted_at.is_(None),
+      models.Chat.pending_question_id.is_(None),
+    )
+    .distinct()
+    .all()
+  )
+  return sorted(chat_id for (chat_id,) in rows)
+
+
 def goal_waits_on_owner_requests(db: Session, chat_id: str, goal_id: str) -> bool:
   """Whether the owner has been shown an open request this Goal waits on.
 
@@ -1330,12 +1384,13 @@ def stage_shown(
   receipt. A turn a Stop already took (``stopped``) brings its wait cancelled.
   """
   new = []
+  projection_changed = False
   for row in open_requests(db, chat.id):
     kind = request_kind(row)
     if kind == RESTART:
       if restart_requirement is None or run is None:
         continue
-      _stage_restart_wait(db, chat.id, row, run, restart_requirement, stopped)
+      projection_changed |= _stage_restart_wait(db, chat.id, row, run, restart_requirement, stopped)
     elif kind == SECRET and db.get(models.SavedSecureInput, row.id) is None:
       consumer = row.spec_json["consumer"]
       # Deliberately enumerate keys: submitted values can never be staged.
@@ -1352,6 +1407,7 @@ def stage_shown(
     new.append(row)
   if new:
     chat.owner_block_run_id = run.id if run is not None else _last_reply_root(db, chat)
+  if new or projection_changed:
     bump_owner_requests_version(db, chat.id)
   return new
 
@@ -1359,7 +1415,7 @@ def stage_shown(
 def _stage_restart_wait(
   db: Session, chat_id: str, row: models.OwnerInputRequest, run: models.ChatRun,
   requirement: dict[str, Any], stopped: bool,
-) -> None:
+) -> bool:
   """Create or refresh the restart request's activation wait.
 
   A ready boot after Restart now resumes the run that showed it, so it can
@@ -1373,7 +1429,8 @@ def _stage_restart_wait(
     wait.chat_id != chat_id or wait.action_approved_at is not None
     or wait.resume_delivered_at is not None or wait.status not in ("armed", "cancelled")
   ):
-    return
+    return False
+  changed = wait is None or wait.condition_json != requirement
   now = now_naive_utc()
   values = dict(
     chat_id=chat_id, created_by_run_id=run.id, root_run_id=run.root_run_id or run.id,
@@ -1394,6 +1451,7 @@ def _stage_restart_wait(
   else:
     for name, value in values.items():
       setattr(wait, name, value)
+  return changed
 
 
 def stage_restart_wait_withdrawn(db: Session, chat_id: str, request_id: str) -> None:
@@ -1468,12 +1526,14 @@ def restart_answer(status: str, *, press: dict[str, Any] | None = None) -> dict[
   text = "Möbius restarted" if status == "activated" else "Restart not confirmed"
   return {"text": text, "status": status, **({
     "pressed": True, **({"recorded_in": press["recorded_in"]} if "recorded_in" in press else {}),
+    **({"block_run_id": press["block_run_id"]} if "block_run_id" in press else {}),
   } if press is not None else {})}
 
 
-def press_answer(recorded_in: str | None) -> dict[str, Any]:
+def press_answer(recorded_in: str | None, *, block_run_id: str | None = None) -> dict[str, Any]:
   """Restart now, pressed: its restart has not happened yet."""
-  return {"text": "Restart now", "status": RESTART_PRESSED, "recorded_in": recorded_in}
+  return {"text": "Restart now", "status": RESTART_PRESSED, "recorded_in": recorded_in,
+          "block_run_id": block_run_id}
 
 
 def _is_answer_record(message: Any) -> bool:
@@ -1574,7 +1634,8 @@ def project_restart_records(db: Session, chat_id: str, messages: list[dict]) -> 
       row = rows.get(str(message["cid"]).removeprefix("activation-result-activation-"))
       if row is not None and places[row.id] is None and not message.get("owner_answers"):
         asked = {"id": row.id, "kind": RESTART, "prompt": row.spec_json.get("prompt"), "options": []}
-        message = {**message, "owner_answers": [_restart_record_item(row, asked)]}
+        message = {**message, **owner_record_fields(row.answer_json.get("block_run_id"),
+          answers=[_restart_record_item(row, asked)])}
     projected.append(message)
   return projected
 

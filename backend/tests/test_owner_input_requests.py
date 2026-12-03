@@ -652,14 +652,14 @@ async def test_answering_a_request_revised_after_it_was_shown_is_refused_whole(
 
   assert response.status_code == 409, response.text
   assert response.json()["detail"]["request_ids"] == [inputs.request_row("release-target").id]
-  # Nothing landed: both requests are open, and the prior shown wording stays
-  # in every tab until the revising turn reaches its show step.
+  # Nothing landed: both requests are open. This out-of-run edit has no
+  # future show step to wait for, so its new wording is already shown.
   with SessionLocal() as session:
     assert {row.key for row in requests.open_requests(session, chat_id)} == {
       "release-target", "tone"}
     assert session.get(models.Chat, chat_id).pending_messages in (None, [])
   target = inputs.entry(inputs.shown(chat_id), "release-target")
-  assert (target["prompt"], target["revision"]) == (CHOICE["prompt"], 1)
+  assert (target["prompt"], target["revision"]) == ("Staging or production, given the freeze?", 2)
 
 
 @pytest.mark.parametrize("item, message", [
@@ -1009,11 +1009,10 @@ def test_a_request_recorded_without_a_goal_belongs_to_the_goal_whose_task_it_blo
     db, chat_id=chat.id, run_id=None, goal_id=None, key="release-target",
     spec=CHOICE, blocks={"tasks": ["deploy"]},
   )
-  # Not shown yet: nothing is handed to the owner.
-  assert requests.goal_waits_on_owner_requests(db, chat.id, "goal-resumed") is False
-  row.shown_revision = row.revision
-  db.commit()
-
+  # With no active run, the request is shown immediately; no future turn
+  # exists whose show step could safely defer it.
+  db.refresh(row)
+  assert row.shown_revision == row.revision
   assert requests.goal_waits_on_owner_requests(db, chat.id, "goal-resumed") is True
   # Naming another Goal's task hands nothing to that Goal.
   assert requests.goal_waits_on_owner_requests(db, chat.id, "goal-other") is False
@@ -1036,11 +1035,8 @@ async def test_another_chats_goal_follows_a_shown_request_by_its_id(
   requests.record_request(db, chat_id=chat_id, run_id=None, goal_id=None,
                           key="release-target", spec=CHOICE)
   request_id = inputs.request_row("release-target").id
-  # Not followable until the owner has been shown it.
-  with pytest.raises(ValueError):
-    stage_wait_for_decision(db, chat_id=waiting_id, run_id="waiting-run",
-                            source_chat_id=chat_id, question_id=request_id)
-  db.rollback()
+  # This fixture has an active run, so an out-of-run creation waits for that
+  # run's end rather than appearing mid-reply.
   await _end_turn(db, chat, monkeypatch, f"input-{chat_id}")
 
   with SessionLocal() as session:
@@ -1057,3 +1053,77 @@ async def test_another_chats_goal_follows_a_shown_request_by_its_id(
     assert dependency.resolved_at is not None
     assert dependency.outcome_json["kind"] == "answered"
     assert dependency.outcome_json["selected_options"] == {request_id: ["1"]}
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["stopped", "failed", "interrupted"])
+async def test_interrupted_revision_shows_current_answerable_wording_at_terminal(
+  client, auth, chat, db, monkeypatch, terminal,
+):
+  from app.chat_writer import FinishRun, get_writer
+  agent = inputs.start_run(db, chat.id, "rt-original")
+  assert inputs.edit(client, chat.id, agent, op="add", key="q", prompt="Old words?").status_code == 200
+  await inputs.complete_turn(chat.id, monkeypatch, "rt-original")
+  agent = inputs.start_run(db, chat.id, "rt-revise")
+  assert inputs.edit(client, chat.id, agent, op="update", key="q", prompt="New words?").status_code == 200
+  get_writer().submit(FinishRun(chat_id=chat.id, run_token="rt-revise",
+                                terminal_status=terminal)).result(timeout=5)
+  with SessionLocal() as session:
+    current = session.get(models.Chat, chat.id)
+    row = requests.open_requests(session, chat.id)[0]
+    visible = requests.owner_requests(session, current)[0]
+    assert visible["revision"] == row.revision == 2
+    assert visible["prompt"] == "New words?"
+    assert current.owner_block_run_id == "rt-revise"
+    assert requests.offered(row, current, 2)
+
+
+def test_outside_run_revision_shows_immediately_when_idle(chat, db):
+  row, _ = requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+                                   key="outside", spec={"prompt": "Before?"})
+  db.refresh(row)
+  assert row.shown_revision == 1
+  row, _ = requests.revise_request(db, chat_id=chat.id, ref="outside",
+                                   spec={"prompt": "After?"}, run_id=None)
+  db.refresh(row)
+  assert row.shown_revision == row.revision == 2
+  assert row.shown_spec_json["prompt"] == "After?"
+
+@pytest.mark.asyncio
+async def test_boot_recovery_shows_revision_left_pending_by_crash(
+  client, chat, db, monkeypatch,
+):
+  from app.startup import _report_unshown_owner_requests
+  from types import SimpleNamespace
+  agent = inputs.start_run(db, chat.id, "rt-boot-original")
+  assert inputs.edit(client, chat.id, agent, op="add", key="q", prompt="Old?").status_code == 200
+  await inputs.complete_turn(chat.id, monkeypatch, "rt-boot-original")
+  agent = inputs.start_run(db, chat.id, "rt-boot-revise")
+  assert inputs.edit(client, chat.id, agent, op="update", key="q", prompt="New?").status_code == 200
+  with SessionLocal() as session:
+    session.get(models.ChatRun, "rt-boot-revise").status = "failed"
+    session.commit()
+  logger = SimpleNamespace(warning=lambda *_args: None)
+  _report_unshown_owner_requests(SimpleNamespace(logger=logger))
+  with SessionLocal() as session:
+    current = session.get(models.Chat, chat.id)
+    row = requests.open_requests(session, chat.id)[0]
+    assert row.shown_revision == 2
+    assert requests.owner_requests(session, current)[0]["prompt"] == "New?"
+    assert current.owner_block_run_id == "rt-boot-revise"
+
+def test_projection_version_changes_with_barring_card(chat, db):
+  row, _ = requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+                                   key="q", spec={"prompt": "Question?"})
+  db.refresh(chat)
+  shown = requests.owner_requests(db, chat)
+  assert shown and row.shown_revision == 1
+  version = chat.owner_requests_version
+  requests.set_pending_question_id(db, chat, "card")
+  db.commit(); db.refresh(chat)
+  assert requests.owner_requests(db, chat) == []
+  assert chat.owner_requests_version > version
+  version = chat.owner_requests_version
+  requests.set_pending_question_id(db, chat, None)
+  db.commit(); db.refresh(chat)
+  assert requests.owner_requests(db, chat) == shown
+  assert chat.owner_requests_version > version

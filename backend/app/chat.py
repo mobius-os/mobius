@@ -4974,7 +4974,7 @@ async def _complete_turn(
   incorporate_activity_delivery = (
     ending_status == "completed" and bool(activity_results)
   )
-  if ending_status == "completed" and we_own_gen and not parked:
+  if we_own_gen and not parked:
     try:
       await _show_open_owner_requests(chat_id, sink, run_gen)
     except Exception:

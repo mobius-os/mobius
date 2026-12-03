@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from app import models, owner_input_requests as requests
+from app import models, owner_input_requests as requests, transcript_rows
 from app.broadcast import create_broadcast, remove_broadcast
 from app.chat_event_sink import ChatEventSink
 from app.database import SessionLocal
@@ -194,6 +194,13 @@ def test_state_transition_table(client, auth, chat, db, run_auth, tmp_path,
       with SessionLocal() as s:
         receipt = s.get(models.SavedSecureInput, row.id)
         assert receipt.status in ('completed', 'cancelled')
+        chat_row = s.get(models.Chat, chat.id)
+        records = [m for m in [*transcript_rows.history(chat_row),
+                               *(chat_row.pending_messages or [])]
+                   if m.get('cid') == f'secure-input:{row.id}']
+        assert len(records) == 1
+        assert records[0]['owner_block_run_id'] == f.asking_run_id(chat)
+        assert 'api_key' not in json.dumps(records[0])
 
 
 def test_stale_batch_refuses_whole_and_still_waits(client, auth, chat, db, run_auth,
