@@ -4506,12 +4506,16 @@ const HOLD_MS = 450;
 const MOVE_TOL_PX = 10;
 function makeImmersive({ appId } = {}) {
 	let hidden = false;
+	let appliedMode = null;
 	const listeners = /* @__PURE__ */ new Set();
 	const holds = /* @__PURE__ */ new WeakMap();
 	const hasParent = typeof window !== "undefined" && window.parent && window.parent !== window;
-	function notify() {
+	function update(nextHidden, nextMode) {
+		if (nextHidden === hidden && nextMode === appliedMode) return;
+		hidden = nextHidden;
+		appliedMode = nextMode;
 		for (const cb of [...listeners]) try {
-			cb(hidden);
+			cb(hidden, appliedMode);
 		} catch (e) {}
 	}
 	if (typeof window !== "undefined" && hasParent) window.addEventListener("message", (e) => {
@@ -4519,27 +4523,28 @@ function makeImmersive({ appId } = {}) {
 		const msg = e.data;
 		if (!msg || msg.type !== "moebius:immersive-state") return;
 		const next = msg.value === true;
-		if (next === hidden) return;
-		hidden = next;
-		notify();
+		const mode = msg.mode === "menu" || msg.mode === "bar" || msg.mode === "full" ? msg.mode : null;
+		update(next, next ? mode : null);
 	});
-	function post(value) {
+	function post(value, menu) {
 		try {
-			window.parent.postMessage({
+			window.parent.postMessage(menu ? {
+				type: "moebius:immersive-menu",
+				value,
+				appId
+			} : {
 				type: "moebius:immersive",
-				value: !!value,
+				value,
 				mode: "bar",
 				appId
 			}, "*");
 		} catch (e) {}
 	}
-	function set(nextHidden) {
+	function set(nextHidden, options) {
 		const v = !!nextHidden;
-		if (v !== hidden) {
-			hidden = v;
-			notify();
-		}
-		if (hasParent) post(v);
+		const menu = v && options?.mode === "menu";
+		if (!menu && v !== hidden) update(v, null);
+		if (hasParent) post(v, menu);
 		return hidden;
 	}
 	function toggle() {
@@ -4549,7 +4554,7 @@ function makeImmersive({ appId } = {}) {
 		if (typeof cb !== "function") return () => {};
 		listeners.add(cb);
 		try {
-			cb(hidden);
+			cb(hidden, appliedMode);
 		} catch (e) {}
 		return () => {
 			listeners.delete(cb);
@@ -5021,6 +5026,7 @@ const runtimeFeatures = Object.freeze({
 	appActivity: true,
 	authoritativeVersionedReads: true,
 	frameVisibility: true,
+	immersiveMenu: true,
 	idleDocument: true,
 	navLocation: true,
 	projects: true
