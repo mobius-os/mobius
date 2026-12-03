@@ -799,7 +799,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         setError('The update waiting to finish could not be verified. Check its status before cancelling.')
         return false
       }
-      await responseBody(await api.platform.cancelUnfinishedUpdate(episode))
+      const response = await api.platform.cancelUnfinishedUpdate(episode)
+      if (!response.ok) await responseBody(response)
+      if (response.status !== 204) {
+        throw new Error('Could not confirm cancellation. Check the update status before trying again.')
+      }
       // The reply proves only this episode was discarded, not what followed
       // it. Retire its controls even if the status refresh is unavailable,
       // and never paint an older in-flight read over the confirmed discard.

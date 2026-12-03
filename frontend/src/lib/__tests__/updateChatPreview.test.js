@@ -303,7 +303,7 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     holdCancel: () => {
       let release
       holdCancel = new Promise(resolve => { release = resolve })
-      return () => release(reply({}, 204))
+      return (response = reply({}, 204)) => release(response)
     },
     holdStatus: () => {
       let release
@@ -341,6 +341,29 @@ test('an acknowledged Cancel retires the exact controls during a status outage',
   assert.equal(button('Cancel update'), undefined)
   assert.equal(button('Restart to finish'), undefined)
 })
+
+for (const status of [200, 202]) {
+  test(`Cancel does not retire the preparation on an unexpected HTTP ${status}`, async () => {
+    const episode = 'a'.repeat(64)
+    const { button, calls, holdCancel, holdStatus, update } = controllerFixture(preparedRestartStatus(episode))
+    await act(async () => {})
+    const finishCancel = holdCancel()
+    const failRead = holdStatus()
+    let cancel
+    await act(async () => {
+      cancel = update().cancel(episode)
+      finishCancel(status === 200
+        ? new Response('<html>Unexpected page</html>', { status, headers: { 'Content-Type': 'text/html' } })
+        : reply({}, status))
+      failRead({}, 503)
+      assert.equal(await cancel, false)
+    })
+    assert.equal(update().platform.unfinished_update.cancel_episode, episode)
+    assert.ok(button('Cancel update'))
+    assert.ok(button('Restart to finish'))
+    assert.equal(calls.filter(path => path.startsWith('/platform/unfinished-update?')).length, 1)
+  })
+}
 
 test('an older Cancel acknowledgment cannot remove a newer observed preparation', async () => {
   const selected = preparedRestartStatus('a'.repeat(64))
