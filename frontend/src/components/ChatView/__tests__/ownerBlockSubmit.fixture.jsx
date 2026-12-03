@@ -49,11 +49,6 @@ const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt:
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
 const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, prompt: 'What should the announcement be called?', options: [] }
-messages.find(message => message.id === 'a-ask').blocks.push(...[publish, tone, title].map(request => ({
-  type: 'tool', tool: 'mcp__mobius_control__owner_input', tool_use_id: `ask-${request.key}`, status: 'done',
-  input: JSON.stringify({ op: 'add', key: request.key, kind: request.kind, prompt: request.prompt, options: request.options }),
-  output: JSON.stringify({ result: 'created', key: request.key }),
-})))
 let open = [publish, tone, title]
 let running = false
 
