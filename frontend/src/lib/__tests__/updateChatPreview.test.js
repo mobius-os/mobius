@@ -119,7 +119,7 @@ function resolverFixtureStatus(status) {
   const unfinished = status.unfinished_update || { stage: 'resolve', action: 'restart', target_sha: status.checked_target_sha || reviewedTarget }
   return { ...status, unfinished_update: { resolver_episode: 'd'.repeat(64), resolver_target_sha: unfinished.target_sha, ...unfinished } }
 }
-function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, lostApplyPlan = 'lost', applyAdmissionRefusal = false, chooseResolverAgent = async () => ({ model: 'example-model' }), missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false, finishRefusal = null } = {}) {
+function controllerFixture(initialPlatform, { activation = { level: 'live', required_actions: [] }, lostApply = false, lostApplyPlan = 'lost', applyAdmissionRefusal = false, chooseResolverAgent = async () => ({ model: 'example-model' }), missingResolverReply = false, previewTarget = null, overlaps = false, conflictApply = false, rollbackApply = false, finishRefusal = null } = {}) {
   let platform = { checked_target_sha: reviewedTarget, ...initialPlatform }
   let rebuild = { state: 'idle' }
   let holdStatus
@@ -201,6 +201,11 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
       if (applyAdmissionRefusal) return reply({ detail: {
         code: 'controller_unavailable', message: 'Deployment status is unavailable.', apply_not_started: true,
       } }, 503)
+      if (rollbackApply) {
+        const { target_sha } = JSON.parse(options.body)
+        platform = { ...platform, state: 'rolled_back', rollback_target_sha: target_sha }
+        return reply({ state: 'rolled_back', upstream_commit: target_sha, error: 'The previous source was restored.' })
+      }
       if (conflictApply) {
         platform = { ...platform, state: 'conflict' }
         return reply({ state: 'conflict', upstream_commit: reviewedTarget, conflict_paths: ['overlap.js'],
@@ -712,6 +717,32 @@ for (const surface of ['review', 'card']) {
     assert.ok(button(surface === 'review' ? 'Fix with an agent' : 'Ask Möbius'))
   })
 }
+
+test('rechecking a rolled-back review never grants repair authority for another release', async () => {
+  const { update, view, button, setPlatform, repairRequests, sentRepairs } = controllerFixture({
+    state: 'available', available: true, checked_target_sha: reviewedTarget,
+  }, { rollbackApply: true })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  click(button('Apply update'))
+  await act(async () => {})
+  assert.match(view.container.querySelector('[role="dialog"]').textContent, /Update rolled back/)
+  assert.ok(button('Fix with an agent'))
+  setPlatform({ state: 'available', available: true, checked_target_sha: 'c'.repeat(40) })
+  await act(async () => { await update().refreshUpdateStatus() })
+  click(button('Recheck status'))
+  await act(async () => {})
+  assert.match(view.container.querySelector('[role="dialog"]').textContent, /A different release is now available/)
+  assert.equal(button('Fix with an agent'), undefined)
+  assert.equal(button('Apply update'), undefined)
+  assert.equal(repairRequests.size, 0)
+  assert.equal(sentRepairs.size, 0)
+  click(button('Back to Updates'))
+  click(button('Review update'))
+  await act(async () => {})
+  assert.ok(button('Apply update'), 'the different release has its own new review')
+})
 
 test('an older host-maintenance review cannot start a repair after the release completes', async () => {
   const { update, button, calls, setPlatform, repairRequests, sentRepairs } = controllerFixture({

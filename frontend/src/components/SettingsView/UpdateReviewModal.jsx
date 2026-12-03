@@ -54,6 +54,9 @@ export default function UpdateReviewModal({
   const [preview, setPreview] = useState(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
+  const [reviewSuperseded, setReviewSuperseded] = useState(false)
+  const reviewedTarget = useRef(null)
+  const previewRead = useRef(0)
   const [resultState, setResultState] = useState('')
   const [appliedResolver, setAppliedResolver] = useState(null)
   const [parking, setParking] = useState(false)
@@ -72,6 +75,8 @@ export default function UpdateReviewModal({
   const applyElapsed = useElapsedWhile(applying)
 
   const loadPreview = useCallback(async () => {
+    const read = ++previewRead.current
+    const current = () => read === previewRead.current && mountedRef.current
     const selectedRepairStage = captureReviewStage?.()
     setLoading(true); setLoadError(''); setPreview(null); onRefreshReview?.()
     try {
@@ -84,9 +89,20 @@ export default function UpdateReviewModal({
       if (typeof body?.actionable !== 'boolean' || !Array.isArray(body?.activation?.required_actions)) {
         throw new Error('The server has not loaded these update controls yet. Close this review and use Restart server in Settings.')
       }
+      if (!current()) return
+      // Refreshing can update evidence for the same release, not substitute a
+      // newer one beneath this dialog's existing result or confirmation.
+      if (reviewedTarget.current && body.target_sha !== reviewedTarget.current) {
+        setReviewSuperseded(true)
+        return
+      }
+      reviewedTarget.current = body.target_sha || null
       setPreview({ ...body, selectedRepairStage })
-    } catch (error) { setLoadError(error.message || 'Couldn’t verify this update.') }
-    finally { setLoading(false) }
+    } catch (error) {
+      if (current()) setLoadError(error.message || 'Couldn’t verify this update.')
+    } finally {
+      if (current()) setLoading(false)
+    }
   }, [intent, onRefreshReview, captureReviewStage])
   useEffect(() => { loadPreview() }, [loadPreview])
 
@@ -166,7 +182,7 @@ export default function UpdateReviewModal({
   const progressLabel = observing ? 'Confirming the request. No second update will be sent…' : rebuilding ? 'Starting the reviewed system update…'
     : `${phaseLabel} ${elapsedLabel(applyElapsed)}`
   const needsRestart = activation?.level === 'server_restart'
-  const hasVerifiedReview = !!preview && !loading && !loadError
+  const hasVerifiedReview = !!preview && !loading && !loadError && !reviewSuperseded
   const repairReason = hasVerifiedReview && (
     (resultState === 'conflict' || nothingToApply) ? null : platformUpdateRepairReason({
       preview, platform: { ...platform, state: resultState || platform?.state }, error: applyError, errorCode: applyErrorCode,
@@ -177,17 +193,17 @@ export default function UpdateReviewModal({
     // still settling its phase. Wait for the action to become enabled before
     // moving focus; otherwise focusing a disabled button is a no-op and the
     // pane loses its recovery affordance.
-    if (applyAttemptedRef.current && !busy && (resultState || repairReason)) {
+    if (!busy && (reviewSuperseded || (applyAttemptedRef.current && (resultState || repairReason)))) {
       resultActionRef.current?.focus({ preventScroll: true })
     }
-  }, [busy, repairReason, resultState])
+  }, [busy, repairReason, resultState, reviewSuperseded])
 
   return (
     <div className="urm__overlay" role="presentation" onClick={requestClose}>
       <div ref={dialogRef} className="urm" role="dialog" aria-modal="false" aria-labelledby="urm-title"
         tabIndex={-1} onClick={event => event.stopPropagation()}>
         <div className="urm__head">
-          <h2 id="urm-title" className="urm__title">{hasResult
+          <h2 id="urm-title" className="urm__title">{reviewSuperseded ? 'Review changed' : hasResult
             ? (resultState === 'conflict' ? 'Update not applied' : 'Update rolled back')
             : finish ? 'Finish update' : 'Review update'}</h2>
           <button ref={closeRef} type="button" className="urm__close" onClick={requestClose} aria-label="Close" disabled={inFlight}>
@@ -195,7 +211,9 @@ export default function UpdateReviewModal({
           </button>
         </div>
         <div className="urm__body">
-          {blockedByRecovery ? (
+          {reviewSuperseded ? (
+            <p className="urm__notice" role="status">A different release is now available. Return to Updates to review it separately.</p>
+          ) : blockedByRecovery ? (
             <p className="urm__notice" role="status">A previous container replacement needs recovery. Return to Updates and choose Ask Möbius there before continuing with this review.</p>
           ) : hasResult ? (
             <div className="urm__notice" role="status">
@@ -265,7 +283,7 @@ export default function UpdateReviewModal({
           ? <details><summary>Failure details</summary><p>{applyError}</p></details>
           : <Alert color="danger" variant="soft" description={applyError} />}</div>}
         <div className="urm__foot">
-          {blockedByRecovery ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={inFlight}>Back to Updates</button> : <>
+          {reviewSuperseded || blockedByRecovery ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={inFlight}>Back to Updates</button> : <>
           {parkNeedsRecheck ? <button type="button" className="settings__btn settings__btn--sm settings__btn--outline"
             onClick={recheckRepairStatus} disabled={inFlight}>Recheck status</button> : <>
             {!nothingToApply && <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={requestClose} disabled={inFlight}>{observing ? 'Keep working' : 'Not now'}</button>}
