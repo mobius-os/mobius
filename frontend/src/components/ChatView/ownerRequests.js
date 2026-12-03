@@ -573,8 +573,8 @@ export function withTraces(rows, traces) {
 }
 
 /**
- * Where each answer record is drawn (index of the row it follows), for the
- * An answer record carries the asking run of its block. Its saved position
+ * Where each answer record is drawn (index of the row it follows). A record
+ * carries the asking run of its block. Its saved position
  * is the fallback for older records or when that reply is outside this page.
  */
 export function recordPlaces(messages, { rootOf }) {
