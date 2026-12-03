@@ -3206,6 +3206,8 @@ def publish_owner_requests_changed(chat_id: str) -> None:
       return
     requests = owner_requests(read_db, chat)
     pending = chat.pending_question_id
+    block_run_id = chat.owner_block_run_id
+    requests_version = chat.owner_requests_version
   if pending is None:
     publish_owner_input_changed(chat_id, "question" if requests else None)
   get_system_broadcast().publish({
@@ -3218,7 +3220,9 @@ def publish_owner_requests_changed(chat_id: str) -> None:
     return
   # `hidden`: the list is empty only because a barring card is pending, so a
   # view keeps what it holds for those requests until they return.
-  event = {"type": "owner_requests_changed", "requests": requests, "hidden": pending is not None}
+  event = {"type": "owner_requests_changed", "requests": requests,
+           "block_run_id": block_run_id, "requests_version": requests_version,
+           "hidden": pending is not None}
   sink = get_active_sink(chat_id)
   if sink is not None:
     sink.publish(event)

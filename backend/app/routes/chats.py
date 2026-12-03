@@ -1033,6 +1033,8 @@ def _chat_detail_response(
     # The open requests the owner has been shown, as the block draws them.
     # They never lock the composer or park a turn, unlike a barring card.
     "owner_requests": owner_requests(db, chat),
+    "owner_block_run_id": chat.owner_block_run_id,
+    "owner_requests_version": chat.owner_requests_version,
     "session_id": chat.session_id if expose_session else None,
     "provider": provider,
     "created_by_app_id": chat.created_by_app_id,
@@ -2191,6 +2193,8 @@ def get_chat_runtime(
       models.Chat.pending_revision,
       models.Chat.pending_question_id,
       models.Chat.active_assistant_message_id,
+      models.Chat.owner_block_run_id,
+      models.Chat.owner_requests_version,
       models.Chat.updated_at,
     ),
   )
@@ -2218,6 +2222,8 @@ def get_chat_runtime(
     # The open requests the owner has been shown, as the block draws them.
     # They never lock the composer or park a turn, unlike a barring card.
     "owner_requests": owner_requests(db, chat),
+    "owner_block_run_id": chat.owner_block_run_id,
+    "owner_requests_version": chat.owner_requests_version,
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,
     "waits": [
       serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)

@@ -137,7 +137,7 @@ def test_state_transition_table(client, auth, chat, db, run_auth, tmp_path,
     assert before.shown_revision is None
   if state == 'reworded':
     assert before.shown_revision == old_revision != before.revision
-    assert f.shown(chat.id)[0]['revision'] == before.revision
+    assert f.shown(chat.id)[0]['revision'] == old_revision
   if state == 'hidden':
     assert f.shown(chat.id) == []
   if state in ('answered', 'withdrawn'):
@@ -204,7 +204,7 @@ def test_stale_batch_refuses_whole_and_still_waits(client, auth, chat, db, run_a
   before = f.request_row('first')
   assert f.edit(client, chat.id, run_auth, op='update', key='first',
                 prompt='First, revised?').status_code == 200
-  assert f.shown(chat.id)[0]['revision'] == before.revision + 1
+  assert f.shown(chat.id)[0]['revision'] == before.revision
   with SessionLocal() as s:
     assert chat.id in requests.waiting_chat_ids(s, [chat.id])
   refused = f.answer(client, auth, chat.id,

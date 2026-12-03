@@ -450,8 +450,7 @@ def record_request(
   require_can_add(db, chat_id, normalized)
   row = models.OwnerInputRequest(
     id=str(uuid.uuid4()), chat_id=chat_id, goal_id=goal_id,
-    created_by_run_id=run_id, last_asked_run_id=run_id,
-    last_asked_at=now_naive_utc(), key=key, revision=1,
+    created_by_run_id=run_id, key=key, revision=1,
     spec_json=normalized, blocks_json=normalized_blocks, status="open",
   )
   db.add(row)
@@ -493,8 +492,7 @@ def revise_request(
     if spec != row.spec_json:
       _require_not_consuming(db, row, chat_id)
       _require_distinct_prompt(db, row.chat_id, spec, except_id=row.id)
-      values.update(spec_json=spec, revision=row.revision + 1,
-                    last_asked_run_id=run_id, last_asked_at=now_naive_utc())
+      values.update(spec_json=spec, revision=row.revision + 1)
     if blocks is not None:
       normalized_blocks = normalize_blocks(blocks, task_ids=task_ids)
       if normalized_blocks != (row.blocks_json or {}):
@@ -551,6 +549,9 @@ def _edit_open(
     ).update(values, synchronize_session=False)
     if written == 1:
       after = stage_after(row) if stage_after is not None else None
+      if values.get("status") in ("withdrawn", "answered"):
+        bump_owner_requests_version(db, chat_id)
+        _stage_unanswered_record(db, chat_id, row)
       db.commit()
       db.refresh(row)
       return row, True, after
@@ -560,6 +561,35 @@ def _edit_open(
     f"{row.key!r} changed while this edit was applied (now {current.status}, "
     f"revision {current.revision}); list it and edit again if it still matters"
   )
+
+
+def _stage_unanswered_record(db: Session, chat_id: str, row: models.OwnerInputRequest) -> None:
+  """Keep a shown request's non-owner closure as a durable, safe trace."""
+  if row.shown_revision is None:
+    return
+  from app import transcript_rows
+
+  chat = db.get(models.Chat, chat_id)
+  if chat is None:
+    return
+  block_run_id = db.query(models.Chat.owner_block_run_id).filter(models.Chat.id == chat_id).scalar()
+  record: dict[str, Any] = {
+    "role": "user", "hidden": True, "kind": "continuation",
+    "continuation_reason": "owner_request_closed",
+    "cid": f"owner-request-closed:{row.id}",
+    "ts": int(now_naive_utc().timestamp() * 1000), "content": "",
+    "owner_answers": [], "owner_unanswered": [asked_entry(_entry(row, None, None))],
+  }
+  if block_run_id:
+    record["owner_block_run_id"] = block_run_id
+  transcript_rows.append(db, chat, record)
+
+
+def bump_owner_requests_version(db: Session, chat_id: str) -> None:
+  """Advance the chat's projection clock in the caller's transaction."""
+  db.query(models.Chat).filter(models.Chat.id == chat_id).update({
+    models.Chat.owner_requests_version: models.Chat.owner_requests_version + 1,
+  }, synchronize_session=False)
 
 
 def withdraw(
@@ -652,6 +682,8 @@ def stage_approvals_withdrawn(
     db.refresh(row)
     if written == 1:
       stage_decision_closed(db, row)
+      bump_owner_requests_version(db, chat_id)
+      _stage_unanswered_record(db, chat_id, row)
       # Whoever settled the claim (another chat, a Goal, finish_work) commits
       # it; the owner's view hears of the withdrawal after that commit.
       db.info.setdefault(_WITHDRAWN_CHATS, set()).add(chat_id)
@@ -1216,10 +1248,12 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
            wait: models.ChatWait | None) -> dict[str, Any]:
   from app.owner_input_cards import restart_prompt
 
-  spec = row.spec_json
+  spec = row.shown_spec_json or row.spec_json
   kind = request_kind(spec)
-  entry: dict[str, Any] = {"id": row.id, "key": row.key, "kind": kind, "revision": row.revision,
-                            "asked_run_id": row.last_asked_run_id}
+  entry: dict[str, Any] = {
+    "id": row.id, "key": row.key, "kind": kind,
+    "revision": row.shown_revision if row.shown_revision is not None else row.revision,
+  }
   if kind == SECRET:
     secure = spec["secure_input"]
     return {**entry, "prompt": secure["title"],
@@ -1258,6 +1292,7 @@ def offered(row: models.OwnerInputRequest | None, chat: models.Chat | None,
   return (row is not None and chat is not None and row.chat_id == chat.id
           and row.status == "open" and row.shown_revision is not None
           and isinstance(revision, int) and row.revision == revision
+          and row.shown_revision == revision
           and chat.pending_question_id is None)
 
 
@@ -1267,6 +1302,18 @@ RESTART_WAIT_KIND = "platform_activation"
 def restart_wait_id(request_id: str) -> str:
   """The one activation wait an open restart request ever has."""
   return f"activation-{request_id}"
+
+
+def _last_reply_root(db: Session, chat: models.Chat) -> str | None:
+  """Outside a run, anchor at the latest durable assistant reply if known."""
+  from app import transcript_rows
+  from app.chat_message_identity import assistant_message_run_id
+
+  for index in range(transcript_rows.count(db, chat) - 1, -1, -1):
+    message = transcript_rows.at(db, chat, index)
+    if isinstance(message, dict) and message.get("role") == "assistant":
+      return assistant_message_run_id(message.get("id"))
+  return None
 
 
 def stage_shown(
@@ -1301,7 +1348,11 @@ def stage_shown(
     if row.shown_revision is None and kind in (QUESTION, APPROVAL):
       _stage_decision_shown(db, chat, row)
     row.shown_revision = row.revision
+    row.shown_spec_json = row.spec_json
     new.append(row)
+  if new:
+    chat.owner_block_run_id = run.id if run is not None else _last_reply_root(db, chat)
+    bump_owner_requests_version(db, chat.id)
   return new
 
 
@@ -1394,6 +1445,7 @@ def stage_answered(
   if written != 1:
     return False
   stage_decision_closed(db, row)
+  bump_owner_requests_version(db, row.chat_id)
   return True
 
 
@@ -1426,7 +1478,7 @@ def press_answer(recorded_in: str | None) -> dict[str, Any]:
 
 def _is_answer_record(message: Any) -> bool:
   return (isinstance(message, dict) and bool(message.get("hidden"))
-          and isinstance(message.get("owner_answers"), list) and bool(message["owner_answers"]))
+          and (bool(message.get("owner_answers")) or bool(message.get("owner_unanswered"))))
 
 
 def _lists_unanswered(message: Any, request_id: str) -> bool:

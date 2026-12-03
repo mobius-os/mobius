@@ -61,8 +61,8 @@ def test_re_adding_an_open_key_revises_it_instead_of_duplicating(client, chat, r
   assert revised["open"][0]["revision"] == 2
   with SessionLocal() as session:
     row = session.get(models.OwnerInputRequest, first["open"][0]["id"])
-    assert row.last_asked_run_id == f"input-{chat.id}"
-    assert row.last_asked_at is not None
+    assert row.created_by_run_id == f"input-{chat.id}"
+    assert row.shown_spec_json is None
 
 
 def test_changing_only_what_a_request_blocks_keeps_its_revision(client, chat, run_auth):
@@ -87,20 +87,33 @@ def test_update_states_only_the_change_and_keeps_the_rest(client, chat, run_auth
   assert updated["revision"] == 2
 
 
-def test_material_revision_moves_asking_run_but_bookkeeping_does_not(client, chat, db, run_auth):
+def test_material_revision_stays_unshown_until_the_server_show_step(client, chat, db, run_auth):
   first = inputs.edit(client, chat.id, run_auth, op="add", key="release-target", **CHOICE).json()["open"][0]
+  run = db.get(models.ChatRun, f"input-{chat.id}")
+  requests.stage_shown(db, chat, run=run, restart_requirement=None, stopped=False)
+  db.commit()
+  before = requests.owner_requests(db, chat)[0]
+  assert before["prompt"] == CHOICE["prompt"]
+  assert chat.owner_block_run_id == run.id
   row, result = requests.revise_request(
     db, chat_id=chat.id, ref="release-target", spec={"prompt": "Which target now?"},
     run_id="rt-later",
   )
-  assert result == "revised" and row.last_asked_run_id == "rt-later"
-  asked_at = row.last_asked_at
+  assert result == "revised" and row.revision == 2
+  db.refresh(chat)
+  assert chat.owner_block_run_id == run.id
+  assert requests.owner_requests(db, chat)[0] == before
+  row, result = requests.revise_request(
+    db, chat_id=chat.id, ref="release-target", spec={"prompt": "Which target precisely?"},
+    run_id="rt-later",
+  )
+  assert result == "revised" and row.revision == 3
   row, result = requests.revise_request(
     db, chat_id=chat.id, ref="release-target", blocks={"work": "Now deploy"},
     run_id="rt-bookkeeping",
   )
-  assert result == "revised" and row.last_asked_run_id == "rt-later"
-  assert row.last_asked_at == asked_at
+  assert result == "revised" and row.revision == 3
+  assert requests.owner_requests(db, chat)[0] == before
   assert row.id == first["id"]
 
 
@@ -418,7 +431,7 @@ async def test_answering_some_requests_leaves_the_rest_answerable_now_and_again(
       "selected": ["Staging"], "chosen": ["0"], "asked": asked_choice}],
   ], key=str)
   typed = next(m for m in carried if m["owner_answers"][0]["key"] == "tone")
-  assert all("owner_block_run_id" not in m for m in carried), "legacy requests without a run stay saved"
+  assert all(m["owner_block_run_id"] == f"input-{chat.id}" for m in carried), "both answers keep the one block anchor"
   assert "Wrote (their own words, not a choice):\n  > Casual" in typed["content"]
   # The first answer left the rest of its block open: kept, folded, with it.
   picked = next(m for m in carried if m["owner_answers"][0]["key"] == "release-target")
@@ -436,13 +449,130 @@ async def test_idle_answer_keeps_the_asking_run_on_its_own_record(
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
   with SessionLocal() as session:
     shown = requests.owner_requests(session, session.get(models.Chat, chat_id))
-  assert shown[0]["asked_run_id"] == f"input-{chat.id}"
+  with SessionLocal() as session:
+    assert session.get(models.Chat, chat_id).owner_block_run_id == f"input-{chat.id}"
   answer = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Casual"))
   assert answer.status_code == 202
   with SessionLocal() as session:
     row = session.get(models.Chat, chat_id)
     records = [msg for msg in [*inputs.transcript(chat_id)[1], *(row.pending_messages or [])]
                if msg.get("owner_answers")]
+  assert len(records) == 1 and records[0]["owner_block_run_id"] == f"input-{chat.id}"
+
+
+@pytest.mark.asyncio
+async def test_mixed_asking_runs_use_the_latest_open_request_for_a_partial_answer(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone",
+                     prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert inputs.start_turn(chat_id, "rt-later")
+  with SessionLocal() as session:
+    later_auth = inputs.agent_auth(session, chat_id, "rt-later")
+  assert inputs.edit(client, chat_id, later_auth, op="add", key="publish",
+                     prompt="Publish now?").status_code == 200
+  await inputs.complete_turn(chat_id, monkeypatch, "rt-later")
+  with SessionLocal() as session:
+    shown = requests.owner_requests(session, session.get(models.Chat, chat_id))
+  assert {entry["key"] for entry in shown} == {"tone", "publish"}
+  with SessionLocal() as session:
+    assert session.get(models.Chat, chat_id).owner_block_run_id == "rt-later"
+  assert inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain")).status_code == 202
+  with SessionLocal() as session:
+    row = session.get(models.Chat, chat_id)
+    records = [msg for msg in [*inputs.transcript(chat_id)[1], *(row.pending_messages or [])]
+               if msg.get("owner_answers")]
+  assert len(records) == 1 and records[0]["owner_block_run_id"] == "rt-later"
+
+
+@pytest.mark.asyncio
+async def test_mixed_requests_revise_older_then_answer_newer_and_older_at_one_anchor(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone",
+                     prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert inputs.start_turn(chat_id, "rt-b")
+  with SessionLocal() as session:
+    b_auth = inputs.agent_auth(session, chat_id, "rt-b")
+  assert inputs.edit(client, chat_id, b_auth, op="add", key="publish",
+                     prompt="Publish now?").status_code == 200
+  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
+  assert inputs.start_turn(chat_id, "rt-c")
+  with SessionLocal() as session:
+    c_auth = inputs.agent_auth(session, chat_id, "rt-c")
+  assert inputs.edit(client, chat_id, c_auth, op="update", key="tone",
+                     prompt="How formal for the announcement?").status_code == 200
+  with SessionLocal() as session:
+    current = session.get(models.Chat, chat_id)
+    shown = requests.owner_requests(session, current)
+    assert current.owner_block_run_id == "rt-b"
+    assert inputs.entry(shown, "tone")["prompt"] == "How formal?"
+  await inputs.complete_turn(chat_id, monkeypatch, "rt-c")
+  with SessionLocal() as session:
+    current = session.get(models.Chat, chat_id)
+    shown = requests.owner_requests(session, current)
+    assert current.owner_block_run_id == "rt-c"
+    assert inputs.entry(shown, "tone")["prompt"] == "How formal for the announcement?"
+  assert inputs.answer(client, auth, chat_id, inputs.item("publish", text="Later")).status_code == 202
+  assert inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain")).status_code == 202
+  with SessionLocal() as session:
+    current = session.get(models.Chat, chat_id)
+    records = [msg for msg in [*inputs.transcript(chat_id)[1], *(current.pending_messages or [])]
+               if msg.get("owner_answers")]
+  assert [record["owner_answers"][0]["key"] for record in records] == ["publish", "tone"]
+  assert [record["owner_block_run_id"] for record in records] == ["rt-c", "rt-c"]
+
+
+@pytest.mark.asyncio
+async def test_unshown_revision_cannot_be_answered_during_rewording_run(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  from app import chat as chat_mod
+  from app.routes import chats_stream
+
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone",
+                     prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert inputs.start_turn(chat_id, "rt-reword")
+  with SessionLocal() as session:
+    reword_auth = inputs.agent_auth(session, chat_id, "rt-reword")
+  assert inputs.edit(client, chat_id, reword_auth, op="update", key="tone",
+                     prompt="How formal and for whom?").status_code == 200
+  with SessionLocal() as session:
+    [entry] = requests.owner_requests(session, session.get(models.Chat, chat_id))
+  assert entry["prompt"] == "How formal?" and entry["revision"] == 1
+  monkeypatch.setattr(chats_stream, "is_chat_running", lambda _id: True)
+  monkeypatch.setattr(chat_mod, "is_chat_running", lambda _id: True)
+  assert inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain")).status_code == 409
+  with SessionLocal() as session:
+    row = session.get(models.Chat, chat_id)
+    records = [msg for msg in row.pending_messages or [] if msg.get("owner_answers")]
+  assert not records and row.owner_block_run_id == f"input-{chat.id}"
+
+
+@pytest.mark.asyncio
+async def test_new_request_from_running_run_does_not_take_hidden_block_anchor(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  from app import chat as chat_mod
+  from app.routes import chats_stream
+
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone",
+                     prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert inputs.start_turn(chat_id, "rt-new")
+  with SessionLocal() as session:
+    new_auth = inputs.agent_auth(session, chat_id, "rt-new")
+  assert inputs.edit(client, chat_id, new_auth, op="add", key="publish",
+                     prompt="Publish now?").status_code == 200
+  monkeypatch.setattr(chats_stream, "is_chat_running", lambda _id: True)
+  monkeypatch.setattr(chat_mod, "is_chat_running", lambda _id: True)
+  assert inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain")).status_code == 202
+  with SessionLocal() as session:
+    row = session.get(models.Chat, chat_id)
+    records = [msg for msg in row.pending_messages or [] if msg.get("owner_answers")]
   assert len(records) == 1 and records[0]["owner_block_run_id"] == f"input-{chat.id}"
 
 
@@ -522,14 +652,14 @@ async def test_answering_a_request_revised_after_it_was_shown_is_refused_whole(
 
   assert response.status_code == 409, response.text
   assert response.json()["detail"]["request_ids"] == [inputs.request_row("release-target").id]
-  # Nothing landed: both requests are open, and the reword is what is shown.
+  # Nothing landed: both requests are open, and the prior shown wording stays
+  # in every tab until the revising turn reaches its show step.
   with SessionLocal() as session:
     assert {row.key for row in requests.open_requests(session, chat_id)} == {
       "release-target", "tone"}
     assert session.get(models.Chat, chat_id).pending_messages in (None, [])
   target = inputs.entry(inputs.shown(chat_id), "release-target")
-  assert (target["prompt"], target["revision"]) == (
-    "Staging or production, given the freeze?", 2)
+  assert (target["prompt"], target["revision"]) == (CHOICE["prompt"], 1)
 
 
 @pytest.mark.parametrize("item, message", [
@@ -589,7 +719,11 @@ async def test_a_barring_card_hides_the_requests_until_it_settles(
     chat_mod.publish_owner_requests_changed(chat_id)
   finally:
     remove_broadcast(chat_id)
-  assert told == [{"type": "owner_requests_changed", "requests": [], "hidden": True}]
+  assert len(told) == 1
+  assert {key: told[0][key] for key in ("type", "requests", "block_run_id", "hidden")} == {
+    "type": "owner_requests_changed", "requests": [],
+    "block_run_id": f"input-{chat.id}", "hidden": True}
+  assert told[0]["requests_version"] >= 1
 
 
 @pytest.mark.asyncio
@@ -649,6 +783,31 @@ async def test_shown_requests_read_as_waiting_for_the_owner_only_while_idle(
   assert questions.owner_waiting(None, True, running=False) is True
   assert questions.owner_waiting(None, True, running=True) is False
   assert questions.owner_waiting("barring", False, running=True) is True
+
+
+@pytest.mark.asyncio
+async def test_closing_a_shown_request_without_owner_answer_saves_one_reloadable_trace(
+  client, auth, chat, db, run_auth, monkeypatch,
+):
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone",
+                     prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  before_version = client.get(f"/api/chats/{chat_id}/runtime", headers=auth).json()["owner_requests_version"]
+  assert inputs.start_turn(chat_id, "rt-close")
+  with SessionLocal() as session:
+    close_auth = inputs.agent_auth(session, chat_id, "rt-close")
+  assert inputs.edit(client, chat_id, close_auth, op="withdraw", key="tone",
+                     reason="The style guide settled it.").status_code == 200
+  detail = client.get(f"/api/chats/{chat_id}", headers=auth).json()
+  traces = [msg for msg in detail["messages"] if msg.get("continuation_reason") == "owner_request_closed"]
+  assert len(traces) == 1
+  assert traces[0]["owner_answers"] == []
+  assert traces[0]["owner_unanswered"][0]["prompt"] == "How formal?"
+  assert traces[0]["owner_block_run_id"] == f"input-{chat.id}"
+  assert detail["owner_requests"] == []
+  assert detail["owner_requests_version"] > before_version
+  again = client.get(f"/api/chats/{chat_id}", headers=auth).json()
+  assert [msg for msg in again["messages"] if msg.get("continuation_reason") == "owner_request_closed"] == traces
 
 
 @pytest.mark.asyncio

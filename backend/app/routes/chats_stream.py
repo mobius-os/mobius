@@ -2346,6 +2346,8 @@ async def answer_owner_requests(
     "answer_turn": "none" if result.get("duplicate") else "new" if started else "queued",
     "message": started or result["stored"],
     "requests": _owner_requests_now(db, chat_id),
+    "block_run_id": db.get(models.Chat, chat_id).owner_block_run_id,
+    "requests_version": db.get(models.Chat, chat_id).owner_requests_version,
   })
 
 
@@ -2402,6 +2404,8 @@ async def press_restart_request(
     background = BackgroundTask(execute_restart)
   return JSONResponse(status_code=202, content={
     "status": result["status"], "requests": _owner_requests_now(db, chat_id),
+    "block_run_id": db.get(models.Chat, chat_id).owner_block_run_id,
+    "requests_version": db.get(models.Chat, chat_id).owner_requests_version,
   }, background=background)
 
 

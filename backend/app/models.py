@@ -241,6 +241,10 @@ class Chat(Base):
   has_messages = Column(
     Boolean, nullable=False, default=False, server_default=false()
   )
+  # One durable location for the chat's aggregate owner-request block.
+  owner_block_run_id = Column(String(64), nullable=True)
+  # Monotone owner-request projection identity for closure confirmation.
+  owner_requests_version = Column(Integer, nullable=False, default=0, server_default=text("0"))
   # A separate COLUMN still rewrites SQLite's entire overflow row on every
   # update. Keep streaming bytes in a separate ROW so saving a small snapshot
   # has constant cost as history grows. The writer still owns both atomically.
@@ -1917,9 +1921,6 @@ class OwnerInputRequest(Base):
   chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), nullable=False)
   goal_id = Column(String(64), nullable=True)
   created_by_run_id = Column(String(64), nullable=True)
-  # The reply group that last materially asked/reworded this revision.
-  last_asked_run_id = Column(String(64), nullable=True)
-  last_asked_at = Column(DateTime, nullable=True)
   key = Column(String(80), nullable=False)
   # Bumps on every material edit; an answer names the revision it was given
   # against so it can never apply to a changed request.
@@ -1939,6 +1940,9 @@ class OwnerInputRequest(Base):
   # open request is on the owner's block from then on; a push goes out only
   # for a revision not yet shown.
   shown_revision = Column(Integer, nullable=True)
+  # The last owner-visible spec. Edits made by a still-running turn do not
+  # replace the panel's wording until stage_shown commits at turn end.
+  shown_spec_json = Column(JSON, nullable=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
 

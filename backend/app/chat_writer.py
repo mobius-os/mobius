@@ -7610,17 +7610,9 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
     files.setdefault(attachment["request_id"], []).append(attachment["name"])
   # The block as the owner was shown it, read before the answers settle it.
   shown = {entry["id"]: asked_entry(entry) for entry in owner_requests(db, chat)}
-  # Freeze the aggregate block's asking reply on the answer record. Do not
-  # rediscover it later from compact transcript tool rows or current requests.
-  asking_rows = db.query(models.OwnerInputRequest).filter(
-    models.OwnerInputRequest.id.in_(shown),
-  ).all() if shown else []
-  asked_latest = max(
-    (row for row in asking_rows if row.last_asked_run_id and row.last_asked_at),
-    key=lambda row: row.last_asked_at, default=None,
-  )
-  if asked_latest is not None:
-    new_msg["owner_block_run_id"] = asked_latest.last_asked_run_id
+  # Freeze the one server-owned aggregate anchor before any answers settle.
+  if chat.owner_block_run_id:
+    new_msg["owner_block_run_id"] = chat.owner_block_run_id
   reports = stage_owner_answers(
     db, chat, cmd.owner_answers, owner=cmd.owner_input, files=files,
   )
