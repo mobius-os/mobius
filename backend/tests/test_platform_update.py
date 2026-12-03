@@ -10767,6 +10767,48 @@ async def test_a_finish_an_older_boot_retired_is_still_this_operation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("old_id", [False, True])
+async def test_bound_finish_returns_an_older_failure_instead_of_running_again(finish_env, old_id):
+  origin, platform = finish_env
+  served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(target, flag["paths"], "current-resolver", flag["overlay"])
+  with pu._reconcile_flock():
+    flag, parked, answer = pu._parked_answer(platform)
+  operation = pu._overlay_finish_id(flag, parked, answer, include_resolver=not old_id)
+  # The old updater never wrote a resolver field. A baked boot can also
+  # retire a current finish without copying that field.
+  pu.UPDATE_PROGRESS_PATH.write_text(json.dumps({
+    "active": False, "error": "Previously stopped.", "phase": "failed",
+    "plan_id": operation, "target_sha": target, "updated_at": time.time(),
+  }))
+  repeat = await pu.finish_platform_overlay_update(
+    target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+  )
+  await _owned_finish()
+  assert repeat["plan_id"] == operation and repeat["phase"] == "failed"
+  assert pu.read_prepared_update() is None and worktree.exists()
+  assert _served_sha(platform) == served
+
+  if old_id:
+    with pytest.raises(pu.PlatformUpdateError, match="cannot prove it belongs"):
+      await pu.finish_platform_overlay_update(
+        target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+        retry_operation_id=operation,
+      )
+    with pytest.raises(pu.PlatformUpdateError, match="cannot prove it belongs"):
+      await _owned_finish()
+  else:
+    # The current ID itself proves ownership, even if the old boot omitted it.
+    retried = await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+      retry_operation_id=operation,
+    )
+    assert retried["plan_id"] == operation
+    assert (await _owned_finish())["result"] == "prepared"
+
+
+@pytest.mark.asyncio
 async def test_a_restaged_answer_is_a_new_operation(finish_env, monkeypatch):
   origin, platform = finish_env
   _served, target, worktree = _park_resolved_line_a_conflict(platform, origin)

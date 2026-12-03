@@ -11,6 +11,7 @@ either cutover.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -455,16 +456,7 @@ def _read_host_queue_record(path: Path) -> tuple[dict, datetime]:
   return value, datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)
 
 
-def _read_host_status() -> dict[str, Any]:
-  # The helper publishes its nonce in status before renaming the inbox
-  # request away. Read them in that order of observation (inbox, then
-  # status): a request we did not see must already be reflected in status.
-  pending = None
-  queued_at = None
-  try:
-    pending, queued_at = _read_host_queue_record(_inbox_dir() / "request.json")
-  except (OSError, ValueError):
-    pass
+def _read_reported_host_status() -> dict[str, Any]:
   try:
     value = json.loads(_status_path().read_text(encoding="utf-8"))
   except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -477,8 +469,29 @@ def _read_host_status() -> dict[str, Any]:
       "controller_invalid_response",
       "The host controller returned unreadable replacement status.",
     )
-  reported_state = _validated_host_state(value)
-  value["state"] = reported_state
+  value["state"] = _validated_host_state(value)
+  return value
+
+
+def _read_host_status() -> dict[str, Any]:
+  # The helper publishes its nonce in status before renaming the inbox
+  # request away. Read them in that order of observation (inbox, then
+  # status): a request we did not see must already be reflected in status.
+  pending = None
+  queued_at = None
+  try:
+    pending, queued_at = _read_host_queue_record(_inbox_dir() / "request.json")
+  except (FileNotFoundError, ValueError):
+    # No request or a file the helper cannot accept.
+    pass
+  except OSError as exc:
+    if exc.errno != errno.ELOOP:  # O_NOFOLLOW proves a final-component symlink
+      raise DeploymentControlError(
+        "controller_unavailable",
+        "The host replacement queue could not be verified.",
+      ) from exc
+  value = _read_reported_host_status()
+  reported_state = value["state"]
   if reported_state not in (_ACTIVE_STATES | _UNRESOLVED_STATES):
     expected = str((pending or {}).get("expected_sha") or "")
     nonce = str((pending or {}).get("nonce") or "") or None
@@ -821,13 +834,11 @@ def _host_request_ended(nonce: str) -> bool:
   if isinstance(pending, dict) and pending.get("nonce") == nonce:
     return False
   try:
-    status = json.loads(_status_path().read_text(encoding="utf-8"))
-  except (OSError, UnicodeError, json.JSONDecodeError):
-    return False
-  if not isinstance(status, dict):
+    status = _read_reported_host_status()
+  except DeploymentControlError:
     return False
   if status.get("request_nonce") == nonce:
-    return str(status.get("state") or "idle") not in (_ACTIVE_STATES | _UNRESOLVED_STATES)
+    return status["state"] not in (_ACTIVE_STATES | _UNRESOLVED_STATES)
   return True
 
 

@@ -2472,6 +2472,32 @@ async def test_queued_host_request_requires_status_before_source_writes(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [PermissionError, OSError])
+async def test_an_unreadable_host_queue_blocks_source_writes_despite_idle_status(
+  tmp_path, monkeypatch, failure,
+):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: None)
+  (inbox / "request.json").write_text(json.dumps({
+    "version": 1, "expected_sha": "a" * 40,
+  }), encoding="utf-8")
+
+  def unreadable(path):
+    assert path == inbox / "request.json"
+    raise failure("The queue could not be read.")
+
+  monkeypatch.setattr(dc, "_read_host_queue_record", unreadable)
+  for action in (dc.ensure_source_apply_allowed, dc.ended_operation_for_cancel):
+    with pytest.raises(dc.DeploymentControlError, match="queue could not be verified"):
+      await action()
+  assert await dc.cancel_blocked_by_replacement()
+  with pytest.raises(dc.DeploymentControlError, match="queue could not be verified"):
+    dc.ensure_local_source_apply_allowed()
+  assert not dc._host_request_ended("c" * 32)
+
+
+@pytest.mark.asyncio
 async def test_stranded_railway_cancel_never_guesses_when_old_binding_has_no_proof(tmp_path, monkeypatch):
   target = "a" * 40
   operation = {"controller": "railway", "id": "replace_12345678"}
