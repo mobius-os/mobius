@@ -50,7 +50,10 @@ const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt:
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
 const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, prompt: 'What should the announcement be called?', options: [] }
-let open = [publish, tone, title]
+const areas = { id: 'r-areas', key: 'areas', kind: 'question', revision: 1, multiple: true,
+  prompt: 'Which areas should the notes cover?', options: [
+    { id: '0', label: 'Editor' }, { id: '1', label: 'Sync' }, { id: '2', label: 'Sharing' }] }
+let open = params.get('several') ? [publish, tone, areas, title] : [publish, tone, title]
 let running = false
 let requestsVersion = 1
 
