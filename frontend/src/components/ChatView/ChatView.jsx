@@ -6153,9 +6153,8 @@ export default function ChatView({
   if (ownerRunBegan.key !== ownerRunKey) setOwnerRunBegan({ key: ownerRunKey, ids: ownerRunIds })
   const ownerRequestsNow = ownerRequestsDrawn(ownerRequests, ownerRunIds)
   const ownerOpenKeys = ownerRequestsNow.length ? new Set(ownerRequestsNow.map(request => request.key)) : null
-  // Where the block of open requests sits (ownerBlockPlace): at rest, after
-  // the reply that asked (or the end of the owner's last turn); while a turn
-  // runs, where it was before that turn.
+  // The latest saved reply that added/revised a still-open request anchors
+  // the aggregate, independent of focus, this tab's history and quiet turns.
   const ownerBlockPlacing = {
     messages: displayedMessages,
     turnStarting,
@@ -6167,7 +6166,7 @@ export default function ChatView({
   // The owner wrote instead of answering on the block: while the turns their
   // messages start run or are queued, the block steps aside, at its place,
   // into one folded line, unless the owner is in it; it is offered again,
-  // live, at the end once those turns are over. A turn they did not start (a
+  // live, at the saved ask once those turns are over. A turn they did not start (a
   // wait, a helper's result) or that their answer started writes below it,
   // live. Derived from the transcript and the queue, so a reload mid-turn
   // shows the same.
@@ -6184,16 +6183,14 @@ export default function ChatView({
   // Each answer record is drawn where its block was (recordPlaces); a block
   // placed after a record follows it there.
   const ownerRecordPlaces = recordPlaces(displayedMessages, ownerBlockPlacing)
-  // A window detached from the latest rows is not where the block rests: it
-  // is the end of what is loaded.
+  // The loaded-window fallback remains the end if the asking row is absent.
   const ownerBlockAt = ownerBlockAfter == null ? null : ownerRecordPlaces.get(ownerBlockAfter) ?? ownerBlockAfter
   const ownerAsideNow = ownerAside
     ? (ownerAsideRef.current?.chatId === chatId ? ownerAsideRef.current : { chatId, id: Date.now().toString(36), asked: [] })
     : null
   const ownerAsideAsked = ownerAsideNow
     ? withAsked(ownerAsideNow.asked, ownerRequestsHidden ? [] : ownerRequestsNow) : []
-  // Every commit, after the block's place is remembered; it adds a line once
-  // (by its id), so it never chains updates.
+  // Record the owner-message aside for its temporary trace, once per id.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
     if (hasUnloadedNewer) return
@@ -6203,9 +6200,8 @@ export default function ChatView({
       return
     }
     ownerAsideRef.current = null
-    // Stepping back once the turns are over: the line stays where the block
-    // was; the block goes live at the end. Back while a turn still runs (its
-    // answer's record arrived), the block is simply live again in place.
+    // At turn end the block is live at its ask. Trace entries still live in
+    // this view are filtered by request id below.
     if (was?.chatId === chatId && was.asked.length && was.key !== undefined && !turnStarting) {
       setOwnerAsideTraces(prev => {
         const traces = prev.chatId === chatId ? prev.traces : []
