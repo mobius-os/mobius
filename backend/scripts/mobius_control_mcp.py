@@ -2038,7 +2038,9 @@ _TOOL_DEFINITIONS = {
       "Ask the owner about removing many files at once from the shared "
       "project you work in. Use it when a change note says removals were held "
       "back; the card lists them. It returns a receipt, NOT approval. "
-      f"{SAVED_CARD_TERMINAL_INSTRUCTION} "
+      "This saved card ends the turn: finish useful work and write your "
+      "closing message before calling it. Nothing after the card reaches "
+      "the owner until they reply. "
       "After they answer, call settle_deletions with this card's question_id."
     ),
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
