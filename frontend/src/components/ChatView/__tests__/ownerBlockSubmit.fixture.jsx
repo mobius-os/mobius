@@ -42,22 +42,24 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
   { type: 'text', content: 'The notes are ready and match the style guide. Three things are yours; they are below.' },
 ] })
 
-const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, asked_run_id: 'a-ask', action_key: 'site:notes:publish',
+const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
-const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, asked_run_id: 'a-ask', prompt: 'How formal should the release notes read?', options: [
+const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
-const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, asked_run_id: 'a-ask', prompt: 'What should the announcement be called?', options: [] }
+const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, prompt: 'What should the announcement be called?', options: [] }
 let open = [publish, tone, title]
 let running = false
+let requestsVersion = 1
 
 const detail = () => ({
   ...chats[0], messages, offset: 0, total: messages.length,
-  run_id: running ? 'run-answer' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : 3,
+  run_id: running ? 'a-answer' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : 3,
   active_assistant_message_id: running ? 'a-answer' : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
-  waits: [], background_helpers: [], owner_requests: open, running,
+  waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: 'a-ask',
+  owner_requests_version: requestsVersion, running,
 })
 const runtime = () => {
   const { messages: _messages, offset: _offset, total: _total, ...rest } = detail()
@@ -118,8 +120,10 @@ window.fetch = async (input, options = {}) => {
     }
     messages.push(row)
     open = open.filter(entry => !ids.has(entry.id))
+    requestsVersion += 1
     running = true
-    return json({ status: 'started', answer_turn: 'new', message: row, requests: open }, 202)
+    return json({ status: 'started', answer_turn: 'new', message: row, requests: open,
+      block_run_id: 'a-ask', requests_version: requestsVersion }, 202)
   }
   // Every other response takes a little time, as it does over a real network.
   await new Promise(resolve => setTimeout(resolve, 20))

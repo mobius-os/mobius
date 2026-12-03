@@ -74,7 +74,7 @@ function newCid() {
 }
 
 /**
- * `requests` is the chat's `owner_requests`; `turnActive` says whether an
+ * `requests` is the chat's shown `owner_requests`; `phase` names whether an
  * agent turn is running. `onSubmitAnswers({answers, attachments, cid})` and
  * `onPressRestart(entry)` reach the server and throw on failure;
  * `onPressRestart` reads the chat once after a failure and throws with
@@ -106,7 +106,7 @@ function newCid() {
  * pressed. Drafts, picks and files stay as they were for when it is live again.
  */
 export default function OwnerRequestsPanel({
-  chatId, requests, hidden = false, turnActive, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
+  chatId, requests, requestsVersion = 0, confirmedClosed = null, hidden = false, phase, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
   onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recordedRestarts = [],
@@ -129,7 +129,8 @@ export default function OwnerRequestsPanel({
   const panelId = useId()
   // Before paint, so a turn's end never shows sent entries both here and in
   // their record.
-  useLayoutEffect(() => { dispatch({ type: 'turn', active: Boolean(turnActive) }) }, [turnActive])
+  const phaseKind = phase?.kind ?? 'idle'
+  useLayoutEffect(() => { dispatch({ type: 'turn', active: phaseKind === 'running' }) }, [phaseKind])
   const heldCids = heldAnswerCids(local).join('\n')
   useLayoutEffect(() => { onHeldAnswers?.(heldCids ? heldCids.split('\n') : []) }, [heldCids]) // eslint-disable-line react-hooks/exhaustive-deps -- reported per change
   // Whether the owner is in the block: focus inside it, or a press held on it.
@@ -190,26 +191,36 @@ export default function OwnerRequestsPanel({
   // list that is only `hidden` by a barring card, and never for the owner's
   // own submission whose response was lost (it most likely landed).
   const shownRef = useRef(new Map())
-  const missingRef = useRef(new Set())
+  const checkingRef = useRef(new Map())
   const [lingering, setLingering] = useState(() => new Map())
   // Files still uploading for a closed request: moved when they land.
   const rescueGroupsRef = useRef(new Set())
   useLayoutEffect(() => {
-    // A hidden list restarts the count: an empty list just before it was
-    // most likely the same barring card, reported without the flag.
-    if (hidden) { missingRef.current.clear(); setLingering(prev => (prev.size ? new Map() : prev)); return }
+    // A barring card hides the list but never confirms closure.
+    if (hidden) { checkingRef.current.clear(); setLingering(prev => (prev.size ? new Map() : prev)); return }
     const list = (requests || []).filter(request => request?.id)
     const open = new Set(list.map(request => request.id))
-    list.forEach((request, index) => { shownRef.current.set(request.id, { request, index }); missingRef.current.delete(request.id) })
+    list.forEach((request, index) => {
+      shownRef.current.set(request.id, { request, index, version: requestsVersion })
+      checkingRef.current.delete(request.id)
+    })
     const gone = [...shownRef.current.keys()].filter(id => !open.has(id) && !local.held[id])
     const typed = new Set(rescuedDrafts(gone, local.drafts, filesRef.current).ids
       .filter(id => !(local.unsent[id] && local.unsent[id] === local.drafts[id])))
-    const closed = gone.filter(id => missingRef.current.has(id))
-    const waiting = gone.filter(id => typed.has(id) && !missingRef.current.has(id))
-    for (const id of gone) missingRef.current.add(id)
+    // Picks, as well as text and files, stay editable until an authoritative
+    // version confirms closure; only text and files need composer rescue.
+    const protectedIds = new Set(gone.filter(id => (local.drafts[id] || filesRef.current.some(file => file.group === id))
+      && !(local.unsent[id] && local.unsent[id] === local.drafts[id])))
+    const confirmedIds = confirmedClosed && Number.isInteger(confirmedClosed.version)
+      && confirmedClosed.version >= requestsVersion ? new Set(confirmedClosed.ids) : null
+    const closed = gone.filter(id => !protectedIds.has(id) || (confirmedIds && !confirmedIds.has(id)
+      && confirmedClosed.version >= (checkingRef.current.get(id) ?? shownRef.current.get(id)?.version ?? 0)))
+    const waiting = gone.filter(id => protectedIds.has(id) && !closed.includes(id))
+    const needConfirm = waiting.some(id => !checkingRef.current.has(id))
+    for (const id of waiting) if (!checkingRef.current.has(id)) checkingRef.current.set(id, requestsVersion)
     const nextLingering = new Map(waiting.map(id => [id, shownRef.current.get(id)]))
     setLingering(prev => (prev.size === nextLingering.size && [...prev.keys()].every(id => nextLingering.has(id)) ? prev : nextLingering))
-    if (waiting.length) onConfirmClosed?.()
+    if (needConfirm) onConfirmClosed?.()
     if (!closed.length) return
     const rescue = rescuedDrafts(closed.filter(id => typed.has(id)), local.drafts, filesRef.current)
     if (rescue.ids.length) {
@@ -221,7 +232,7 @@ export default function OwnerRequestsPanel({
       onRescue?.({ text: rescue.text, files: rescue.files, focus })
       for (const file of rescue.waiting) rescueGroupsRef.current.add(file.group)
     }
-    for (const id of closed) { shownRef.current.delete(id); missingRef.current.delete(id) }
+    for (const id of closed) { shownRef.current.delete(id); checkingRef.current.delete(id) }
     dispatch({ type: 'closed', ids: closed })
     // Dropped locally (or moved to the message box); the server discards
     // unsent uploads on its own. An upload still on its way is kept until it
@@ -229,7 +240,7 @@ export default function OwnerRequestsPanel({
     const dropped = new Set(closed)
     const kept = file => !dropped.has(file.group) || (rescueGroupsRef.current.has(file.group) && file.status === 'uploading')
     if (filesRef.current.some(file => !kept(file))) restoreFiles(filesRef.current.filter(kept))
-  }, [requests, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per list, not per held change
+  }, [requests, requestsVersion, confirmedClosed, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per authoritative projection
   useLayoutEffect(() => {
     if (!rescueGroupsRef.current.size) return
     const groups = rescueGroupsRef.current

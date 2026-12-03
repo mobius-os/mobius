@@ -25,7 +25,7 @@ for (let i = 0; i < 12; i += 1) {
   messages.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: now - 3000000 + i * 60000, content: `Draft part ${i + 1} of the release notes, please.` })
   messages.push({ role: 'assistant', id: `a${i}`, ts: now - 2990000 + i * 60000, run_ended_ts: now - 2980000 + i * 60000, blocks: [{ type: 'text', content: para + para + para }] })
 }
-const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, asked_run_id: 'a11', prompt: 'How formal should the release notes read?', options: [
+const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
 if (carried) messages.find(message => message.id === 'a11').blocks.push({
@@ -34,11 +34,15 @@ if (carried) messages.find(message => message.id === 'a11').blocks.push({
     { idx: 2, item: { type: 'tool', tool: 'mcp__mobius_control__owner_input', status: 'done', tool_use_id: 'ask-tone' } }],
   tool_count: 1,
 })
-const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, asked_run_id: 'a-run', action_key: 'site:notes:publish',
+const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
 let open = carried ? [tone] : []
+let pendingOpen = null
+let blockRunId = carried ? 'a11' : null
+let requestsVersion = carried ? 1 : 0
+const changed = () => send({ type: 'owner_requests_changed', requests: open, hidden: false, block_run_id: blockRunId, requests_version: requestsVersion })
 // `?idle=1`: the chat opens at rest, and the owner's answer on the block
 // (`?carried=1`) starts the turn; otherwise it opens with the turn that the
 // owner's message started already running.
@@ -50,9 +54,9 @@ let reply = 'Here is the summary section. ' + para
 
 const detail = () => ({
   ...chats[0], running, messages, offset: 0, total: messages.length,
-  run_id: running ? 'run-1' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : 6,
+  run_id: running ? 'a-run' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : 6,
   active_assistant_message_id: running ? 'a-run' : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
-  waits: [], background_helpers: [], owner_requests: open,
+  waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId, owner_requests_version: requestsVersion,
 })
 const runtime = () => {
   const { messages: _messages, offset: _offset, total: _total, ...rest } = detail()
@@ -76,22 +80,23 @@ window.turn = {
   // list changes and the stream says so.
   ask(which = 'publish', { event = true } = {}) {
     const request = which === 'tone' ? tone : publish
-    if (!open.some(entry => entry.id === request.id)) open = [...open, request]
-    if (event) send({ type: 'owner_requests_changed', requests: open, hidden: false })
+    if (!(pendingOpen || open).some(entry => entry.id === request.id)) pendingOpen = [...(pendingOpen || open), request]
+    if (event) changed()
   },
   // The run ends: its reply is saved, then the stream says done (and closes).
   // `gap`: how long after the requests event the run's reply is saved and
   // done follows, as the server shows the requests before it finalizes.
   async end({ requestsEvent = 'none', gap = 0 } = {}) {
-    if (requestsEvent === 'before') send({ type: 'owner_requests_changed', requests: open, hidden: false })
+    if (requestsEvent === 'before') changed()
     if (gap) await new Promise(resolve => setTimeout(resolve, gap))
     messages.push({ role: 'assistant', id: 'a-run', ts: now - 110000, run_ended_ts: Date.now(), blocks: [{ type: 'text', content: reply }] })
+    if (pendingOpen) { open = pendingOpen; pendingOpen = null; blockRunId = 'a-run'; requestsVersion += 1; changed() }
     running = false
     chats[0].running = false
     chats[0].updated_at = new Date().toISOString()
     send({ type: 'text_final', content: reply, text_item_id: 't1' })
     send({ type: 'done', run_ended_ts: Date.now() })
-    if (requestsEvent === 'after') send({ type: 'owner_requests_changed', requests: open, hidden: false })
+    if (requestsEvent === 'after') changed()
     live?.close()
     live = null
   },
@@ -99,6 +104,7 @@ window.turn = {
   // and the view reconnects (204, nothing running) and reads the chat again.
   endUnseen() {
     messages.push({ role: 'assistant', id: 'a-run', ts: now - 110000, run_ended_ts: Date.now(), blocks: [{ type: 'text', content: reply }] })
+    if (pendingOpen) { open = pendingOpen; pendingOpen = null; blockRunId = 'a-run'; requestsVersion += 1; changed() }
     running = false
     chats[0].running = false
     chats[0].updated_at = new Date().toISOString()
@@ -128,14 +134,15 @@ window.fetch = async (input, options = {}) => {
     })
     const row = {
       role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
-      ts: Date.now(), cid: body.cid, owner_answers: answers, owner_block_run_id: tone.asked_run_id,
+      ts: Date.now(), cid: body.cid, owner_answers: answers, owner_block_run_id: blockRunId,
     }
     messages.push(row)
     open = open.filter(entry => !ids.has(entry.id))
+    requestsVersion += 1
     running = true
     chats[0].running = true
     chats[0].updated_at = new Date().toISOString()
-    return json({ status: 'started', answer_turn: 'new', message: row, requests: open }, 202)
+    return json({ status: 'started', answer_turn: 'new', message: row, requests: open, block_run_id: blockRunId, requests_version: requestsVersion }, 202)
   }
   if (path === '/api/events/system') {
     return new Response(new ReadableStream({ start(controller) {

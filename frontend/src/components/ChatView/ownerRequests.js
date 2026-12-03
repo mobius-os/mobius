@@ -435,7 +435,9 @@ export function answeredBlockView(answers, unanswered = [], attachments = []) {
 
 /** Whether a transcript row is an answer's record (a hidden continuation
  * carrying `owner_answers`). */
-export const isAnswerRecord = msg => Boolean(msg?.hidden) && Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0
+export const isAnswerRecord = msg => Boolean(msg?.hidden)
+  && ((Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0)
+    || (Array.isArray(msg.owner_unanswered) && msg.owner_unanswered.length > 0))
 
 /** The restart requests whose Restart now press the answer records `records`
  * show (the server places a press in the record of the block it was made
@@ -444,7 +446,7 @@ export function recordedRestartIds(records) {
   const ids = new Set()
   for (const msg of records || []) {
     if (!isAnswerRecord(msg)) continue
-    for (const item of msg.owner_answers) {
+    for (const item of msg.owner_answers || []) {
       if (item?.kind === 'restart' && typeof item.restart === 'string' && item.asked?.id) ids.add(String(item.asked.id))
     }
   }
@@ -466,23 +468,19 @@ function pastRecords(messages, after) {
   return after
 }
 
-/** Last loaded reply whose root the server stamps on an open request. */
-export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = () => null, askingRuns = new Set() }) {
-  for (let i = upTo; i >= 0; i -= 1) if (askingRuns.has(rootOf(messages[i]))) {
-    const root = rootOf(messages[i])
-    if (!root) return i
-    for (let end = upTo; end > i; end -= 1) if (rootOf(messages[end]) === root) return end
-    return i
-  }
+/** Last loaded segment of the server's one anchor reply. */
+export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = () => null, askingRun = null }) {
+  for (let i = upTo; i >= 0; i -= 1) if (askingRun && rootOf(messages[i]) === askingRun) return i
   return upTo
 }
 
-/** A saved ask fixes the block's place, independently of focus and this tab's
- * render history. During a run, exclude that run's rows until it completes so
- * a new ask changes content and place in the same commit. */
-export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null, askingRuns = new Set() }) {
-  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, askingRuns })
+/** The server's block anchor is stable across open-list changes. Before the
+ * show step, a running run's rows cannot become its anchor. Once shown, its
+ * already-saved reply is eligible even if the client has not heard done. */
+export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null, askingRun = null }) {
+  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, askingRun })
   if (!turnStarting) return { after: messages.length ? home(messages.length - 1) : null }
+  if (runningRoot && askingRun === runningRoot) return { after: messages.length ? home(messages.length - 1) : null }
   const first = runningRoot ? messages.findIndex(msg => rootOf(msg) === runningRoot) : -1
   // A fresh tab may know a run is starting before it knows its first row.
   // The ask anchor does not need to guess which earlier owner row started it.
@@ -491,43 +489,27 @@ export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, ro
 }
 
 /**
- * The requests the block draws, of the chat's open `requests`. While a run is
- * in progress in this view, `began` holds those open when it began (by id),
- * and the block draws only those, as they were then: it holds the place it
- * had then (ownerBlockPlace), so a request opened or reworded since, which a
- * turn's end shows, waits until that run is over here and is drawn where it
- * belongs, at the end of the reply that asked it, in one change, not first
- * where the block was. One closed since leaves at once. `began` is null when
- * no run is in progress: every request is drawn as it is.
+ * Fold only for the current owner's pending work or a run whose own bounded
+ * input/steer rows were the owner's. Focus postpones folding, never placement.
  */
-export function ownerRequestsDrawn(requests, began) {
-  if (!began) return requests
-  const drawn = []
-  for (const request of requests) {
-    const was = began.get(String(request?.id))
-    if (was) drawn.push(was.revision === request.revision ? request : was)
-  }
-  return drawn.length === requests.length && drawn.every((request, i) => request === requests[i]) ? requests : drawn
+export function ownerBlockAside({ ownerQueued = false, startedByOwner = false, engaged = false }) {
+  if (engaged) return false
+  return ownerQueued || startedByOwner
 }
 
-/**
- * Whether the block steps aside, at its place, into one folded line: as the
- * request-list card did once the owner carried the conversation on below it
- * instead of answering. A message of the owner's is queued or steering in
- * this view (`ownerQueued`), or a turn is starting or running
- * (`turnStarting`) and one of their messages follows the block's place
- * (`after`, as ownerBlockPlace gives it without stepping aside). A turn the
- * owner did not start (a wait, a helper's result, a scheduled run) or that
- * their answer on the block started writes below it, live. So does the owner
- * being in it (`engaged`: focus inside or a press held), whatever started the
- * turn, so nothing vanishes under their finger. Display only: no request is
- * settled.
- */
-export function ownerBlockAside({ messages, after, turnStarting, ownerQueued = false, isOwnerMessage, engaged = false }) {
-  if (engaged) return false
-  if (ownerQueued) return true
-  if (!turnStarting || after == null) return false
-  for (let i = after + 1; i < messages.length; i += 1) if (isOwnerMessage(messages[i])) return true
+/** Owner input/steer rows immediately before or between this run's segments,
+ * never a historical owner row merely after the block's anchor. */
+export function ownerRunStartedByOwner(messages, runningRoot, rootOf, isOwnerMessage) {
+  if (!runningRoot) return false
+  const first = messages.findIndex(message => rootOf(message) === runningRoot)
+  if (first < 0) return false
+  for (let i = first - 1; i >= 0 && messages[i]?.role === 'user'; i -= 1) {
+    if (isOwnerMessage(messages[i])) return true
+  }
+  for (let i = first + 1; i < messages.length; i += 1) {
+    if (isOwnerMessage(messages[i])) return true
+    if (rootOf(messages[i]) && rootOf(messages[i]) !== runningRoot) break
+  }
   return false
 }
 
@@ -538,7 +520,7 @@ export const isOwnerPendingMessage = msg => Boolean(msg) && !msg.hidden && !msg.
   && msg.kind !== 'continuation' && msg.kind !== 'auto_continuation' && msg.kind !== 'side_question'
   && msg._initiated_by_app_id == null && msg._browser_grant_id == null
 
-/** A request as the stepped-aside line lists it (what it asked, read-only). */
+/** Safe read-only shape for the temporary folded line; no secret fields. */
 export function askedItem(request) {
   const secure = request?.kind === 'secret' ? request.secure_input || {} : null
   return {
@@ -550,28 +532,6 @@ export function askedItem(request) {
   }
 }
 
-/** What a stepped-aside line lists: everything it listed before (`asked`),
- * each request updated to its latest wording, and the requests open now. */
-export function withAsked(asked, requests) {
-  const byId = new Map((asked || []).map(item => [item.id, item]))
-  for (const request of requests || []) if (request?.id) byId.set(String(request.id), askedItem(request))
-  return [...byId.values()]
-}
-
-/** The rows with each stepped-aside line (`traces`: `{ after, node }`, `after`
- * as in withOwnerBlock, -1 before every row) after its row, before any block
- * placed after the same row. */
-export function withTraces(rows, traces) {
-  if (!traces?.length) return rows
-  const placed = [...rows]
-  for (const { after, node } of traces) {
-    if (after == null || after >= placed.length) continue
-    if (after < 0) placed[0] = [node, ...(placed[0] || [])]
-    else placed[after] = [...placed[after], node]
-  }
-  return placed
-}
-
 /**
  * Where each answer record is drawn (index of the row it follows). A record
  * carries the asking run of its block. Its saved position
@@ -579,20 +539,27 @@ export function withTraces(rows, traces) {
  */
 export function recordPlaces(messages, { rootOf }) {
   const places = new Map()
+  const firstByRoot = new Map()
+  const lastByRoot = new Map()
+  messages.forEach((msg, i) => {
+    const root = rootOf(msg)
+    if (!root) return
+    if (!firstByRoot.has(root)) firstByRoot.set(root, i)
+    lastByRoot.set(root, i)
+  })
   messages.forEach((msg, i) => {
     if (!isAnswerRecord(msg)) return
     const askedRun = typeof msg.owner_block_run_id === 'string' ? msg.owner_block_run_id : null
     if (askedRun) {
-      let target = -1
-      for (let j = 0; j < i; j += 1) if (rootOf(messages[j]) === askedRun) target = j
-      if (target >= 0 && target < i - 1) {
+      const target = lastByRoot.get(askedRun) ?? -1
+      if (target >= 0 && target !== i) {
         places.set(i, places.get(target) ?? target)
         return
       }
     }
     const run = isAnswerRecord(msg) && typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
     if (!run) return
-    const first = messages.findIndex(other => rootOf(other) === run)
+    const first = firstByRoot.get(run) ?? -1
     if (first < 0 || first > i) return
     const target = beforeTurn(messages, first)
     if (target < i - 1) places.set(i, places.get(target) ?? target)
@@ -602,8 +569,7 @@ export function recordPlaces(messages, { rootOf }) {
 
 /** The transcript's rows (one array per message) with each answer record
  * moved to its place (recordPlaces). */
-export function withRecordsInPlace(messages, rows, placing) {
-  const places = recordPlaces(messages, placing)
+export function withRecordsInPlace(rows, places) {
   if (!places.size) return rows
   const placed = [...rows]
   for (const [i, target] of places) {
@@ -638,9 +604,10 @@ export function replyHostAt(messages, after, replyGroups) {
  * everything placed after its row, the block included; the block is added at
  * the end by the caller when `after` is null. */
 export function withOwnerBlock(rows, after, block, footers = null) {
-  if (!footers?.size) return (after == null ? rows : [...rows.slice(0, after + 1), [block], ...rows.slice(after + 1)]).flat()
-  return [...(after != null && after < 0 ? [block] : []),
-    ...rows.flatMap((row, i) => [...row, ...(i === after ? [block] : []), ...(footers.has(i) ? [footers.get(i)] : [])])]
+  const items = Array.isArray(block) ? block : [block]
+  if (!footers?.size) return (after == null ? rows : [...rows.slice(0, after + 1), items, ...rows.slice(after + 1)]).flat()
+  return [...(after != null && after < 0 ? items : []),
+    ...rows.flatMap((row, i) => [...row, ...(i === after ? items : []), ...(footers.has(i) ? [footers.get(i)] : [])])]
 }
 
 /** The `owner_requests` of a chat detail, runtime or cache value. */

@@ -43,7 +43,7 @@ function mount(requests, { answer = () => ({ status: 'started' }), press = () =>
   const held = []
   const confirms = { count: 0 }
   const props = {
-    chatId: 'panel-chat', requests, turnActive: false,
+    chatId: 'panel-chat', requests, requestsVersion: 1, phase: { kind: 'idle' },
     onSubmitAnswers: async body => { sent.push(structuredClone(body)); return answer(body) },
     onPressRestart: async entry => { presses.push(entry.id); return press(entry) },
     onRescue: rescue => rescued.push({ ...rescue, files: rescue.files.map(file => file.name) }),
@@ -109,9 +109,9 @@ test('a typed reply stays in its box, read-only, after it was sent, and leaves w
     const sent = editor(view.tree(), 'How formal?')
     assert.equal(sent.props.answered, true)
     assert.equal(sent.props.value, 'Casual, but precise')
-    view.show({ turnActive: true })
+    view.show({ phase: { kind: 'running' } })
     assert.ok(entryNode(view, 'r-tone'), 'kept while the turn the answer started runs')
-    view.show({ turnActive: false })
+    view.show({ phase: { kind: 'idle' } })
     assert.equal(entryNode(view, 'r-tone'), undefined, 'then the history row alone shows it')
     assert.ok(entryNode(view, 'r-regions'))
   } finally { view.panel.unmount() }
@@ -447,10 +447,11 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
     view.show({ requests: [], hidden: true })
     view.show({ requests: [tone, regions], hidden: false })
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
-    // Answered in another tab (or withdrawn): two lists in a row lack it; what
-    // was typed and attached for it moves to the message box.
-    view.show({ requests: [regions] })
-    view.show({ requests: [regions] })
+    // A newer authoritative projection, not a second possibly stale list,
+    // confirms closure; the typed draft and files move to the message box.
+    view.show({ requests: [regions], requestsVersion: 2 })
+    assert.deepEqual(view.rescued, [])
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: ['r-regions'] } })
     assert.deepEqual(view.rescued, [{ text: 'Casual', files: Array.from({ length: 20 }, (_, i) => `page-${i}.pdf`), focus: false }])
     assert.equal(entryNode(view, 'r-tone'), undefined)
     // Moved, not dropped: no upload is deleted, and new files fit.
@@ -461,9 +462,9 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
     await tick(); await tick()
     assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['map.pdf'])
     assert.deepEqual(deleted, [], 'the server discards unsent uploads itself')
-    // A pick alone survives one late or racing list without its request,
-    // and an unflagged empty list right before a hidden one; two lists in a
-    // row drop it, and only what was typed or attached ever moves.
+    // A pick alone survives a late or racing list without its request,
+    // and an unflagged empty list before a hidden one. Only a newer
+    // authoritative confirmation drops it; only text or files are rescued.
     const count = view.rescued.length
     view.show({ requests: [tone] })
     view.show({ requests: [tone, regions] })
@@ -471,7 +472,8 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
     view.show({ requests: [tone, regions], hidden: false })
     assert.equal(option(view.tree(), 'US').props['aria-checked'], true)
     view.show({ requests: [tone] })
-    view.show({ requests: [tone, { ...tone, id: 'r-other', key: 'other', prompt: 'Other?' }] })
+    view.show({ requests: [tone, { ...tone, id: 'r-other', key: 'other', prompt: 'Other?' }], requestsVersion: 3 })
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 3, ids: ['r-tone', 'r-other'] } })
     view.show({ requests: [tone, regions] })
     assert.equal(option(view.tree(), 'US').props['aria-checked'], false)
     assert.equal(view.rescued.length, count, 'a pick is not typed text')
@@ -575,7 +577,7 @@ test('an answered entry looks the same sent in the block and in the record it le
     type(view, 'Which regions?', 'and APAC')
     click(submit(view.tree()))
     await tick()
-    view.show({ requests: [publish], turnActive: true })
+    view.show({ requests: [publish], phase: { kind: 'running' } })
     const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
       { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Casual', asked: asked(tone) },
       { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], text: 'and APAC', asked: asked(regions) },
@@ -605,7 +607,7 @@ test('a block answered in full and the record it leaves are the same, foot inclu
     click(option(view.tree(), 'US'))
     click(submit(view.tree()))
     await tick()
-    view.show({ requests: [], turnActive: true })
+    view.show({ requests: [], phase: { kind: 'running' } })
     const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
       { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Casual', asked: asked(tone) },
       { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], asked: asked(regions) },
@@ -643,9 +645,9 @@ test('the block reports which submissions it still shows as sent, until their tu
     await tick()
     const cid = view.sent[0].cid
     assert.deepEqual(view.held.at(-1), [cid])
-    view.show({ requests: [regions], turnActive: true })
+    view.show({ requests: [regions], phase: { kind: 'running' } })
     assert.deepEqual(view.held.at(-1), [cid])
-    view.show({ turnActive: false })
+    view.show({ phase: { kind: 'idle' } })
     assert.deepEqual(view.held.at(-1), [])
     assert.deepEqual(view.rescued, [], 'an answer sent from here is never rescued')
   } finally { view.panel.unmount() }
@@ -675,12 +677,12 @@ test('focus follows rescued text to the message box only from the entry the owne
     const row = () => elements(view.tree()).find(node => node.props?.['data-key'] === 'owner-requests')
     row().props.onFocus({ target: { closest: () => ({ dataset: { requestId: 'r-regions' } }) } })
     // Withdrawn by the agent: not the entry the owner was in.
-    view.show({ requests: [regions] })
-    view.show({ requests: [regions] })
+    view.show({ requests: [regions], requestsVersion: 2 })
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: ['r-regions'] } })
     assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
     // Resolved under the owner's caret.
-    view.show({ requests: [] })
-    view.show({ requests: [] })
+    view.show({ requests: [], requestsVersion: 3 })
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 3, ids: [] } })
     assert.deepEqual(view.rescued.at(-1), { text: 'Europe first', files: [], focus: true })
   } finally { view.panel.unmount() }
 })
@@ -831,12 +833,12 @@ test('stepped aside for a chat message, the block keeps every pick, typed reply 
     editor(view.tree(), 'Publish the notes?').props.onPasteFiles([new File(['abc'], 'notes.pdf', { type: 'application/pdf' })])
     await tick(); await tick()
     // The owner sent a chat message instead: the turn it started runs.
-    view.show({ collapsed: true, turnActive: true })
+    view.show({ collapsed: true, phase: { kind: 'running' } })
     assert.equal(view.tree(), null, 'nothing answerable is drawn; the chat draws the folded line')
     assert.deepEqual(view.sent, [], 'nothing is settled')
     // The agent worked; the requests stay open and the turn ends.
     view.show({ requests: [regions, tone, publish] })
-    view.show({ collapsed: false, turnActive: false })
+    view.show({ collapsed: false, phase: { kind: 'idle' } })
     assert.equal(entryNode(view, 'r-regions').props['data-state'], 'drafted')
     assert.equal(option(view.tree(), 'US').props['aria-checked'], true)
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
@@ -850,10 +852,10 @@ test('stepped aside for a chat message, the block keeps every pick, typed reply 
 test('a request the agent resolved from the chat message is simply not offered again', () => {
   const view = mount([regions, tone])
   try {
-    view.show({ collapsed: true, turnActive: true })
+    view.show({ collapsed: true, phase: { kind: 'running' } })
     view.show({ requests: [tone] })
     view.show({ requests: [tone] })
-    view.show({ collapsed: false, turnActive: false })
+    view.show({ collapsed: false, phase: { kind: 'idle' } })
     assert.equal(entryNode(view, 'r-regions'), undefined)
     assert.ok(entryNode(view, 'r-tone'))
   } finally { view.panel.unmount() }
@@ -865,7 +867,7 @@ test('stepped aside, what this tab already sent stays drawn read-only, without S
     type(view, 'How formal?', 'Casual')
     click(submit(view.tree()))
     await tick()
-    view.show({ requests: [regions], turnActive: true })
+    view.show({ requests: [regions], phase: { kind: 'running' } })
     view.show({ collapsed: true })
     assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
     assert.equal(entryNode(view, 'r-regions'), undefined, 'the open one is folded')

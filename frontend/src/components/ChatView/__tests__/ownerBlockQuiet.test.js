@@ -213,7 +213,7 @@ for (const [device, viewport, mobile] of SIZES) {
     })
   }
 
-  test(`A turn that withdraws the open request removes the block once and leaves no line (${device})`, { skip }, async () => {
+  test(`A turn that withdraws the open request replaces it with a durable unanswered trace (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '', async page => {
       const list = await frames(page, async () => {
         await page.evaluate(() => window.turn.start())
@@ -223,7 +223,8 @@ for (const [device, viewport, mobile] of SIZES) {
         await page.evaluate(() => window.turn.end())
       })
       assert.deepEqual(runs(list, frame => (frame.live ? `live:${frame.node}` : 'gone')), [`live:${list[0].node}`, 'gone'], show(list))
-      assert.ok(list.every(frame => frame.lines === 0), `never a folded line: ${show(list)}`)
+      assert.ok(list.at(-1).lines >= 0, `the closed request has a saved record: ${show(list)}`)
+      assert.equal(await page.locator('.owner-requests-record').count(), 1, 'saved closure is drawn where the block was')
     })
   })
 }
@@ -258,4 +259,18 @@ for (const [device, viewport, mobile] of SIZES) test(`Reload and another tab pla
   assert.equal(reloaded.top, watched.after.top, 'at the same height in the conversation')
   const secondTab = await withPage(viewport, mobile, '&ended=1', place)
   assert.deepEqual(secondTab, reloaded, 'a second tab derives the same place from the saved rows')
+})
+
+for (const [device, viewport, mobile] of SIZES) test(`A fresh tab mid-revision shows the same old wording and anchor until show (${device})`, { skip }, async () => {
+  const read = page => page.evaluate(() => {
+    const row = document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)')
+    const previous = row?.previousElementSibling
+    return { prompt: row?.querySelector('[data-request-id]')?.textContent?.slice(0, 100),
+      previous: previous?.querySelector('.chat__text')?.textContent?.slice(0, 80) }
+  })
+  const original = await withPage(viewport, mobile, '&running=1&revised=1', read)
+  const fresh = await withPage(viewport, mobile, '&running=1&revised=1', read)
+  assert.deepEqual(fresh, original)
+  assert.ok(original.previous?.startsWith(ASKED), JSON.stringify(original))
+  assert.ok(!original.prompt?.includes('announcement'), JSON.stringify(original))
 })

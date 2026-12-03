@@ -21,10 +21,10 @@ const chats = [{
   running: false, has_messages: true, provider: 'claude', model: null,
 }]
 const para = 'The changelog lists every merged change since the winter release, grouped by area, and the style guide asks for short sentences, plain words and product names in full. '
-const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, asked_run_id: 'a-ask', prompt: 'How formal should the release notes read?', options: [
+const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
-const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, asked_run_id: null, action_key: 'site:notes:publish',
+const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
@@ -48,7 +48,9 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
     tool_count: 1 },
 ] })
 let open = [tone]
-let lastAskedRun = 'a-ask'
+let pendingOpen = null
+let blockRunId = 'a-ask'
+let requestsVersion = 1
 let running = false
 let runId = null
 let reply = ''
@@ -71,15 +73,17 @@ const runStream = () => new Response(new ReadableStream({ start(controller) {
 
 const detail = () => ({
   ...chats[0], running, messages, offset: 0, total: messages.length,
-  run_id: running ? `run-${runId}` : null, run_status: running ? 'running' : null, runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
+  run_id: running ? runId : null, run_status: running ? 'running' : null, runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
   active_assistant_message_id: running ? runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
-  waits: [], background_helpers: [], owner_requests: open,
+  waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
+  owner_requests_version: requestsVersion,
 })
 const runtime = () => {
   const { messages: _messages, offset: _offset, total: _total, ...rest } = detail()
   return rest
 }
-const changed = () => send({ type: 'owner_requests_changed', requests: open, hidden: false })
+const changed = () => send({ type: 'owner_requests_changed', requests: open, hidden: false,
+  block_run_id: blockRunId, requests_version: requestsVersion })
 const tool = (input, result) => {
   const block = ownerInput(`oi-${runId}-${tools.length}`, input, result)
   tools.push(block)
@@ -98,28 +102,29 @@ window.turn = {
     turns += 1
     chats[0].running = true
     chats[0].updated_at = new Date().toISOString()
-    announce({ type: 'chat_run_started', chatId: CHAT, chat_id: CHAT, run_id: `run-${id}` })
+    announce({ type: 'chat_run_started', chatId: CHAT, chat_id: CHAT, run_id: id })
   },
   text(content) {
     reply += content
     send({ type: 'text', content, text_item_id: `t-${runId}` })
   },
   ask() {
-    open = [...open.filter(entry => entry.id !== publish.id), { ...publish, asked_run_id: runId }]
-    lastAskedRun = runId
+    pendingOpen = [...(pendingOpen || open).filter(entry => entry.id !== publish.id), publish]
     tool({ op: 'add', key: 'publish', kind: 'approval', prompt: publish.prompt, options: publish.options }, 'created')
-    changed()
   },
   revise() {
-    const revised = { ...tone, revision: tone.revision + 1, asked_run_id: runId, prompt: 'How formal should the release notes and the announcement read?' }
-    open = open.map(entry => (entry.id === tone.id ? revised : entry))
-    lastAskedRun = runId
+    const current = (pendingOpen || open).find(entry => entry.id === tone.id) || tone
+    const revised = { ...current, revision: current.revision + 1, prompt: 'How formal should the release notes and the announcement read?' }
+    pendingOpen = (pendingOpen || open).map(entry => (entry.id === tone.id ? revised : entry))
     tool({ op: 'update', key: 'tone', prompt: revised.prompt }, 'revised')
-    changed()
   },
   withdraw() {
     open = open.filter(entry => entry.id !== tone.id)
-    lastAskedRun = open.at(-1)?.asked_run_id ?? null
+    requestsVersion += 1
+    messages.push({ role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'owner_request_closed',
+      cid: 'owner-request-closed:r-tone', ts: Date.now(), content: '', owner_answers: [],
+      owner_unanswered: [{ id: tone.id, kind: tone.kind, prompt: tone.prompt, options: tone.options }],
+      owner_block_run_id: blockRunId })
     tool({ op: 'withdraw', key: 'tone', reason: 'The helper found the house style.' }, 'withdrawn')
     changed()
   },
@@ -127,6 +132,13 @@ window.turn = {
   end() {
     messages.push({ role: 'assistant', id: runId, ts: Date.now() - 1000, run_ended_ts: Date.now(), blocks: [
       ...(reply ? [{ type: 'text', content: reply }] : []), ...tools] })
+    if (pendingOpen) {
+      open = pendingOpen
+      pendingOpen = null
+      blockRunId = runId
+      requestsVersion += 1
+      changed()
+    }
     running = false
     chats[0].running = false
     chats[0].updated_at = new Date().toISOString()
@@ -134,7 +146,7 @@ window.turn = {
     send({ type: 'done', run_ended_ts: Date.now() })
     live?.close()
     live = null
-    announce({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: `run-${runId}` })
+    announce({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: runId })
   },
 }
 // `?ended=<n>`: n such turns already ran (a reload, or another tab, after them).
@@ -145,6 +157,7 @@ for (let i = 0; i < Number(params.get('ended') || 0); i += 1) {
 }
 if (params.get('running') === '1') {
   window.turn.start()
+  if (params.get('revised') === '1') window.turn.revise()
   reply = 'Checking the helper’s link report against the notes. ' + para
 }
 
@@ -169,16 +182,18 @@ window.fetch = async (input, options = {}) => {
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
       ts: Date.now(), cid: body.cid, owner_answers: answers,
-      owner_block_run_id: lastAskedRun }
+      owner_block_run_id: blockRunId }
     messages.push(row)
     open = open.filter(entry => !ids.has(entry.id))
+    requestsVersion += 1
     runId = 'a-answer'
     reply = ''
     tools = []
     running = true
     turns += 1
     chats[0].running = true
-    return json({ status: 'started', answer_turn: 'new', message: row, requests: open }, 202)
+    return json({ status: 'started', answer_turn: 'new', message: row, requests: open,
+      block_run_id: blockRunId, requests_version: requestsVersion }, 202)
   }
   if (path === '/api/events/system') {
     return new Response(new ReadableStream({ start(controller) {
