@@ -4,7 +4,11 @@ Each saved transcript item is a ``chat_messages`` row keyed by
 ``(chat_id, seq)``; rows are dense from 0. Optional ``id``/``cid`` values are
 lookup hints, never keys. Every write goes through a ``chat_writer`` domain
 command, which calls the mutation functions below inside its transaction and
-leaves commit/rollback to that command.
+leaves commit/rollback to that command. The one sanctioned direct append is
+``owner_input_requests._stage_unanswered_record``: it runs in the caller's
+request-closure/claim-release transaction, so the closed status and its
+unanswered history row commit or roll back together. Sending that append to
+the separate writer actor after commit could leave either half missing.
 
 Two-release storage change (TRANSCRIPT_STORAGE_DESIGN.md). While the previous
 release's ``chats.messages`` column exists (``legacy_present``):
@@ -13,7 +17,7 @@ release's ``chats.messages`` column exists (``legacy_present``):
   exists for it. Until then ``chats.messages`` is, and every reader below
   reads that value, decoded once per call or ``History`` handle: exactly what
   the previous release reads. Reads never convert and never wait.
-* Only a mutation converts, inline in its own transaction (the writer's), so
+* Only a mutation converts, inline in its own transaction, so
   the change and the conversion commit or roll back together.
 * The ``before_commit`` hook below rewrites ``chats.messages`` from the rows
   of every chat changed in the transaction, so the previous image can be

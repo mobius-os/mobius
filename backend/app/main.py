@@ -106,7 +106,9 @@ from app.routes import (
   reviewer_router,
   identity_router,
   credits_router,
-  owner_approvals_router,
+  turn_end_router,
+  key_requests_router,
+  owner_input_requests_router,
   media_router,
   local_services_router, notifications_router, notify_router, proxy_router, push_router,
   channels_router, location_router,
@@ -125,6 +127,7 @@ from app.routes import (
   project_copies_router,
   project_handle_invites_router,
   project_clashes_router,
+  project_agent_router,
   live_copy_source_router,
   project_change_stream_router,
   live_copies_router,
@@ -1165,6 +1168,7 @@ app.include_router(projects_router)
 app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
+app.include_router(project_agent_router)
 app.include_router(live_copy_source_router)
 app.include_router(project_change_stream_router)
 app.include_router(live_copies_router)
@@ -1183,7 +1187,9 @@ app.include_router(app_agent_router)
 app.include_router(delegations_router)
 app.include_router(chat_waits_router)
 app.include_router(goal_plans_router)
-app.include_router(owner_approvals_router)
+app.include_router(turn_end_router)
+app.include_router(key_requests_router)
+app.include_router(owner_input_requests_router)
 app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)

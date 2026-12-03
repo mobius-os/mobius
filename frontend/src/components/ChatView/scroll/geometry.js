@@ -189,6 +189,19 @@ function _rowPartTarget(row, mode) {
 }
 
 
+/** The entry of an entries row that holds the reader's place: the first one
+ * starting inside the viewport (the one being read, and the least likely to
+ * be the one settled away above it), else the one under the viewport top. */
+function _entryAnchorAt(scrollEl, row, scrollTop, measurement, partTarget) {
+  const bottom = scrollTop + (scrollEl.clientHeight || 0)
+  for (const node of row.querySelectorAll?.('[data-scroll-anchor-key]') || []) {
+    const top = _scrollTopOf(scrollEl, node, measurement)
+    if (top >= scrollTop && top < bottom) return node
+  }
+  return partTarget?.closest?.('[data-scroll-anchor-key]') || null
+}
+
+
 /** Build an ANCHOR_AT for `row` describing the viewport at `scrollTop`. */
 function _anchorModeForRow(scrollEl, row, scrollTop, extra = null) {
   if (!row?.dataset?.key) return null
@@ -198,13 +211,62 @@ function _anchorModeForRow(scrollEl, row, scrollTop, extra = null) {
     ? _captureScrollMeasurement(scrollEl)
     : null
   const part = _partPathAt(scrollEl, row, scrollTop, measurement)
-  const target = _rowPartTarget(row, { part })
+  let target = _rowPartTarget(row, { part })
+  // A row of independent entries (`data-anchor-entries`, the owner-requests
+  // panel) addresses an entry by its key: entries come and go around it, so
+  // a child index would land on a neighbour.
+  const entry = row.hasAttribute?.('data-anchor-entries')
+    ? _entryAnchorAt(scrollEl, row, scrollTop, measurement, target)
+    : null
+  const targetKey = entry && entry !== row && row.contains?.(entry)
+    ? entry.dataset.scrollAnchorKey
+    : null
+  if (targetKey) target = entry
   return {
     kind: 'ANCHOR_AT',
     key: row.dataset.key,
     offset: _scrollTopOf(scrollEl, target, measurement) - scrollTop,
-    ...(part == null ? {} : { part }),
+    ...(targetKey
+      ? { part: _partPathToElement(row, entry), targetKey, neighbours: _entryNeighbours(scrollEl, row, entry, scrollTop, measurement) }
+      : part == null ? {} : { part }),
     ...(extra || {}),
+  }
+}
+
+
+/** Where an entries row's other entries sit now, nearest first after the
+ * anchored one, then before it: the place to hold if the anchored entry is
+ * settled away (an answer sent with it leaves when its turn ends). */
+function _entryNeighbours(scrollEl, row, entry, scrollTop, measurement) {
+  const all = [...(row.querySelectorAll?.('[data-scroll-anchor-key]') || [])]
+  const at = all.indexOf(entry)
+  if (at < 0) return []
+  const order = [...all.slice(at + 1), ...all.slice(0, at).reverse()]
+  return order.map(node => ({
+    targetKey: node.dataset.scrollAnchorKey,
+    offset: _scrollTopOf(scrollEl, node, measurement) - scrollTop,
+  }))
+}
+
+
+/** An entry hold whose entry left: the same place held on the nearest entry
+ * still shown, where it was when the hold was taken. The mode itself when its
+ * entry is still there, or when it is not an entry hold. */
+export function entryHoldAfterRemoval(scrollEl, mode) {
+  if (mode?.kind !== 'ANCHOR_AT' || !mode.targetKey || !Array.isArray(mode.neighbours)) return mode
+  const row = _anchorRow(scrollEl, mode.key)
+  if (!row || _rowPartTarget(row, mode)) return mode
+  const keyed = new Map([...(row.querySelectorAll?.('[data-scroll-anchor-key]') || [])]
+    .map(node => [node.dataset.scrollAnchorKey, node]))
+  const at = mode.neighbours.findIndex(n => keyed.has(n.targetKey))
+  if (at < 0) return mode
+  const next = mode.neighbours[at]
+  return {
+    ...mode,
+    targetKey: next.targetKey,
+    offset: next.offset,
+    part: _partPathToElement(row, keyed.get(next.targetKey)),
+    neighbours: mode.neighbours.slice(at + 1),
   }
 }
 
@@ -220,11 +282,70 @@ function _anchorModeForRow(scrollEl, row, scrollTop, extra = null) {
  *  shows the latest user row; mode alone neither grants nor retires it. */
 export function anchorModeFromScroll(scrollEl) {
   if (!scrollEl) return null
-  return _anchorModeForRow(
+  return focusAnchorModeFromScroll(scrollEl) || _anchorModeForRow(
     scrollEl,
     _topmostVisibleMsg(scrollEl),
     scrollEl.scrollTop,
   )
+}
+
+
+/** The reader's place while they work in a row of entries
+ * (`data-anchor-entries`, the owner-requests block): the visible
+ * `data-scroll-anchor-key` element holding focus, addressed by that key. Text
+ * streamed above the row, and entries added or settled around the focused one,
+ * then never move it on screen: the anchor is the entry, not the topmost row
+ * (above the block, where new rows can be inserted). Null otherwise. */
+export function focusAnchorModeFromScroll(
+  scrollEl,
+  active = globalThis.document?.activeElement,
+) {
+  const target = active?.closest?.('[data-anchor-entries] [data-scroll-anchor-key]')
+  if (!scrollEl || !target || scrollEl.contains?.(target) !== true) return null
+  const top = _scrollTopOf(scrollEl, target)
+  const height = target.offsetHeight || 0
+  const scrollTop = scrollEl.scrollTop
+  if (!(top + height > scrollTop && top < scrollTop + scrollEl.clientHeight)) return null
+  return anchorModeForElement(scrollEl, target)
+}
+
+
+const NOT_TEXT_INPUTS = new Set(['button', 'checkbox', 'color', 'file', 'hidden', 'radio', 'range', 'reset', 'submit'])
+
+function _isTextField(target) {
+  const tag = typeof target?.tagName === 'string' ? target.tagName.toLowerCase() : ''
+  if (tag === 'input') return !NOT_TEXT_INPUTS.has(String(target.type || 'text').toLowerCase())
+  return tag === 'textarea' || target?.isContentEditable === true
+}
+
+
+/** The mode a press or focus on `target` leads to while the reader holds
+ * `mode`: an ordinary hold is rebased onto the owner-requests entry worked
+ * in. So is following once the owner works in an entry's text box: the block
+ * sits in the conversation, so a turn that writes below it while they type
+ * would otherwise scroll the box away. A press on a choice keeps following
+ * (it goes on to follow the reply the answers start), and a send pin and a
+ * question submission keep theirs. Null when nothing changes. */
+export function entryHoldOnWork(scrollEl, mode, target) {
+  if (isQuestionSubmissionMode(mode)) return null
+  if (mode?.kind !== 'ANCHOR_AT' && !(mode?.kind === 'FOLLOW_BOTTOM' && _isTextField(target))) return null
+  const hold = focusAnchorModeFromScroll(scrollEl, target)
+  if (!hold || (hold.key === mode.key && hold.targetKey === mode.targetKey
+      && Math.abs(hold.offset - mode.offset) <= 0.5)) return null
+  return hold
+}
+
+
+/** After an answer typed in the block starts its turn: following again when
+ * the entry hold replaced following (`followedAt`, the reader generation it
+ * did so at), the reader has not moved since (`intentVersion`) and the hold
+ * is still on an entry, so the reply the answer starts is followed as a
+ * picked answer's is. Null otherwise: a reader who scrolled, or whose place
+ * something else set since, keeps it. */
+export function followAfterEntryAnswer({ mode, followedAt, intentVersion }) {
+  if (followedAt == null || followedAt !== intentVersion || mode?.kind !== 'ANCHOR_AT') return null
+  if (isQuestionSubmissionMode(mode) || !String(mode.targetKey || '').startsWith('request:')) return null
+  return { kind: 'FOLLOW_BOTTOM' }
 }
 
 
@@ -244,6 +365,9 @@ export function anchorModeForElement(scrollEl, target) {
     part,
     ...(target.dataset?.scrollAnchorKey
       ? { targetKey: target.dataset.scrollAnchorKey }
+      : {}),
+    ...(target.dataset?.scrollAnchorKey && row.hasAttribute?.('data-anchor-entries')
+      ? { neighbours: _entryNeighbours(scrollEl, row, target, scrollEl.scrollTop, measurement) }
       : {}),
     offset: _scrollTopOf(scrollEl, target, measurement) - scrollEl.scrollTop,
   }
@@ -307,6 +431,25 @@ export function modeForInlineEditorReveal({
     Math.max(0, scrollEl.scrollTop + layoutDelta),
   )
   if (Math.abs(targetScrollTop - scrollEl.scrollTop) <= 0.5) return null
+  return _editorHoldAt(scrollEl, editor, targetScrollTop)
+}
+
+
+/** The hold for a focused editor's view at `targetScrollTop`: on its entry
+ * when it is in a row of entries (the owner-requests block), so a reply
+ * streamed above the block after the keyboard opened does not push it down;
+ * otherwise on the topmost row in view. */
+function _editorHoldAt(scrollEl, editor, targetScrollTop) {
+  const entry = editor?.closest?.('[data-anchor-entries] [data-scroll-anchor-key]')
+  const mode = entry && scrollEl.contains?.(entry) ? anchorModeForElement(scrollEl, entry) : null
+  if (mode) {
+    const shift = scrollEl.scrollTop - targetScrollTop
+    return {
+      ...mode,
+      offset: mode.offset + shift,
+      ...(mode.neighbours ? { neighbours: mode.neighbours.map(n => ({ ...n, offset: n.offset + shift })) } : {}),
+    }
+  }
   return _anchorModeForRow(
     scrollEl,
     _topmostVisibleMsg(scrollEl, targetScrollTop),
@@ -317,13 +460,27 @@ export function modeForInlineEditorReveal({
 
 /** When opening the keyboard from the physical tail, keep the Submit end of
  * the card in reach if the focused editor still fits there. Do not follow new
- * output or scroll away from an earlier entry in a tall panel. */
-export function modeForInlineEditorTailResize({ scrollEl, editor, visibleTop, visibleBottom }) {
+ * output or scroll away from an earlier entry in a tall panel. An
+ * owner-requests entry hold (entryHoldOnWork) stays on its entry, only moved
+ * to the tail, so removal repair and following after its answer still apply. */
+export function modeForInlineEditorTailResize({ scrollEl, editor, visibleTop, visibleBottom, mode = null }) {
   const rect = editor.getBoundingClientRect?.()
   if (!Number.isFinite(rect?.top) || !Number.isFinite(rect?.bottom)) return null
   const scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight)
   const shift = (scrollEl.scrollTop - scrollTop) * captureLayoutSpace(scrollEl).zoom
   if (rect.top + shift < visibleTop || rect.bottom + shift > visibleBottom) return null
+  const row = mode?.targetKey ? _anchorRow(scrollEl, mode.key) : null
+  const entry = row?.hasAttribute?.('data-anchor-entries') ? _rowPartTarget(row, mode) : null
+  if (entry) {
+    const measurement = typeof scrollEl.getBoundingClientRect === 'function'
+      ? _captureScrollMeasurement(scrollEl)
+      : null
+    return {
+      ...mode,
+      offset: _scrollTopOf(scrollEl, entry, measurement) - scrollTop,
+      neighbours: _entryNeighbours(scrollEl, row, entry, scrollTop, measurement),
+    }
+  }
   return physicalBottomAnchorModeFromScroll(scrollEl)
 }
 
@@ -386,11 +543,18 @@ export function modeForInlineEditorGrowth({
     Math.max(0, scrollEl.scrollTop + layoutDelta),
   )
   if (Math.abs(targetScrollTop - scrollEl.scrollTop) <= 0.5) return null
-  return _anchorModeForRow(
-    scrollEl,
-    _topmostVisibleMsg(scrollEl, targetScrollTop),
-    targetScrollTop,
-  )
+  return _editorHoldAt(scrollEl, editor, targetScrollTop)
+}
+
+
+/** The last keyed row that is conversation: a row of live entries (the
+ * owner-requests block) is never a durable or tail location. */
+function _lastConversationRow(scrollEl) {
+  const items = [...scrollEl.querySelectorAll('.chat__msg[data-key]')]
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (!items[index].hasAttribute?.('data-anchor-entries')) return items[index]
+  }
+  return null
 }
 
 
@@ -399,8 +563,7 @@ export function modeForInlineEditorGrowth({
  * later streaming/layout growth cannot drag the reader after return. */
 export function bottomAnchorModeFromScroll(scrollEl) {
   if (!scrollEl) return null
-  const items = scrollEl.querySelectorAll('.chat__msg[data-key]')
-  const last = items[items.length - 1]
+  const last = _lastConversationRow(scrollEl)
   const key = last?.dataset?.key
   if (!last || !key) return null
   // Exclude reservation from the anchor calculation. Whether the resulting
@@ -431,8 +594,7 @@ export function bottomAnchorModeFromScroll(scrollEl) {
  */
 export function physicalBottomAnchorModeFromScroll(scrollEl) {
   if (!scrollEl) return null
-  const items = scrollEl.querySelectorAll('.chat__msg[data-key]')
-  const last = items[items.length - 1]
+  const last = _lastConversationRow(scrollEl)
   const key = last?.dataset?.key
   if (!last || !key) return null
   const targetScrollTop = Math.max(

@@ -3570,6 +3570,16 @@ async def delete_app(
         app_id,
       )
 
+  # The tombstone withdraws the app's agent grant; end turns started under it.
+  # Like the cleanups above, a failure here must not undo the committed
+  # uninstall's 204: a retry would only find the app already gone.
+  from app.agent_roles import stop_runs_outside_grant
+  try:
+    if not await stop_runs_outside_grant(db, app_id):
+      log.warning("App %s was deleted but some of its running agents did not stop", app_id)
+  except Exception:
+    log.exception("App %s was deleted but its running agents could not be stopped", app_id)
+
   return Response(status_code=204, headers={
     "X-Recovery-Notification-Id": recovery_notification_id,
   })

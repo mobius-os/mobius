@@ -1,8 +1,10 @@
 """End a turn at its saved card or recorded question before Codex resumes.
 
-No transcript is read here. A bounded receipt supplies only an identity; the
-run-bound backend validates that this exact turn produced it. Output remains
-unchanged, and the ordinary receipt path still owns cards not seen by a hook.
+A helper's question to its parent (`ask_parent`) and the key vault's saved
+`request_key` card are the turn-ending results; owner-input requests never
+end a turn. No transcript is read here. A bounded receipt supplies only an
+identity; the run-bound backend validates that this exact turn recorded it. Output remains unchanged, and the ordinary
+receipt path still owns receipts not seen by a hook.
 """
 
 from __future__ import annotations
@@ -30,6 +32,25 @@ def _agent_api_call(*args):
   return call(*args)
 
 
+def project_changes_context(payload: dict) -> str | None:
+  """Which files others changed in this shared project since the agent's
+  last step (``agent_workspaces.step_note``), for Codex to add to the
+  model's context after this tool call. None when there is nothing to say."""
+  if payload.get("hook_event_name") != "PostToolUse" or payload.get("agent_id"):
+    return None
+  # Only an agent working in its own copy of a shared project has anything
+  # to publish (project_agent_access.PROJECT_COPY_ENV).
+  if os.environ.get("MOBIUS_PROJECT_COPY") != "1":
+    return None
+  _load_turn_identity(str(payload.get("session_id") or ""))
+  chat_id = os.environ.get("CHAT_ID")
+  if not chat_id:
+    return None
+  answer = _agent_api_call("GET", f"/api/project-agent/{chat_id}/notes")
+  note = answer.get("note") if isinstance(answer, dict) else None
+  return note if isinstance(note, str) and note else None
+
+
 def finish_card_tool(payload: dict) -> None:
   if payload.get("hook_event_name") != "PostToolUse" or payload.get("agent_id"):
     return
@@ -50,14 +71,23 @@ def finish_card_tool(payload: dict) -> None:
 
 
 def main() -> None:
+  payload = json.load(sys.stdin)
   try:
-    finish_card_tool(json.load(sys.stdin))
+    finish_card_tool(payload)
   except Exception as exc:
     # Failure is visible to Codex; the existing completed-receipt interrupt
     # remains available. Never replace the successful card result or claim
     # that an unvalidated receipt stopped a turn.
     print(f"Turn-end hook failed: {exc}", file=sys.stderr)
-  print("{}")
+  try:
+    note = project_changes_context(payload)
+  except Exception as exc:  # a note is a convenience; the tool result stands
+    print(f"Project changes note failed: {exc}", file=sys.stderr)
+    note = None
+  if note:
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}}))
+  else:
+    print("{}")
 
 
 if __name__ == "__main__":

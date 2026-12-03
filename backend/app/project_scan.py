@@ -14,13 +14,17 @@ part. The rules:
 - A scan tracks at most ``MAX_TRACKED_FILES`` files. Beyond it the scan is
   partial (``complete`` is False), and a partial scan never implies that a
   file was deleted.
+- A file or folder the scan could not read is unknown, never deleted
+  (``Scan.gone``).
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
+from stat import S_ISREG
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,11 +43,35 @@ MAX_TRACKED_FILES = 2000
 class Scan:
   """Path -> revision (sha256) of every included file under a root.
 
-  ``oversized`` files exist but are not included (and must not read as
-  deleted); ``complete`` is False when the file cap cut the walk short."""
+  ``oversized`` files exist but are not included; ``complete`` is False when
+  the file cap cut the walk short; ``unread`` holds what the scan saw but
+  could not read: a file it could not stat or hash, or a folder it could not
+  list ("" for the root), which leaves every path under it unknown too.
+  ``unread_folders`` are the unread paths that are (or, when not even their
+  kind could be told, may be) folders, as the walk saw them. ``executable``
+  holds the included files with an execute bit set.
+
+  Only a successful observation of absence makes a file gone (``gone``):
+  a file the scan could not look at is unknown, never deleted."""
   files: dict[str, str]
   oversized: frozenset[str]
   complete: bool
+  unread: frozenset[str] = frozenset()
+  unread_folders: frozenset[str] = frozenset()
+  executable: frozenset[str] = frozenset()
+
+  def unknown(self, path: str) -> bool:
+    """Whether the scan could not look at ``path``: over the size limit,
+    unreadable, or in a folder it could not list."""
+    if path in self.oversized:
+      return True
+    parts = path.split("/")
+    return any("/".join(parts[:depth]) in self.unread for depth in range(len(parts) + 1))
+
+  def gone(self, path: str) -> bool:
+    """Whether ``path`` is observed absent: the walk was complete, the file
+    is not in it, and nothing kept the scan from seeing it."""
+    return self.complete and path not in self.files and not self.unknown(path)
 
 
 def revision_of(data: bytes) -> str:
@@ -95,13 +123,20 @@ class IgnoreRules:
 
   @classmethod
   def for_root(cls, root: Path) -> "IgnoreRules":
+    """The root's rules; none when it has no ``.gitignore`` (or one that is
+    a link or over 256 KB, which is never read). One that is there but cannot
+    be read raises: no rules would make every file it ignores a project file
+    for that scan, published and then kept."""
     target = root / ".gitignore"
     try:
-      if target.is_file() and not target.is_symlink() and target.stat().st_size <= 256 * 1024:
-        return cls(target.read_text("utf-8", errors="replace"))
-    except OSError:
-      pass
-    return cls()
+      info = target.lstat()
+    except OSError as error:
+      if error.errno in (errno.ENOENT, errno.ENOTDIR):
+        return cls()
+      raise
+    if not S_ISREG(info.st_mode) or info.st_size > 256 * 1024:
+      return cls()
+    return cls(target.read_text("utf-8", errors="replace"))
 
   def ignores(self, path: str) -> bool:
     """Whether ``path`` (a file) or any folder containing it is ignored."""
@@ -158,30 +193,51 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
   rules = rules if rules is not None else IgnoreRules.for_root(root)
   files: dict[str, str] = {}
   oversized: set[str] = set()
+  unread: set[str] = set()
+  unread_folders: set[str] = set()
+  executable: set[str] = set()
   complete = True
-  if not root.is_dir():
-    return Scan({}, frozenset(), True)
+  try:
+    is_folder = root.is_dir()
+  except OSError:
+    is_folder = False
+  if not is_folder:
+    # A missing (or unreachable) root is not an observation that every file
+    # is gone: nothing under it is known.
+    return Scan({}, frozenset(), True, frozenset({""}), frozenset({""}))
   stack = [root]
   while stack and complete:
     folder = stack.pop()
     try:
       children = sorted(os.scandir(folder), key=lambda entry: entry.name)
     except OSError:
+      relative = folder.relative_to(root).as_posix()
+      relative = "" if relative == "." else relative
+      unread.add(relative)  # everything under it is unknown
+      unread_folders.add(relative)
       continue
     for entry in children:
-      if entry.is_symlink():
-        continue
       path = Path(entry.path).relative_to(root).as_posix()
-      if entry.is_dir(follow_symlinks=False):
+      try:
+        if entry.is_symlink():
+          continue
+        is_folder = entry.is_dir(follow_symlinks=False)
+        is_file = not is_folder and entry.is_file(follow_symlinks=False)
+      except OSError:
+        unread.add(path)  # not even its kind is known: it may be a folder
+        unread_folders.add(path)
+        continue
+      if is_folder:
         # Prune whole excluded folders (node_modules, .git, ignored builds).
         if eligible(path + "/x") and not rules.ignores(path + "/x"):
           stack.append(Path(entry.path))
         continue
-      if not entry.is_file(follow_symlinks=False) or not included(path, rules):
+      if not is_file or not included(path, rules):
         continue
       try:
         stat = entry.stat(follow_symlinks=False)
       except OSError:
+        unread.add(path)
         continue
       if stat.st_size > MAX_FILE_BYTES:
         oversized.add(path)
@@ -189,10 +245,20 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
       if len(files) >= MAX_TRACKED_FILES:
         complete = False
         break
-      revision = (cache.revision(path, Path(entry.path), stat) if cache is not None
-                  else workspace_files.file_revision(Path(entry.path)))
-      if revision is not None:
+      try:
+        revision = (cache.revision(path, Path(entry.path), stat) if cache is not None
+                    else workspace_files.file_revision(Path(entry.path)))
+      except OSError:
+        revision = None
+      if revision is None:
+        # Listed as a plain file but not hashable now (unreadable, vanished
+        # or swapped for a link meanwhile): unknown this scan, never gone.
+        unread.add(path)
+      else:
         files[path] = revision
+        if stat.st_mode & 0o111:
+          executable.add(path)
   if cache is not None and complete:
     cache.retain(files)
-  return Scan(files, frozenset(oversized), complete)
+  return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders),
+              frozenset(executable))

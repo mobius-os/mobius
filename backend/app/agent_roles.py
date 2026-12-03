@@ -34,6 +34,7 @@ none at all.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
 import sys
@@ -45,11 +46,12 @@ from urllib.parse import parse_qs, urlparse
 from app.platform_tools import (
   APP_SCREENSHOT_TOOL_NAME,
   HELPER_TOOL_NAMES,
-  APPROVAL_TOOL_NAME,
   NOTIFY_OWNER_TOOL_NAME,
   OPEN_PAGE_TOOL_NAME,
-  QUESTION_TOOL_NAME,
+  OWNER_INPUT_TOOL_NAME,
 )
+
+_log = logging.getLogger(__name__)
 
 FENCE_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "mobius_fence.py"
 _BACKEND = FENCE_SCRIPT.parent.parent
@@ -124,13 +126,9 @@ TOOLS: dict[str, Tool] = {
   "ask": Tool(
     "Approvals",
     "Ask you a question or for approval before a key step.",
-    control_tools=(QUESTION_TOOL_NAME, APPROVAL_TOOL_NAME),
-    routes=(
-      ("POST", r"/api/chats/{chat}/question"),
-      ("POST", r"/api/chats/{chat}/approval"),
-      # Codex ends its turn at the saved card through this rendezvous.
-      ("POST", r"/api/chats/{chat}/turn-end"),
-    ),
+    # Requests are shown on one card when the turn ends by itself.
+    control_tools=(OWNER_INPUT_TOOL_NAME,),
+    routes=(("POST", r"/api/chats/{chat}/input-requests"),),
   ),
   "screenshot": Tool(
     "Screenshots",
@@ -389,6 +387,10 @@ class AgentKey:
       )
       rules += [(methods, rf"/api/storage/apps(-list)?/{self.app_id}(/.*)?")]
     chat = re.escape(self.chat) if self.chat else "(?!)"
+    if self.project:
+      # A project's room adds the routes of its own copy and tools.
+      from app.project_agent_access import room_routes
+      rules += room_routes(self, chat)
     for name in sorted(self.tools & set(TOOLS)):
       rules += [
         (frozenset({m}), p.replace("{chat}", chat)) for m, p in TOOLS[name].routes
@@ -607,8 +609,8 @@ class Room:
 
   @property
   def asks_owner(self) -> bool:
-    """Whether the agent may save owner cards, which end its turn."""
-    return QUESTION_TOOL_NAME in self.control_tools
+    """Whether the agent may ask the owner (``owner_input``)."""
+    return OWNER_INPUT_TOOL_NAME in self.control_tools
 
   @property
   def web(self) -> bool:
@@ -784,8 +786,9 @@ def tools_prompt(role: AgentRole, room: Room) -> str:
     )
   if room.asks_owner:
     prompt += (
-      " Before a key step, ask the owner with request_approval or "
-      "request_question: the card ends your turn, and their answer starts the next."
+      " Before a key step, ask the owner with owner_input (a question or an "
+      "approval), then end your turn: the request is shown after your reply, "
+      "and their answer starts the next."
     )
   return prompt
 
@@ -840,7 +843,11 @@ async def stop_runs_outside_grant(db: Any, app_id: int) -> bool:
 async def stop_runs_not_under(db: Any, chats: Any, current: Any) -> bool:
   """Stop the running agent turns of the ``chats`` (a filter on chats) whose
   recorded grant is not ``current(db)``'s (None: none may run), through the
-  ordinary chat Stop. Returns False when a turn could not be stopped."""
+  ordinary chat Stop. Returns False when a turn could not be stopped.
+
+  A Stop that raises (a chat writer that does not acknowledge in time) counts
+  as not stopped, and the sweep goes on: one stuck chat must not leave the
+  others running with a reach they no longer have."""
   from app import chat_queue, models
   from app.chat import _stop_chat_for_locked
   from app.database import SessionLocal
@@ -862,9 +869,13 @@ async def stop_runs_not_under(db: Any, chats: Any, current: Any) -> bool:
         grant = current(state_db)
       if grant is not None and _run_grants.get(chat_id) == grant:
         continue
-      # Queued messages are the owner's intent, not this run's reach.
-      stopped, _receipt = await _stop_chat_for_locked(
-        chat_id, db=db, preserve_pending=True
-      )
+      try:
+        # Queued messages are the owner's intent, not this run's reach.
+        stopped, _receipt = await _stop_chat_for_locked(
+          chat_id, db=db, preserve_pending=True
+        )
+      except Exception:
+        _log.exception("Could not stop chat %s after its agent grant changed", chat_id)
+        stopped = False
     stopped_all = stopped_all and stopped
   return stopped_all

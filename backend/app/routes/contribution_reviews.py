@@ -64,7 +64,9 @@ REVIEW_CAPABILITIES = {"post_review": True, "post_review_merge": True, "propose_
                        "request_review_now": True, "request_rereview_now": True, "ask_approval_now": True,
                        "pr_machine": True, "owner_confirm": True, "post_findings_now": True,
                        # Following (the autopilot grant) can start on a sent PR, and can ask before each push.
-                       "follow_after_send": True, "follow_ask_mode": True}
+                       "follow_after_send": True, "follow_ask_mode": True,
+                       # An autopilot hand-back can carry choices, and Resume takes the owner's picks for them.
+                       "autopilot_choices": True}
 PUBLISHING_MODES = {"review", "review_merge"}
 TAKEOVER_SCOPE = "named_pr_repairs_and_reviewed_successors"
 REVIEW_STOP_KEY = "_review_stop"
@@ -1252,6 +1254,7 @@ def _listed_chat_handoffs(db, chat_ids):
   from app.chat_waits import outstanding_wait_chat_ids
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
+  from app.owner_input_requests import waiting_chat_ids
 
   parked = db.query(models.ChatRun.chat_id).filter(
     models.ChatRun.chat_id.in_(chat_ids),
@@ -1260,7 +1263,7 @@ def _listed_chat_handoffs(db, chat_ids):
   candidates = (
     secure_inputs.pending_chat_ids()
     | outstanding_wait_chat_ids(db) | background_helper_chat_ids(db, chat_ids)
-    | {r.chat_id for r in parked}
+    | {r.chat_id for r in parked} | waiting_chat_ids(db, list(chat_ids))
     | set(presented_deferred_goals(db, chat_ids))
     | set(presented_dependency_goals(db, chat_ids))
   ) & chat_ids
@@ -1282,12 +1285,16 @@ def _chat_handoff(db, chat) -> dict:
   from app.chat_waits import outstanding_waits_for_chat, serialize_wait
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
+  from app.owner_input_requests import shows_owner_requests
+  from app.questions import owner_waiting
   if chat is None:
     return {"kind": "none", "reason": None}
   chat_ids = [chat.id]
   running = is_chat_running(chat.id)
   live = project_handoff(
-    owner_input=bool(chat.pending_question_id) or chat.id in secure_inputs.pending_chat_ids(),
+    owner_input=owner_waiting(
+      chat.pending_question_id, shows_owner_requests(db, chat.id), running=running,
+    ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],
     helper_count=bool(background_helper_chat_ids(db, chat_ids)),

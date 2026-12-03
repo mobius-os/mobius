@@ -100,7 +100,9 @@ debug_router = _load("debug")
 delegations_router = _load("delegations")
 chat_waits_router = _load("chat_waits")
 goal_plans_router = _load("goal_plans")
-owner_approvals_router = _load("owner_approvals")
+turn_end_router = _load("turn_end")
+key_requests_router = _load("key_requests")
+owner_input_requests_router = _load("owner_input_requests")
 theme_router = _load("theme")
 self_reminders_router = _load("self_reminders")
 skills_router = _load("skills")
@@ -119,6 +121,7 @@ projects_router = _load("projects")
 project_copies_router = _load("project_copies")
 project_handle_invites_router = _load("project_handle_invites")
 project_clashes_router = _load("project_clashes")
+project_agent_router = _load("project_agent")
 live_copy_source_router = _load("live_copy_source")
 project_change_stream_router = _load("project_change_stream")
 live_copies_router = _load("live_copies")
@@ -172,7 +175,9 @@ __all__ = [
   "delegations_router",
   "chat_waits_router",
   "goal_plans_router",
-  "owner_approvals_router",
+  "turn_end_router",
+  "key_requests_router",
+  "owner_input_requests_router",
   "theme_router",
   "self_reminders_router",
   "skills_router",
@@ -191,6 +196,7 @@ __all__ = [
   "project_copies_router",
   "project_handle_invites_router",
   "project_clashes_router",
+  "project_agent_router",
   "live_copy_source_router",
   "project_change_stream_router",
   "live_copies_router",

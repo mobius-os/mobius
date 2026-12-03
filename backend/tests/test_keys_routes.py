@@ -2311,7 +2311,7 @@ def test_a_part_made_plain_without_its_value_is_refused_for_the_owner_too(client
 
 
 def test_an_agent_asks_for_a_key_of_several_parts_and_the_owner_pastes_each(client, auth, db, vault):
-  # The request_key card route relays exactly this ask (owner_approvals.KeyRequest).
+  # The request_key card route relays exactly this ask (key_requests.KeyRequest).
   vault.request_for_agents({
     "key": "twilio", "reason": "Send texts", "sites": [SITE], "inject": BASIC,
     "parts": [{"name": "account", "label": "Account SID", "secret": False}, {"name": "token", "label": "Auth token"}],
@@ -2338,3 +2338,110 @@ def test_a_model_provider_never_sends_a_key_the_vault_signs_or_builds(client, au
   vault.put_key("signed-provider", {"parts": [{"name": "id", "value": "AKIDEXAMPLE", "secret": False},
                                               {"name": "value", "value": DUMMY}], "inject": inject, "grants": grants})
   assert _reveal(app, "signed-provider", "https://api.example.com/v1") is None
+
+
+# -- password-locked keys -------------------------------------------------------
+
+LOCK_PASSWORD = "correct horse battery"
+
+
+def _locked_shared(vault, monkeypatch):
+  monkeypatch.setattr(kv, "LOCK_KDF", {"name": "argon2id", "iterations": 1, "lanes": 1, "memory_kib": 8})
+  vault.put_key("shared", {"value": DUMMY, "inject": ASK["inject"],
+                           "grants": {"apps": [], "agents": True, "sites": [SITE]}})
+  vault.set_lock_password({"password": LOCK_PASSWORD}, actor="owner")
+
+
+def test_agents_lock_keys_but_only_the_owners_own_session_unlocks_them(client, auth, db, vault, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  agent = _agent_auth(db)
+  assert client.put("/api/keys/shared", json={"locked": True}, headers=agent).status_code == 200
+  for path, body in (("/api/keys/shared/unlock", {"password": LOCK_PASSWORD}),
+                     ("/api/keys/shared/unlock", {"password": LOCK_PASSWORD, "for_good": True})):
+    refused = client.post(path, json=body, headers=agent)
+    assert refused.status_code == 403 and "Only you can unlock" in refused.text
+  refused = client.put("/api/keys/lock/password", json={"password": "an agent's own choice"}, headers=agent)
+  assert refused.status_code == 403
+  assert client.put("/api/keys/shared", json={"locked": False}, headers=agent).status_code == 403
+  assert client.get("/api/keys", headers=auth).json()["lock"]["password_set"] is True
+  unlocked = client.post("/api/keys/shared/unlock", json={"password": LOCK_PASSWORD}, headers=auth)
+  assert unlocked.status_code == 200 and unlocked.json()["unlocked_until"]
+
+
+def test_a_locked_key_tells_an_agent_to_ask_the_owner_and_is_never_revealed_to_it(
+  client, auth, db, vault, monkeypatch,
+):
+  _locked_shared(vault, monkeypatch)
+  vault.put_key("shared", {"locked": True})
+  agent = _agent_auth(db)
+  use = client.get("/api/keys/use/shared/api.example.com/v1/x", headers=agent)
+  assert use.status_code == 423 and "request_key" in use.json()["ask"] and "Unlock card" in use.json()["ask"]
+  assert DUMMY not in use.text
+  wrong = client.post("/api/keys/shared/unlock", json={"password": "not the password"}, headers=auth)
+  assert wrong.status_code == 403
+  assert client.post("/api/keys/shared/unlock", json={"password": LOCK_PASSWORD}, headers=auth).status_code == 200
+  assert client.get("/api/keys/use/shared/api.example.com/v1/x", headers=agent).status_code == 200
+  assert client.get("/api/keys/shared/value", headers=agent).status_code == 403
+  assert client.get("/api/keys/shared/value", headers=auth).json()["value"] == DUMMY
+  assert client.post("/api/keys/shared/relock", headers=agent).status_code == 200
+  assert client.get("/api/keys/use/shared/api.example.com/v1/x", headers=agent).status_code == 423
+
+
+def test_only_the_owner_confirms_a_new_key_with_the_vault_password(client, auth, db, vault, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  body = {"value": DUMMY, "inject": ASK["inject"], "password": LOCK_PASSWORD}
+  refused = client.put("/api/keys/fresh", json=body, headers=_agent_auth(db))
+  assert refused.status_code == 403 and "Only you" in refused.text
+  assert client.put("/api/keys/fresh", json={**body, "password": "wrong password"}, headers=auth).status_code == 403
+  assert client.put("/api/keys/fresh", json=body, headers=auth).status_code == 200
+  assert next(k for k in vault.list_keys() if k["name"] == "fresh")["locked"] is True
+
+
+def test_the_keys_pages_password_check_is_the_owners_own_and_audited(client, auth, db, vault, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  assert client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=_agent_auth(db)).status_code == 403
+  assert client.post("/api/keys/lock/check", json={"password": "not the password"}, headers=auth).status_code == 403
+  assert client.post("/api/keys/lock/check", json={"password": LOCK_PASSWORD}, headers=auth).json() == {"ok": True}
+  outcomes = [(e["outcome"], e.get("reason")) for e in vault.usage(key="(vault)")][:2]
+  assert outcomes[0][0] == "opened Settings › Keys" and outcomes[1][0] == "denied"
+
+
+def test_an_app_waiting_on_a_locked_key_tells_the_owner_once(client, auth, db, vault, pushes, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  monkeypatch.setattr(key_vault, "_LOCKED_KEY_NOTICES", {})
+  weather = _app(db, "weather")
+  vault.put_key("shared", {"locked": True, "grants": {
+    "apps": [{"id": weather.id, "install": weather.install_id, "sites": [SITE]}], "agents": True, "sites": [SITE]}})
+  path = "/api/keys/use/shared/api.example.com/v1/x"
+  for _ in range(2):
+    assert client.get(path, headers=_app_auth(db, weather)).status_code == 423
+  [notice] = pushes
+  assert notice["tag"] == "key-locked-shared" and "Settings › Keys" in notice["body"]
+  assert client.get(path, headers=_agent_auth(db)).status_code == 423
+  assert len(pushes) == 1, "agents ask on an Unlock card; only apps push"
+
+
+def test_a_locked_model_provider_key_says_it_is_locked_and_tells_the_owner(db, vault, pushes, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  monkeypatch.setattr(key_vault, "_LOCKED_KEY_NOTICES", {})
+  app = _app(db, "models", provider_key="api_key")
+  vault.put_key("provider", {"value": DUMMY, "inject": {"type": "header", "name": "Authorization", "prefix": "Bearer "},
+                             "grants": {"apps": [{"id": app.id, "install": app.install_id, "sites": [PROVIDER_SITE]}],
+                                        "agents": False, "sites": []},
+                             "origin": {"app": app.id, "install": app.install_id, "name": "api_key"}})
+  assert vault.list_keys()[1]["locked"] or vault.list_keys()[0]["locked"]
+  with pytest.raises(key_vault.KeyIsLocked):
+    _reveal(app, "api_key", PROVIDER)
+  key_vault.tell_owner_an_app_needs_an_unlock_sync("provider")
+  vault.unlock_key("provider", LOCK_PASSWORD, actor="owner")
+  assert _reveal(app, "api_key", PROVIDER) == DUMMY
+
+
+def test_a_new_key_confirmed_with_the_password_on_a_card_starts_its_hour_unlocked(client, auth, db, vault, monkeypatch):
+  _locked_shared(vault, monkeypatch)
+  body = {"value": DUMMY, "inject": ASK["inject"], "password": LOCK_PASSWORD,
+          "grants": {"apps": [], "agents": True, "sites": [SITE]}}
+  assert client.put("/api/keys/fresh", json=body, headers=auth).status_code == 200
+  fresh = next(k for k in vault.list_keys() if k["name"] == "fresh")
+  assert fresh["locked"] and fresh["unlocked_until"], "typed once: no second password to use it now"
+  assert client.get("/api/keys/use/fresh/api.example.com/v1/x", headers=_agent_auth(db)).status_code == 200

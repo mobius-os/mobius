@@ -175,6 +175,9 @@ class SavedSecureInput(Base):
   action = Column(String(32), nullable=False)
   status = Column(String(24), nullable=False, default="pending", index=True)
   outcome = Column(String(320), nullable=True)
+  # Safe shown-block snapshot captured with the irreversible claim or Cancel;
+  # submitted values have no durable column.
+  settlement_json = Column(JSON, nullable=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
@@ -241,6 +244,10 @@ class Chat(Base):
   has_messages = Column(
     Boolean, nullable=False, default=False, server_default=false()
   )
+  # One durable location for the chat's aggregate owner-request block.
+  owner_block_run_id = Column(String(64), nullable=True)
+  # Monotone owner-request projection identity for closure confirmation.
+  owner_requests_version = Column(Integer, nullable=False, default=0, server_default=text("0"))
   # A separate COLUMN still rewrites SQLite's entire overflow row on every
   # update. Keep streaming bytes in a separate ROW so saving a small snapshot
   # has constant cost as history grows. The writer still owns both atomically.
@@ -1895,6 +1902,54 @@ class SavedDecisionCard(Base):
   resolved_at = Column(DateTime, nullable=True)
 
 
+class OwnerInputRequest(Base):
+  """One thing an agent needs from the owner, independent of any card.
+
+  The row is the authority for what is being asked and for what the owner is
+  shown (`shown_revision`); the owner's block is a projection of the open
+  rows. See OWNER_INPUT_REQUESTS_DESIGN.md. Never holds secret values.
+  """
+
+  __tablename__ = "owner_input_requests"
+  __table_args__ = (
+    # An agent-chosen key names one open request per chat, so a retried or
+    # re-derived ask updates it instead of duplicating it.
+    Index("uq_owner_input_requests_open_key", "chat_id", "key", unique=True,
+          sqlite_where=text("status = 'open'"),
+          postgresql_where=text("status = 'open'")),
+    Index("ix_owner_input_requests_chat_status", "chat_id", "status"),
+  )
+
+  id = Column(String(64), primary_key=True)
+  chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), nullable=False)
+  goal_id = Column(String(64), nullable=True)
+  created_by_run_id = Column(String(64), nullable=True)
+  key = Column(String(80), nullable=False)
+  # Bumps on every material edit; an answer names the revision it was given
+  # against so it can never apply to a changed request.
+  revision = Column(Integer, nullable=False, default=1)
+  spec_json = Column(JSON, nullable=False)
+  blocks_json = Column(JSON, nullable=False, default=dict)
+  # open | answered | withdrawn
+  status = Column(String(16), nullable=False, default="open")
+  answer_json = Column(JSON, nullable=True)
+  answered_revision = Column(Integer, nullable=True)
+  answered_by = Column(String(32), nullable=True)
+  answered_at = Column(DateTime, nullable=True)
+  # Why it closed: {"reason"} for an agent's resolve; for a withdrawal also
+  # "by", the agent or the platform.
+  outcome_json = Column(JSON, nullable=True)
+  # The revision a turn end last showed the owner (NULL: never shown). An
+  # open request is on the owner's block from then on; a push goes out only
+  # for a revision not yet shown.
+  shown_revision = Column(Integer, nullable=True)
+  # The last owner-visible spec. Edits made by a still-running turn do not
+  # replace the panel's wording until stage_shown commits at turn end.
+  shown_spec_json = Column(JSON, nullable=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
 class GoalDependency(Base):
   """One Goal's durable subscription to an exact external acquisition/card.
 
@@ -2637,6 +2692,12 @@ class ContributionAutopilot(Base):
   # Capped audit log (newest last, trimmed to 30 entries): each entry is
   # {attention_key, run_id, started_at, finished_at, outcome, summary, head_sha}.
   rounds_json = Column(JSON, nullable=True, default=None)
+  # The owner's own answers to the choices an escalation handed back, resolved
+  # at Resume (contribution_choices.resolve_picks). The next round's brief
+  # carries them once, then they are cleared. Held here, not in the ledger,
+  # because the agent-writable ledger must not be able to put words in the
+  # owner's mouth.
+  owner_choices_json = Column(JSON, nullable=True, default=None)
   created_at = Column(DateTime, default=lambda: now_naive_utc())
   updated_at = Column(DateTime, default=lambda: now_naive_utc())
 
