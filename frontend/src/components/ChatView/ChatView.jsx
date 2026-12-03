@@ -1973,6 +1973,7 @@ export default function ChatView({
     retry,
     disconnect,
     clearStreamItems,
+    retireStoppedStreamSnapshot,
     retireStaleStreamFrame,
     patchQuestionAnswers,
     attachStartedTurn,
@@ -4823,6 +4824,8 @@ export default function ChatView({
     // time; the guard clears in the finally.
     if (handlingStopRef.current) return
     handlingStopRef.current = true
+    const stoppedAssistantMessageId = latestAssistantMessageIdRef.current
+    const stoppedItems = latestItemsRef.current
     try {
       // Discard any refetch begun before Stop: it could land after the
       // partial is promoted below and overwrite it with older server state.
@@ -4912,6 +4915,7 @@ export default function ChatView({
       dispatchQuestionFollowHandoff({ type: 'cancelled' })
       disconnect({ clearStreaming: true })
       promoteStreamToMessages()
+      retireStoppedStreamSnapshot(stoppedAssistantMessageId, stoppedItems)
       setSending(false)
       setServerRunningLocalState(false)
       // Stop has now been confirmed idle by server truth. Retire the durable

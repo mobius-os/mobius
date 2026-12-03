@@ -13,6 +13,9 @@ if (skewMs) {
 }
 
 const live = new Set((new URLSearchParams(location.search).get('live') || '').split(',').filter(Boolean))
+const delayedStop = new URLSearchParams(location.search).has('delayedStop')
+let confirmStop
+const stopConfirmation = delayedStop ? new Promise(resolve => { confirmStop = resolve }) : null
 const now = Date.now()
 const iso = offset => new Date(now - offset).toISOString()
 const chatRow = (id, offset) => ({
@@ -26,7 +29,8 @@ const message = (chatId, i) => i % 2
 const detail = chatId => {
   const messages = Array.from({ length: 6 }, (_, i) => message(chatId, i))
   return {
-    ...chats.find(chat => chat.id === chatId), messages, offset: 0, total: messages.length,
+    ...chats.find(chat => chat.id === chatId), running: live.has(chatId),
+    messages, offset: 0, total: messages.length,
     run_id: live.has(chatId) ? `run-${chatId}` : null, run_status: live.has(chatId) ? 'running' : null,
     runtime_revision: 3, active_assistant_message_id: null,
     goal: null, handoff: null, pending_messages: [], pending_question_id: null,
@@ -50,6 +54,11 @@ window.fetch = async (input, options = {}) => {
   const method = (options.method || input?.method || 'GET').toUpperCase()
   const path = parsed.pathname
   requests.push(`${method === 'GET' ? '' : `${method} `}${path}${parsed.search}`)
+  if (path === '/api/chat/stop' && stopConfirmation) {
+    await stopConfirmation
+    live.delete('target')
+    return json({ stopped: true })
+  }
   // A stream attachment counts when it is requested, before the network delay.
   const liveStream = streams[path.match(/^\/api\/chats\/([^/]+)\/stream$/)?.[1]]
   const attachment = liveStream && ++liveStream.requests
@@ -102,6 +111,7 @@ window.chatOpen = {
   streams: () => structuredClone(streams),
   peek() { return requests.slice() },
   take() { return requests.splice(0) },
+  confirmStop: () => confirmStop?.(),
 }
 
 const [{ default: App }, { createRoot }] = await Promise.all([

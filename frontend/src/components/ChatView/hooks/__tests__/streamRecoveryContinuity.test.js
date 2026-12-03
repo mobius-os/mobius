@@ -750,6 +750,41 @@ test('an owner that is hidden hands its newest frame to storage and keeps it', a
   assert.equal(storedAnswer(), 'Newer live answer', 'unmount while hidden keeps it')
 })
 
+test('Stop confirmed after hide retires only its cached turn before remount', async () => {
+  await setup()
+  const stoppedId = hook.result.current.latestAssistantMessageIdRef.current
+  const stoppedItems = hook.result.current.latestItemsRef.current
+  hook.rerender('a', false)
+  hook.result.current.disconnect()
+  assert.equal(storedAnswer(), 'The answer before interruption', 'hide preserves the partial while Stop awaits confirmation')
+
+  hook.result.current.clearStreamItems()
+  assert.equal(storedAnswer(), 'The answer before interruption', 'hidden local retirement alone does not evict storage')
+  hook.result.current.retireStoppedStreamSnapshot(stoppedId, stoppedItems)
+  assert.equal(storedAnswer(), '', 'confirmed Stop evicts its stored partial')
+  hook.unmount()
+  hook = renderHook(chat => useStreamConnection(chat, { transportActive: false }), 'a')
+  assert.deepEqual(hook.result.current.streamItems, [], 'remount cannot seed the stopped partial')
+})
+
+test('late hidden Stop preserves a newer same-chat twin snapshot', async () => {
+  await setup()
+  const stoppedId = hook.result.current.latestAssistantMessageIdRef.current
+  const stoppedItems = hook.result.current.latestItemsRef.current
+  hook.rerender('a', false)
+  hook.result.current.disconnect()
+  writeStoredStreamSnapshot('a', {
+    items: [{ type: 'text', content: 'New turn from painted twin' }],
+    assistantMessageId: 'assistant-next',
+  })
+  hook.result.current.clearStreamItems()
+  hook.result.current.retireStoppedStreamSnapshot(stoppedId, stoppedItems)
+  assert.equal(storedAnswer(), 'New turn from painted twin')
+  hook.unmount()
+  hook = renderHook(chat => useStreamConnection(chat, { transportActive: false }), 'a')
+  assert.equal(visibleAnswer(), 'New turn from painted twin')
+})
+
 test('repeated attachment shares a live stream but explicit Retry replaces it', async () => {
   await setup()
   const requests = []

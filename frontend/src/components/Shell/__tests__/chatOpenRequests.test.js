@@ -186,3 +186,25 @@ test('a hidden pane stays detached through a wake its painted sibling reconnects
     other: { requests: parked.other.requests + 1, open: 1 },
   })
 })
+
+test('Stop confirmed after its pane hides clears the remount snapshot', { skip }, async () => {
+  const seeded = paneModel.moveTab(paneModel.setViewMode(paneModel.seedFromFlatTabs([
+    { kind: 'chat', id: 'target' }, { kind: 'chat', id: 'other' },
+  ]), 'panes'), 'chat:other', { root: true, edge: 'right' })
+  const panes = Object.values(seeded.panes)
+  const targetPane = panes.find(pane => pane.activeTabKey === 'chat:target').id
+  const siblingPane = panes.find(pane => pane.activeTabKey === 'chat:other').id
+  const workspace = paneModel.serializeWorkspace(paneModel.focusPane(seeded, targetPane))
+  await freshVisit('/shell/?live=target,other&delayedStop', { desktop: true, init: [
+    ([key, value]) => localStorage.setItem(key, value), [paneModel.STORAGE_KEY, workspace],
+  ] })
+  await until(`!!document.querySelector('[data-chat-surface="painted"][data-chat-id="target"]') &&
+    document.body.textContent.includes('target attachment 1')`)
+  await page.locator('[data-chat-surface="painted"][data-chat-id="target"]').getByRole('button', { name: 'Stop', exact: true }).click()
+  await until(requested('POST /api/chat/stop'))
+  await page.locator(`[data-pane-strip="${siblingPane}"]`).getByRole('button', { name: 'Focus pane' }).click()
+  const snapshot = 'chat-stream-items:v3:target'
+  await until(`!!sessionStorage.getItem('${snapshot}')`)
+  await evaluate('window.chatOpen.confirmStop()')
+  await until(`!sessionStorage.getItem('${snapshot}')`)
+})

@@ -460,6 +460,21 @@ export default function useStreamConnection(chatId, {
   const clearSharedStreamSnapshot = useCallback(() => {
     if (transportActiveRef.current) clearStoredStreamSnapshot(activeStreamChatIdRef.current)
   }, [])
+  // Stop can confirm after this pane has been hidden. Its local promotion still
+  // retires the frame, but the normal painted-owner clear cannot touch storage.
+  // Compare the stopped assistant identity before evicting: another painted
+  // twin may already have handed a newer turn to the shared cache.
+  const retireStoppedStreamSnapshot = useCallback((stoppedAssistantMessageId, stoppedItems) => {
+    const stored = readStoredStreamSnapshot(activeStreamChatIdRef.current)
+    if (stored.items.length === 0) return
+    if (stoppedAssistantMessageId) {
+      if (stored.assistantMessageId !== stoppedAssistantMessageId) return
+    } else if (stored.assistantMessageId || JSON.stringify(stored.items) !== JSON.stringify(stoppedItems)) {
+      // Without a server id, only the exact captured frame is safe to retire.
+      return
+    }
+    clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+  }, [])
   // Being hidden is this owner's last frame as the live owner, so hand it to
   // the cache now. A passive effect runs after ChatView's activation cleanup
   // has disconnected and flushed the final reveal into latestItemsRef.
@@ -2304,6 +2319,7 @@ export default function useStreamConnection(chatId, {
     retry,
     disconnect,
     clearStreamItems,
+    retireStoppedStreamSnapshot,
     retireStaleStreamFrame,
     patchQuestionAnswers,
     attachStartedTurn,
