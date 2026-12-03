@@ -32,9 +32,11 @@ import {
 } from './streamReducers.js'
 import {
   readStoredStreamSnapshot,
-  streamSnapshotKey,
+  writeStoredStreamSnapshot,
+  retireStoredStreamSnapshot,
   clearStoredStreamSnapshot,
 } from './streamSnapshotCache.js'
+import { mintSendCid } from './sendAttemptIdentity.js'
 import { BEFORE_SHELL_RELOAD_EVENT } from '../../lib/shellReloadEvents.js'
 import { agentViewport } from '../../lib/agentViewport.js'
 import { ChatTransportError, chatHttpError } from './sendErrors.js'
@@ -65,7 +67,9 @@ import {
   BROADCAST_REGISTRATION_WINDOW_MS,
 } from './streamTiming.js'
 
-const newStreamTurnOwner = () => globalThis.crypto.randomUUID()
+// Local comparison token, not a server identity. Reuse the send attempt's
+// LAN-compatible mint so a missing secure-context randomUUID cannot crash mount.
+const newStreamTurnOwner = mintSendCid
 
 // Hard cap on the send POST. It normally returns 202 immediately. Keep this
 // above every bounded backend wait: aborting at 20s while a request was still
@@ -440,14 +444,11 @@ export default function useStreamConnection(chatId, {
   const activeStreamChatIdRef = useRef(chatId)
   chatIdRef.current = chatId
   const writeLatestStreamSnapshot = useCallback(() => {
-    if (latestItemsRef.current.length === 0) return
-    try {
-      sessionStorage.setItem(streamSnapshotKey(activeStreamChatIdRef.current), JSON.stringify({
-        items: latestItemsRef.current,
-        assistantMessageId: latestAssistantMessageIdRef.current,
-        turnOwner: streamTurnOwnerRef.current,
-      }))
-    } catch { /* Best-effort remount cache. */ }
+    writeStoredStreamSnapshot(activeStreamChatIdRef.current, {
+      items: latestItemsRef.current,
+      assistantMessageId: latestAssistantMessageIdRef.current,
+      turnOwner: streamTurnOwnerRef.current,
+    })
   }, [])
   // Only the painted runtime owner writes the shared per-chat cache. Shell can
   // retain a hidden twin of the same chat in the other workspace world; its
@@ -476,14 +477,9 @@ export default function useStreamConnection(chatId, {
   // Compare the click-time turn owner before evicting: first attachment can
   // assign the assistant id later, and a twin can hand off a newer frame.
   const retireStoppedStreamSnapshot = useCallback((stoppedTurnOwner) => {
-    try {
-      const key = streamSnapshotKey(activeStreamChatIdRef.current)
-      const stored = JSON.parse(sessionStorage.getItem(key) || 'null')
-      // Neither a late server id nor equal content proves ownership. A painted
-      // twin or a replacement turn always has its own owner token.
-      if (stored?.turnOwner !== stoppedTurnOwner) return
-      sessionStorage.removeItem(key)
-    } catch { /* Best-effort remount cache. */ }
+    // Neither a late server id nor equal content proves ownership. A painted
+    // twin or a replacement turn always has its own owner token.
+    retireStoredStreamSnapshot(activeStreamChatIdRef.current, stoppedTurnOwner)
   }, [])
   // Being hidden is this owner's last frame as the live owner, so hand it to
   // the cache now. A passive effect runs after ChatView's activation cleanup

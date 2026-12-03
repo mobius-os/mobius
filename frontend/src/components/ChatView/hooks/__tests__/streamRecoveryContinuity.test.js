@@ -59,6 +59,19 @@ function visibleAnswer() {
   return hook.result.current.streamItems.map(item => item.content || '').join('')
 }
 
+test('stream hook mounts without secure-context crypto.randomUUID on HTTP LAN', async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: {} })
+  try {
+    await setup()
+    assert.equal(visibleAnswer(), 'The answer before interruption')
+    assert.equal(typeof hook.result.current.streamTurnOwnerRef.current, 'string')
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'crypto', descriptor)
+    else delete globalThis.crypto
+  }
+})
+
 test('terminal 204 retains the answer until the authoritative replacement commits', async () => {
   const detail = deferred()
   const requested = deferred()
