@@ -48,6 +48,7 @@ messages.push({ role: 'assistant', id: 'a-ask', ts: now - 590000, run_ended_ts: 
     tool_count: 1 },
 ] })
 let open = [tone]
+let lastAskedRun = 'a-ask'
 let running = false
 let runId = null
 let reply = ''
@@ -105,17 +106,20 @@ window.turn = {
   },
   ask() {
     open = [...open.filter(entry => entry.id !== publish.id), { ...publish, asked_run_id: runId }]
+    lastAskedRun = runId
     tool({ op: 'add', key: 'publish', kind: 'approval', prompt: publish.prompt, options: publish.options }, 'created')
     changed()
   },
   revise() {
     const revised = { ...tone, revision: tone.revision + 1, asked_run_id: runId, prompt: 'How formal should the release notes and the announcement read?' }
     open = open.map(entry => (entry.id === tone.id ? revised : entry))
+    lastAskedRun = runId
     tool({ op: 'update', key: 'tone', prompt: revised.prompt }, 'revised')
     changed()
   },
   withdraw() {
     open = open.filter(entry => entry.id !== tone.id)
+    lastAskedRun = open.at(-1)?.asked_run_id ?? null
     tool({ op: 'withdraw', key: 'tone', reason: 'The helper found the house style.' }, 'withdrawn')
     changed()
   },
@@ -164,7 +168,8 @@ window.fetch = async (input, options = {}) => {
       }
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
-      ts: Date.now(), cid: body.cid, owner_answers: answers }
+      ts: Date.now(), cid: body.cid, owner_answers: answers,
+      owner_block_run_id: lastAskedRun }
     messages.push(row)
     open = open.filter(entry => !ids.has(entry.id))
     runId = 'a-answer'

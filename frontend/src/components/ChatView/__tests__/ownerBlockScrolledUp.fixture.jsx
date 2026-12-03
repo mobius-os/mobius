@@ -128,7 +128,7 @@ window.fetch = async (input, options = {}) => {
     })
     const row = {
       role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
-      ts: Date.now(), cid: body.cid, owner_answers: answers,
+      ts: Date.now(), cid: body.cid, owner_answers: answers, owner_block_run_id: tone.asked_run_id,
     }
     messages.push(row)
     open = open.filter(entry => !ids.has(entry.id))
