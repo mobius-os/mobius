@@ -759,6 +759,8 @@ async def _finish_run_strict(
   run_token: str = "",
   terminal_status: str = "completed",
   end_reason: str | None = None,
+  *,
+  only_if_current: bool = False,
 ) -> None:
   """Strict terminal variant of `_finish_run`: surfaces a failed ack.
 
@@ -775,7 +777,8 @@ async def _finish_run_strict(
   No-op (no raise) when there's no chat_id — nothing to finish.
 
   `run_token` (when given) is the ending run's identity. Tokenless finishes are
-  reserved for lifecycle cleanup.
+  reserved for lifecycle cleanup. ``only_if_current`` closes the run only
+  while it is still the current running attempt (see `FinishRun`).
   """
   if not chat_id:
     return
@@ -785,6 +788,7 @@ async def _finish_run_strict(
       run_token=run_token,
       terminal_status=terminal_status,
       end_reason=end_reason,
+      only_if_current=only_if_current,
     )
   )
   await _await_ack(ack)
@@ -5405,10 +5409,15 @@ async def run_chat(
           ))
           await _await_ack(ack)
           recovered = True
-        except Exception:
+        except Exception as recovery_error:
+          # A timed-out ack does not mean the park failed: the writer may still
+          # commit it, ahead of the fallback below in its FIFO queue.
           _get_logger().warning(
-            "admission-deferral recovery did not persist chat_id=%s "
-            "(reconciliation will repair)", chat_id, exc_info=True,
+            "admission-deferral recovery %s chat_id=%s",
+            "outcome unknown (writer may still commit)"
+            if isinstance(recovery_error, TimeoutError)
+            else "did not persist (reconciliation will repair)",
+            chat_id, exc_info=True,
           )
       # Only THIS run may settle the chat's live broadcast. A Stop during the
       # admission await may have handed the chat to a fresh turn; an unfenced
@@ -5425,10 +5434,13 @@ async def run_chat(
         _publish_chat_run_finished(chat_id)
       if chat_id and not recovered:
         # The durable resumable pause could not persist; fall back to durably
-        # failing the run so it is never stranded 'running'.
+        # failing the run so it is never stranded 'running'. Fail it only if
+        # it is still the current running attempt: a park committed after its
+        # ack timed out must stay parked.
         try:
           await _finish_run_strict(
             chat_id, run_token or "", terminal_status="failed",
+            only_if_current=True,
           )
         except Exception:
           _get_logger().warning(
