@@ -491,8 +491,13 @@ export function asksOwner(msg, openKeys = null) {
 
 /** Last saved reply that added or revised an open request. With its ask row
  * outside the loaded window, retain the end fallback. */
-export function ownerBlockHome(messages, { upTo = messages.length - 1, asks = asksOwner }) {
-  for (let i = upTo; i >= 0; i -= 1) if (asks(messages[i])) return i
+export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = () => null, asks = asksOwner }) {
+  for (let i = upTo; i >= 0; i -= 1) if (asks(messages[i])) {
+    const root = rootOf(messages[i])
+    if (!root) return i
+    for (let end = upTo; end > i; end -= 1) if (rootOf(messages[end]) === root) return end
+    return i
+  }
   return upTo
 }
 
@@ -500,7 +505,7 @@ export function ownerBlockHome(messages, { upTo = messages.length - 1, asks = as
  * render history. During a run, exclude that run's rows until it completes so
  * a new ask changes content and place in the same commit. */
 export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null, asks = asksOwner }) {
-  const home = upTo => ownerBlockHome(messages, { upTo, asks })
+  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, asks })
   if (!turnStarting) return { after: messages.length ? home(messages.length - 1) : null }
   const first = runningRoot ? messages.findIndex(msg => rootOf(msg) === runningRoot) : -1
   // A fresh tab may know a run is starting before it knows its first row.

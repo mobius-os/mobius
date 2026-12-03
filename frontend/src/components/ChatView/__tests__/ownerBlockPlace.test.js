@@ -55,6 +55,7 @@ test('the last asking reply anchors through quiet and owner turns, until a later
   assert.equal(ownerBlockHome(later, { rootOf, isOwnerMessage }), 1)
   assert.deepEqual(place(later, { isOwnerMessage }), { after: 1 })
   assert.deepEqual(place([...later, asking('h2')], { isOwnerMessage }), { after: 5 })
+  assert.deepEqual(place([...asked, asking('r3:assistant:1'), reply('r3:assistant:2')]), { after: 3 }, 'the block follows the end of the asking reply, not its tool row')
   const secondRequest = [...asked, { ...reply('a2'), blocks: [askTool('add', 'created', 'other')] }]
   assert.deepEqual(place(secondRequest, { asks: msg => asksOwner(msg, new Set(['tone'])) }), { after: 1 }, 'a later withdrawn request cannot move the still-open one')
   assert.deepEqual(place([...asked, owner('u2'), reply('r2:assistant:1')], { turnStarting: true, runningRoot: 'r2', isOwnerMessage }), { after: 1 })
