@@ -50,6 +50,7 @@ from app.platform_tools import (
   OPEN_PAGE_TOOL_NAME,
   OWNER_INPUT_TOOL_NAME,
 )
+from app.upload_lifecycle import chat_uploads
 
 _log = logging.getLogger(__name__)
 
@@ -661,7 +662,7 @@ class Room:
     if role.spec.data is not None:
       storage_dir.mkdir(parents=True, exist_ok=True)
       data = storage_dir
-    uploads = chat_dir / "uploads"  # upload_lifecycle.upload_dir
+    uploads = chat_uploads(chat_dir)
     uploads.mkdir(parents=True, exist_ok=True)
     return cls(role, home, tmp, config, data, room_url(), outbox, uploads)
 
