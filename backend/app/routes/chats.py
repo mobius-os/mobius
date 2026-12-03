@@ -2824,18 +2824,17 @@ async def delete_chat(
   async with serialize_project_lifecycle(project_id):
     from app.delegations import (
       active_delegation_ids_for_chat,
-      cancel_delegation_execution,
+      cancel_active_delegations_for_chat,
     )
     db.rollback()
-    for delegation_id in active_delegation_ids_for_chat(db, chat_id):
-      if not await cancel_delegation_execution(delegation_id):
-        raise HTTPException(
-          status_code=409,
-          detail=(
-            "Could not stop delegated work yet; retry chat deletion after the "
-            "active provider process exits."
-          ),
-        )
+    if not await cancel_active_delegations_for_chat(db, chat_id):
+      raise HTTPException(
+        status_code=409,
+        detail=(
+          "Could not stop delegated work yet; retry chat deletion after the "
+          "active provider process exits."
+        ),
+      )
     db.rollback()
     db.expire_all()
     # Only attempt to stop if the chat is actually running. An idle chat

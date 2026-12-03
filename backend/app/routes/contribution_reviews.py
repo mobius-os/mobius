@@ -64,7 +64,9 @@ REVIEW_CAPABILITIES = {"post_review": True, "post_review_merge": True, "propose_
                        "request_review_now": True, "request_rereview_now": True, "ask_approval_now": True,
                        "pr_machine": True, "owner_confirm": True, "post_findings_now": True,
                        # Following (the autopilot grant) can start on a sent PR, and can ask before each push.
-                       "follow_after_send": True, "follow_ask_mode": True}
+                       "follow_after_send": True, "follow_ask_mode": True,
+                       # An autopilot hand-back can carry choices, and Resume takes the owner's picks for them.
+                       "autopilot_choices": True}
 PUBLISHING_MODES = {"review", "review_merge"}
 TAKEOVER_SCOPE = "named_pr_repairs_and_reviewed_successors"
 REVIEW_STOP_KEY = "_review_stop"

@@ -168,7 +168,7 @@ test('the field and Brain share one see-through frost while empty and while typi
   // ghost copies of nearby buttons with a backdrop filter on.
   const sharedAt = css.indexOf('.chat__pill,\n.chat__plus {\n  background-color: var(--composer-backdrop-color);')
   const desktopAt = css.search(/@media \(min-width: 1024px\) \{\s*\.chat__pill,\s*\.chat__plus \{ backdrop-filter: none; \}\s*\}/)
-  assert.ok(sharedAt >= 0 && desktopAt > sharedAt, 'the zoomed-desktop override follows the shared rule, so it wins')
+  assert.ok(sharedAt >= 0 && desktopAt > sharedAt, 'the desktop no-blur override follows the shared rule, so it wins')
   assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
   assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
   assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
