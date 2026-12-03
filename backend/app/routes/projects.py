@@ -460,13 +460,21 @@ def _project_agent_response(db: Session, chat: models.Chat) -> dict[str, Any]:
   }
 
 
-def _live_project_chat_rows(db: Session, project_id: str) -> list[models.Chat]:
-  """The owner's own chats of the project; members' chats are theirs."""
+def _owner_project_chats(db: Session):
+  """Live project chats as the owner sees them: a member's chats are theirs
+  alone (``project_guest_chats``), so to her they do not exist. Every
+  owner-facing project-chat query starts here."""
   from app import project_guest_chats
-  return project_guest_chats.exclude(db.query(models.Chat).filter(
+  return project_guest_chats.exclude(
+    db.query(models.Chat).filter(models.Chat.deleted_at.is_(None))
+  )
+
+
+def _live_project_chat_rows(db: Session, project_id: str) -> list[models.Chat]:
+  """The owner's own chats of the project, newest activity first."""
+  return _owner_project_chats(db).filter(
     models.Chat.project_id == project_id,
-    models.Chat.deleted_at.is_(None),
-  )).order_by(
+  ).order_by(
     models.Chat.activity_at.desc(),
     models.Chat.updated_at.desc(),
     models.Chat.created_at.desc(),
@@ -1238,9 +1246,8 @@ def list_projects(
     project_id: [] for project_id in project_ids
   }
   if project_ids:
-    chat_rows = db.query(models.Chat).filter(
+    chat_rows = _owner_project_chats(db).filter(
       models.Chat.project_id.in_(project_ids),
-      models.Chat.deleted_at.is_(None),
     ).order_by(
       models.Chat.activity_at.desc(),
       models.Chat.updated_at.desc(),
@@ -1721,10 +1728,9 @@ def put_project_work_claim(
   if body.chat_id is not None:
     if not principal.is_owner:
       raise HTTPException(403, "Only the owner can claim work for an agent.")
-    chat = db.query(models.Chat).filter(
+    chat = _owner_project_chats(db).filter(
       models.Chat.id == body.chat_id,
       models.Chat.project_id == project.id,
-      models.Chat.deleted_at.is_(None),
     ).first()
     if chat is None:
       raise HTTPException(404, "Project agent not found.")
@@ -2038,13 +2044,10 @@ def list_project_agent_messages(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  # The owner's own project chats only; a member's are theirs alone.
-  from app import project_guest_chats
-  chat = project_guest_chats.exclude(db.query(models.Chat).filter(
+  chat = _owner_project_chats(db).filter(
     models.Chat.id == chat_id,
     models.Chat.project_id == project.id,
-    models.Chat.deleted_at.is_(None),
-  )).first()
+  ).first()
   if chat is None:
     raise HTTPException(404, "Project chat not found.")
   from app.agent_coordination import scope_for_project, visible_peer_messages

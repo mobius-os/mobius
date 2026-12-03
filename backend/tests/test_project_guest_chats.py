@@ -107,8 +107,23 @@ def test_a_members_chat_is_private_until_shared_and_then_read_only(client, auth)
   assert client.get(f"/api/chats/{chat['id']}", headers=headers).status_code == 403
 
 
-def test_to_the_owner_a_members_chat_does_not_exist(client, auth):
+def test_to_the_owner_a_members_chat_does_not_exist(client, auth, db):
   project, _member_id, sam = _member(client, auth)
+  private = _start(client, project, sam)
+  _used(db, private["id"])
+  owners = client.post(f"/api/projects/{project}/chats", headers=auth, json={})
+  assert owners.status_code == 201, owners.text
+  # The project list carries each project's chats: only the owner's own.
+  listed = {
+    c["id"]
+    for p in client.get("/api/projects", headers=auth).json() if p["id"] == project
+    for c in p["chats"]
+  }
+  assert owners.json()["id"] in listed
+  assert private["id"] not in listed
+  # Nor can the owner's agent claim work under a member's chat.
+  claim = client.put(f"/api/projects/{project}/work-claim", headers=auth, json={"chat_id": private["id"], "summary": "x"})
+  assert claim.status_code == 404, claim.text
   chat = _start(client, project, sam)
   _share(client, project, chat["id"], sam)
   for method, path, body in (
