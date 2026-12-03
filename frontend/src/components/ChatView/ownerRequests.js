@@ -488,90 +488,24 @@ export function asksOwner(msg) {
   })
 }
 
-/**
- * The row the block of open requests follows at rest, in the conversation
- * `messages` up to row `upTo` (by default all of it): the end of the last
- * turn that the owner started (their message, or an answer's record) or
- * whose reply asked them something (`asks`). A turn neither did (a helper's
- * result, a wait, a continuation or scheduled run) writes below the block
- * and never moves it, so the block stays after the reply that asked while
- * the same requests are open; only a later reply that adds or rewords one,
- * or the owner carrying the conversation on, takes it further down. Derived
- * from the saved rows alone, so a reload or another tab draws it at the same
- * place. With no such turn among the rows given (they begin after it), the
- * end. -1 is before every row.
- */
-export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf, isOwnerMessage, asks = asksOwner }) {
-  const anchors = msg => isAnswerRecord(msg) || isOwnerMessage(msg) || asks(msg)
-  let end = upTo
-  let i = upTo
-  while (i >= 0) {
-    const msg = messages[i]
-    const root = rootOf(msg)
-    if (!root) {
-      // A row of no run: the owner's message or an answer's record anchors
-      // here; a continuation's carrier or another hidden row is quiet.
-      if (anchors(msg)) return end
-      i -= 1
-      if (msg?.role === 'user') end = i
-      continue
-    }
-    // A run: its rows (steers inside it included), then what started it.
-    const first = messages.findIndex(other => rootOf(other) === root)
-    for (let j = first; j <= i; j += 1) if (anchors(messages[j])) return end
-    let start = first - 1
-    while (start >= 0 && messages[start]?.role === 'user') {
-      if (anchors(messages[start])) return end
-      start -= 1
-    }
-    i = start
-    end = start
-  }
+/** Last saved reply that added or revised an open request. With its ask row
+ * outside the loaded window, retain the end fallback. */
+export function ownerBlockHome(messages, { upTo = messages.length - 1, asks = asksOwner }) {
+  for (let i = upTo; i >= 0; i -= 1) if (asks(messages[i])) return i
   return upTo
 }
 
-/**
- * Where the block of open requests sits in the conversation `messages`.
- * At rest (no turn starting or running, and the owner not in the block:
- * focus inside it or a press held on it) it is its home (ownerBlockHome),
- * `{ moves: true, after }`, and the caller remembers that row as `rest`.
- * While a turn runs it stays where it was before that turn, so the turn
- * writes below it: at the home of the conversation before the first row of
- * the running run (`rootOf(msg) === runningRoot`), which holds however the
- * turn started (a message, a queued message right after another turn, an
- * answer, nothing of the owner's) and wherever it was opened; until that run
- * has a row, after the remembered row (`matches(msg, i, rest)`, any identity
- * the row carries). When the turn ends it goes to its new home, but not while
- * the owner is in it: it stays after the row it followed (`rest`). `rest` is
- * undefined when nothing was remembered: a turn then places it before its
- * last starting message (`isTurnStart`), or at its home when a reply follows
- * that message (a run nothing here started). `after` is the index of the row the
- * block follows (-1: before every row), or null for the end.
- */
-export function ownerBlockPlace({ messages, matches, rest, turnStarting, engaged, aside = false, isTurnStart, runningRoot = null, rootOf = () => null, isOwnerMessage = isTurnStart, asks = asksOwner }) {
-  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, isOwnerMessage, asks })
-  // A block stepped aside (ownerBlockAside) keeps the place it had when the
-  // owner wrote, through every turn their messages start.
-  if (aside && rest !== undefined) {
-    const at = rest === null ? -1 : messages.findIndex((msg, i) => matches(msg, i, rest))
-    if (rest === null || at >= 0) return { moves: false, after: pastRecords(messages, at) }
-  }
-  if (!turnStarting && !engaged && !aside) return { moves: true, after: messages.length ? home(messages.length - 1) : null }
+/** A saved ask fixes the block's place, independently of focus and this tab's
+ * render history. During a run, exclude that run's rows until it completes so
+ * a new ask changes content and place in the same commit. */
+export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null, asks = asksOwner }) {
+  const home = upTo => ownerBlockHome(messages, { upTo, asks })
+  if (!turnStarting) return { after: messages.length ? home(messages.length - 1) : null }
   const first = runningRoot ? messages.findIndex(msg => rootOf(msg) === runningRoot) : -1
-  if (first >= 0) return { moves: false, after: home(beforeTurn(messages, first)) }
-  let after = null
-  if (rest !== undefined) {
-    after = rest === null ? -1 : messages.findIndex((msg, i) => matches(msg, i, rest))
-    if (rest !== null && after < 0) after = null
-  } else if (turnStarting) {
-    // The run's start is the last starting message, unless a reply follows
-    // it: then that message started an earlier turn, and this run (a
-    // helper's result, say) has no row here yet.
-    const start = messages.findLastIndex(msg => isTurnStart(msg))
-    const started = start >= 0 && !messages.slice(start + 1).some(msg => rootOf(msg))
-    after = started ? home(start - 1) : messages.length ? home(messages.length - 1) : null
-  }
-  return { moves: false, after: after == null ? null : pastRecords(messages, after) }
+  // A fresh tab may know a run is starting before it knows its first row.
+  // The ask anchor does not need to guess which earlier owner row started it.
+  const upTo = first >= 0 ? beforeTurn(messages, first) : messages.length - 1
+  return { after: messages.length ? pastRecords(messages, home(upTo)) : null }
 }
 
 /**
