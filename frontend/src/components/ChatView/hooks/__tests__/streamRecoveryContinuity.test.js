@@ -8,6 +8,7 @@ import { renderHook } from './react-hook-shim.mjs'
 import useStreamConnection from '../../useStreamConnection.js'
 import { writeStoredStreamSnapshot, readStoredStreamSnapshot } from '../../streamSnapshotCache.js'
 import { deriveChatSurfaceOwners } from '../../../Shell/chatSurfaceModel.js'
+import { BEFORE_SHELL_RELOAD_EVENT } from '../../../../lib/shellReloadEvents.js'
 
 const original = Object.fromEntries(
   ['window', 'document', 'sessionStorage', 'fetch', 'localStorage', 'indexedDB'].map(key => [key, globalThis[key]]),
@@ -578,6 +579,75 @@ test('server recovery leaves a hidden owner detached until its reveal reattaches
   assert.equal(requests.length, 2)
   assert.equal(requests[1].aborted, false)
   assert.equal(hook.result.current.connectionError, null)
+})
+
+// The painted owner of chat `a` attaches and receives a newer frame than the
+// stored one both owners mounted with.
+async function attachNewerFrame(owner) {
+  const settled = deferred()
+  owner.onSettled = () => settled.resolve()
+  globalThis.fetch = async (_url, options) => new Response(new ReadableStream({ start(controller) {
+    const send = event => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+    send({ type: 'stream_snapshot', items: [{ type: 'text', content: 'Newer live answer' }], assistant_message_id: 'assistant-a' })
+    send({ type: 'catch_up_done' })
+    options.signal.addEventListener('abort', () => controller.close(), { once: true })
+  } }), { status: 200 })
+  void owner.current().connectToStream(true)
+  await settled.promise
+}
+const storedAnswer = () => readStoredStreamSnapshot('a').items.map(item => item.content).join('')
+const text = items => items.map(item => item.content || '').join('')
+
+test('a parked same-chat twin cannot overwrite or resurrect the painted owner snapshot', async () => {
+  await setup()
+  hook.unmount()
+  const painted = { onSettled: () => {}, current: () => hook.result.current.painted }
+  // Shell's Standard and Builder worlds each retain an owner of chat `a`; the
+  // React tree order registers the painted owner's listeners first.
+  hook = renderHook(active => ({
+    painted: useStreamConnection('a', { transportActive: active, onCatchUpSettled: () => painted.onSettled() }),
+    parked: useStreamConnection('a', { transportActive: !active }),
+  }), true)
+  await attachNewerFrame(painted)
+  assert.equal(text(hook.result.current.painted.streamItems), 'Newer live answer')
+  assert.equal(text(hook.result.current.parked.streamItems), 'The answer before interruption')
+
+  window.dispatchEvent(new Event('pagehide'))
+  assert.equal(storedAnswer(), 'Newer live answer', 'pagehide keeps the painted frame')
+  window.dispatchEvent(new Event(BEFORE_SHELL_RELOAD_EVENT))
+  assert.equal(storedAnswer(), 'Newer live answer', 'Shell reload keeps the painted frame')
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(storedAnswer(), 'Newer live answer', 'document hide keeps the painted frame')
+  document.visibilityState = 'visible'
+
+  // The painted owner's terminal boundary retires the cache; the parked twin's
+  // frozen frame must not bring it back on any later lifecycle write.
+  hook.result.current.painted.clearStreamItems()
+  assert.equal(storedAnswer(), '')
+  window.dispatchEvent(new Event('pagehide'))
+  window.dispatchEvent(new Event(BEFORE_SHELL_RELOAD_EVENT))
+  assert.equal(storedAnswer(), '', 'a cleared turn is not resurrected')
+  hook.unmount()
+  hook = null
+  assert.equal(storedAnswer(), '', 'unmounting both owners does not resurrect it')
+})
+
+test('an owner that is hidden hands its newest frame to storage and keeps it', async () => {
+  const owner = { onSettled: () => {}, current: () => hook.result.current }
+  await setup({ onCatchUpSettled: () => owner.onSettled() })
+  await attachNewerFrame(owner)
+  // Hidden behind Settings or the other world: ChatView aborts the transport.
+  hook.rerender('a', false)
+  hook.result.current.disconnect()
+  assert.equal(storedAnswer(), 'Newer live answer', 'hiding persists the frame it owned')
+  window.dispatchEvent(new Event('pagehide'))
+  window.dispatchEvent(new Event(BEFORE_SHELL_RELOAD_EVENT))
+  assert.equal(storedAnswer(), 'Newer live answer', 'reload while hidden restores it')
+  assert.equal(text(hook.result.current.streamItems), 'Newer live answer')
+  hook.unmount()
+  hook = null
+  assert.equal(storedAnswer(), 'Newer live answer', 'unmount while hidden keeps it')
 })
 
 test('repeated attachment shares a live stream but explicit Retry replaces it', async () => {

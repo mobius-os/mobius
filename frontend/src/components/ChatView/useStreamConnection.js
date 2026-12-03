@@ -428,7 +428,7 @@ export default function useStreamConnection(chatId, {
   // would otherwise persist the old stream snapshot under the new chat's key.
   const activeStreamChatIdRef = useRef(chatId)
   chatIdRef.current = chatId
-  const persistLatestStreamSnapshot = useCallback(() => {
+  const writeLatestStreamSnapshot = useCallback(() => {
     writeStoredStreamSnapshot(
       activeStreamChatIdRef.current,
       {
@@ -437,6 +437,22 @@ export default function useStreamConnection(chatId, {
       },
     )
   }, [])
+  // Only the painted runtime owner writes the shared per-chat cache. Shell can
+  // retain a hidden twin of the same chat in the other workspace world; its
+  // frozen frame would overwrite the live owner's newer one, or bring back a
+  // turn the live owner's terminal boundary already cleared.
+  const persistLatestStreamSnapshot = useCallback(() => {
+    if (transportActiveRef.current) writeLatestStreamSnapshot()
+  }, [writeLatestStreamSnapshot])
+  // Being hidden is this owner's last frame as the live owner, so hand it to
+  // the cache now. A passive effect runs after ChatView's activation cleanup
+  // has disconnected and flushed the final reveal into latestItemsRef.
+  const wasTransportActiveRef = useRef(transportActive)
+  useEffect(() => {
+    const wasActive = wasTransportActiveRef.current
+    wasTransportActiveRef.current = transportActive
+    if (wasActive && !transportActive) writeLatestStreamSnapshot()
+  }, [transportActive, writeLatestStreamSnapshot])
 
   // Tracks setTimeout handles for reconnect attempts so unmount can
   // cancel them. Without this, a timer scheduled by the SSE loop can
