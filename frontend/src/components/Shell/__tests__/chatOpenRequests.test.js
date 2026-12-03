@@ -4,32 +4,18 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createViteServer } from 'vite'
-import { mkdtemp, rm, access, constants } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import * as paneModel from '../paneModel.js'
+import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 
 const root = resolve(import.meta.dirname, '../../../..')
 const FIXTURE = '/src/components/Shell/__tests__/chatOpen.fixture.jsx'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 let vite, http, browser, context, page, viteCache, origin
 
-// CI installs Playwright's Chromium and must run this test; elsewhere CHROME_BIN
-// or an installed Playwright Chromium is used, and without one the test is
-// skipped (not failed) so `npm test` stays usable on a machine without one.
-async function findChromium() {
-  let chromium
-  try { ({ chromium } = await import('@playwright/test')) } catch { return null }
-  const executablePath = process.env.CHROME_BIN || chromium.executablePath()
-  try { await access(executablePath, constants.X_OK) } catch {
-    if (process.env.CHROME_BIN) throw Error(`CHROME_BIN is not an executable Chromium path: ${process.env.CHROME_BIN}`)
-    return null
-  }
-  return { chromium, executablePath }
-}
-const found = await findChromium()
-if (!found && process.env.CI) throw Error('Mounted Shell tests require Playwright Chromium in CI.')
-const skip = found ? false : 'Chromium not found; set CHROME_BIN to run the mounted chat-open test.'
+const { skip, launch } = await findChromium('the mounted chat-open test')
 
 async function setup() {
   if (skip) return
@@ -44,10 +30,7 @@ async function setup() {
   })
   await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
   origin = `http://127.0.0.1:${http.address().port}`
-  browser = await found.chromium.launch({
-    executablePath: found.executablePath,
-    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-  })
+  browser = await launch()
 }
 
 // Every test starts from a new browser context (an empty profile), so no test
