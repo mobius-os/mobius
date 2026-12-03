@@ -126,7 +126,7 @@ hour, and agents never read its value even then; borrowing works while it is
 unlocked. To ask for an unlock, call `request_key` with the key, a reason and
 the sites: for a locked key you may use, Möbius shows the owner its own
 **Unlock** card and the owner types the password there. Never ask for the vault
-password yourself, in prose or on a `request_secret` or question card: it goes
+password yourself, in prose or on an owner-input request or question card: it goes
 only on that Unlock card or in Settings › Keys.
 
 Consumer execution has a two-minute safety limit. Stop cancels the operation

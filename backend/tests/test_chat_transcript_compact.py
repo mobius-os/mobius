@@ -893,6 +893,8 @@ def test_runtime_route_does_not_select_transcript_json(
     "pending_revision": 0,
     "pending_question_id": None,
     "owner_requests": [],
+    "owner_block_run_id": None,
+    "owner_requests_version": 0,
     "updated_at": created.json()["updated_at"],
     "waits": [],
     "background_helpers": {"count": 0, "items": []},

@@ -287,6 +287,14 @@ def test_an_owner_steer_while_requests_are_open_says_to_settle_what_it_answers(
   _add(chat_id, "tone", "How formal should the changelog be?")
   if shown:
     _show_to_owner(chat_id, "tone")
+  else:
+    # The direct test helper records outside a real turn, which now shows
+    # immediately. Restore the in-turn, not-yet-shown state this case tests.
+    with SessionLocal() as session:
+      row = requests.open_request_by_key(session, chat_id, "tone")
+      row.shown_revision = None
+      row.shown_spec_json = None
+      session.commit()
 
   res = client.post(f"/api/chats/{chat_id}/messages",
                     json={"content": "Keep it casual"}, headers=auth)
@@ -296,7 +304,7 @@ def test_an_owner_steer_while_requests_are_open_says_to_settle_what_it_answers(
           else steer_harness._claude_attempts(handle)[0].text)
   # Only a request already shown was passed over; one recorded in this
   # turn has not been shown, so the message is not written instead of it.
-  assert ("owner_message" in text) is shown
+  assert ("The owner wrote the message below instead of answering" in text) is shown
   # The running context holds what it asked: the open keys, not the list.
   assert "<open_owner_requests>" not in text
   assert "tone" in text.split("Keep it casual")[0]
@@ -329,7 +337,9 @@ def _maximal_rows(chat_id, char):
           for n in range(requests.MAX_OPTIONS)]}],
         "work_key": "w" * 256,
         "secure_input": {"fields": [{"label": char * 80}] * 8},
+        "consumer": {"command": ["true"], "cwd": "/data", "action": "test"},
       }
+      row.shown_spec_json = row.spec_json
       row.blocks_json = {"tasks": [char * 64] * 20, "work": char * 500}
       session.commit()
 
@@ -375,7 +385,7 @@ def test_a_long_prompt_becomes_a_marked_excerpt_and_short_rows_stay_whole(chat):
   assert rows["short"] == {
     "id": rows["short"]["id"], "key": "short", "kind": "question", "revision": 1,
     "prompt": "Which environment?", "options": ["Staging", "Production"],
-    "shown_to_owner": False,
+    "shown_to_owner": True,
   }
 
 
