@@ -1,7 +1,8 @@
 """Recognize the bounded receipts that tool results carry.
 
-Two results end a turn: a helper's recorded question and the key vault's
-saved key card (`request_key`). Each receipt only names an id; the run's sink
+Turn-ending receipts include a helper's recorded question and platform-authored
+saved cards (vault key requests and shared-project deletion confirmations).
+Each receipt only names an id; the run's sink
 decides whether this exact turn produced it. Owner-input requests never end a
 turn (they are shown after it ends). History from earlier releases keeps the
 receipts of other saved cards, which transcript projection still recognizes
@@ -23,7 +24,7 @@ def owner_card_receipt_id(content: object) -> str | None:
 
 
 def turn_end_receipt_id(content: object) -> str | None:
-  """Return the id of a key-card or recorded-question turn_end receipt, if any."""
+  """Return the id of a saved-card or recorded-question turn_end receipt, if any."""
   return _find_receipt(content, lambda value: _card_id(value) or _recorded_turn_end_id(value))
 
 

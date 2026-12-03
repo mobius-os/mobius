@@ -85,6 +85,17 @@ def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princi
           body: RequestEdit, spec: dict) -> dict:
   chat_id = chat.id
   try:
+    # An update may omit kind. A project that became shared can still hold
+    # sensitive requests made by its earlier owner-only run, so authorize the
+    # stored kind before add/revise, withdraw or resolve touches that row.
+    if principal.app_agent is not None and body.key:
+      existing = requests.open_request_by_key(db, chat_id, body.key)
+      if existing is not None:
+        existing_kind = requests.request_kind(existing)
+        if existing_kind == requests.SECRET:
+          refuse_app_agent(principal, "change a password or key request")
+        if existing_kind == requests.RESTART:
+          refuse_app_agent(principal, "change a platform restart request")
     if body.op == "add":
       return _add(db, chat, run, principal, body, spec)
     if not body.key:
@@ -128,7 +139,8 @@ def _confined_spec(principal: Principal, chat_id: str, spec: dict) -> dict:
   Its approval's claim stays inside its own app (or project) and chat, so it can never
   reserve owner work that another chat is about to do. A work_key copied
   from the list already carries that prefix and keeps it as it is. Secrets
-  and restarts are refused here as well as by its key's route allow-list.
+  and restarts are refused here for supplied specs and by the stored-kind
+  check in ``_edit`` for existing rows.
   """
   if principal.app_agent is None:
     return spec

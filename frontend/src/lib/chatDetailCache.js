@@ -1,4 +1,11 @@
-import { cacheOwnerEnvelope, ownerEnvelope } from './ownerProjectionEnvelope.js'
+import { cacheOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from './ownerProjectionEnvelope.js'
+
+/** A return-to-latest fetch may finish after a newer stream/runtime projection.
+ * Publish its transcript window while retaining the newest complete owner
+ * envelope, then hand the accepted cache value to the mounted view. */
+export function acceptReturnToLatestDetail(queryClient, key, latest) {
+  return queryClient.setQueryData(key, existing => retainNewerOwnerEnvelope(existing, latest)) ?? latest
+}
 // Canonical cache projection for GET /api/chats/{id}: the shape ChatView mounts
 // from on activation, kept as one cache convention rather than a second,
 // parallel one.

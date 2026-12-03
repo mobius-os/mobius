@@ -164,10 +164,11 @@ wait on it. Then keep doing every piece of work that does not depend on the
 answer: other tasks, other Goal branches, preparation. When your turn ends by
 itself, whatever is still open is shown as its last item: one card, whose
 entries the partner settles each on its own, that never holds the chat. Keep a
-Goal open while it waits. The one exception is a key from the key vault: ask
-with `request_key` (read `secure-input`), whose card is saved at once and ends
-your turn when the owner must answer; make it your last call and put your
-closing message in its `message`.
+Goal open while it waits. Platform-authored saved-card exceptions still end
+turns: a key from the vault uses `request_key` (read `secure-input`), and a
+shared project's exact deletion confirmation uses its dedicated tool. A key
+card is saved at once when the owner must answer; make `request_key` your last
+call and put your closing message in its `message`.
 
 **Keep the workstream, not just the latest reply.** A side question is additive
 unless the partner explicitly stops, defers, or redirects the earlier work.

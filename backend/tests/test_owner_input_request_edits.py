@@ -211,6 +211,37 @@ def test_a_shared_project_agents_approval_claims_inside_its_project_and_chat():
   assert spec["work_key"] == "project:p1:chat:c:deploy"
 
 
+@pytest.mark.parametrize("kind", ["secret", "restart"])
+@pytest.mark.parametrize("op", ["update", "withdraw", "resolve"])
+def test_newly_confined_project_cannot_change_existing_sensitive_request_without_kind(
+  chat, db, tmp_path, kind, op,
+):
+  from fastapi import HTTPException
+  from app.agent_roles import AgentKey
+  from app.routes.owner_input_requests import RequestEdit, _confined_spec, _edit
+
+  # The owner-only project recorded this request before it became shared.
+  original = inputs.secret_body(tmp_path) if kind == "secret" else {"kind": "restart"}
+  row, _ = requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+                                   key="sensitive", spec=original)
+  first_revision = row.revision
+  original_spec = dict(row.spec_json)
+  inputs.start_run(db, chat.id, "rt-after-share")
+  run = db.get(models.ChatRun, "rt-after-share")
+  confined = SimpleNamespace(app_agent=AgentKey(
+    0, "read", frozenset({"ask"}), "claude", chat.id, run.id, "project-after-share"))
+  body = RequestEdit(op=op, key="sensitive", **({"title": "Changed"} if op == "update" else
+                     {"reason": "Moot", "answer": "Yes", "source": "owner_message"}))
+  assert body.kind is None
+  with pytest.raises(HTTPException) as exc:
+    _edit(db, chat, run, confined, body, _confined_spec(confined, chat.id, body.spec()))
+  assert exc.value.status_code == 403
+  db.expire_all()
+  unchanged = db.get(models.OwnerInputRequest, row.id)
+  assert unchanged.status == "open" and unchanged.revision == first_revision
+  assert unchanged.spec_json == original_spec
+
+
 # ---- No edit loses a concurrent change --------------------------------------
 
 def _after_first_read(monkeypatch, competing_change):

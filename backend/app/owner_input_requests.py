@@ -1358,7 +1358,7 @@ def secure_settlement_record(request: models.OwnerInputRequest,
   shown = [entry for entry in shown if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
   asked = next((entry for entry in shown if entry["id"] == request.id), None)
   if asked is None:
-    # Pre-0114 consuming receipts have no claim snapshot. Do not invent a
+    # Pre-0115 consuming receipts have no claim snapshot. Do not invent a
     # completion-time anchor or include later open requests in their record.
     asked = asked_entry(_entry(request, None, None))
   answer = {"key": request.key, "kind": SECRET, "prompt": asked["prompt"],

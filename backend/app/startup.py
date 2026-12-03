@@ -873,6 +873,7 @@ DATABASE_STARTUP_TASKS = (
   ),
   StartupTask("initialize push", _initialize_push),
   StartupTask("notify reconciled chats", _notify_reconciled_chats),
+  StartupTask("report unshown owner requests", _report_unshown_owner_requests),
   StartupTask(
     "wake completed delegation parents",
     _wake_completed_delegation_parents,

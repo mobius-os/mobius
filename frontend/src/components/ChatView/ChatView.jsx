@@ -164,6 +164,7 @@ import {
 import {
   chatCacheEntryState,
   chatDetailCacheValue,
+  acceptReturnToLatestDetail,
   hasUnloadedNewerMessages,
   chatSnapshotMatchesRuntime,
   shouldRefetchTranscriptForRuntime,
@@ -5919,8 +5920,9 @@ export default function ChatView({
       const latest = chatDetailCacheValue(await response.json())
       if (chatIdStaleRef.current || fetchGenRef.current !== generation
           || !latest.restorationWindowComplete) return
-      queryClient.setQueryData(chatMessagesQueryKey(chatId), latest)
+      const accepted = acceptReturnToLatestDetail(queryClient, chatMessagesQueryKey(chatId), latest)
       flushSync(() => {
+        if (applyOwnerProjection(accepted)) setLiveQuestionId(accepted.pending_question_id || null)
         applyMessagesToView(latest.messages, latest.offset)
         setHasUnloadedNewer(false)
       })
@@ -5930,7 +5932,7 @@ export default function ChatView({
     } finally {
       loadingLatestRef.current = false
     }
-  }, [hasUnloadedNewer, followLatest, chatId, queryClient, applyMessagesToView])
+  }, [hasUnloadedNewer, followLatest, chatId, queryClient, applyMessagesToView, applyOwnerProjection])
   const offscreenControlsVisible = questionNudgeShown
     || ownerRequestNudgeShown
     || blockNudgeShown

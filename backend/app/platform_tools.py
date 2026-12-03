@@ -23,8 +23,9 @@ WAIT_TOOL_NAME = "declare_wait"
 WAIT_FOR_DECISION_TOOL_NAME = "wait_for_decision"
 CANCEL_WAIT_TOOL_NAME = "cancel_wait"
 # An agent asks to use a key; saves a key card when the owner must answer.
-# The one owner ask outside `owner_input`: its card is saved mid-turn and ends
-# the turn (see routes/key_requests.py).
+# A platform-authored owner ask outside `owner_input`: its card is saved
+# mid-turn and ends the turn (see routes/key_requests.py). Shared-project
+# deletion confirmation below uses the same retained saved-card mechanism.
 KEY_TOOL_NAME = "request_key"
 # A shared project's room asks the owner before its agent's copy removes many
 # files at once (deletion_cards); project_agent_access offers these two.

@@ -1149,6 +1149,41 @@ async def test_boot_recovery_shows_revision_left_pending_by_crash(
     assert requests.owner_requests(session, current)[0]["prompt"] == "New?"
     assert current.owner_block_run_id == "rt-boot-revise"
 
+
+@pytest.mark.asyncio
+async def test_registered_startup_recovery_shows_interrupted_revision_and_restart(
+  client, chat, db, monkeypatch,
+):
+  from types import SimpleNamespace
+  from app import startup
+
+  first = inputs.start_run(db, chat.id, "rt-registered-old")
+  assert inputs.edit(client, chat.id, first, op="add", key="wording", prompt="Old?").status_code == 200
+  await inputs.complete_turn(chat.id, monkeypatch, "rt-registered-old")
+
+  later = inputs.start_run(db, chat.id, "rt-registered-interrupted")
+  assert inputs.edit(client, chat.id, later, op="update", key="wording", prompt="New?").status_code == 200
+  assert inputs.edit(client, chat.id, later, op="add", key="restart", kind="restart").status_code == 200
+  with SessionLocal() as session:
+    session.get(models.ChatRun, "rt-registered-interrupted").status = "failed"
+    session.commit()
+
+  monkeypatch.setattr("app.restart_ledger.current_boot_id", lambda: "boot-registered")
+  task = next(task for task in startup.DATABASE_STARTUP_TASKS
+              if task.name == "report unshown owner requests")
+  ctx = SimpleNamespace(logger=SimpleNamespace(warning=lambda *_: None, error=lambda *_: None),
+                        failed_tasks=[])
+  await startup.run_startup_tasks(ctx, (task,))
+  assert ctx.failed_tasks == []
+  with SessionLocal() as session:
+    current = session.get(models.Chat, chat.id)
+    rows = {row.key: row for row in requests.open_requests(session, chat.id)}
+    assert rows["wording"].shown_revision == 2
+    assert rows["restart"].shown_revision == 1
+    assert requests.owner_requests(session, current)[0]["prompt"] == "New?"
+    assert current.owner_block_run_id == "rt-registered-interrupted"
+  assert inputs.restart_wait().condition_json["source_boot_id"] == "boot-registered"
+
 def test_projection_version_changes_with_barring_card(chat, db):
   row, _ = requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
                                    key="q", spec={"prompt": "Question?"})
