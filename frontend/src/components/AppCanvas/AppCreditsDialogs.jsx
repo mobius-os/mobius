@@ -97,7 +97,7 @@ export function AppCreditsPaymentDialog({
           title={refusal ? refusal.title : 'Confirm your purchase'} />
         <div className="canvas-credits__amount">
           <span className="canvas-credits__figure">{figure}</span>
-          <span className="canvas-credits__unit">credits</span>
+          <span className="canvas-credits__unit">in credits</span>
         </div>
         <ul className="app-consent__list">
           <li className="app-consent__row">

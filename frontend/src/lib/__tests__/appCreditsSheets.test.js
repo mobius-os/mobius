@@ -9,6 +9,7 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 const vite = await createSsrRenderServer()
 const { AppCreditsPaymentDialog } =
   await vite.ssrLoadModule('/src/components/AppCanvas/AppCreditsDialogs.jsx')
+const { CreditsLink } = await vite.ssrLoadModule('/src/components/SettingsView/MobiusAccountPage.jsx')
 after(() => vite.close())
 
 const PAYMENT = {
@@ -45,6 +46,22 @@ test('Pay is off when the payment sheet first appears', () => {
   assert.doesNotMatch(button(html, 'Cancel'), /disabled/)
   assert.match(html, /By @ana · in Market/)
   assert.match(html, /pays at most £0.50 in credits/)
+  // The headline reads like the wallet: the figure, then "in credits".
+  assert.match(html, /canvas-credits__figure">£0\.40<\/span><span class="canvas-credits__unit">in credits</)
+  assert.doesNotMatch(html, />credits</)
+})
+
+test('the account page Credits row reads its figure like the wallet', () => {
+  const summary = balance => ({ mode: 'customer', service_host: 'www.mobius.you', balance })
+  const row = balance => render(createElement(CreditsLink, { summary: summary(balance), onOpen: noop }))
+  const held = row({ balance: '2.25', available: '2.25', currency: 'gbp' })
+  assert.match(held, /aria-label="Credits wallet, £2\.25 in credits available"/)
+  assert.match(held, /balance-figure">£2\.25<\/span><span class="mobius-account__balance-unit">in credits</)
+  const owed = row({ balance: '-1.25', available: '0.00', currency: 'gbp' })
+  assert.match(owed, /aria-label="Credits wallet, you owe £1\.25 in credits"/)
+  assert.match(owed, /balance-figure">£1\.25<\/span><span class="mobius-account__balance-unit">owed in credits</)
+  // Never a bare unit after a currency figure, as in "£2.25 credits".
+  for (const html of [held, owed]) assert.doesNotMatch(html, /\d credits|>credits( owed)?</)
 })
 
 test('a payment no longer waiting keeps its sheet with the reason and only a Close', () => {
