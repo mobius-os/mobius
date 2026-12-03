@@ -49,10 +49,12 @@ const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt:
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
 const title = { id: 'r-title', key: 'title', kind: 'question', revision: 1, prompt: 'What should the announcement be called?', options: [] }
-// `?several=1` adds a question that takes several answers.
-const areas = { id: 'r-areas', key: 'areas', kind: 'question', revision: 1, multiple: true, prompt: 'Which areas should the notes cover?', options: [
-  { id: '0', label: 'Editor' }, { id: '1', label: 'Sync' }, { id: '2', label: 'Sharing' }] }
-let open = params.get('several') ? [publish, tone, areas, title] : [publish, tone, title]
+messages.find(message => message.id === 'a-ask').blocks.push(...[publish, tone, title].map(request => ({
+  type: 'tool', tool: 'mcp__mobius_control__owner_input', tool_use_id: `ask-${request.key}`, status: 'done',
+  input: JSON.stringify({ op: 'add', key: request.key, kind: request.kind, prompt: request.prompt, options: request.options }),
+  output: JSON.stringify({ result: 'created', key: request.key }),
+})))
+let open = [publish, tone, title]
 let running = false
 
 const detail = () => ({
@@ -82,9 +84,7 @@ const scriptEvents = {
   text: () => [{ type: 'text', content: 'Publishing the notes now with the title you chose. ', text_item_id: 'x1' }],
 }
 const streamOpens = []
-let live = null
 const quietStream = () => new Response(new ReadableStream({ start(controller) {
-  live = controller
   controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: 'a-answer' }))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
   // Once per turn: a reconnect does not replay the script.
@@ -94,18 +94,6 @@ const quietStream = () => new Response(new ReadableStream({ start(controller) {
     setTimeout(() => { for (const event of scriptEvents[kind]()) controller.enqueue(encode(event)) }, at)
   }
 } }), { headers: { 'Content-Type': 'text/event-stream' } })
-// The started turn ends: its reply is saved, then the stream says done.
-window.endTurn = () => {
-  const content = 'Thanks, the notes go out as you chose.'
-  messages.push({ role: 'assistant', id: 'a-answer', ts: Date.now(), run_ended_ts: Date.now(), blocks: [{ type: 'text', content }] })
-  running = false
-  const send = event => live?.enqueue(encode({ assistant_message_id: 'a-answer', ...event }))
-  send({ type: 'text', content, text_item_id: 't1' })
-  send({ type: 'text_final', content, text_item_id: 't1' })
-  send({ type: 'done', run_ended_ts: Date.now() })
-  live?.close()
-  live = null
-}
 
 window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
@@ -122,11 +110,11 @@ window.fetch = async (input, options = {}) => {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, ...(request.multiple ? { multiple: true } : {}) },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options },
       }
     })
     const unanswered = open.filter(entry => !ids.has(entry.id))
-      .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context, options: entry.options, ...(entry.multiple ? { multiple: true } : {}) }))
+      .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context, options: entry.options }))
     const row = {
       role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
       ts: Date.now(), cid: body.cid, owner_answers: answers, ...(unanswered.length ? { owner_unanswered: unanswered } : {}),
