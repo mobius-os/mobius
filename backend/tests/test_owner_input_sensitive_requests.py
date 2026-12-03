@@ -354,6 +354,39 @@ async def _published_restart(client, chat, run_auth, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_finish_run_fallback_shows_restart_after_crash_before_normal_show(
+  client, chat, db, run_auth, monkeypatch,
+):
+  monkeypatch.setattr("app.restart_ledger.current_boot_id", lambda: "boot-fallback")
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="restart", kind="restart").status_code == 200
+  get_writer().submit(FinishRun(
+    chat_id=chat.id, run_token=inputs.asking_run_id(chat), terminal_status="failed",
+  )).result(timeout=5)
+  row = inputs.request_row("restart")
+  assert row.shown_revision == 1
+  assert inputs.entry(inputs.shown(chat.id), "restart")["revision"] == 1
+  assert inputs.restart_wait().condition_json["source_boot_id"] == "boot-fallback"
+
+
+@pytest.mark.asyncio
+async def test_boot_recovery_binds_unshown_restart_to_current_boot(
+  client, chat, db, run_auth, monkeypatch,
+):
+  from types import SimpleNamespace
+  from app.startup import _report_unshown_owner_requests
+  monkeypatch.setattr("app.restart_ledger.current_boot_id", lambda: "boot-before-crash")
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="restart", kind="restart").status_code == 200
+  with SessionLocal() as session:
+    session.get(models.ChatRun, inputs.asking_run_id(chat)).status = "failed"
+    session.commit()
+  monkeypatch.setattr("app.restart_ledger.current_boot_id", lambda: "boot-recovered")
+  _report_unshown_owner_requests(SimpleNamespace(logger=SimpleNamespace(warning=lambda *_: None)))
+  row = inputs.request_row("restart")
+  assert row.shown_revision == 1
+  assert inputs.restart_wait().condition_json["source_boot_id"] == "boot-recovered"
+
+
+@pytest.mark.asyncio
 async def test_restart_wait_refresh_that_changes_prompt_bumps_projection_version(
   client, chat, db, run_auth, monkeypatch,
 ):
@@ -884,8 +917,23 @@ async def test_stop_during_a_sealed_consumer_settles_its_request_as_unknown(
   assert row.status == "answered"
   assert row.answer_json == {"text": SAFE_OUTCOMES["interrupted"], "status": "interrupted"}
   with SessionLocal() as session:
-    assert session.get(models.SavedSecureInput, entry["id"]).status == "cancelled"
+    receipt = session.get(models.SavedSecureInput, entry["id"])
+    assert receipt.status == "cancelled"
+    assert receipt.settlement_json["block_run_id"] == inputs.asking_run_id(chat)
   assert inputs.shown(chat.id) == []
+  records = [msg for msg in inputs.transcript(chat.id)[1] if msg.get("owner_answers")]
+  assert len(records) == 1
+  assert records[0]["owner_block_run_id"] == inputs.asking_run_id(chat)
+  assert records[0]["owner_answers"][0]["text"] == SAFE_OUTCOMES["interrupted"]
+  with SessionLocal() as session:
+    assert session.get(models.Chat, chat.id).pending_messages in (None, [])
+  get_writer().submit(FinishRun(chat_id=chat.id, terminal_status="stopped")).result(timeout=5)
+  from app.chat_writer import SettleSecureInput
+  late = get_writer().submit(SettleSecureInput(
+    chat_id=chat.id, request_id=entry["id"], status="completed", outcome="success",
+  )).result(timeout=5)
+  assert late["status"] == "cancelled"
+  assert len([msg for msg in inputs.transcript(chat.id)[1] if msg.get("owner_answers")]) == 1
 
 
 @pytest.mark.asyncio
@@ -902,6 +950,105 @@ async def test_stop_leaves_a_waiting_secret_waiting(
     assert session.get(models.SavedSecureInput, entry["id"]).status == "pending"
   assert inputs.request_row("mail-key").status == "open"
   assert inputs.entry(inputs.shown(chat.id), "mail-key")["state"] == {"status": "pending"}
+
+
+@pytest.mark.asyncio
+async def test_participant_cancel_captures_safe_snapshot_and_attribution(
+  client, chat, db, run_auth, monkeypatch, tmp_path,
+):
+  from app.chat_writer import SettleSecureInput
+  inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  entry = inputs.entry(inputs.shown(chat.id), "mail-key")
+  result = get_writer().submit(SettleSecureInput(
+    chat_id=chat.id, request_id=entry["id"], revision=entry["revision"],
+    status="cancelled", outcome="cancelled", owner_input=False,
+  )).result(timeout=5)
+  assert result["queued"] is True
+  with SessionLocal() as session:
+    receipt = session.get(models.SavedSecureInput, entry["id"])
+    pending = session.get(models.Chat, chat.id).pending_messages or []
+    assert receipt.settlement_json["by"] == "participant"
+    assert receipt.settlement_json["block_run_id"] == inputs.asking_run_id(chat)
+  record = next(message for message in pending if message.get("cid") == f"secure-input:{entry['id']}")
+  assert record["owner_answers"][0]["by"] == "participant"
+  assert record["owner_block_run_id"] == inputs.asking_run_id(chat)
+  assert SECRET_VALUE not in json.dumps([receipt.settlement_json, record])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["submit", "cancel"])
+async def test_participant_secure_route_stamps_participant_history(
+  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer, no_wake, action,
+):
+  from app.deps import Principal, get_chat_view_principal
+  from app.routes import secure_inputs as route
+
+  inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  entry = inputs.entry(inputs.shown(chat.id), "mail-key")
+  participant = Principal(
+    owner=db.query(models.Owner).first(), app_id=1, scope="chat_embed",
+    chat_id=chat.id, embed_role="participant", operations=frozenset({"chat:send"}),
+  )
+  # This test isolates route-to-writer attribution; exact-chat embed access
+  # authorization is independently covered by test_chat_embed_capability.
+  with monkeypatch.context() as patch:
+    patch.setattr(route, "require_active_chat_access", lambda *_: None)
+    client.app.dependency_overrides[get_chat_view_principal] = lambda: participant
+    try:
+      if action == "submit":
+        response = inputs.submit_secret(client, auth, chat.id, entry["id"])
+      else:
+        response = client.post(f"/api/secure-inputs/{chat.id}/{entry['id']}/cancel",
+                               headers=auth, json={"request_revision": entry["revision"]})
+    finally:
+      client.app.dependency_overrides.pop(get_chat_view_principal, None)
+  assert response.status_code == 200, response.text
+  if action == "submit":
+    inputs.wait_for_secret(entry["id"])
+  with SessionLocal() as session:
+    current = session.get(models.Chat, chat.id)
+    receipt = session.get(models.SavedSecureInput, entry["id"])
+    records = [message for message in [*transcript_rows.history(current),
+                                       *(current.pending_messages or [])]
+               if message.get("cid") == f"secure-input:{entry['id']}"]
+    assert receipt.settlement_json["by"] == "participant"
+  assert len(records) == 1
+  assert records[0]["owner_answers"][0]["by"] == "participant"
+  assert SECRET_VALUE not in json.dumps(records)
+
+
+@pytest.mark.asyncio
+async def test_secure_stop_rolls_back_record_with_request_status(
+  client, chat, db, run_auth, monkeypatch, tmp_path,
+):
+  from app import chat_writer
+  from app.chat_writer import ClaimSecureInput
+  inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  entry = inputs.entry(inputs.shown(chat.id), "mail-key")
+  get_writer().submit(ClaimSecureInput(
+    chat_id=chat.id, request_id=entry["id"], revision=entry["revision"],
+  )).result(timeout=5)
+
+  def lost(session):
+    session.rollback()
+    return False
+
+  with monkeypatch.context() as patch:
+    patch.setattr(chat_writer, "_commit_or_rollback", lost)
+    with pytest.raises(chat_writer._PersistFailed, match="FinishRun did not persist"):
+      get_writer().submit(FinishRun(chat_id=chat.id, terminal_status="stopped")).result(timeout=5)
+  assert inputs.request_row("mail-key").status == "open"
+  with SessionLocal() as session:
+    assert session.get(models.SavedSecureInput, entry["id"]).status == "consuming"
+  assert not [m for m in inputs.transcript(chat.id)[1] if m.get("cid") == f"secure-input:{entry['id']}"]
+
+  get_writer().submit(FinishRun(chat_id=chat.id, terminal_status="stopped")).result(timeout=5)
+  assert inputs.request_row("mail-key").status == "answered"
+  assert len([m for m in inputs.transcript(chat.id)[1]
+              if m.get("cid") == f"secure-input:{entry['id']}"]) == 1
 
 
 @pytest.mark.asyncio
@@ -1095,8 +1242,9 @@ async def test_a_secret_is_never_answered_in_plain_text(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("participant", [False, True])
 async def test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_runs_once(
-  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer,
+  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer, participant,
 ):
   from app.chat_writer import ClaimSecureInput, SettleSecureInput
   from app.saved_secure_inputs import SAFE_OUTCOMES
@@ -1107,8 +1255,15 @@ async def test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_run
   entry = inputs.entry(inputs.shown(chat.id), "mail-key")
   claim = get_writer().submit(ClaimSecureInput(
     chat_id=chat.id, request_id=entry["id"], revision=entry["revision"],
+    owner_input=not participant,
   )).result(timeout=5)
   assert claim["status"] == "claimed"
+  with SessionLocal() as session:
+    receipt = session.get(models.SavedSecureInput, entry["id"])
+    assert receipt.settlement_json["block_run_id"] == inputs.asking_run_id(chat)
+    assert receipt.settlement_json["by"] == ("participant" if participant else "owner")
+    assert {item["prompt"] for item in receipt.settlement_json["shown"]} == {
+      inputs.secret_body(tmp_path)["title"], QUESTION["prompt"]}
 
   # Another turn ends while the consumer runs: the agent can neither withdraw
   # nor reword it, and the owner sees it in progress rather than offered again.
@@ -1118,6 +1273,8 @@ async def test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_run
   reworded = inputs.edit(client, chat.id, turn_auth, op="update", key="mail-key",
                          title="A different connector key")
   assert reworded.status_code == 422 and "being consumed" in reworded.text
+  inputs.edit(client, chat.id, turn_auth, op="add", key="later-question",
+              prompt="What should happen next?")
   await inputs.complete_turn(chat.id, monkeypatch, "while-consuming")
   assert inputs.entry(inputs.shown(chat.id), "mail-key")["state"] == {"status": "consuming"}
   resubmitted = inputs.submit_secret(client, auth, chat.id, entry["id"])
@@ -1132,8 +1289,15 @@ async def test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_run
   row = inputs.request_row("mail-key")
   assert row.answer_json == {"text": SAFE_OUTCOMES["success"], "status": "completed"}
   assert row.answered_revision == entry["revision"], "settled at the revision filled in"
+  with SessionLocal() as session:
+    pending = session.get(models.Chat, chat.id).pending_messages or []
+  records = [msg for msg in pending if msg.get("cid") == f"secure-input:{entry['id']}"]
+  assert len(records) == 1
+  assert records[0]["owner_block_run_id"] == inputs.asking_run_id(chat)
+  assert records[0]["owner_answers"][0].get("by") == ("participant" if participant else None)
+  assert {item["prompt"] for item in records[0]["owner_unanswered"]} == {QUESTION["prompt"]}
   # The question beside it is untouched and still answerable.
-  assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone"]
+  assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone", "later-question"]
 
 
 # ---- Nothing is held; legacy cards still are ---------------------------------

@@ -329,7 +329,10 @@ def test_saved_request_table_is_added_to_an_existing_database_without_values(tmp
     connection.execute(text("INSERT INTO owner_existing_fixture VALUES (42)"))
   Base.metadata.create_all(engine)
   columns = {column["name"] for column in inspect(engine).get_columns("saved_secure_inputs")}
-  assert columns == {"request_id", "chat_id", "command_json", "cwd", "action", "status", "outcome", "created_at"}
+  assert columns == {
+    "request_id", "chat_id", "command_json", "cwd", "action", "status",
+    "outcome", "created_at", "settlement_json",
+  }
   with engine.connect() as connection:
     assert connection.execute(text("SELECT id FROM owner_existing_fixture")).scalar() == 42
   Base.metadata.create_all(engine)  # Repeat boots are no-op table migrations.

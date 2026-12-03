@@ -653,6 +653,27 @@ test('the block reports which submissions it still shows as sent, until their tu
   } finally { view.panel.unmount() }
 })
 
+test('delayed acknowledgement and a closed projection keep the sent entry through its named running phase', async () => {
+  let release
+  const ack = new Promise(resolve => { release = resolve })
+  const view = mount([tone, regions], { answer: () => ack })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    const cid = view.sent[0].cid
+    view.show({ requests: [regions], requestsVersion: 2, phase: { kind: 'running' } })
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sending')
+    assert.deepEqual(view.held.at(-1), [cid])
+    release({ status: 'started' })
+    await tick()
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
+    assert.deepEqual(view.held.at(-1), [cid])
+    view.show({ phase: { kind: 'idle' } })
+    assert.equal(entryNode(view, 'r-tone'), undefined)
+    assert.deepEqual(view.held.at(-1), [])
+  } finally { view.panel.unmount() }
+})
+
 test('a press held on the block keeps the owner in it until it is released', () => {
   const listeners = new Map()
   globalThis.window = { addEventListener: (type, fn) => listeners.set(type, fn), removeEventListener: type => listeners.delete(type) }
@@ -1073,6 +1094,22 @@ test('an older closure confirmation cannot rescue a newer shown draft', () => {
     assert.deepEqual(view.rescued, [])
     view.show({ confirmedClosed: { chatId: 'other-chat', version: 99, ids: [] } })
     assert.deepEqual(view.rescued, [], 'another chat cannot close it')
+    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: [] } })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount() }
+})
+
+test('failed closure read returns to open and retries only after a new authoritative envelope', () => {
+  const view = mount([tone])
+  try {
+    type(view, 'How formal?', 'Casual')
+    view.show({ requests: [], requestsVersion: 2, projectionSerial: 1 })
+    assert.equal(view.confirms.count, 1)
+    view.show({ confirmedClosed: { chatId: 'panel-chat', failed: true, serial: 1 } })
+    assert.equal(view.confirms.count, 1, 'failure does not start a timer or loop')
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    view.show({ projectionSerial: 2 })
+    assert.equal(view.confirms.count, 2, 'reconnect or an accepted envelope permits one re-check')
     view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: [] } })
     assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
   } finally { view.panel.unmount() }

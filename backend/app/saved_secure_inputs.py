@@ -146,6 +146,7 @@ async def finish(
   chat_id: str, request_id: str, status: str, outcome: str, *,
   generation: int | None = None, orphan_only: bool = False,
   revision: int | None = None,
+  owner_input: bool = True,
 ) -> dict:
   """Settle one sealed operation. A secret request's owner Cancel passes the
   ``revision`` it was shown, which the writer requires to be current."""
@@ -159,7 +160,7 @@ async def finish(
       return {"status": "cancelled"}
     result = await await_ack(get_writer().submit(SettleSecureInput(
       chat_id=chat_id, request_id=request_id, status=status, outcome=outcome,
-      revision=revision,
+      revision=revision, owner_input=owner_input,
     )))
     with SessionLocal() as db:
       await _publish_and_start(chat_id, request_id, result, db)
@@ -191,7 +192,7 @@ async def _consume(chat_id: str, request_id: str, spec: dict, values: dict[str, 
 
 async def submit(
   chat_id: str, request_id: str, values: dict[str, str], generation: int | None,
-  *, revision: int | None = None,
+  *, revision: int | None = None, owner_input: bool = True,
 ) -> dict:
   """Return only after claim and backend task ownership; never wait for a human.
 
@@ -208,7 +209,8 @@ async def submit(
         values.clear()
         return {"status": "cancelled"}
       claim = await await_ack(get_writer().submit(ClaimSecureInput(
-        chat_id=chat_id, request_id=request_id, revision=revision)))
+        chat_id=chat_id, request_id=request_id, revision=revision,
+        owner_input=owner_input)))
       if claim["status"] != "claimed":
         values.clear()
         return {"status": claim["status"]}

@@ -106,7 +106,7 @@ function newCid() {
  * pressed. Drafts, picks and files stay as they were for when it is live again.
  */
 export default function OwnerRequestsPanel({
-  chatId, requests, requestsVersion = 0, confirmedClosed = null, hidden = false, phase, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
+  chatId, requests, requestsVersion = 0, projectionSerial = 0, confirmedClosed = null, hidden = false, phase, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
   onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recordedRestarts = [],
@@ -192,17 +192,25 @@ export default function OwnerRequestsPanel({
   // own submission whose response was lost (it most likely landed).
   const shownRef = useRef(new Map())
   const checkingRef = useRef(new Map())
+  const failedCheckRef = useRef(new Map())
+  const seenFailureRef = useRef(null)
   const [lingering, setLingering] = useState(() => new Map())
   // Files still uploading for a closed request: moved when they land.
   const rescueGroupsRef = useRef(new Set())
   useLayoutEffect(() => {
     // A barring card hides the list but never confirms closure.
-    if (hidden) { checkingRef.current.clear(); setLingering(prev => (prev.size ? new Map() : prev)); return }
+    if (hidden) { checkingRef.current.clear(); failedCheckRef.current.clear(); setLingering(prev => (prev.size ? new Map() : prev)); return }
+    if (confirmedClosed?.failed && confirmedClosed !== seenFailureRef.current && confirmedClosed.chatId === chatId) {
+      seenFailureRef.current = confirmedClosed
+      for (const id of checkingRef.current.keys()) failedCheckRef.current.set(id, confirmedClosed.serial)
+      checkingRef.current.clear()
+    }
     const list = (requests || []).filter(request => request?.id)
     const open = new Set(list.map(request => request.id))
     list.forEach((request, index) => {
       shownRef.current.set(request.id, { request, index, version: requestsVersion })
       checkingRef.current.delete(request.id)
+      failedCheckRef.current.delete(request.id)
     })
     const gone = [...shownRef.current.keys()].filter(id => !open.has(id) && !local.held[id])
     const typed = new Set(rescuedDrafts(gone, local.drafts, filesRef.current).ids
@@ -217,8 +225,10 @@ export default function OwnerRequestsPanel({
       && confirmedClosed.version >= (checkingRef.current.get(id) ?? 0)
       && confirmedClosed.version > (shownRef.current.get(id)?.version ?? 0)))
     const waiting = gone.filter(id => protectedIds.has(id) && !closed.includes(id))
-    const needConfirm = waiting.some(id => !checkingRef.current.has(id))
-    for (const id of waiting) if (!checkingRef.current.has(id)) checkingRef.current.set(id, requestsVersion)
+    const ready = id => !checkingRef.current.has(id)
+      && projectionSerial > (failedCheckRef.current.get(id) ?? -1)
+    const needConfirm = waiting.some(ready)
+    for (const id of waiting) if (ready(id)) checkingRef.current.set(id, requestsVersion)
     const nextLingering = new Map(waiting.map(id => [id, shownRef.current.get(id)]))
     setLingering(prev => (prev.size === nextLingering.size && [...prev.keys()].every(id => nextLingering.has(id)) ? prev : nextLingering))
     if (needConfirm) onConfirmClosed?.()
@@ -233,7 +243,7 @@ export default function OwnerRequestsPanel({
       onRescue?.({ text: rescue.text, files: rescue.files, focus })
       for (const file of rescue.waiting) rescueGroupsRef.current.add(file.group)
     }
-    for (const id of closed) { shownRef.current.delete(id); checkingRef.current.delete(id) }
+    for (const id of closed) { shownRef.current.delete(id); checkingRef.current.delete(id); failedCheckRef.current.delete(id) }
     dispatch({ type: 'closed', ids: closed })
     // Dropped locally (or moved to the message box); the server discards
     // unsent uploads on its own. An upload still on its way is kept until it
@@ -241,7 +251,7 @@ export default function OwnerRequestsPanel({
     const dropped = new Set(closed)
     const kept = file => !dropped.has(file.group) || (rescueGroupsRef.current.has(file.group) && file.status === 'uploading')
     if (filesRef.current.some(file => !kept(file))) restoreFiles(filesRef.current.filter(kept))
-  }, [requests, requestsVersion, confirmedClosed, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per authoritative projection
+  }, [requests, requestsVersion, projectionSerial, confirmedClosed, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per authoritative projection
   useLayoutEffect(() => {
     if (!rescueGroupsRef.current.size) return
     const groups = rescueGroupsRef.current

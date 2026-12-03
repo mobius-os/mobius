@@ -1088,6 +1088,44 @@ def test_outside_run_revision_shows_immediately_when_idle(chat, db):
   assert row.shown_revision == row.revision == 2
   assert row.shown_spec_json["prompt"] == "After?"
 
+
+def test_idle_edit_loses_to_successor_start_in_writer_queue(chat, db, monkeypatch):
+  """The idle show cannot publish a successor's unfinished request."""
+  from app import chat_writer
+  real_writer = chat_writer.get_writer
+  intercepted = []
+
+  def writer_after_successor_admission():
+    writer = real_writer()
+    if not intercepted:
+      intercepted.append(True)
+      writer.submit(StartTurn(
+        chat_id=chat.id, run_token="rt-successor",
+        user_msg={"role": "user", "content": "New turn", "ts": 2},
+      )).result(timeout=5)
+      with SessionLocal() as other:
+        requests.record_request(other, chat_id=chat.id, run_id="rt-successor",
+                                goal_id=None, key="successor", spec={"prompt": "Still editing?"})
+    return writer
+
+  monkeypatch.setattr(chat_writer, "get_writer", writer_after_successor_admission)
+  requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+                          key="idle", spec={"prompt": "Idle wording?"})
+  assert intercepted == [True]
+  with SessionLocal() as session:
+    rows = requests.open_requests(session, chat.id)
+    assert {row.key for row in rows} == {"idle", "successor"}
+    assert all(row.shown_revision is None for row in rows)
+    assert session.get(models.Chat, chat.id).owner_block_run_id is None
+  monkeypatch.setattr(chat_writer, "get_writer", real_writer)
+  from app.chat_writer import FinishRun
+  real_writer().submit(FinishRun(chat_id=chat.id, run_token="rt-successor",
+                                 terminal_status="completed")).result(timeout=5)
+  with SessionLocal() as session:
+    rows = requests.open_requests(session, chat.id)
+    assert all(row.shown_revision == 1 for row in rows)
+    assert session.get(models.Chat, chat.id).owner_block_run_id == "rt-successor"
+
 @pytest.mark.asyncio
 async def test_boot_recovery_shows_revision_left_pending_by_crash(
   client, chat, db, monkeypatch,

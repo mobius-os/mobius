@@ -344,6 +344,9 @@ class ShowOwnerRequests(_Command):
   run_token: str = ""
   run_generation: int | None = None
   restart_requirement: dict | None = None
+  # Platform edits outside a run use the same actor as StartTurn; never show
+  # between that command's admission and its terminal show step.
+  idle_only: bool = False
 
 
 @dataclass
@@ -373,6 +376,7 @@ class ClaimSecureInput(_Command):
   run_token: str = ""
   request_id: str = ""
   revision: int | None = None
+  owner_input: bool = True
 
 
 @dataclass
@@ -389,6 +393,7 @@ class SettleSecureInput(_Command):
   status: str = "failed"
   outcome: str = ""
   revision: int | None = None
+  owner_input: bool = True
 
 
 @dataclass
@@ -5041,6 +5046,12 @@ class ChatWriterActor:
     if chat is None or chat.pending_question_id is not None:
       db.rollback()
       return None
+    if cmd.idle_only and db.query(models.ChatRun.id).filter(
+      models.ChatRun.chat_id == cmd.chat_id,
+      models.ChatRun.status.in_(models.NONTERMINAL_RUN_STATUSES),
+    ).first():
+      db.rollback()
+      return None
     run = db.get(models.ChatRun, cmd.run_token) if cmd.run_token else None
     stopped = (cmd.run_generation is not None
                and current_run_generation(cmd.chat_id) != cmd.run_generation)
@@ -5116,7 +5127,7 @@ class ChatWriterActor:
     transition on the request's single receipt is the at-most-once fence: a
     duplicate submission or a retry finds it consuming.
     """
-    from app.owner_input_requests import offered, stage_fenced
+    from app.owner_input_requests import offered, stage_fenced, secure_settlement_snapshot
 
     if row is None or row.chat_id != cmd.chat_id:
       return {"status": "closed"}
@@ -5126,6 +5137,7 @@ class ChatWriterActor:
       db.rollback()
       return {"status": "closed"}
     row.status = "consuming"
+    row.settlement_json = secure_settlement_snapshot(db, chat, owner_input=cmd.owner_input)
     from app.owner_input_requests import bump_owner_requests_version
     bump_owner_requests_version(db, chat.id)
     if not _commit_or_rollback(db):
@@ -5141,7 +5153,7 @@ class ChatWriterActor:
     offered again. The owner's Cancel applies only to the revision shown,
     asserted by its settling write; refused, it writes nothing.
     """
-    from app.owner_input_requests import offered, stage_answered, owner_requests, asked_entry
+    from app.owner_input_requests import offered, stage_answered, secure_settlement_snapshot, secure_settlement_record
     from app.saved_secure_inputs import SAFE_OUTCOMES
 
     if request.chat_id != cmd.chat_id:
@@ -5152,8 +5164,9 @@ class ChatWriterActor:
       return {"status": row.status}
     if cmd.status != "cancelled" and row.status != "consuming":
       return {"status": "pending"}
-    shown = {entry["id"]: asked_entry(entry) for entry in owner_requests(db, chat)} if chat else {}
     outcome = SAFE_OUTCOMES[cmd.outcome]
+    if cmd.status == "cancelled" and chat is not None:
+      row.settlement_json = secure_settlement_snapshot(db, chat, owner_input=cmd.owner_input)
     if cmd.status == "cancelled" and not (
       offered(request, chat, cmd.revision)
       and stage_answered(db, request, {"text": outcome, "status": cmd.status},
@@ -5170,21 +5183,9 @@ class ChatWriterActor:
       if not _commit_or_rollback(db):
         raise _PersistFailed("Secure input outcome did not persist")
       return {"status": cmd.status}
-    from app.owner_input_requests import owner_record_fields
-    title = request.spec_json["prompt"]
     queued = self._append_pending(db, AppendPending(
       chat_id=cmd.chat_id, front=True,
-      user_msg={"role": "user", "hidden": True,
-                "kind": "continuation", "continuation_reason": "question_answer",
-                "cid": f"secure-input:{cmd.request_id}",
-                "goal_id": request.goal_id,
-                "source_work_id": request.created_by_run_id,
-                **owner_record_fields(chat.owner_block_run_id, answers=[
-                  {"key": request.key, "kind": "secret", "prompt": title, "text": row.outcome,
-                   **({"asked": shown[request.id]} if request.id in shown else {})}],
-                  unanswered=[entry for request_id, entry in shown.items()
-                              if request_id != request.id]),
-                "content": f"- Secure input ({request.key}): {row.outcome}"},
+      user_msg=secure_settlement_record(request, row, outcome),
     ))
     return {"status": cmd.status, "queued": True, "request": True,
             "message": queued["stored"]}
@@ -6581,11 +6582,16 @@ class ChatWriterActor:
             if request.status == "pending":
               continue
             if secret.status == "open":
-              from app.owner_input_requests import stage_answered
+              from app.owner_input_requests import stage_answered, secure_settlement_record
               from app.saved_secure_inputs import SAFE_OUTCOMES
-              stage_answered(db, secret, {
-                "text": SAFE_OUTCOMES["interrupted"], "status": "interrupted",
-              })
+              outcome = SAFE_OUTCOMES["interrupted"]
+              if stage_answered(db, secret, {
+                "text": outcome, "status": "interrupted",
+              }) and chat is not None:
+                # Stop records history in this commit, but schedules no
+                # continuation; a late consumer outcome cannot add another.
+                transcript_rows.append(db, chat,
+                                       secure_settlement_record(secret, request, outcome))
           request.status = "cancelled"
           request.outcome = "Secure input was cancelled."
           changed = True
@@ -6647,12 +6653,13 @@ class ChatWriterActor:
         )
         changed = True
     if run_changed and chat is not None and chat.deleted_at is None and chat.pending_question_id is None:
-      from app.owner_input_requests import stage_shown
+      from app.owner_input_requests import stage_shown, restart_requirement_for_recovery
       try:
         # A broken projection must not roll back the terminal run itself.
         # Recovery can retry every revision that remains unshown.
         with db.begin_nested():
-          shown = stage_shown(db, chat, run=run, restart_requirement=None,
+          requirement = restart_requirement_for_recovery(db, chat.id, run)
+          shown = stage_shown(db, chat, run=run, restart_requirement=requirement,
                               stopped=cmd.terminal_status == "stopped")
         changed = bool(shown) or changed
       except Exception:

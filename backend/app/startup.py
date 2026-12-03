@@ -639,7 +639,9 @@ def _report_unshown_owner_requests(context: StartupContext) -> None:
   fallback is safer than leaving an unanswerable old wording on screen.
   """
   from app import models
-  from app.owner_input_requests import chats_with_unshown_requests, stage_shown
+  from app.owner_input_requests import (
+    chats_with_unshown_requests, restart_requirement_for_recovery, stage_shown,
+  )
 
   recovered = 0
   with SessionLocal() as db:
@@ -649,7 +651,8 @@ def _report_unshown_owner_requests(context: StartupContext) -> None:
         continue
       run = (db.query(models.ChatRun).filter(models.ChatRun.chat_id == chat_id)
              .order_by(models.ChatRun.started_at.desc()).first())
-      shown = stage_shown(db, chat, run=run, restart_requirement=None, stopped=True)
+      requirement = restart_requirement_for_recovery(db, chat.id, run)
+      shown = stage_shown(db, chat, run=run, restart_requirement=requirement, stopped=True)
       if shown:
         db.commit()
         recovered += 1

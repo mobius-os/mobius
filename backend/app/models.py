@@ -175,6 +175,9 @@ class SavedSecureInput(Base):
   action = Column(String(32), nullable=False)
   status = Column(String(24), nullable=False, default="pending", index=True)
   outcome = Column(String(320), nullable=True)
+  # Safe shown-block snapshot captured with the irreversible claim or Cancel;
+  # submitted values have no durable column.
+  settlement_json = Column(JSON, nullable=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 

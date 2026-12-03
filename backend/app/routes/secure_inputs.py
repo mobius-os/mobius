@@ -17,10 +17,21 @@ from app.deps import (
   get_chat_view_principal,
   get_current_owner,
   get_current_owner_for_lifecycle_control,
+  is_owner_input_principal,
   require_chat_embed_operation,
   reject_cross_site,
 )
 from app.resource_access import require_active_chat_access
+
+
+def _settlement_is_owner(principal: Principal) -> bool:
+  """Classify the person for history, not whether the input is allowed.
+
+  A chat embed may supply direct input, but its principal is a participant,
+  not the installation owner; likewise a shared-browser guest.
+  """
+  return (principal.scope == "owner" and principal.browser is None
+          and is_owner_input_principal(principal))
 
 
 router = APIRouter(prefix="/api/secure-inputs", tags=["secure-inputs"])
@@ -168,7 +179,8 @@ async def submit_secure_input(
     generation = current_run_generation(chat_id)
     secret = _secret_request(db, chat, request_id)
     if secret is not None:
-      return await _submit_secret_request(request, chat, saved, secret)
+      return await _submit_secret_request(request, chat, saved, secret,
+                                          owner_input=_settlement_is_owner(principal))
     if chat.pending_question_id != request_id:
       if saved.status in {"completed", "failed", "interrupted"}:
         return {"status": saved.status}
@@ -228,7 +240,7 @@ async def submit_secure_input(
   return {"status": "filled"}
 
 
-async def _submit_secret_request(request: Request, chat: models.Chat, saved, secret):
+async def _submit_secret_request(request: Request, chat: models.Chat, saved, secret, *, owner_input: bool):
   """Hand one secret request's values to its consumer, at most once.
 
   The values are validated against the labels the owner was shown and travel
@@ -260,7 +272,7 @@ async def _submit_secret_request(request: Request, chat: models.Chat, saved, sec
       values_payload.clear()
   try:
     result = await saved_secure_inputs.submit(
-      chat.id, secret.id, values, None, revision=shown_revision)
+      chat.id, secret.id, values, None, revision=shown_revision, owner_input=owner_input)
   except Exception as exc:
     values.clear()
     raise HTTPException(503, detail=_NOT_ACCEPTED) from exc
@@ -308,6 +320,7 @@ async def cancel_secure_input(
       # The writer re-checks it against the request as it stands then.
       result = await saved_secure_inputs.finish(
         chat_id, request_id, "cancelled", "cancelled", revision=shown_revision,
+        owner_input=_settlement_is_owner(principal),
       )
       if result["status"] == "closed":
         raise HTTPException(410, detail="Secure input request is no longer open.")

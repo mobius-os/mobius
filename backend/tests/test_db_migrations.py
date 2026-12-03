@@ -1778,10 +1778,13 @@ def test_owner_block_projection_upgrades_existing_chats_idempotently(tmp_path):
   with eng.begin() as conn:
     conn.execute(text("ALTER TABLE chats DROP COLUMN owner_block_run_id"))
     conn.execute(text("ALTER TABLE chats DROP COLUMN owner_requests_version"))
+    conn.execute(text("ALTER TABLE saved_secure_inputs DROP COLUMN settlement_json"))
   migrations._add_owner_block_projection(eng)
   migrations._add_owner_block_projection(eng)
   columns = {column["name"] for column in inspect(eng).get_columns("chats")}
   assert {"owner_block_run_id", "owner_requests_version"} <= columns
+  receipt_columns = {column["name"] for column in inspect(eng).get_columns("saved_secure_inputs")}
+  assert "settlement_json" in receipt_columns
 
 
 def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):

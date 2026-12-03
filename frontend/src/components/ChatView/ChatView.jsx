@@ -796,6 +796,8 @@ export default function ChatView({
   const [ownerBlockRunId, setOwnerBlockRunId] = useState(() => cached?.owner_block_run_id ?? null)
   const [ownerRequestsVersion, setOwnerRequestsVersion] = useState(() => cached?.owner_requests_version ?? 0)
   const [ownerClosureConfirm, setOwnerClosureConfirm] = useState(null)
+  const [ownerProjectionSerial, setOwnerProjectionSerial] = useState(0)
+  const ownerProjectionSerialRef = useRef(0)
   const [ownerClosedSerial, setOwnerClosedSerial] = useState(0)
   const ownerRequestsRef = useRef(ownerRequests)
   const ownerProjectionRef = useRef({ chatId, envelope: ownerEnvelope(cached) })
@@ -810,6 +812,10 @@ export default function ChatView({
     if (incoming && chosen === previous && previous
         && JSON.stringify(incoming) !== JSON.stringify(previous)) return false
     if (incoming) ownerProjectionRef.current.envelope = chosen
+    if (incoming) {
+      ownerProjectionSerialRef.current += 1
+      setOwnerProjectionSerial(ownerProjectionSerialRef.current)
+    }
     const requests = incoming?.requests ?? (Array.isArray(data?.owner_requests) ? data.owner_requests
       : Array.isArray(data?.requests) ? data.requests : null)
     if (requests) {
@@ -4342,10 +4348,14 @@ export default function ChatView({
     void (async () => {
         const data = await jsonOrThrow(await api.chats.runtime(chatId, { timeoutMs: CHAT_FETCH_TIMEOUT_MS }), 'Runtime refresh failed')
         if (chatIdStaleRef.current) return
-        applyOwnerProjection(data)
+        if (!applyOwnerProjection(data)) throw Error('Stale closure confirmation')
         setOwnerClosureConfirm({ chatId, version: data.owner_requests_version,
           ids: (data.owner_requests || []).map(request => request.id) })
-      })().catch(() => {})
+      })().catch(() => {
+        if (!chatIdStaleRef.current) setOwnerClosureConfirm({
+          chatId, failed: true, serial: ownerProjectionSerialRef.current,
+        })
+      })
   }, [chatId, applyOwnerProjection])
 
   // What the owner typed or attached for a request closed under them (by
@@ -6382,6 +6392,7 @@ export default function ChatView({
       chatId={chatId}
       requests={ownerRequestsNow}
       requestsVersion={ownerRequestsVersion}
+      projectionSerial={ownerProjectionSerial}
       confirmedClosed={ownerClosureConfirm?.chatId === chatId ? ownerClosureConfirm : null}
       hidden={ownerRequestsHidden}
       phase={ownerBlockPhase}

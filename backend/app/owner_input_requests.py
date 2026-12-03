@@ -423,18 +423,24 @@ CREATED, REVISED, UNCHANGED = "created", "revised", "unchanged"
 
 
 def _show_outside_run_if_idle(db: Session, chat_id: str, run_id: str | None) -> None:
-  """A platform edit without an asking run must not wait for a future turn."""
+  """Serialize idle platform show with StartTurn on the chat writer."""
   if run_id is not None:
     return
-  chat = db.get(models.Chat, chat_id)
-  if chat is None or chat.pending_question_id is not None:
-    return
-  active = (db.query(models.ChatRun.id).filter(
-    models.ChatRun.chat_id == chat_id, models.ChatRun.status == "running").first())
-  if active:
-    return
-  if stage_shown(db, chat, run=None, restart_requirement=None, stopped=False):
-    db.commit()
+  import threading
+  from app.chat_writer import ShowOwnerRequests, get_writer
+
+  # The edit committed before this command. StartTurn and this idle check
+  # occupy the same actor queue, so no successor can enter between check and
+  # stage_shown; whichever command wins decides this boundary once.
+  writer = get_writer()
+  command = ShowOwnerRequests(chat_id=chat_id, idle_only=True)
+  # A writer command can itself perform an outside-run edit (notably a
+  # concurrent revision observed during settlement). Never wait on our own
+  # queue: execute the same serialized check/show on this writer session.
+  if threading.current_thread() is writer._thread:
+    writer._show_owner_requests(db, command)
+  else:
+    writer.submit(command).result(timeout=10)
 
 
 def record_request(
@@ -1333,6 +1339,40 @@ def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
           if name in entry}
 
 
+def secure_settlement_snapshot(db: Session, chat: models.Chat, *, owner_input: bool) -> dict[str, Any]:
+  """Freeze only safe shown-block metadata at the submitter's claim or Cancel.
+
+  A consumer may complete after later turns move/revise the live block. The
+  receipt, never the future chat projection, owns its settlement's place.
+  """
+  return {"block_run_id": chat.owner_block_run_id,
+          "shown": [asked_entry(entry) for entry in owner_requests(db, chat)],
+          "by": "owner" if owner_input else "participant"}
+
+
+def secure_settlement_record(request: models.OwnerInputRequest,
+                             receipt: models.SavedSecureInput, outcome: str) -> dict[str, Any]:
+  """Build the one safe durable record for completion, Cancel, or Stop."""
+  metadata = receipt.settlement_json if isinstance(receipt.settlement_json, dict) else {}
+  shown = metadata.get("shown") if isinstance(metadata.get("shown"), list) else []
+  shown = [entry for entry in shown if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
+  asked = next((entry for entry in shown if entry["id"] == request.id), None)
+  if asked is None:
+    # Pre-0114 consuming receipts have no claim snapshot. Do not invent a
+    # completion-time anchor or include later open requests in their record.
+    asked = asked_entry(_entry(request, None, None))
+  answer = {"key": request.key, "kind": SECRET, "prompt": asked["prompt"],
+            "text": outcome, "asked": asked,
+            **({"by": "participant"} if metadata.get("by") == "participant" else {})}
+  return {"role": "user", "hidden": True, "kind": "continuation",
+          "continuation_reason": "question_answer", "cid": f"secure-input:{request.id}",
+          "ts": int(now_naive_utc().timestamp() * 1000),
+          "goal_id": request.goal_id, "source_work_id": request.created_by_run_id,
+          **owner_record_fields(metadata.get("block_run_id"), answers=[answer],
+                                unanswered=[entry for entry in shown if entry["id"] != request.id]),
+          "content": f"- Secure input ({request.key}): {outcome}"}
+
+
 def offered(row: models.OwnerInputRequest | None, chat: models.Chat | None,
             revision: Any) -> bool:
   """Whether the owner may settle this request at ``revision`` now.
@@ -1368,6 +1408,25 @@ def _last_reply_root(db: Session, chat: models.Chat) -> str | None:
     if isinstance(message, dict) and message.get("role") == "assistant":
       return assistant_message_run_id(message.get("id"))
   return None
+
+
+def restart_requirement_for_recovery(
+  db: Session, chat_id: str, run: models.ChatRun | None,
+) -> dict[str, Any] | None:
+  """Rebind an unshown restart on the boot doing terminal/crash recovery.
+
+  A crash before the usual restart-aware show must not strand the request.
+  No run or restart-loadable boot means it remains unshown for a later
+  restart-aware turn; do not fabricate an action bound to an unknown run.
+  """
+  if run is None or not any(
+    request_kind(row) == RESTART and row.shown_revision != row.revision
+    for row in open_requests(db, chat_id)
+  ):
+    return None
+  from app import owner_input_cards, restart_ledger
+  boot_id = restart_ledger.current_boot_id()
+  return owner_input_cards.restart_requirement(run.id, boot_id) if boot_id else None
 
 
 def stage_shown(
