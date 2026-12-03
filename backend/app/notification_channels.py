@@ -393,6 +393,14 @@ class _ChannelQueue:
 
 _QUEUES: dict[str, _ChannelQueue] = {}
 _LOCK = threading.Lock()
+# The database limits *current* channels to MAX_CHANNELS, but deleted channels
+# can still have jobs in flight and old push selections can arrive later. Bound
+# admitted identities here too. At capacity, prefer already-admitted channels
+# (and their ordered waiting copies); a new identity's copy is best-effort
+# dropped without a secondary counter or work item. Capacity returns when its
+# old queue drains. An old selection may briefly take a free slot, but the
+# send-time database check prevents delivery to a deleted destination.
+_MAX_QUEUED_CHANNELS = MAX_CHANNELS
 
 
 def _filter_of(row: models.NotificationChannel) -> AppFilter:
@@ -556,6 +564,8 @@ def send_later(selected: tuple[Selected, ...], message: Message) -> None:
       queue = _QUEUES.get(item.channel_id)
       start = queue is None
       if start:
+        if len(_QUEUES) >= _MAX_QUEUED_CHANNELS:
+          continue
         queue = _QUEUES[item.channel_id] = _ChannelQueue()
       if len(queue.waiting) < _WAITING_PER_CHANNEL:
         queue.waiting.append(message)

@@ -417,6 +417,66 @@ def test_the_pool_holds_at_most_one_job_per_channel(client, auth, db, gate):
   assert len(channels._QUEUES) == 1
 
 
+def test_deleted_channel_rollover_bounds_admitted_identities_and_reuses_capacity(
+  client, auth, db, gate, monkeypatch,
+):
+  class DeferredPool:
+    def __init__(self):
+      self.jobs = []
+
+    def submit(self, fn, *args):
+      self.jobs.append((fn, args))
+
+    def run(self):
+      while self.jobs:
+        fn, args = self.jobs.pop(0)
+        fn(*args)
+
+  pool = DeferredPool()
+  monkeypatch.setattr(channels, "_SENDS", pool)
+  old = []
+  for url in [SLACK, *OTHERS]:
+    channel = _add(client, auth, url)
+    old.append(channels.Selected(channel["id"], None))
+    channels.send_later((old[-1],), _message(len(old)))
+  assert len(channels._QUEUES) == channels.MAX_CHANNELS
+  channels.send_later((old[0],), _message(11))
+  assert [item.title for item in channels._QUEUES[old[0].channel_id].waiting] == [
+    "Notification 1", "Notification 11",
+  ]
+
+  # The database allows replacements while old jobs wait. Neither those new
+  # identities nor a producer holding an old selection can expand the pool.
+  for selected in old:
+    assert client.delete(f"/api/channels/{selected.channel_id}", headers=auth).status_code == 204
+  fresh = []
+  for url in [SLACK, *OTHERS]:
+    channel = _add(client, auth, url)
+    fresh.append(channels.Selected(channel["id"], None))
+  for n in range(50):
+    channels.send_later((old[n % len(old)], fresh[n % len(fresh)]), _message(100 + n))
+  assert len(channels._QUEUES) == channels.MAX_CHANNELS
+  assert len(pool.jobs) == channels.MAX_CHANNELS
+  assert gate.posts == []
+
+  pool.run()  # deleted destinations are checked before any fake service post
+  assert channels._QUEUES == {}
+  assert gate.posts == []
+  for n, selected in enumerate(fresh):
+    channels.send_later((selected,), _message(200 + n))
+  pool.run()
+  assert channels._QUEUES == {}
+  assert sum(len(gate.to(url)) for url in [SLACK, *OTHERS]) == channels.MAX_CHANNELS
+
+  # A late stale selection may take a free slot, but never sends to the old
+  # destination and releases its slot again; it needs no permanent tombstone.
+  channels.send_later((old[0],), _message(300))
+  assert len(channels._QUEUES) == 1
+  pool.run()
+  assert channels._QUEUES == {}
+  assert sum(len(gate.to(url)) for url in [SLACK, *OTHERS]) == channels.MAX_CHANNELS
+
+
 def test_shutdown_refusal_keeps_nothing_and_says_so(client, auth, db, gate, monkeypatch, caplog):
   _add(client, auth, SLACK)
   stopped = ThreadPoolExecutor(max_workers=1)
