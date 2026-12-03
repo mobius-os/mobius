@@ -1710,7 +1710,7 @@ Three frontend gates must stay aligned. `AssistantReply.jsx` renders live and sa
 
 ### Saved owner-input pauses
 
-Every owner input, ordinary question, approval, restart and secret alike, is
+Every agent-authored owner input, ordinary question, approval, restart and secret alike, is
 asked through `mobius_control.owner_input` (`POST /api/chats/{id}/input-requests`;
 `mobius_control_mcp.py call owner_input` is the command-line fallback), which
 records a durable request and never ends the turn (see the request list
@@ -1718,14 +1718,15 @@ below). This is an application decision, not the provider's sandbox-permission
 or clarifying-question protocol. When the turn ends by itself, the platform
 shows the owner every open request; nothing is added to the transcript. No SDK
 future or held HTTP request is involved. Recording is neither an answer nor
-consent, and no request bars a turn. The one exception is the key vault's `request_key`
-(`POST /api/chats/{id}/key-request`), which saves its own key card mid-turn
-when the owner must answer. That key card, cards saved by an earlier release
+consent, and no request bars a turn. Platform-authored key-request and vault
+Unlock cards (`POST /api/chats/{id}/key-request`) and shared-project deletion
+confirmation cards retain the saved-card path: the server writes their exact
+scope, their own tap settles them, and saving ends the turn. Those cards, cards saved by an earlier release
 (a lone approval, restart or secure-input card, or an old question card) and a
 native provider question are **barring**: their
 marker blocks normal sends and queue promotion until owner response or Stop,
-with no human timeout or idle agent. A helper's `ask_parent` question and a
-saved key card are the results that still end a turn at a tool boundary
+with no human timeout or idle agent. A helper's `ask_parent` question and
+these saved cards are the results that still end a turn at a tool boundary
 (Claude's PostToolUse hook, Codex's `POST /api/chats/{id}/turn-end`, the
 sink's recorded receipt or saved key card).
 
