@@ -1061,6 +1061,9 @@ class AppendPending(_Command):
   # Answers to open requests (`owner_input_requests.stage_owner_answers`),
   # recorded in the same commit that queues this continuation.
   owner_answers: list | None = None
+  # The Stop record of a held helper that this parent's answer resumes; the
+  # held helper's turn-end drain starts only rows that carry it.
+  resumes_stop_boundary: str | None = None
 
 
 @dataclass
@@ -5230,6 +5233,9 @@ class ChatWriterActor:
       new_msg["_browser_grant_id"] = cmd.browser_grant_id
     new_msg.pop("_owner_input_at", None)
     new_msg.pop("_agent_input", None)
+    new_msg.pop("_resumes_stop_boundary", None)
+    if cmd.resumes_stop_boundary:
+      new_msg["_resumes_stop_boundary"] = cmd.resumes_stop_boundary
     _stamp_past_owner_requests(db, cmd.chat_id, new_msg, cmd.owner_input)
     if cmd.owner_input:
       new_msg["_owner_input_at"] = datetime.now(UTC).isoformat()
@@ -5856,15 +5862,27 @@ class ChatWriterActor:
     if activation_wait_id is not None:
       db.rollback()
       return PromotePendingBlocked("activation", wait_id=activation_wait_id)
-    # A parent's Stop holds this helper. Its own turn ending is not a resume,
-    # so the drain starts nothing (no queued row, no Goal settlement) and the
-    # queue stays as it was for the explicit act that resumes the helper.
+    # A parent's Stop holds this helper. Its own turn ending is not a resume:
+    # the drain starts no Goal settlement and no queued row, except the
+    # parent's answer accepted after that Stop (marked with its record by
+    # `queue_helper_answer`). Every other row stays queued for the explicit
+    # act that resumes the helper.
+    held_boundary = None
     if cmd.ending_run_token and not cmd.owner_send:
-      from app.delegations import chat_held_at_stop_boundary
-      if chat_held_at_stop_boundary(db, cmd.chat_id):
-        session_id = chat.session_id
-        db.rollback()
-        return {"history": [], "promoted": None, "session_id": session_id}
+      from app.delegations import held_at_stop_boundary
+      helper = db.query(models.Delegation).filter(
+        models.Delegation.child_chat_id == cmd.chat_id,
+        models.Delegation.stop_boundary_run_id.is_not(None),
+      ).first()
+      if held_at_stop_boundary(db, helper):
+        held_boundary = helper.stop_boundary_run_id
+        if not any(
+          row.get("_resumes_stop_boundary") == held_boundary
+          for row in chat.pending_messages or []
+        ):
+          session_id = chat.session_id
+          db.rollback()
+          return {"history": [], "promoted": None, "session_id": session_id}
     pending = list(chat.pending_messages or [])
     # `/goal clear` and a retired automatic-Goal control are never runnable.
     from app.continuations import is_retired_goal_handoff
@@ -5911,8 +5929,16 @@ class ChatWriterActor:
     if cmd.owner_send:
       runnable = release_holds(runnable, datetime.now(UTC).isoformat())
     pool = [row for row in runnable if not row.get("held")]
+    if held_boundary is not None:
+      pool = [
+        row for row in pool
+        if row.get("_resumes_stop_boundary") == held_boundary
+      ]
     if not pool:
-      settlement = self._settle_unhanded_goal(db, chat, cmd)
+      settlement = (
+        self._settle_unhanded_goal(db, chat, cmd) if held_boundary is None
+        else None
+      )
       if settlement is not None:
         return settlement
       if (retired_control or rejected_changed) and not _commit_or_rollback(db):
@@ -5953,6 +5979,7 @@ class ChatWriterActor:
     agent_pending.pop("_owner_input_at", None)
     agent_pending.pop("_agent_input", None)
     agent_pending.pop("_past_request_card", None)
+    agent_pending.pop("_resumes_stop_boundary", None)
     durable_run_token = (
       product_result_run_token(cmd.chat_id, agent_pending) or cmd.run_token
     )
@@ -7632,6 +7659,7 @@ def _pending_messages_for_transcript(
     msg.pop("_owner_authored", None)
     msg.pop("_owner_input_at", None)
     msg.pop("_agent_input", None)
+    msg.pop("_resumes_stop_boundary", None)
     msg.pop("held", None)
     # Preserve an explicit cid, or stamp the legacy fallback before changing
     # ts so queue identity stays byte-identical across promotion.

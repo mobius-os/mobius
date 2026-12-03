@@ -1115,6 +1115,12 @@ async def queue_helper_answer(
   the run ends without its drain (crash, wedged runner), the existing
   age-gated idle-pending sweep promotes the row under the same reserved id.
   Returns False when the run already settled; the caller re-reads the state.
+
+  The answer is the parent's explicit resume. A parent's Stop records its
+  hold under this same transition lock, so the hold read here is exact: an
+  answer accepted after that Stop carries its record, and the held helper's
+  drain starts this row (and no older one); an answer accepted before it
+  stays queued with the rest.
   """
   from app import chat_queue
   from app.chat_writer import AppendPending, await_ack, get_writer
@@ -1130,6 +1136,10 @@ async def queue_helper_answer(
           or current.status != "running"
         ):
           return False
+        held = db.get(models.Delegation, row.id)
+        resumes = (
+          held.stop_boundary_run_id if held_at_stop_boundary(db, held) else None
+        )
       await await_ack(get_writer().submit(AppendPending(
         chat_id=row.child_chat_id,
         run_token="",
@@ -1142,6 +1152,7 @@ async def queue_helper_answer(
           "continuation_reason": HELPER_ANSWER_REASON,
         },
         initiated_by_app_id=row.app_id,
+        resumes_stop_boundary=resumes,
       )))
       return True
 
@@ -1155,12 +1166,8 @@ def answer_may_queue(
   Only the newest, unanswered question of a live helper whose latest run is
   still running in that question's own logical root (for example the wake
   that delivers the helper's own child result). A fresh follow-up root, a
-  parked/resuming/stopped run, or a cancelled helper keeps refusing, and so
-  does a helper a parent's Stop holds: its turn's drain starts nothing, so
-  the answer waits for that turn to settle and then starts it directly.
+  parked/resuming/stopped run, or a cancelled helper keeps refusing.
   """
-  if held_at_stop_boundary(db, row):
-    return False
   if not (
     run is not None and run.status == "running"
     and run.chat_id == row.child_chat_id

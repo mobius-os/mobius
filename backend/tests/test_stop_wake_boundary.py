@@ -987,29 +987,60 @@ def test_a_held_helpers_own_turn_end_starts_nothing_and_keeps_its_queue(
   chat_mod.discard_starting(h2.child_chat_id)
 
 
-def test_a_held_helper_running_in_its_asking_root_does_not_queue_an_answer(
-  client, owner_token, db, schedules,
+@pytest.mark.parametrize("answered", ["after_stop", "before_stop"])
+def test_a_held_helper_runs_the_answer_given_after_the_stop_and_keeps_older_rows(
+  client, owner_token, db, schedules, answered,
 ):
   # Top -> H1 (settled) -> H2, which asked H1 and runs again in that root.
-  h1, _ = _settled_helper(client, db, "asked-held", "completed")
+  # H2 already has an older row queued when the owner stops the top chat.
+  suffix = f"answered-{answered}"
+  h1, _ = _settled_helper(client, db, suffix, "completed")
   h2, question_id = _asked(
-    client, owner_token, db, "asked-held-leaf",
-    parent_id=h1.child_chat_id, parent_root="ask-asked-held",
+    client, owner_token, db, f"{suffix}-leaf",
+    parent_id=h1.child_chat_id, parent_root=f"ask-{suffix}",
   )
   question = db.get(models.DelegationQuestion, question_id)
-  _wake_in_asking_root(db, h2, "asked-held-wake", question.root_run_id)
-  run = db.get(models.ChatRun, "asked-held-wake")
-  assert delegations.answer_may_queue(db, h2, run, question)
+  wake = f"{suffix}-wake"
+  _wake_in_asking_root(db, h2, wake, question.root_run_id)
+  _queue_note(db, h2, f"note-{suffix}")
+  answer_cid = delegations.helper_answer_continuation_id(question_id)
 
-  _stop(h1.parent_chat_id)
+  def answer():
+    response = _answer(client, owner_token, h2, "Use sqlite.", question_id)
+    assert response.status_code == 202, response.text
+    assert response.json()["answer_queued"] is True
+
+  if answered == "before_stop":
+    answer()
+  assert _stop(h1.parent_chat_id) == []
+  assert _boundary(db, h2) == wake
+  if answered == "after_stop":
+    answer()
+
+  _reply(db, h2, wake, "Still waiting.")
+  next_user, disposition = _drain(h2.child_chat_id, wake)
 
   db.expire_all()
-  assert _boundary(db, h2) == "asked-held-wake"
-  # Its drain would start nothing, so the answer is refused rather than parked.
-  assert not delegations.answer_may_queue(
-    db, db.get(models.Delegation, h2.id), db.get(models.ChatRun, "asked-held-wake"),
-    db.get(models.DelegationQuestion, question_id),
-  )
+  queued = [row["cid"] for row in db.get(models.Chat, h2.child_chat_id).pending_messages]
+  assert schedules == []
+  if answered == "before_stop":
+    # Queued before the Stop: nothing the Stop reached starts by itself.
+    assert next_user is None
+    assert disposition is TerminalDisposition.EMPTY_TERMINAL_CLEARED
+    assert queued == [f"note-{suffix}", answer_cid]
+    assert db.get(models.ChatRun, question.answer_run_id) is None
+    assert chat_mod.programmatic_start_blocker(db, h2.child_chat_id) == "helper_stopped"
+    return
+  # The parent's answer after the Stop resumes H2 as promised, alone: the
+  # older row stays queued, and the answer's run lifts the hold.
+  assert disposition is TerminalDisposition.CONTINUATION_PROMOTED
+  assert next_user["_consumed_cids"] == [answer_cid]
+  assert "_resumes_stop_boundary" not in next_user
+  assert queued == [f"note-{suffix}"]
+  assert db.get(models.ChatRun, question.answer_run_id).status == "running"
+  transcript = transcript_rows.history(db.get(models.Chat, h2.child_chat_id))
+  assert not any("_resumes_stop_boundary" in message for message in transcript)
+  assert chat_mod.programmatic_start_blocker(db, h2.child_chat_id) is None
   chat_mod.discard_starting(h2.child_chat_id)
 
 
