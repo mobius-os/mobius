@@ -955,6 +955,65 @@ def test_moves_and_folder_deletes_through_the_write_path_are_not_direct_edits(cl
   assert _direct_changes(db, shared["remote"]) == ["docs/notes.txt"]
 
 
+def test_a_folder_move_cut_at_the_cap_is_not_a_direct_edit(client, auth, db, shared, monkeypatch):
+  """More moved files than one scan records, to a name sorting after the
+  old one: the files at the new paths are accounted for first, while the
+  watch still knows what they held at the old ones."""
+  from app import project_direct_edits
+  monkeypatch.setattr(project_direct_edits, "MAX_CHANGES_PER_SCAN", 2)
+  remote = _root(db, shared["remote"])
+  (remote / "src/lib.js").write_text("export const x = 1\n")
+  watch = _watched(db, shared["remote"])
+
+  moved = client.post(f"/api/projects/{shared['remote']}/move", headers=auth,
+                      json={"from_path": "src", "to_path": "zz"})
+  assert moved.status_code == 200, moved.text
+  assert [_scan(watch) for _ in range(3)] == [0, 0, 0]
+  assert _direct_changes(db, shared["remote"]) == []
+  assert {"zz/app.js", "zz/lib.js"} <= set(watch.known)
+  assert not [path for path in watch.known if path.startswith("src/")]
+
+
+def test_a_file_saved_then_moved_with_its_folder_before_a_scan_is_not_a_direct_edit(
+  client, auth, db, shared,
+):
+  """A copy's sync can push a member's new file and their folder rename in
+  one pass: the watch never saw the file, but the log recorded it."""
+  watch = _watched(db, shared["remote"])
+  _write(client, auth, shared["remote"], "src/new.js", "export const fresh = true\n")
+  moved = client.post(f"/api/projects/{shared['remote']}/move", headers=auth,
+                      json={"from_path": "src", "to_path": "lib"})
+  assert moved.status_code == 200, moved.text
+
+  assert _scan(watch) == 0
+  assert _direct_changes(db, shared["remote"]) == []
+  # A direct edit of it afterwards is still the owner's.
+  (_root(db, shared["remote"]) / "lib/new.js").write_text("export const fresh = false\n")
+  assert _scan(watch) == 1
+  assert _direct_changes(db, shared["remote"]) == ["lib/new.js"]
+
+
+def test_a_direct_write_over_a_members_moved_lines_is_still_a_clash(client, auth, db, shared):
+  """Bob's synced edit is moved to another folder; a direct write there from
+  an older read still replaces his lines, so he is told."""
+  local = _root(db, shared["local"])
+  (local / "notes.txt").write_text("one\ntwo by bob\nthree\n")
+  sync(shared["local"])
+  remote = _root(db, shared["remote"])
+  watch = _watched(db, shared["remote"])
+  moved = client.post(f"/api/projects/{shared['remote']}/move", headers=auth,
+                      json={"from_path": "notes.txt", "to_path": "docs/notes.txt"})
+  assert moved.status_code == 200, moved.text
+  assert _scan(watch) == 0
+
+  (remote / "docs/notes.txt").write_text("one\ntwo by the owner\nthree\n")
+  assert _scan(watch) == 1
+  db.expire_all()
+  [clash] = db.query(models.ProjectEditClash).filter_by(project_id=shared["remote"]).all()
+  assert clash.replaced_actor == f"member:{shared['member']}" and clash.kept_actor == "owner"
+  assert project_versions.read(shared["remote"], clash.replaced_revision) == b"one\ntwo by bob\nthree\n"
+
+
 def test_a_move_the_copy_pulls_is_not_a_direct_edit_on_the_copy(client, auth, db, shared):
   sync(shared["local"])
   watch = _watched(db, shared["local"], live_copy=True)

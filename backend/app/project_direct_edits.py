@@ -54,6 +54,7 @@ from pathlib import Path
 
 from app import edit_clashes, fs_locks, line_merge, models, project_scan, project_versions, settled
 from app.database import SessionLocal
+from app.project_files import MOVED_OR_DELETED as _MOVED_OR_DELETED
 
 log = logging.getLogger(__name__)
 
@@ -137,16 +138,38 @@ def _scan(watch: _Watch) -> _Observed | None:
   return _Observed(result.files, result, rules)
 
 
-def _latest(db, project_id: str, path: str) -> models.ProjectChange | None:
-  return db.query(models.ProjectChange).filter(
-    models.ProjectChange.project_id == project_id, models.ProjectChange.path == path,
-  ).order_by(models.ProjectChange.id.desc()).first()
-
-
 def _ancestry(path: str) -> list[str]:
   """``path`` and every folder holding it: ``a/b/c`` -> ``a``, ``a/b``, ``a/b/c``."""
   parts = path.split("/")
   return ["/".join(parts[:depth]) for depth in range(1, len(parts) + 1)]
+
+
+# How many moves back a file is followed before the log is taken to say nothing.
+_MAX_MOVES_FOLLOWED = 64
+
+
+def _recorded(db, project_id: str, path: str) -> models.ProjectChange | None:
+  """The latest change row saying what ``path`` holds, following moves back
+  to where the file was (moved here itself or with a folder): what the write
+  paths last recorded for this file, wherever it was then. Any row that is
+  not a ``file_saved`` means the log holds no content for it (it was deleted
+  or moved away since), as does None."""
+  before: int | None = None
+  for _ in range(_MAX_MOVES_FOLLOWED):
+    ancestry = _ancestry(path)
+    query = db.query(models.ProjectChange).filter(
+      models.ProjectChange.project_id == project_id,
+      (models.ProjectChange.path == path)
+      | (models.ProjectChange.path.in_(ancestry) & models.ProjectChange.kind.in_(_MOVED_OR_DELETED))
+      | (models.ProjectChange.prior_path.in_(ancestry) & (models.ProjectChange.kind == "path_moved")),
+    )
+    if before is not None:
+      query = query.filter(models.ProjectChange.id < before)
+    row = query.order_by(models.ProjectChange.id.desc()).first()
+    if row is None or row.kind != "path_moved" or row.path not in ancestry or not row.prior_path:
+      return row
+    path, before = row.prior_path + path[len(row.path):], row.id
+  return None
 
 
 def _accounted(db, watch: _Watch, path: str, revision: str | None) -> bool:
@@ -169,8 +192,13 @@ def _accounted(db, watch: _Watch, path: str, revision: str | None) -> bool:
   if latest.path == path and latest.revision == revision:
     return True
   if latest.kind == "path_moved" and latest.path in ancestry and latest.prior_path:
-    # Moved here (with a folder): the content it had at its old path.
-    return watch.known.get(latest.prior_path + path[len(latest.path):]) == revision
+    # Moved here (with a folder): the content it had at its old path, as
+    # this watch last saw it there or as a write path recorded it (a file
+    # written there since the last scan, then moved before it).
+    if watch.known.get(latest.prior_path + path[len(latest.path):]) == revision:
+      return True
+    recorded = _recorded(db, watch.project_id, path)
+    return recorded is not None and recorded.kind == "file_saved" and recorded.revision == revision
   return False
 
 
@@ -203,7 +231,8 @@ def _record(
       if _accounted(db, watch, path, revision):
         handled[path] = revision
         continue  # a write path already recorded it
-      previous = _latest(db, watch.project_id, path)
+      # The edit this write may replace, followed through any move.
+      previous = _recorded(db, watch.project_id, path)
       if revision is not None:
         # What the file holds now is the truth; keep exactly that.
         revision = project_versions.keep_file(watch.project_id, watch.root / path)
@@ -247,7 +276,7 @@ def _replaced_edit(
     return None
   if previous.revision == written_revision:
     return None
-  older_actor, older_by, older_at = edit_clashes.replaced_person(watch.project_id, path, previous.revision)
+  older_actor, older_by, older_at = edit_clashes.replaced_person(watch.project_id, previous.path, previous.revision)
   if older_actor == DIRECT_ACTOR:
     return None  # the owner's own edit (her agents act for her)
   versions = [
@@ -325,7 +354,9 @@ async def scan_once(watch: _Watch, *, quiet: bool = False) -> int:
     if not ready:
       watch.behind = False
       return 0
-    batch = dict(sorted(ready.items())[:MAX_CHANGES_PER_SCAN])
+    # Files present before files gone: a move cut at the cap has its new
+    # paths accounted for while ``known`` still holds the old ones.
+    batch = dict(sorted(ready.items(), key=lambda item: (item[1] is None, item[0]))[:MAX_CHANGES_PER_SCAN])
     watch.behind = True
     ids, handled = await settled.run_settled(_record, watch, batch)
     for path, revision in handled.items():
