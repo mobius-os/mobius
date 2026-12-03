@@ -336,3 +336,14 @@ test('the chat keys the requests a run began with by that run, once its transcri
   assert.doesNotMatch(source, /ownerBlockRestRef/)
   assert.match(source, /ownerRunKey \? new Map\(ownerRequests\.map\(request => \[String\(request\?\.id\), request\]\)\) : null/)
 })
+
+test('answer records keep the order they were given in, whatever is open now', () => {
+  // Three asks, each answered in turn: no record leaves the reply that asked it,
+  // and a placing that knows only today's open requests cannot reorder them.
+  const messages = [owner('u1'), asking('a1'), record('ans1'), asking('a2'), record('ans2'), asking('a3'), record('ans3'), reply('a4')]
+  const onlyFirstOpen = msg => msg.id === 'a1'
+  assert.equal(recordPlaces(messages, { rootOf }).size, 0)
+  assert.equal(recordPlaces(messages, { rootOf, asks: onlyFirstOpen }).size, 0)
+  assert.deepEqual(withRecordsInPlace(messages, messages.map(msg => [msg.id]), { rootOf, asks: onlyFirstOpen }).flat(),
+    ['u1', 'a1', 'ans1', 'a2', 'ans2', 'a3', 'ans3', 'a4'])
+})

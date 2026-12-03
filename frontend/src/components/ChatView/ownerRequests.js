@@ -603,14 +603,17 @@ export function withTraces(rows, traces) {
  * writing (`answered_during_run`), before that run's first row. A record
  * already there stays where it is; one sent after another goes after it.
  */
-export function recordPlaces(messages, { rootOf, isOwnerMessage, asks = asksOwner }) {
+export function recordPlaces(messages, { rootOf }) {
+  // History: any reply that asked counts, whatever is open now, so a record
+  // never moves when a later request opens or closes.
+  const asks = msg => asksOwner(msg)
   const places = new Map()
   messages.forEach((msg, i) => {
     if (!isAnswerRecord(msg)) return
     const run = typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
     const first = run ? messages.findIndex(other => rootOf(other) === run) : -1
     const before = first >= 0 && first < i ? beforeTurn(messages, first) : i - 1
-    const home = ownerBlockHome(messages, { upTo: before, rootOf, isOwnerMessage, asks })
+    const home = ownerBlockHome(messages, { upTo: before, rootOf, asks })
     // After a record drawn elsewhere: after it, where it is drawn.
     const target = places.get(home) ?? home
     if (target < i - 1) places.set(i, target)
