@@ -261,6 +261,88 @@ def test_omission_notes_stay_within_the_activity_limit(client, auth, db, gate):
   ).count() == channels.ACTIVITY_KEPT
 
 
+def _seed_activity(channel_id, count):
+  with channels.SessionLocal() as session:
+    for n in range(count):
+      session.add(models.ChannelDelivery(channel_id=channel_id, source="post", title=f"New link {n}"))
+    session.commit()
+
+
+def _activity_ids(db, channel_id):
+  db.expire_all()
+  return [row_id for (row_id,) in db.query(models.ChannelDelivery.id).filter(
+    models.ChannelDelivery.channel_id == channel_id,
+  ).order_by(models.ChannelDelivery.id)]
+
+
+def test_a_link_replaced_just_before_the_omission_insert_gets_no_note(client, auth, db, gate):
+  from sqlalchemy import event
+
+  from app.database import engine
+
+  channel = _add(client, auth, SLACK)
+  target = channels.Target.of(db.get(models.NotificationChannel, channel["id"]))
+  replaced = []
+
+  def replace_link(_conn, _cursor, statement, *_args):
+    # Replace the link and give the new one a full history, committed on its
+    # own connection right before the note's INSERT runs: after any earlier
+    # read of the channel in the recording session.
+    if replaced or not statement.lstrip().upper().startswith("INSERT INTO CHANNEL_DELIVERIES"):
+      return
+    replaced.append(True)
+    with channels.SessionLocal() as session:
+      row = session.get(models.NotificationChannel, channel["id"])
+      row.url_encrypted = channels.encrypt_url(OTHERS[0])
+      session.commit()
+    _seed_activity(channel["id"], channels.ACTIVITY_KEPT)
+
+  event.listen(engine, "before_cursor_execute", replace_link)
+  try:
+    channels._record_omission(target, 4, _OMITTED)
+  finally:
+    event.remove(engine, "before_cursor_execute", replace_link)
+
+  assert replaced
+  titles = [item["title"] for item in _activity(client, auth, channel)]
+  # The old link's note is not added, and the new link's history is not pruned.
+  assert titles == [f"New link {n}" for n in reversed(range(channels.ACTIVITY_KEPT))]
+
+
+def test_a_stale_outcome_never_prunes_the_replacement_history(client, auth, db, gate):
+  channel = _add(client, auth, SLACK)
+  target = channels.Target.of(db.get(models.NotificationChannel, channel["id"]))
+  assert client.patch(
+    f"/api/channels/{channel['id']}", headers=auth, json={"url": OTHERS[0]},
+  ).status_code == 200
+  _seed_activity(channel["id"], channels.ACTIVITY_KEPT)
+  before = _activity_ids(db, channel["id"])
+
+  channels._record_omission(target, 4, _OMITTED)
+  channels.record_outcome(target, _message(1), None)
+  assert _activity_ids(db, channel["id"]) == before
+  db.expire_all()
+  assert db.get(models.NotificationChannel, channel["id"]).last_sent_at is None
+
+
+def test_an_unchanged_link_records_the_note_within_the_limit(client, auth, db, gate):
+  channel = _add(client, auth, SLACK, app_ids=[1])
+  target = channels.Target.of(db.get(models.NotificationChannel, channel["id"]))
+  # Other settings may change; the destination is the same link.
+  assert client.patch(
+    f"/api/channels/{channel['id']}", headers=auth, json={"app_ids": [1, 2], "label": "Team"},
+  ).status_code == 200
+  _seed_activity(channel["id"], channels.ACTIVITY_KEPT)
+  before = _activity_ids(db, channel["id"])
+
+  channels._record_omission(target, 4, _OMITTED)
+  after = _activity_ids(db, channel["id"])
+  assert len(after) == channels.ACTIVITY_KEPT
+  assert after[:-1] == before[1:]  # only the oldest entry made room
+  activity = _activity(client, auth, channel)
+  assert (activity[0]["title"], activity[0]["error"]) == ("4 notifications not copied", _OMITTED)
+
+
 def test_no_count_goes_to_a_channel_that_stopped_copying(client, auth, db, gate):
   channel = _add(client, auth, SLACK)
   gate.held.add(SLACK)

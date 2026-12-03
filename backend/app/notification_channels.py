@@ -30,6 +30,7 @@ from urllib.parse import quote, urlparse, urlunparse
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
+from sqlalchemy import insert, literal, select
 from sqlalchemy.orm import Session
 
 from app import models
@@ -308,23 +309,37 @@ def record_outcome(target: Target, message: Message, error: str | None) -> None:
       "last_error": error,
     }, synchronize_session=False)
     if current:
-      _add_activity(db, target.id, message.kind, message.title, error)
+      _add_activity(db, target, message.kind, message.title, error)
     db.commit()
 
 
-def _add_activity(db: Session, channel_id: str, source: str, title: str, error: str | None) -> None:
-  """Add one activity entry, keeping only the latest ``ACTIVITY_KEPT``."""
-  db.add(models.ChannelDelivery(
-    channel_id=channel_id, source=source, title=_clip(title, 200) or "(untitled)", error=error,
-  ))
-  db.flush()
-  stale = [row_id for (row_id,) in db.query(models.ChannelDelivery.id).filter(
-    models.ChannelDelivery.channel_id == channel_id,
-  ).order_by(models.ChannelDelivery.id.desc()).offset(ACTIVITY_KEPT)]
+def _add_activity(db: Session, target: Target, source: str, title: str, error: str | None) -> bool:
+  """Add one activity entry if the channel still has this link; keep the latest ``ACTIVITY_KEPT``.
+
+  The link check is part of the INSERT itself, so a replacement committed
+  after the caller read the channel can never get the old link's entry. When
+  nothing is added, nothing is pruned: the replacement's history stays whole.
+  """
+  Delivery, Channel = models.ChannelDelivery, models.NotificationChannel
+  added = db.execute(insert(Delivery).from_select(
+    ["channel_id", "sent_at", "source", "title", "error"],
+    select(
+      Channel.id, literal(now_naive_utc(), Delivery.sent_at.type),
+      literal(source, Delivery.source.type),
+      literal(_clip(title, 200) or "(untitled)", Delivery.title.type),
+      literal(error, Delivery.error.type),
+    ).where(Channel.id == target.id, Channel.url_encrypted == target.url_encrypted),
+  )).rowcount
+  if not added:
+    return False
+  stale = [row_id for (row_id,) in db.query(Delivery.id).filter(
+    Delivery.channel_id == target.id,
+  ).order_by(Delivery.id.desc()).offset(ACTIVITY_KEPT)]
   if stale:
     db.query(models.ChannelDelivery).filter(
-      models.ChannelDelivery.id.in_(stale),
+      Delivery.id.in_(stale),
     ).delete(synchronize_session=False)
+  return True
 
 
 def send_now(target: Target, message: Message) -> str | None:
@@ -463,15 +478,10 @@ def _record_omission(target: Target, count: int, note: str | None) -> None:
   if not note:
     return
   try:
+    noun = "notification" if count == 1 else "notifications"
     with SessionLocal() as db:
-      current = db.query(models.NotificationChannel.id).filter(
-        models.NotificationChannel.id == target.id,
-        models.NotificationChannel.url_encrypted == target.url_encrypted,
-      ).first()
-      if current:
-        noun = "notification" if count == 1 else "notifications"
-        _add_activity(db, target.id, "notification", f"{count} {noun} not copied", _clip(note, 300))
-        db.commit()
+      _add_activity(db, target, "notification", f"{count} {noun} not copied", _clip(note, 300))
+      db.commit()
   except Exception:
     logger.exception("notification channel %s: omission not recorded", target.id[:8])
 
