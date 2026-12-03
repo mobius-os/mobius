@@ -687,3 +687,184 @@ def test_an_older_shared_project_without_changesets_gets_the_files_one_by_one(cl
 
 
 # -- a copy's save over lines several people typed together -----------------------
+
+
+# -- the owner's direct edits to a shared project's folder ---------------------------
+
+def _direct_changes(db, project_id):
+  from app import project_direct_edits
+  paths = [
+    row.path for row in _remote_changes(db, project_id)
+    if row.display_name == project_direct_edits.DIRECT_NAME
+  ]
+  db.rollback()  # end the read, so the watcher's write is never held up
+  return paths
+
+
+def test_a_direct_edit_reaches_the_copy_without_waiting_for_the_sweep(client, auth, db, peers, shared):
+  import time
+  from app import project_direct_edits
+  remote = _root(db, shared["remote"])
+  sync(shared["local"])
+
+  async def direct_edit():
+    await project_direct_edits.watch_project(shared["remote"], remote, False)
+    _write(client, auth, shared["remote"], "src/app.js", "console.log('owner')\n",
+           project_versions.revision_of(b"console.log('hi')\n"))
+    (remote / "notes.txt").write_text("written directly\n")
+    started = time.monotonic()
+    while not _direct_changes(db, shared["remote"]) and time.monotonic() - started < 5:
+      await asyncio.sleep(0.05)
+    assert time.monotonic() - started < 2
+    await project_direct_edits.unwatch_project(shared["remote"])
+    assert project_direct_edits._watches == {}
+
+  asyncio.run(direct_edit())
+  # The save through the file routes was already in the log: not a direct edit.
+  assert _direct_changes(db, shared["remote"]) == ["notes.txt"]
+  assert project_versions.read(shared["remote"], project_versions.revision_of(b"written directly\n")) == b"written directly\n"
+  peers["calls"].clear()
+  live_copy_sync._runtime(shared["local"]).sweep_needed = False
+  sync(shared["local"])
+  assert (_root(db, shared["local"]) / "notes.txt").read_text() == "written directly\n"
+  assert not [call for call in peers["calls"] if call[1].endswith("/live-copy/manifest")]
+
+
+def test_a_direct_edit_is_recorded_within_a_second_while_others_saves_stay_theirs(client, auth, db, shared):
+  import time
+  from app import project_direct_edits
+  remote = _root(db, shared["remote"])
+
+  async def direct_edit():
+    await project_direct_edits.watch_project(shared["remote"], remote, False)
+    await asyncio.sleep(0.8)  # the watch is in place and has caught up
+    started = time.monotonic()
+    (remote / "story.md").write_text("written directly\n")
+    while "story.md" not in _direct_changes(db, shared["remote"]) and time.monotonic() - started < 5:
+      await asyncio.sleep(0.02)
+    recorded_after = time.monotonic() - started
+    # A save through the file routes, made while the folder is watched.
+    await asyncio.to_thread(_write, client, auth, shared["remote"], "src/app.js", "console.log('owner')\n",
+                            project_versions.revision_of(b"console.log('hi')\n"))
+    await asyncio.sleep(0.8)
+    await project_direct_edits.unwatch_project(shared["remote"])
+    return recorded_after
+
+  assert asyncio.run(direct_edit()) < 1.0
+  assert _direct_changes(db, shared["remote"]) == ["story.md"]
+
+
+def test_without_file_events_a_direct_edit_is_recorded_once_it_settles(client, auth, db, shared):
+  """The fallback rescans: a change seen once may still be being written,
+  so it is recorded when the next scan finds it unchanged."""
+  from app import project_direct_edits
+  remote = _root(db, shared["remote"])
+  watch = project_direct_edits._Watch(shared["remote"], remote, False)
+
+  async def scans():
+    watch.known = dict(await asyncio.to_thread(project_direct_edits._scan, watch) or {})
+    (remote / "notes.txt").write_text("written directly\n")
+    assert await project_direct_edits.scan_once(watch) == 0
+    assert await project_direct_edits.scan_once(watch) == 1
+    (remote / "notes.txt").write_text("written again\n")
+    assert await project_direct_edits.scan_once(watch, quiet=True) == 1
+    (remote / "notes.txt").unlink()
+    assert await project_direct_edits.scan_once(watch, quiet=True) == 1
+
+  asyncio.run(scans())
+  assert _direct_changes(db, shared["remote"]) == ["notes.txt", "notes.txt", "notes.txt"]
+  assert _remote_changes(db, shared["remote"])[-1].kind == "path_deleted"
+
+
+def test_only_projects_somebody_else_works_on_are_watched(client, auth, db, shared):
+  from app import project_direct_edits
+  project = client.post("/api/projects", headers=auth, json={"name": "Solo", "template_id": "blank"}).json()
+  watched = project_direct_edits._shared_projects()
+  assert project["id"] not in watched
+  assert watched[shared["remote"]][1] is False and watched[shared["local"]][1] is True
+
+
+def test_a_direct_write_over_a_members_lines_is_a_clash_they_are_told_of(client, auth, db, shared):
+  """Bob changes line two on his copy; it syncs. A direct write made from a
+  read before that changes the same line: the write stands, Bob's version is
+  kept and he is told."""
+  from app import project_direct_edits
+  local = _root(db, shared["local"])
+  (local / "notes.txt").write_text("one\ntwo by bob\nthree\n")
+  sync(shared["local"])
+  remote = _root(db, shared["remote"])
+  assert (remote / "notes.txt").read_text() == "one\ntwo by bob\nthree\n"
+  watch = project_direct_edits._Watch(shared["remote"], remote, False)
+  watch.known = dict(project_direct_edits._scan(watch) or {})
+  (remote / "notes.txt").write_text("one\ntwo by the owner\nthree\n")
+  assert asyncio.run(project_direct_edits.scan_once(watch, quiet=True)) == 1
+  db.expire_all()
+  [clash] = db.query(models.ProjectEditClash).filter_by(project_id=shared["remote"]).all()
+  assert clash.replaced_actor == f"member:{shared['member']}" and clash.kept_actor == "owner"
+  assert project_versions.read(shared["remote"], clash.replaced_revision) == b"one\ntwo by bob\nthree\n"
+
+
+def test_a_direct_write_beside_a_members_lines_is_no_clash(client, auth, db, shared):
+  from app import project_direct_edits
+  local = _root(db, shared["local"])
+  (local / "notes.txt").write_text("one\ntwo by bob\nthree\n")
+  sync(shared["local"])
+  remote = _root(db, shared["remote"])
+  watch = project_direct_edits._Watch(shared["remote"], remote, False)
+  watch.known = dict(project_direct_edits._scan(watch) or {})
+  (remote / "notes.txt").write_text("one\ntwo by bob\nthree by the owner\n")
+  assert asyncio.run(project_direct_edits.scan_once(watch, quiet=True)) == 1
+  db.expire_all()
+  assert db.query(models.ProjectEditClash).filter_by(project_id=shared["remote"]).all() == []
+
+
+def test_a_direct_write_on_the_copy_from_an_old_read_keeps_the_synced_edit_on_the_shared_project(
+  client, auth, db, shared,
+):
+  """A write straight into the copy's folder, made from a read before Ana's
+  edit synced, changes the line next to hers: both are kept, combined,
+  rather than hers replaced."""
+  from app import project_direct_edits
+  base = project_versions.revision_of(b"one\ntwo\nthree\n")
+  _write(client, auth, shared["remote"], "notes.txt", "one\ntwo by ana\nthree\n", base)
+  sync(shared["local"])
+  root = _root(db, shared["local"])
+  watch = project_direct_edits._Watch(shared["local"], root, True)
+  watch.known = dict(project_direct_edits._scan(watch) or {})
+  (root / "notes.txt").write_text("one\ntwo\nthree by bob\n")
+  assert asyncio.run(project_direct_edits.scan_once(watch, quiet=True)) == 1
+  [row] = [row for row in _remote_changes(db, shared["local"]) if row.display_name == project_direct_edits.DIRECT_NAME]
+  assert row.opened_revision == base
+  db.rollback()
+  sync(shared["local"])
+  assert db.query(models.ProjectEditClash).filter_by(project_id=shared["remote"]).all() == []
+  assert (_root(db, shared["remote"]) / "notes.txt").read_text() == "one\ntwo by ana\nthree by bob\n"
+
+
+def test_on_a_copy_what_the_sync_pulls_is_not_taken_for_a_direct_edit(client, auth, db, shared, monkeypatch):
+  import time
+  from app import project_direct_edits
+  local = _root(db, shared["local"])
+  sync(shared["local"])
+  # A pass records what it pulled only once it is done: hold that back, as a
+  # pass busy with other files would, so the watcher scans in between.
+  announce = live_copy_sync._announce
+
+  def slow_announce(*args):
+    time.sleep(0.6)
+    announce(*args)
+
+  monkeypatch.setattr(live_copy_sync, "_announce", slow_announce)
+
+  async def pull_while_watched():
+    await project_direct_edits.watch_project(shared["local"], local, True)
+    await asyncio.sleep(0.5)
+    await asyncio.to_thread(_write, client, auth, shared["remote"], "notes.txt", "one\ntwo by ana\nthree\n",
+                            project_versions.revision_of(b"one\ntwo\nthree\n"))
+    await live_copy_sync.sync_once(shared["local"])
+    await asyncio.sleep(0.8)
+    await project_direct_edits.unwatch_project(shared["local"])
+
+  asyncio.run(pull_while_watched())
+  assert (local / "notes.txt").read_text() == "one\ntwo by ana\nthree\n"
+  assert _direct_changes(db, shared["local"]) == []
