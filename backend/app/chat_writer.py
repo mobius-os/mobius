@@ -2697,7 +2697,9 @@ class ChatWriterActor:
       started_at = run.started_at
       if started_at.tzinfo is None:
         started_at = started_at.replace(tzinfo=UTC)
-      place_at_ms = int(started_at.timestamp() * 1000)
+      place_at_ms = (
+        started_at - datetime(1970, 1, 1, tzinfo=UTC)
+      ) // timedelta(milliseconds=1)
     outcome = finalize_response_outcome(
       db, chat_id, terminal_snapshot, commit=False,
       claim_surface=not superseded, place_at_ms=place_at_ms,
@@ -7959,8 +7961,11 @@ def _insert_at_time(db, chat, message: dict, at_ms: int) -> bool:
   A superseded run's reply saved for the first time belongs where that run
   began, before the turns that followed it, not after them. Its display ts
   falls between its new neighbours, so ts-ordered clients agree with the
-  stored order. Returns False, writing nothing, when no row is stamped later
-  (an append is already that position) or no free ts fits there.
+  stored order. The ts are server stamps, so this is only trusted when they
+  split cleanly: every row from the insertion point on is stamped after
+  `at_ms`. Otherwise (no later row, a row out of ts order, or no free ts
+  between the neighbours) it returns False, writing nothing, and the caller
+  appends as before.
   """
   def numeric(ts) -> bool:
     return isinstance(ts, (int, float)) and not isinstance(ts, bool)
@@ -7969,7 +7974,7 @@ def _insert_at_time(db, chat, message: dict, at_ms: int) -> bool:
   index = next(
     (i for i, ts in enumerate(stamps) if numeric(ts) and ts > at_ms), None,
   )
-  if index is None:
+  if index is None or not all(numeric(ts) and ts > at_ms for ts in stamps[index:]):
     return False
   taken = {ts for ts in stamps[:index] if numeric(ts)} | {
     row.get("ts") for row in chat.pending_messages or [] if isinstance(row, dict)
@@ -7977,7 +7982,7 @@ def _insert_at_time(db, chat, message: dict, at_ms: int) -> bool:
   ts = at_ms
   while ts in taken:
     ts += 1
-  if ts >= stamps[index]:
+  if ts >= min(stamps[index:]):
     return False
   message["ts"] = ts
   messages = transcript_rows.read_all(db, chat)
