@@ -244,10 +244,11 @@ def scope_for_project(
 ) -> CoordinationScope:
   """Build an already-authorized Project affinity scope."""
   if not root_chat_id:
-    row = db.query(models.Chat.id).filter(
+    from app import project_guest_chats
+    row = project_guest_chats.exclude(db.query(models.Chat.id).filter(
       models.Chat.project_id == project_id,
       models.Chat.deleted_at.is_(None),
-    ).order_by(
+    )).order_by(
       models.Chat.activity_at.desc(), models.Chat.id.asc(),
     ).first()
     root_chat_id = str(row[0]) if row is not None else ""
@@ -291,10 +292,12 @@ def _scope_membership(
   """Return scope members; ``limit=None`` is the authorization path."""
   delegation_by_chat: dict[str, models.Delegation] = {}
   if scope.kind == "project":
-    query = db.query(models.Chat.id).filter(
+    # Members' own chats are private to them: never the owner's agents' peers.
+    from app import project_guest_chats
+    query = project_guest_chats.exclude(db.query(models.Chat.id).filter(
       models.Chat.project_id == scope.id,
       models.Chat.deleted_at.is_(None),
-    ).order_by(models.Chat.id.asc())
+    )).order_by(models.Chat.id.asc())
     if limit is not None:
       query = query.limit(limit)
     base_ids = [str(value) for (value,) in query.all()]
