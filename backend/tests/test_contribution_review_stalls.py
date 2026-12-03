@@ -397,6 +397,36 @@ def test_a_handoff_made_after_the_list_took_its_candidates_is_not_written_as_a_d
   assert (run["state"], run["execution_state"]) == ("reviewing", "completed")
 
 
+def ask_and_end_the_turn_in_another_session(chat_id):
+  """The chat's own writer: the turn asks the owner a question, then ends. Committed by a session the reader does not share."""
+  other = SessionLocal()
+  try:
+    other.get(models.Chat, chat_id).pending_question_id = "question-1"
+    other.commit()
+    run = other.get(models.ChatRun, "physical-run")
+    run.status, run.ended_at = "completed", now_naive_utc() - timedelta(minutes=10)
+    other.commit()
+  finally:
+    other.close()
+
+
+@pytest.mark.parametrize("read", ["list", "get", "sweep"])
+def test_a_question_another_session_committed_before_its_turn_ended_is_not_written_as_a_dead_chat(setup, read):
+  """A reader that already holds the chat (an earlier row, its own principal) must not settle on its stale copy:
+  the turn's end it reads fresh implies the question committed before it, so the chat waits on its owner."""
+  db, row, principal = setup
+  assert db.get(models.Chat, row.chat_id).pending_question_id is None  # the reader's session holds the chat
+  ask_and_end_the_turn_in_another_session(row.chat_id)
+  if read == "sweep":
+    assert routes.sweep_review_lifecycles(db) == 1
+  else:
+    run = (routes.list_reviews(1, db, principal, view="summary")["runs"][0] if read == "list"
+           else routes.get_review(1, row.id, db, principal)["run"])
+    assert (run["state"], run["execution_state"]) == ("needs_you", "awaiting_owner")
+    assert review_state(run["items"][0]) == "ASKS"
+  assert review_state(stored(db, row)) == "ASKS"  # not CHAT_ENDED over a chat that waits on its owner
+
+
 def test_a_list_read_that_writes_nothing_keeps_the_snapshot_and_asks_no_exact_handoff(setup, monkeypatch):
   """The confirmation is paid only by a row about to change, so a quiet list keeps its query cost."""
   db, row, principal = setup

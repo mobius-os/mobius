@@ -980,6 +980,18 @@ def _last_run(db, row):
   return db.query(run.status, run.ended_at).filter_by(chat_id=row.chat_id).order_by(run.started_at.desc()).first()
 
 
+def _chat_and_last_run(db, row):
+  """The run's conversation and its last turn, read in the order that keeps them consistent.
+
+  The turn is read first and the chat after it, past this session's identity map: a question is committed
+  before the turn that asked it ends, so a finished turn this read sees always comes with its open question.
+  A chat this session already held (an earlier row, the caller's own) would otherwise read as asking nothing
+  and be settled as a dead chat. The chat costs the one query it always did.
+  """
+  last = _last_run(db, row)
+  return db.get(models.Chat, row.chat_id, populate_existing=True), last
+
+
 def _chat_standing(row, chat, last, has_next_move) -> tuple[bool, bool]:
   """(ended, working): the run's conversation can no longer report, or something will still move it.
 
@@ -1016,8 +1028,8 @@ def _chat_facts(row, chat, last, has_next_move) -> dict:
 def sweep_review_lifecycles(db) -> int:
   """The periodic tick for runs with no screen open (see `contribution_review_settle.sweep`)."""
   def facts_of(row):
-    chat = db.get(models.Chat, row.chat_id)
-    return _chat_facts(row, chat, _last_run(db, row), lambda: _has_next_move(db, chat))
+    chat, last = _chat_and_last_run(db, row)
+    return _chat_facts(row, chat, last, lambda: _has_next_move(db, chat))
   return review_settle.sweep(db, facts_of)
 
 
@@ -1084,8 +1096,7 @@ def _conversation_overlay(value, chat, last, has_next_move) -> None:
 
 
 def _run_view(db, row, *, context_app_id=None, settle=False, handoff_for=None):
-  chat = db.get(models.Chat, row.chat_id)
-  last = _last_run(db, row)
+  chat, last = _chat_and_last_run(db, row)
 
   exact = {}
 
