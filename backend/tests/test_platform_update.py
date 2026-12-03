@@ -10725,13 +10725,17 @@ async def test_a_retry_token_without_its_recorded_failure_is_refused(finish_env)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resolver_chat_id", [None, "current-resolver"])
 async def test_a_finish_an_older_boot_retired_is_still_this_operation(
-  finish_env, monkeypatch,
+  finish_env, resolver_chat_id,
 ):
   """The image's baked boot retires an active record with its own code,
   which writes no ``operation``/``result`` and Apply's wording."""
   origin, platform = finish_env
   served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
+  if resolver_chat_id:
+    flag = pu._read_conflict_flag()
+    pu._write_conflict_flag(target, flag["paths"], resolver_chat_id, flag["overlay"])
   with pu._reconcile_flock():
     flag, parked, answer = pu._parked_answer(platform)
   operation = pu._overlay_finish_id(flag, parked, answer)
@@ -10752,13 +10756,15 @@ async def test_a_finish_an_older_boot_retired_is_still_this_operation(
   assert pu.platform_update_progress()["operation"] == "apply"
 
   assert pu.overlay_finish_check(operation) == 0
-  repeated = await pu.finish_platform_overlay_update(target_sha=target, repo=platform)
+  repeated = await pu.finish_platform_overlay_update(
+    target_sha=target, repo=platform, resolver_chat_id=resolver_chat_id,
+  )
   await _owned_finish()
   assert repeated["plan_id"] == operation and repeated["phase"] == "failed"
   assert pu.read_prepared_update() is None and worktree.exists()
 
   retried = await pu.finish_platform_overlay_update(
-    target_sha=target, retry_operation_id=operation, repo=platform,
+    target_sha=target, retry_operation_id=operation, repo=platform, resolver_chat_id=resolver_chat_id,
   )
   final = await _owned_finish()
   assert retried["plan_id"] == operation
@@ -10767,45 +10773,62 @@ async def test_a_finish_an_older_boot_retired_is_still_this_operation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("old_id", [False, True])
-async def test_bound_finish_returns_an_older_failure_instead_of_running_again(finish_env, old_id):
+async def test_replacing_a_resolver_does_not_retry_the_same_failed_answer(finish_env, db, monkeypatch):
+  from app.chat_start import ProgrammaticChatModelRequired
+  from app.chat_writer import create_chat
+
   origin, platform = finish_env
   served, target, worktree = _park_resolved_line_a_conflict(platform, origin)
   flag = pu._read_conflict_flag()
-  pu._write_conflict_flag(target, flag["paths"], "current-resolver", flag["overlay"])
-  with pu._reconcile_flock():
-    flag, parked, answer = pu._parked_answer(platform)
-  operation = pu._overlay_finish_id(flag, parked, answer, include_resolver=not old_id)
-  # The old updater never wrote a resolver field. A baked boot can also
-  # retire a current finish without copying that field.
-  pu.UPDATE_PROGRESS_PATH.write_text(json.dumps({
-    "active": False, "error": "Previously stopped.", "phase": "failed",
-    "plan_id": operation, "target_sha": target, "updated_at": time.time(),
-  }))
-  repeat = await pu.finish_platform_overlay_update(
-    target_sha=target, repo=platform, resolver_chat_id="current-resolver",
+  pu._write_conflict_flag(target, flag["paths"], "original-resolver", flag["overlay"])
+  db.add(create_chat(id="original-resolver", title="Repair chat", messages=[], provider="claude"))
+  db.commit()
+
+  def fail_startup(checkout=None):
+    raise restart_util.RestartSourceInvalid("startup check failed")
+
+  with monkeypatch.context() as failures:
+    failures.setattr(restart_util, "validate_restart_source", fail_startup)
+    first = await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+    )
+    with pytest.raises(pu.PlatformUpdateError, match="startup check failed"):
+      await _owned_finish()
+
+  async def no_model(**_kwargs):
+    raise ProgrammaticChatModelRequired("no explicitly selected model")
+
+  async def replace_resolver(*_args):
+    return {"chat_id": "replacement-resolver", "created": True, "started": True}
+
+  monkeypatch.setattr("app.chat_start.start_programmatic_chat_turn", no_model)
+  monkeypatch.setattr(pu, "spawn_platform_conflict_chat", replace_resolver)
+  replacement = await pu.resume_platform_conflict_resolver(db, platform)
+  assert replacement["chat_id"] == "replacement-resolver"
+
+  repeated = await pu.finish_platform_overlay_update(
+    target_sha=target, repo=platform, resolver_chat_id="replacement-resolver",
   )
   await _owned_finish()
-  assert repeat["plan_id"] == operation and repeat["phase"] == "failed"
+  assert repeated["plan_id"] == first["plan_id"] and repeated["phase"] == "failed"
   assert pu.read_prepared_update() is None and worktree.exists()
   assert _served_sha(platform) == served
 
-  if old_id:
-    with pytest.raises(pu.PlatformUpdateError, match="cannot prove it belongs"):
-      await pu.finish_platform_overlay_update(
-        target_sha=target, repo=platform, resolver_chat_id="current-resolver",
-        retry_operation_id=operation,
-      )
-    with pytest.raises(pu.PlatformUpdateError, match="cannot prove it belongs"):
-      await _owned_finish()
-  else:
-    # The current ID itself proves ownership, even if the old boot omitted it.
-    retried = await pu.finish_platform_overlay_update(
-      target_sha=target, repo=platform, resolver_chat_id="current-resolver",
-      retry_operation_id=operation,
+  with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+    await pu.finish_platform_overlay_update(
+      target_sha=target, repo=platform, resolver_chat_id="original-resolver",
+      retry_operation_id=first["plan_id"],
     )
-    assert retried["plan_id"] == operation
-    assert (await _owned_finish())["result"] == "prepared"
+  with pytest.raises(pu.PlatformUpdateError, match="resolver_attempt_changed"):
+    await _owned_finish()
+
+  retried = await pu.finish_platform_overlay_update(
+    target_sha=target, repo=platform, resolver_chat_id="replacement-resolver",
+    retry_operation_id=first["plan_id"],
+  )
+  assert retried["plan_id"] == first["plan_id"]
+  assert (await _owned_finish())["result"] == "prepared"
+  assert pu.read_prepared_update()["resolver_chat_id"] == "replacement-resolver"
 
 
 @pytest.mark.asyncio

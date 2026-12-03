@@ -7016,13 +7016,11 @@ class _OverlayFinishTask:
 _overlay_finish_task: _OverlayFinishTask | None = None
 
 
-def _overlay_finish_id(
-  flag: dict, parked: dict, answer: str, *, include_resolver: bool = True,
-) -> str:
-  """Identity of one finish: the frozen parked merge plus the exact answer.
+def _overlay_finish_id(flag: dict, parked: dict, answer: str) -> str:
+  """Identity of the frozen merge and answer, independent of who may finish it.
 
-  A re-parked merge (fresh markers, a newer live side) or a re-staged answer
-  is a different operation; repeating the same request is the same one.
+  Replacing a resolver must not renew an unchanged answer's retry allowance.
+  Authorization is checked separately against the current park under lock.
   """
   material = "\0".join([
     "mobius-overlay-finish-v1", str(flag.get("upstream") or ""),
@@ -7032,8 +7030,6 @@ def _overlay_finish_id(
     )),
     "replay" if parked.get("replay") else "", answer,
   ])
-  if include_resolver and flag.get("chat_id"):
-    material += f"\0resolver:{flag['chat_id']}"
   return hashlib.sha256(material.encode()).hexdigest()
 
 
@@ -7100,23 +7096,9 @@ def _finish_overlay_operation_sync(
         "/api/platform/status and finish the release it names."
       )
     operation_id = _overlay_finish_id(flag, parked, answer)
-    # Baked boot can retire a finish without copying its resolver metadata.
-    # The current ID already binds the chat, so a missing field is not a new
-    # operation. The old ID proves only the answer, not who owned the park.
-    same_target = latest["target_sha"] == target_sha
-    same_id = same_target and latest["plan_id"] == operation_id
-    legacy_id = (
-      bool(bound_chat) and same_target
-      and latest["plan_id"] == _overlay_finish_id(flag, parked, answer, include_resolver=False)
-    )
-    recorded = same_id and latest.get("resolver_chat_id") in (None, bound_chat)
-    if (same_id or legacy_id) and not recorded:
-      if retry_operation_id is None and latest.get("resolver_chat_id") is None:
-        return latest  # Preserve older evidence; do not silently rerun it.
-      raise PlatformUpdateError(
-        "The previous finish cannot prove it belongs to this repair chat. "
-        "Return to Updates to review the current attempt before retrying."
-      )
+    # Baked boot may omit the operation kind and resolver. The answer ID
+    # identifies the attempt regardless; the current chat was checked above.
+    recorded = latest["target_sha"] == target_sha and latest["plan_id"] == operation_id
     if retry_operation_id is not None:
       if retry_operation_id != operation_id:
         raise PlatformUpdateError(
