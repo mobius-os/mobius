@@ -436,8 +436,9 @@ def _deliver_count(channel_id: str, count: int, apps: AppFilter, unattributable:
     f"{_uncopied(unattributable)} copied here because the channel's settings "
     "changed while they waited; they are in Möbius."
   ) if unattributable else None
+  # Copies left out are an activity note, separate from whether this send worked.
+  _record_omission(target, unattributable, note)
   if not count:
-    _record_omission(target, unattributable, note)
     return True
   noun = "notification is" if count == 1 else "notifications are"
   summary = Message(
@@ -448,9 +449,8 @@ def _deliver_count(channel_id: str, count: int, apps: AppFilter, unattributable:
   )
   error = deliver(target, summary)
   if error:
-    error = f"{_uncopied(count)} copied here. {error}"
-  outcome = " ".join(part for part in (error, note) if part)
-  _record(target, summary, _clip(outcome, 300) or None)
+    error = _clip(f"{_uncopied(count)} copied here. {error}", 300)
+  _record(target, summary, error)
   return True
 
 

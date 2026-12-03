@@ -221,6 +221,36 @@ def test_an_omitted_count_stays_in_activity_after_a_later_successful_copy(client
   assert _OMITTED in [item["error"] for item in activity]
 
 
+def test_a_sent_count_after_a_filter_change_is_not_marked_failed(client, auth, db, gate):
+  channel = _add(client, auth, SLACK, app_ids=[1])
+  gate.held.add(SLACK)
+  channels.send_later(_selected(db), _message(0))
+  assert gate.entered.wait(5)
+  for n in range(1, 15):
+    channels.send_later(_selected(db), _message(n))
+  assert client.patch(
+    f"/api/channels/{channel['id']}", headers=auth, json={"app_ids": [1, 2]},
+  ).status_code == 200
+  # Overflow keeps arriving under the second app choice.
+  for n in range(15, 18):
+    channels.send_later(_selected(db), _message(n))
+  queue = channels._QUEUES[channel["id"]]
+  assert (queue.count, queue.count_apps, queue.unattributable) == (3, ("1", "2"), 4)
+  gate.release.set()
+  _drain()
+
+  texts = [payload["text"] for payload in gate.to(SLACK)]
+  assert texts[1].startswith("*3 more notifications are in Möbius*")
+  db.expire_all()
+  row = db.get(models.NotificationChannel, channel["id"])
+  assert row.last_error is None  # the count was delivered
+  activity = _activity(client, auth, channel)
+  summary = [item for item in activity if item["title"] == "3 more notifications are in Möbius"]
+  assert [item["error"] for item in summary] == [None]
+  omission = [item for item in activity if item["error"] == _OMITTED]
+  assert [item["title"] for item in omission] == ["4 notifications not copied"]
+
+
 def test_omission_notes_stay_within_the_activity_limit(client, auth, db, gate):
   channel = _add(client, auth, SLACK)
   target = channels.Target.of(db.get(models.NotificationChannel, channel["id"]))
