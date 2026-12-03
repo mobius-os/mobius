@@ -1200,11 +1200,13 @@ test('a focused inline editor keeps one current owner across keyboard and growth
       'keyboard resize adopts the focused field’s caret-visible position')
 
     scrollListeners.get('beforeinput')({ target: editor })
-    scroll.scrollTop = 160 // The keyboard completes its caret reveal on first input.
+    scroll.scrollTop = 160 // A native caret nudge on the first letter.
     scrollListeners.get('input')({ target: editor })
     flushFrames()
-    assert.equal(scroll.scrollTop, 160,
-      'a first letter that does not grow the field keeps the visible caret')
+    assert.equal(scroll.scrollTop, 140,
+      'a first letter that does not grow a still-visible field keeps its pre-edit position')
+    assert.equal(editor.getBoundingClientRect().bottom <= 222, true,
+      'the restored position keeps the whole field above the composer')
     assert.equal(editorHeightReads, 0,
       'ordinary text input performs no synchronous field-size reads')
 
