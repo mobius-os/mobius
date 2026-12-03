@@ -282,18 +282,6 @@ test('an answer sent while a run wrote is placed before that run’s first row',
   assert.deepEqual(recordPlaces([owner('u1'), reply('a1'), record('ans')], { rootOf, isOwnerMessage }).size, 0)
 })
 
-test('an answer on a block that helpers’ results wrote below is drawn where the block was', () => {
-  const placing = { rootOf, isOwnerMessage }
-  const messages = [owner('u1'), asking('a1'), helper('h1'), helper('h2'), record('ans'), reply('r3:assistant:1')]
-  assert.deepEqual([...recordPlaces(messages, placing)], [[4, 1]])
-  assert.deepEqual(withRecordsInPlace(messages, messages.map(msg => [msg.id]), placing).flat(), ['u1', 'a1', 'ans', 'h1', 'h2', 'r3:assistant:1'])
-  // A second answer sent before the first one's turn wrote anything follows it.
-  const twice = [...messages.slice(0, 5), record('ans2'), reply('r3:assistant:1')]
-  assert.deepEqual([...recordPlaces(twice, placing)], [[4, 1], [5, 1]])
-  // The block of what is left follows the record there while the answer's turn runs.
-  assert.deepEqual(place(messages, { isOwnerMessage, turnStarting: true, runningRoot: 'r3' }), { after: 1 })
-})
-
 test('the chat draws a reply’s footer after what it placed in that reply', () => {
   const source = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
   assert.match(source, /const host = replyHostAt\(displayedMessages, at, replyGroups\)\n\s*if \(host && footers\.byGroup\.get\(host\.group\)\?\.state != null\) ownerFooterApart\.set\(host\.group, host\.tail\)/)
@@ -341,9 +329,11 @@ test('answer records keep the order they were given in, whatever is open now', (
   // Three asks, each answered in turn: no record leaves the reply that asked it,
   // and a placing that knows only today's open requests cannot reorder them.
   const messages = [owner('u1'), asking('a1'), record('ans1'), asking('a2'), record('ans2'), asking('a3'), record('ans3'), reply('a4')]
-  const onlyFirstOpen = msg => msg.id === 'a1'
   assert.equal(recordPlaces(messages, { rootOf }).size, 0)
-  assert.equal(recordPlaces(messages, { rootOf, asks: onlyFirstOpen }).size, 0)
-  assert.deepEqual(withRecordsInPlace(messages, messages.map(msg => [msg.id]), { rootOf, asks: onlyFirstOpen }).flat(),
+  // The compact conversation a view loads omits some replies' tool rows: the
+  // records still do not move.
+  const compact = messages.map(msg => (msg.id === 'a2' || msg.id === 'a3' ? reply(msg.id) : msg))
+  assert.equal(recordPlaces(compact, { rootOf }).size, 0)
+  assert.deepEqual(withRecordsInPlace(compact, compact.map(msg => [msg.id]), { rootOf }).flat(),
     ['u1', 'a1', 'ans1', 'a2', 'ans2', 'a3', 'ans3', 'a4'])
 })

@@ -597,26 +597,23 @@ export function withTraces(rows, traces) {
 }
 
 /**
- * Where each answer record is drawn (index of the row it follows): where its
- * block was when it was sent. That is the block's home (ownerBlockHome) in
- * the conversation before the record, or, for a record sent while a run was
- * writing (`answered_during_run`), before that run's first row. A record
- * already there stays where it is; one sent after another goes after it.
+ * Where each answer record is drawn (index of the row it follows), for the
+ * records sent while a run was writing (`answered_during_run`): before that
+ * run's first row, the place its block had then. Every other record stays
+ * where it is saved, after the conversation as it was when it was sent. A
+ * record's place is never inferred from the replies' tool rows: the
+ * conversation a view loads may not carry them (the compact form omits some),
+ * and a record must not move with what happens to be loaded or open.
  */
 export function recordPlaces(messages, { rootOf }) {
-  // History: any reply that asked counts, whatever is open now, so a record
-  // never moves when a later request opens or closes.
-  const asks = msg => asksOwner(msg)
   const places = new Map()
   messages.forEach((msg, i) => {
-    if (!isAnswerRecord(msg)) return
-    const run = typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
-    const first = run ? messages.findIndex(other => rootOf(other) === run) : -1
-    const before = first >= 0 && first < i ? beforeTurn(messages, first) : i - 1
-    const home = ownerBlockHome(messages, { upTo: before, rootOf, asks })
-    // After a record drawn elsewhere: after it, where it is drawn.
-    const target = places.get(home) ?? home
-    if (target < i - 1) places.set(i, target)
+    const run = isAnswerRecord(msg) && typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
+    if (!run) return
+    const first = messages.findIndex(other => rootOf(other) === run)
+    if (first < 0 || first > i) return
+    const target = beforeTurn(messages, first)
+    if (target < i - 1) places.set(i, places.get(target) ?? target)
   })
   return places
 }
