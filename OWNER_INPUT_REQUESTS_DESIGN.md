@@ -71,7 +71,7 @@ Table `owner_input_requests`, one row per request:
 | `status` | `open`, `answered`, `withdrawn` |
 | `answer_json`, `answered_revision`, `answered_by`, `answered_at` | the answer (option ids and typed text, apart) and the revision it was given against |
 | `outcome_json` | how it was settled: withdrawal or resolve reason, and who settled it |
-| `shown_revision` | the revision a turn end last showed the owner; NULL until then |
+| `shown_revision`, `shown_spec_json` | the last owner-visible revision and wording; pending edits stay hidden until show |
 
 The rows are the authority for what is asked and what the owner is shown; the
 transcript records only what was answered (the `owner_answers` continuation)
@@ -175,8 +175,7 @@ stream after every change that commits on the event loop, and invalidated on
 the shell channel (`chat_wait_changed`, `chat_owner_input_changed`) from any
 thread. It is empty while a barring card is pending; the event says so
 (`hidden`), as detail and `/runtime` do with `pending_question_id`, so a view
-keeps its drafts and files for those requests and drops them only for a
-request two lists in a row no longer hold. The interface draws it as one block
+keeps its drafts and files for those requests and rescues a draft only after an authoritative newer projection confirms closure. The interface draws it as one block
 in the conversation, never saved (below).
 
 Requests never bar a turn: every admission and recovery guard still reads
@@ -185,55 +184,13 @@ detail, runtime, app summaries, Goal handoff) read the rows
 (`waiting_chat_ids`, `goal_waits_on_owner_requests`): an open, shown request
 means waiting while no turn runs.
 
-**Where the block sits** (`ownerBlockPlace`, `ownerBlockAside`, `withOwnerBlock`
-in `ChatView/ownerRequests.js`). The block is part of the assistant message
-that ended the turn that showed it: drawn after that message's rows and above
-its footer (time, actions, references), as the question cards of earlier
-releases were. Only display state; the rows stay the one source of what is
-open.
+**Where the block sits.** The server owns one `chats.owner_block_run_id` for the whole open block. Only the end-of-turn show step changes it, when a newly added or materially revised request becomes visible. It is not inferred from tool rows (compact transcript payloads can omit them), the open set, focus, the current tail, or any view-local memory. The block follows the last loaded segment of that run's reply, above its footer. If that reply is outside the loaded window, it falls back to the loaded window's end until paging loads the anchor; loading it preserves the reader's scroll place. A null anchor means the end fallback. Answering, closing, a quiet turn, an owner message and reload never move the anchor. A later show may re-anchor still-open requests; all tabs receive the new anchor, shown membership and wording together.
 
-- **Answered on the block** (all or some entries): the answered entries grey
-  out where they are, at the same height (chosen options marked, a typed reply
-  read-only in its row, sent files as read-only chips), and the turn the
-  answer starts writes below the asking message. That answer's hidden
-  continuation is the record: the block's own components draw it read-only in
-  the same place and size (its Submit's place holding a quiet "Submitted"),
-  with the entries not answered there folded into one "N more asked, not
-  answered here" line in the tool-call style. An answer sent while a run was
-  writing below the block keeps its record where the block was then
-  (`answered_during_run`). Submitting moves nothing: the asking message's
-  footer keeps its line until the started turn's Thinking row takes its place
-  in the same frame (`replyFooters`, `thinkingShown`), and that footer and the
-  turn's opening rows (Thinking, then its first activity line or compaction
-  notice, `replyOpening`) share one slot below the block
-  (`--owner-block-slot`), so nothing moves until the turn's first text.
-- **A chat message instead, or a turn the owner did not start.** When the
-  owner sends a chat message (from the composer, queued or steering) while the
-  block is offered, or a turn starts that is not the owner's answer on it (a
-  Wait, a helper's result, a scheduled run), the block steps aside at its
-  place into one folded line in the tool-call style ("N asked, not answered
-  here"; opened, it lists what was asked, read-only). Nothing is settled: the
-  agent reads the message and settles what it answered. The step aside is
-  derived from the transcript and the queue, so a reload mid-turn shows the
-  same. While the owner is in the block (focus inside or a press held) it
-  stays live and does not move, so nothing vanishes under their finger.
-- **When the turn ends**, the requests still open are offered again in a fresh
-  block in the new last message, with the picks, typed text and files of
-  entries that were already drafted; the line or record stays where the
-  earlier block was. Requests the agent resolved or withdrew are simply not in
-  it. Drafts are kept per request id and revision. While a run is in progress
-  in a view, its block draws only the requests that were open when that run
-  began there (`ownerRequestsDrawn`); one the turn's end shows just before its
-  `done` arrives is first drawn at the end of the reply that asked it, never
-  where the block held its place during the run. A view places nothing before
-  it has read the conversation, so a chat opened mid-turn draws the block by
-  its own rows.
-- **Draft rescue.** An entry with typed text or attached files that closes by
-  anything other than this view's own submit (another tab or participant, the
-  agent resolving or withdrawing it) moves that text, after what is already
-  there, and the files into the chat's message box once a second read of the
-  list confirms it closed; focus follows only from the entry the owner was in.
-  An answer whose response was lost is never moved.
+- **Shown projection.** `shown_revision` and `shown_spec_json` keep the previous owner-visible revision during a running turn. New requests and revised words appear at the show step, not earlier. `chats.owner_requests_version` orders detail, runtime and stream projections; an older response cannot confirm that a drafted request closed.
+- **Answered records.** Each answer continuation stamps `owner_block_run_id` from the chat at submit time. Records appear in saved order after the last segment of that anchor's reply; a partial answer does not move the remaining block. Entries answered on the block grey out in a read-only record of the same size, with a quiet "Submitted" and a folded "asked, not answered here" line for entries not sent. Submitting keeps its geometry until the turn's first text; footer and opening rows share a slot below it. An unstamped legacy record keeps its saved position.
+- **Closed without an answer.** An agent withdrawal or resolution writes a durable unanswered-only record, stamped with that same block anchor. Its folded "asked, not answered here" line survives reload and another pane; no tab-local aside trace is used. A secure-input trace shows its title, never secret values.
+- **Temporary folding, not placement.** The live block folds while an owner message is queued/steering or the current run was started or steered by an owner message. A helper/Wait run does not fold it merely because an older owner message exists. Engagement (focus or a press inside the block) postpones folding under the owner's finger, but never changes position or history. After a run ends, a still-open block is live at the same anchor unless that run showed a new or revised request.
+- **Draft rescue.** If another tab, participant or agent closes an entry with typed text or files, an authoritative newer projection confirms the closure before those drafts move to the message box. A stale response and a lost answer response cannot rescue a draft incorrectly.
 - **Look.** Inside one thin rounded outline, raised a little above the page
   while it is open (an opaque edge brighter than the page, a faint wash in
   dark mode, a soft shadow; the record stays flat), each option is a numbered
@@ -388,10 +345,7 @@ withdrawn; Stop settles one already claimed as outcome unknown.
 with `wait_for_decision` under its request id: a saved decision is
 registered when first shown and stamped when the request closes.
 
-**Legacy cards and saved data.** Barring Approval, Restart and Secure input
-cards saved by earlier releases have no request row; they keep their marker,
-block shape and settle paths, and still bar turns and wakes. The schema adds
-one table, `owner_input_requests`; no existing column changes.
+**Legacy and platform-authored cards.** Previously saved barring cards retain their settle paths. Platform-authored key-request, vault Unlock and shared-project deletion-confirmation cards still use the saved-card mechanism and end their turn; only an exact card tap authorizes their server-owned action. Moving those cards onto the request list is a possible follow-up. The proposal adds `owner_input_requests` and two `chats` columns; migration 0115 upgrades existing chats.
 
 ## Guarantees
 
