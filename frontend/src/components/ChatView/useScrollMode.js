@@ -90,6 +90,9 @@ import {
   anchorModeFromScroll,
   applyMode,
   contentHoldModeFromScroll,
+  entryHoldAfterRemoval,
+  entryHoldOnWork,
+  followAfterEntryAnswer,
   isQuestionSubmissionMode,
   modeForInlineEditorGrowth,
   modeForInlineEditorReveal,
@@ -326,6 +329,9 @@ export default function useScrollMode({
   // once a newer gesture lands, older work can never regain ownership merely
   // because the gesture timing window later closes.
   const readerIntentVersionRef = useRef(0)
+  // The reader generation at which an owner-requests entry hold replaced
+  // following (holdWorkedEntry), for resumeFollowAfterEntryAnswer.
+  const entryFollowedAtRef = useRef(null)
   // Every mode identity records the reader generation at which it took
   // authority. This orders semantic actions against later physical movement:
   // mode identity alone can say that Jump happened, but not that the reader
@@ -1461,6 +1467,14 @@ export default function useScrollMode({
     // Re-applies only when _anchorReapplyNeeded says the anchor shifted or was
     // clamped (never every firing), so it does not fight the reader or jitter.
     function settleAnchoredMode(authorityVersion) {
+      // An entry hold whose entry was settled away holds the same place on
+      // the nearest entry still shown (geometry.entryHoldAfterRemoval).
+      const entryHold = entryHoldAfterRemoval(scrollEl, modeRef.current)
+      if (entryHold !== modeRef.current) {
+        transitionMode(entryHold, 'layout:entry-hold-moved')
+        applyLayoutMode('layout:repair-anchor', authorityVersion)
+        return
+      }
       if (!_anchorReapplyNeeded(scrollEl, modeRef.current, lastAnchorTopRef.current)) {
         return
       }
@@ -1704,7 +1718,27 @@ export default function useScrollMode({
         })
       })
     }
-    const onInlineEditorFocus = (event) => observeQuestionEditor(event.target)
+    // Working in the owner-requests block (a press or focus on one of its
+    // entries) holds the reader's place on that entry, so text streamed above
+    // the block and entries added, reworded or settled around it never move
+    // it on screen (focusAnchorModeFromScroll). An ordinary hold is rebased in
+    // place, and so is following once they work in an entry's text box (a
+    // turn writing below the block would scroll it away); a press on a choice
+    // keeps following, so the reply the answers start is followed. A send pin
+    // and a question submission keep theirs.
+    const holdWorkedEntry = (event) => {
+      const following = modeRef.current?.kind === 'FOLLOW_BOTTOM'
+      const hold = entryHoldOnWork(scrollEl, modeRef.current, event.target)
+      if (!hold) return
+      transitionMode(hold, 'reader:hold-worked-entry')
+      rememberAppliedMode(scrollEl)
+      // The hold replaced following: an answer sent from here follows again.
+      if (following) entryFollowedAtRef.current = readerIntentVersionRef.current
+    }
+    const onInlineEditorFocus = (event) => {
+      observeQuestionEditor(event.target)
+      holdWorkedEntry(event)
+    }
     const onInlineEditorBlur = (event) => stopObservingQuestionEditor(event.target)
 
     // ResizeObserver — re-runs spacer sizing on content size changes.
@@ -2117,6 +2151,8 @@ export default function useScrollMode({
         gesture.touchEndChecked = false
       }
       onUserInput(event)
+      // A press inside the owner-requests block then holds its entry.
+      holdWorkedEntry(event)
     }
     // Pointerdown already owns an ordinary gesture. Client-coordinate math is
     // the only per-move work. Once per touch, a meaningful swipe toward the end
@@ -2570,6 +2606,19 @@ export default function useScrollMode({
     if (run) run()
   }, [])
 
+  // An answer from the owner-requests block was accepted (its turn started or
+  // queued): the conversation below is followed again if the entry hold only replaced following
+  // (followAfterEntryAnswer). Mode only: following moves with the reply.
+  const resumeFollowAfterEntryAnswer = useCallback(() => {
+    const next = followAfterEntryAnswer({
+      mode: modeRef.current,
+      followedAt: entryFollowedAtRef.current,
+      intentVersion: readerIntentVersionRef.current,
+    })
+    entryFollowedAtRef.current = null
+    if (next) transitionMode(next, 'reader:answer-follows-reply')
+  }, [transitionMode])
+
   const composerEdited = useCallback((event) => {
     composerEditRunRef.current?.(event)
   }, [])
@@ -2591,6 +2640,7 @@ export default function useScrollMode({
     freezeQuestionSubmission,
     freezeQueuedSubmission,
     resumeQuestionSubmissionOnResponse,
+    resumeFollowAfterEntryAnswer,
     revealConversationTail,
     revealPendingQuestion,
     revealAnchor,

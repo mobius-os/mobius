@@ -3138,6 +3138,107 @@ async def _admit_provider_execution(
   return not _run_generation_superseded(chat_id, run_gen)
 
 
+async def _show_open_owner_requests(chat_id: str, sink, run_gen: int | None = None) -> None:
+  """Show the owner what this chat still needs, now that the turn has ended.
+
+  Asking never ends a turn; a turn that ends by itself is what shows the
+  owner its open requests (`owner_input_requests.stage_shown`, through the
+  writer so a Stop is ordered against it). Nothing is added to the
+  transcript: the owner's block reads the rows. A restart request that can no
+  longer be shown (no restart-loadable boot) is withdrawn with its reason
+  first; one that can is bound to this run and the boot current now. Only a
+  revision the owner has not been shown pushes a notification. Nothing is
+  shown over a barring card of an earlier release or a key card.
+  """
+  from app import owner_input_cards, owner_input_requests, restart_ledger
+  from app.chat_writer import ShowOwnerRequests
+  from app.database import SessionLocal
+
+  # A fresh read: the turn's own session loaded these rows at turn start and
+  # the agent has revised them through other requests since.
+  with SessionLocal() as read_db:
+    rows = owner_input_requests.open_requests(read_db, chat_id)
+    for row in rows:
+      reason = owner_input_cards.unshowable_reason(row)
+      if reason is not None:
+        # Withdrawn with its reason, never silently dropped; the agent's
+        # next turn start reports it as settled by the platform.
+        owner_input_requests.withdraw(
+          read_db, chat_id=chat_id, ref=row.key, reason=reason, by="platform",
+        )
+    if not rows:
+      return
+  boot_id = restart_ledger.current_boot_id()
+  requirement = (
+    owner_input_cards.restart_requirement(sink.run_token or "", boot_id)
+    if boot_id and any(owner_input_requests.request_kind(row) == owner_input_requests.RESTART
+                       for row in rows) else None
+  )
+  shown = await _await_ack(get_writer().submit(ShowOwnerRequests(
+    chat_id=chat_id, run_token=sink.run_token or "", run_generation=run_gen,
+    restart_requirement=requirement,
+  )))
+  if shown is None:
+    return
+  publish_owner_requests_changed(chat_id)
+  if shown:
+    from app.owner_input import notify_owner_requests
+    sink._start_side_task(
+      notify_owner_requests(chat_id, shown),
+      failure_message="owner-input notification failed chat_id=%s", warn=True,
+    )
+
+
+def publish_owner_requests_changed(chat_id: str) -> None:
+  """Tell every view that the chat's requests changed, after the commit.
+
+  Called after every committed change to what the owner is shown: a turn end,
+  an agent's edit, an owner's settlement. From any thread, the shell's
+  system channel gets the waiting state and a runtime reconcile (whose read
+  carries `owner_requests`); on the event loop the chat's stream also gets
+  the whole projection (`owner_requests_changed`), so an open view never
+  patches a list.
+  """
+  import asyncio
+
+  from app.broadcast import get_system_broadcast
+  from app.chat_event_sink import get_active_sink
+  from app.database import SessionLocal
+  from app.owner_input import publish_owner_input_changed
+  from app.owner_input_requests import owner_requests
+
+  with SessionLocal() as read_db:
+    chat = read_db.get(models.Chat, chat_id)
+    if chat is None:
+      return
+    requests = owner_requests(read_db, chat)
+    pending = chat.pending_question_id
+    block_run_id = chat.owner_block_run_id
+    requests_version = chat.owner_requests_version
+  if pending is None:
+    publish_owner_input_changed(chat_id, "question" if requests else None)
+  get_system_broadcast().publish({
+    "type": "chat_wait_changed", "chatId": chat_id, "chat_id": chat_id,
+    "source": "owner_requests",
+  })
+  try:
+    asyncio.get_running_loop()
+  except RuntimeError:
+    return
+  # `hidden`: the list is empty only because a barring card is pending, so a
+  # view keeps what it holds for those requests until they return.
+  event = {"type": "owner_requests_changed", "requests": requests,
+           "block_run_id": block_run_id, "requests_version": requests_version,
+           "hidden": pending is not None}
+  sink = get_active_sink(chat_id)
+  if sink is not None:
+    sink.publish(event)
+  else:
+    bc = get_broadcast(chat_id)
+    if bc is not None:
+      bc.publish(event)
+
+
 def _selected_result_context(db, chat_id: str, run_token: str, raw_message: str):
   """Rebuild only the result-bearing prompt segment for this exact run."""
   from app.goal_dependencies import owed_dependency_results
@@ -3150,7 +3251,44 @@ def _selected_result_context(db, chat_id: str, run_token: str, raw_message: str)
     db, chat_id, raw_message, run_id=run_token,
   )
   active_text = build_active_waits_context(db, chat_id, run_token)
-  return "\n\n".join(part for part in (active_text, wait_text, dependency_text) if part), wait_ids, dependency_ids
+  return "\n\n".join(
+    part for part in (active_text, wait_text, dependency_text) if part
+  ), wait_ids, dependency_ids
+
+
+def _open_requests_context(db, chat_id: str, run_token: str, *, fresh_context: bool) -> str:
+  """The chat's owner requests as this turn's provider context needs them.
+
+  A new provider context (no session, a retired one, one reseeded because it
+  cannot be resumed, a branch's first turn) has lost the list and gets it
+  whole, as does a session that compacted during the previous turn. A
+  resumed session still holds what it asked, so it gets only what was
+  settled since and the open keys.
+  """
+  from app.owner_input_requests import (
+    build_open_requests_context, compacted_since_last_turn,
+    owner_wrote_past_open_card,
+  )
+  return build_open_requests_context(
+    db, chat_id,
+    full=fresh_context or compacted_since_last_turn(db, chat_id, run_token),
+    owner_wrote_instead=owner_wrote_past_open_card(db, chat_id, run_token),
+  )
+
+
+def _reseed_context(chat_id: str, resumed_context: str | None,
+                    *, resumed: bool) -> str | None:
+  """The history a resumed Codex thread is reseeded with if the runner finds
+  it gone, and then the whole open request list too: the prompt carries only
+  the open keys, chosen for a session that turned out not to exist."""
+  if not resumed:
+    return resumed_context
+  from app.database import SessionLocal
+  from app.owner_input_requests import build_open_requests_context
+  # The prompt's own copy carries any "the owner wrote" framing.
+  with SessionLocal() as read_db:
+    requests_text = build_open_requests_context(read_db, chat_id)
+  return "\n\n".join(part for part in (resumed_context, requests_text) if part) or None
 
 
 async def _admit_with_selected_results(
@@ -3158,9 +3296,14 @@ async def _admit_with_selected_results(
   *, raw_message: str, user_message: str, context_marker: str | None,
   selected_context: str, wait_results: tuple[str, ...],
   dependency_results: tuple[str, ...], has_peer_context_delivery: bool,
-  activity_results: tuple[tuple[str, str], ...],
+  activity_results: tuple[tuple[str, str], ...], fresh_context: bool = True,
 ):
-  """Retry stale selections, never a stale direct continuation or Stop."""
+  """Retry stale selections, never a stale direct continuation or Stop.
+
+  ``fresh_context``: the provider starts a new context for this turn
+  rather than resuming its session (`_open_requests_context`); a caller
+  that cannot say gets the whole list.
+  """
   for attempt in range(3):
     try:
       admitted = await _admit_provider_execution(
@@ -3171,9 +3314,17 @@ async def _admit_with_selected_results(
       )
       if not admitted:
         return False, user_message, (), ()
-      rendered = user_message.replace(
-        context_marker, f"{selected_context}\n\n" if selected_context else "", 1,
-      ) if context_marker else user_message
+      if not context_marker:
+        return True, user_message, wait_results, dependency_results
+      # Its own short session: the turn's session already returned its
+      # connection, and must not hold one while the provider runs.
+      from app.database import SessionLocal
+      with SessionLocal() as read_db:
+        requests_text = _open_requests_context(
+          read_db, chat_id, run_token, fresh_context=fresh_context,
+        )
+      context = "\n\n".join(part for part in (requests_text, selected_context) if part)
+      rendered = user_message.replace(context_marker, f"{context}\n\n" if context else "", 1)
       return True, rendered, wait_results, dependency_results
     except _SelectedResultUnavailable:
       if context_marker is None or attempt == 2 or _run_generation_superseded(chat_id, run_gen):
@@ -4830,6 +4981,15 @@ async def _complete_turn(
   incorporate_activity_delivery = (
     ending_status == "completed" and bool(activity_results)
   )
+  if we_own_gen and not parked:
+    try:
+      await _show_open_owner_requests(chat_id, sink, run_gen)
+    except Exception:
+      # Showing the requests is never worth the turn itself: they stay open
+      # and unshown for the next turn end, and the turn is still saved.
+      _get_logger().warning(
+        "open owner requests were not shown chat_id=%s", chat_id, exc_info=True,
+      )
   try:
     await sink.finalize(
       incorporate_activity_delivery=incorporate_activity_delivery,
@@ -6375,14 +6535,19 @@ async def _run_chat_impl_with_db(
     if typed_reply:
       user_message = f"{typed_reply}\n\n{user_message}"
 
-  goal_brief_refresh = None
+  # What in-turn compaction may summarize away is restored, read fresh, at the
+  # provider's post-compaction boundary (app/compaction_context.py). A
+  # top-level turn may gain a Goal or open requests mid-turn, so it always
+  # carries a refresher; a helper has only its assignment brief to restore.
+  compaction_refresh = None
   if chat_id:
-    from app.goals import compaction_brief_refresh, turn_goal_brief
+    from app.compaction_context import compaction_context_refresh
+    from app.goals import turn_goal_brief
     goal_context = turn_goal_brief(db, chat_id, run_token, delegated=run_policy is not None)
     if goal_context:
       user_message = f"{user_message}\n\n{goal_context}"
     if goal_context or (run_policy is None and run_token):
-      goal_brief_refresh = compaction_brief_refresh(
+      compaction_refresh = compaction_context_refresh(
         chat_id, run_token, delegated=run_policy is not None,
       )
 
@@ -6932,6 +7097,7 @@ async def _run_chat_impl_with_db(
     try:
       from app.codex_sdk_runner import run_codex_sdk_turn
 
+      codex_session_id = None if session_retired else session_id
       admitted, user_message, wait_results, dependency_results = await _admit_with_selected_results(
         db, chat_id, run_token or "", run_gen,
         raw_message=raw_user_message, user_message=user_message,
@@ -6940,19 +7106,18 @@ async def _run_chat_impl_with_db(
         wait_results=wait_results, dependency_results=dependency_results,
         has_peer_context_delivery=coordination_message_through is not None,
         activity_results=activity_results,
+        fresh_context=codex_session_id is None,
       )
       if not admitted:
         return await _complete_turn(
           bc=bc, sink=sink, db=db, chat_id=chat_id, run_gen=run_gen,
           provider_id=provider_id, cost_usd=0, close_browser=False,
         )
-      codex_session_id = session_id
       if session_retired:
         log.warning(
           "codex session %s for chat %s is retired; "
           "starting fresh and reseeding from DB transcript", session_id, chat_id,
         )
-        codex_session_id = None
         user_message = with_resumed_context(user_message, resumed_context_fallback)
       runner_result = await run_codex_sdk_turn(
         user_message=user_message,
@@ -6965,7 +7130,10 @@ async def _run_chat_impl_with_db(
         db=db,
         agent_settings=runner_agent_settings,
         system_prompt=system_prompt,
-        resumed_context=resumed_context_fallback,
+        resumed_context=_reseed_context(
+          chat_id, resumed_context_fallback,
+          resumed=codex_session_id is not None and result_context_marker is not None,
+        ),
         fork_from=branch_fork,
         should_abort=lambda: _run_generation_superseded(chat_id, run_gen),
         retire_native_goal=historical_goal_mode,
@@ -6974,7 +7142,7 @@ async def _run_chat_impl_with_db(
         connector_plan=connector_turn_plan,
         coordination_enabled=coordination_tools_enabled,
         helper_host_key=helper_host_key,
-        goal_brief_refresh=goal_brief_refresh,
+        compaction_refresh=compaction_refresh,
         app_room=app_room,
       )
       new_session_id = runner_result.get("session_id")
@@ -7144,6 +7312,7 @@ async def _run_chat_impl_with_db(
         wait_results=wait_results, dependency_results=dependency_results,
         has_peer_context_delivery=coordination_message_through is not None,
         activity_results=activity_results,
+        fresh_context=claude_session_id is None,
       )
       if not admitted:
         return await _complete_turn(
@@ -7165,7 +7334,7 @@ async def _run_chat_impl_with_db(
           connector_plan=connector_turn_plan,
           helper_host_key=helper_host_key,
           data_dir=settings.data_dir,
-          goal_brief_refresh=goal_brief_refresh,
+          compaction_refresh=compaction_refresh,
           run_generation=run_gen,
         )
       else:
@@ -7184,7 +7353,7 @@ async def _run_chat_impl_with_db(
             connector_plan=connector_turn_plan,
             coordination_enabled=coordination_tools_enabled,
             provider_id=provider_id,
-            goal_brief_refresh=goal_brief_refresh,
+            compaction_refresh=compaction_refresh,
             fork_from=fork_from,
             run_generation=run_gen,
             app_room=app_room,

@@ -61,6 +61,7 @@ from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app import chat_archive, models, schemas, transcript_rows
+from app.owner_input_requests import set_pending_question_id
 from app.app_chat_scopes import ScopedStartRefused, admit_scoped_first_turn
 from app.goals import admit_goal
 from app.chat_titles import apply_generated_title, first_message_title
@@ -328,23 +329,71 @@ class QuestionCommit(_Command):
 
 
 @dataclass
-class ClaimSecureInput(_Command):
-  """Irreversibly claim a sealed operation before any side effect begins."""
+class ShowOwnerRequests(_Command):
+  """Show the owner the chat's open requests at the end of a turn.
+
+  Stamps each open request with the revision shown, links a restart
+  request's activation wait and a secret's receipt
+  (`owner_input_requests.stage_shown`), and returns what the owner had not
+  yet seen, or None when nothing may be shown (a barring card is pending).
+  ``run_generation`` is the generation the ending turn owns: a Stop that took
+  it first leaves the restart's wait cancelled.
+  """
+
+  chat_id: str = ""
+  run_token: str = ""
+  run_generation: int | None = None
+  restart_requirement: dict | None = None
+  # Platform edits outside a run use the same actor as StartTurn; never show
+  # between that command's admission and its terminal show step.
+  idle_only: bool = False
+
+
+@dataclass
+class PressRestartRequest(_Command):
+  """Restart now on an open restart request, at the revision shown.
+
+  Approves its activation wait and answers the request in one commit; only
+  that first commit dispatches the restart.
+  """
 
   chat_id: str = ""
   run_token: str = ""
   request_id: str = ""
+  revision: int | None = None
+  restore_archived: bool = False
+
+
+@dataclass
+class ClaimSecureInput(_Command):
+  """Irreversibly claim a sealed operation before any side effect begins.
+
+  ``request_id`` is a legacy barring card's question id, or the id of a
+  secret request; ``revision`` is the request revision the owner filled in.
+  """
+
+  chat_id: str = ""
+  run_token: str = ""
+  request_id: str = ""
+  revision: int | None = None
+  owner_input: bool = True
 
 
 @dataclass
 class SettleSecureInput(_Command):
-  """Commit a fixed safe outcome and its single owner-answer continuation."""
+  """Commit a fixed safe outcome and its single owner-answer continuation.
+
+  The owner's Cancel of a secret request names the ``revision`` it was
+  shown, exactly like a submission's claim.
+  """
 
   chat_id: str = ""
   run_token: str = ""
   request_id: str = ""
   status: str = "failed"
   outcome: str = ""
+  revision: int | None = None
+  owner_input: bool = True
 
 
 @dataclass
@@ -1009,6 +1058,9 @@ class AppendPending(_Command):
   restore_archived: bool = False
   # As on StartTurn: the /start identity this acceptance requires.
   scoped_start: tuple[int, str] | None = None
+  # Answers to open requests (`owner_input_requests.stage_owner_answers`),
+  # recorded in the same commit that queues this continuation.
+  owner_answers: list | None = None
 
 
 @dataclass
@@ -2099,9 +2151,13 @@ class ChatWriterActor:
           # serving.  For a coalesced `_SnapshotReady`, `cmd.ack` is the
           # marker's None ack — the ack a caller awaits is the popped
           # snapshot's (`_inflight_ack`), so fail that too.
+          from app.owner_input_requests import RequestChanged
           if isinstance(exc, ScopedStartRefused):
             # An expected outcome the caller maps, not a writer failure.
             log.info("chat writer refused a scoped start: %s", exc)
+          elif isinstance(exc, (RequestChanged, RestartCardStateChanged)):
+            # An owner request that changed since it was read: refused, mapped.
+            log.info("chat writer refused %s: %s", type(cmd).__name__, exc)
           else:
             log.exception(
               "chat writer command failed: %s", type(cmd).__name__
@@ -2295,9 +2351,16 @@ class ChatWriterActor:
       if outcome is not _WriteOutcome.APPLIED:
         raise _PersistFailed(f"QuestionCommit did not persist ({outcome.value})")
       return True
+    if isinstance(cmd, ShowOwnerRequests):
+      return self._show_owner_requests(db, cmd)
+    if isinstance(cmd, PressRestartRequest):
+      return self._press_restart_request(db, cmd)
     if isinstance(cmd, ClaimSecureInput):
       chat = _active_chat(db, cmd.chat_id)
       row = db.get(models.SavedSecureInput, cmd.request_id)
+      request = db.get(models.OwnerInputRequest, cmd.request_id)
+      if request is not None:
+        return self._claim_sealed_request(db, cmd, chat, row, request)
       if (chat is None or row is None or row.chat_id != cmd.chat_id
           or chat.pending_question_id != cmd.request_id):
         return {"status": "closed"}
@@ -2500,7 +2563,7 @@ class ChatWriterActor:
       from app.chat_message_identity import assistant_message_run_id
       owner = db.get(models.ChatRun, assistant_message_run_id(snapshot.get("id"))) if snapshot.get("id") else None
       stage_saved_decision(db, chat, card, source_goal_id=owner.goal_id if owner else None)
-    chat.pending_question_id = question_id
+    set_pending_question_id(db, chat, question_id)
     if activation_wait is not None:
       from app.platform_restart import ACTIVATION_WAIT_KIND
       requirement = activation_wait.get("condition_json")
@@ -2589,7 +2652,7 @@ class ChatWriterActor:
         for block in snapshot.get("blocks") or [])
       if not retained:
         stage_decision_outcome(db, chat, chat.pending_question_id, "superseded")
-      chat.pending_question_id = None
+      set_pending_question_id(db, chat, None)
     if thinking_stashes:
       self._stage_thinking_stashes(db, thinking_stashes)
     terminal_snapshot = copy.deepcopy(snapshot)
@@ -2743,7 +2806,7 @@ class ChatWriterActor:
     # same commit so every read surface unblocks atomically with the answer.
     # A retained older card can be answered without orphaning a newer one.
     if cmd.question_id is None or chat.pending_question_id == cmd.question_id:
-      chat.pending_question_id = None
+      set_pending_question_id(db, chat, None)
     # Keep drawer recency separate from generic transcript writes, but advance
     # it when a participant answers so a parked chat returns to the top as soon
     # as the answer commits (including the same-turn answer-delivery path).
@@ -2884,7 +2947,7 @@ class ChatWriterActor:
           chat.live_assistant = live
           break
     if chat.pending_question_id == cmd.question_id:
-      chat.pending_question_id = None
+      set_pending_question_id(db, chat, None)
     chat.activity_at = now
     chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
     if not _commit_or_rollback(db):
@@ -4035,6 +4098,7 @@ class ChatWriterActor:
     # collision with the last transcript row must bump, never collide
     # (identity is the cid and is untouched by the bump).
     if not resuming:
+      _stamp_past_owner_requests(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
       existing.append(cmd.user_msg)
     if not resuming:
@@ -4225,6 +4289,8 @@ class ChatWriterActor:
     def settle_activation_card() -> None:
       if activation_wait is None:
         return
+      if _settle_activation_request(db, chat, activation_wait):
+        return
       messages = transcript_rows.reverse_iter(db, chat)
       found = False
       for seq, original in messages:
@@ -4272,7 +4338,7 @@ class ChatWriterActor:
             chat.live_assistant = live
             break
       if chat.pending_question_id == activation_wait.linked_question_id:
-        chat.pending_question_id = None
+        set_pending_question_id(db, chat, None)
 
     existing_run = db.query(ChatRun).filter(
       ChatRun.id == cmd.run_token,
@@ -4940,6 +5006,9 @@ class ChatWriterActor:
     chat = _active_chat(db, cmd.chat_id)
     if row is None or row.chat_id != cmd.chat_id:
       return {"status": "closed"}
+    request = db.get(models.OwnerInputRequest, cmd.request_id)
+    if request is not None:
+      return self._settle_sealed_request(db, cmd, chat, row, request)
     if row.status not in {"pending", "consuming"}:
       return {"status": row.status}
     if cmd.status == "cancelled" and row.status != "pending":
@@ -4966,6 +5035,159 @@ class ChatWriterActor:
                 "content": f"Secure input: {row.outcome}"},
     ))
     return {"status": cmd.status, "queued": True, "answers": answers,
+            "message": queued["stored"]}
+
+  def _show_owner_requests(self, db, cmd: ShowOwnerRequests) -> list[dict] | None:
+    """See `ShowOwnerRequests`: what the owner had not yet seen, or None."""
+    from app.chat import current_run_generation
+    from app.owner_input_requests import stage_shown
+
+    chat = _active_chat(db, cmd.chat_id)
+    if chat is None or chat.pending_question_id is not None:
+      db.rollback()
+      return None
+    if cmd.idle_only and db.query(models.ChatRun.id).filter(
+      models.ChatRun.chat_id == cmd.chat_id,
+      models.ChatRun.status.in_(models.NONTERMINAL_RUN_STATUSES),
+    ).first():
+      db.rollback()
+      return None
+    run = db.get(models.ChatRun, cmd.run_token) if cmd.run_token else None
+    stopped = (cmd.run_generation is not None
+               and current_run_generation(cmd.chat_id) != cmd.run_generation)
+    new = stage_shown(db, chat, run=run, restart_requirement=cmd.restart_requirement,
+                      stopped=stopped)
+    shown = [{"id": row.id, "revision": row.revision, "prompt": row.spec_json["prompt"]}
+             for row in new]
+    if not _commit_or_rollback(db):
+      raise _PersistFailed("ShowOwnerRequests did not persist")
+    return shown
+
+  def _press_restart_request(self, db, cmd: PressRestartRequest) -> dict:
+    """Restart now, at most once (see `PressRestartRequest`).
+
+    The approved wait is the fence: a duplicate click or a retry after a lost
+    response finds the request answered by this press and returns it without
+    a second dispatch.
+    """
+    from app import owner_input_requests as requests
+    from app.timeutil import now_naive_utc
+
+    chat = _active_chat(db, cmd.chat_id)
+    row = db.get(models.OwnerInputRequest, cmd.request_id)
+    if (chat is None or row is None or row.chat_id != chat.id
+        or requests.request_kind(row) != requests.RESTART):
+      raise RestartCardStateChanged("Restart request: not in this chat")
+    wait = db.get(models.ChatWait, requests.restart_wait_id(row.id))
+    answer = row.answer_json if isinstance(row.answer_json, dict) else {}
+    if (row.status == "answered" and row.answered_revision == cmd.revision
+        and (answer.get("status") == requests.RESTART_PRESSED
+             or (answer.get("status") in requests.RESTARTED and answer.get("pressed")))):
+      # This press, repeated (a lost response, a second tab): never a second
+      # restart, before or after the one it asked for.
+      db.rollback()
+      return {"status": answer["status"], "dispatch": False}
+    if not requests.offered(row, chat, cmd.revision):
+      raise RestartCardStateChanged("Restart request: no longer offered at this revision")
+    if (wait is None or wait.chat_id != chat.id or wait.kind != requests.RESTART_WAIT_KIND
+        or wait.linked_question_id != row.id or wait.action_approved_at is not None
+        or wait.resume_delivered_at is not None
+        or wait.result_disposition == "retired_by_goal_outcome"
+        or wait.status not in ("armed", "met", "expired", "failed", "cancelled")):
+      raise RestartCardActionConflict(
+        "This restart is no longer active. Tell the agent to check it again."
+      )
+    from app.restart_util import RestartSourceInvalid, validate_restart_source
+    try:
+      validate_restart_source()
+    except RestartSourceInvalid as exc:
+      raise RestartCardActionConflict(str(exc)) from exc
+    now = now_naive_utc()
+    wait.action_approved_at = now
+    if not requests.stage_answered(
+      db, row, requests.press_answer(requests.press_record_cid(db, chat, row.id),
+                                    block_run_id=chat.owner_block_run_id),
+      revision=cmd.revision,
+    ):
+      # Reworded or withdrawn after the read above: the writer rolls back.
+      raise RestartCardStateChanged("Restart request: changed while it was pressed")
+    chat.activity_at = now
+    chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
+    if not _commit_or_rollback(db):
+      raise _PersistFailed("Restart press did not persist")
+    return {"status": "restart_requested", "dispatch": True}
+
+  def _claim_sealed_request(self, db, cmd: ClaimSecureInput, chat, row, request) -> dict:
+    """Claim a secret request's one-use consumer, once, before it runs.
+
+    Claimable only while the owner is offered exactly the revision they
+    filled in, asserted in the claiming commit: an agent's reword or
+    withdrawal landing after the read refuses the claim, and one that read
+    the request before fails its own condition. The pending -> consuming
+    transition on the request's single receipt is the at-most-once fence: a
+    duplicate submission or a retry finds it consuming.
+    """
+    from app.owner_input_requests import offered, stage_fenced, secure_settlement_snapshot
+
+    if row is None or row.chat_id != cmd.chat_id:
+      return {"status": "closed"}
+    if row.status != "pending":
+      return {"status": row.status}
+    if not offered(request, chat, cmd.revision) or not stage_fenced(db, request, cmd.revision):
+      db.rollback()
+      return {"status": "closed"}
+    row.status = "consuming"
+    row.settlement_json = secure_settlement_snapshot(db, chat, owner_input=cmd.owner_input)
+    from app.owner_input_requests import bump_owner_requests_version
+    bump_owner_requests_version(db, chat.id)
+    if not _commit_or_rollback(db):
+      raise _PersistFailed("ClaimSecureInput did not persist")
+    return {"status": "claimed", "command": list(row.command_json),
+            "cwd": row.cwd, "action": row.action}
+
+  def _settle_sealed_request(self, db, cmd: SettleSecureInput, chat, row, request) -> dict:
+    """Commit a secret request's fixed safe outcome and its continuation.
+
+    A consumer's outcome answers the request whatever it shows now, because
+    its values already reached the immutable consumer: it must never be
+    offered again. The owner's Cancel applies only to the revision shown,
+    asserted by its settling write; refused, it writes nothing.
+    """
+    from app.owner_input_requests import offered, stage_answered, secure_settlement_snapshot, secure_settlement_record
+    from app.saved_secure_inputs import SAFE_OUTCOMES
+
+    if request.chat_id != cmd.chat_id:
+      return {"status": "closed"}
+    if row.status not in {"pending", "consuming"}:
+      return {"status": row.status}
+    if cmd.status == "cancelled" and row.status != "pending":
+      return {"status": row.status}
+    if cmd.status != "cancelled" and row.status != "consuming":
+      return {"status": "pending"}
+    outcome = SAFE_OUTCOMES[cmd.outcome]
+    if cmd.status == "cancelled" and chat is not None:
+      row.settlement_json = secure_settlement_snapshot(db, chat, owner_input=cmd.owner_input)
+    if cmd.status == "cancelled" and not (
+      offered(request, chat, cmd.revision)
+      and stage_answered(db, request, {"text": outcome, "status": cmd.status},
+                         revision=cmd.revision)
+    ):
+      # A stale tab, or a reword or withdrawal since the read, cancels nothing.
+      db.rollback()
+      return {"status": "closed"}
+    if cmd.status != "cancelled" and request.status == "open":
+      stage_answered(db, request, {"text": outcome, "status": cmd.status})
+    row.status = cmd.status
+    row.outcome = outcome
+    if chat is None:
+      if not _commit_or_rollback(db):
+        raise _PersistFailed("Secure input outcome did not persist")
+      return {"status": cmd.status}
+    queued = self._append_pending(db, AppendPending(
+      chat_id=cmd.chat_id, front=True,
+      user_msg=secure_settlement_record(request, row, outcome),
+    ))
+    return {"status": cmd.status, "queued": True, "request": True,
             "message": queued["stored"]}
 
   def _append_pending(self, db, cmd: AppendPending) -> dict:
@@ -4995,6 +5217,7 @@ class ChatWriterActor:
       new_msg["_browser_grant_id"] = cmd.browser_grant_id
     new_msg.pop("_owner_input_at", None)
     new_msg.pop("_agent_input", None)
+    _stamp_past_owner_requests(db, cmd.chat_id, new_msg, cmd.owner_input)
     if cmd.owner_input:
       new_msg["_owner_input_at"] = datetime.now(UTC).isoformat()
     elif (cmd.initiated_by_app_id is None and cmd.browser_grant_id is None
@@ -5022,6 +5245,10 @@ class ChatWriterActor:
         allow_replay=existing_message is not None,
       )
       applied = True
+    elif cmd.owner_answers is not None:
+      applied = False
+      if existing_message is None:
+        _stage_owner_answers(db, chat, cmd, new_msg)
     else:
       metadata = {}
       if cmd.selected_options is not None:
@@ -5073,7 +5300,7 @@ class ChatWriterActor:
       # Both a recovered answer and an early continuation-card answer use the
       # queue. Retire the question, but leave a still-running turn's browser
       # identity intact until its terminal transition owns the handoff.
-      chat.pending_question_id = None
+      set_pending_question_id(db, chat, None)
       if db.query(models.ChatRun.id).filter_by(
         chat_id=cmd.chat_id, status="running",
       ).first() is None:
@@ -5155,6 +5382,8 @@ class ChatWriterActor:
       new_msg.pop("_owner_authored", None)
       new_msg.pop("_owner_input_at", None)
       new_msg.pop("_agent_input", None)
+      # Framed when it was steered; a later turn did not start with it.
+      new_msg.pop("_past_request_card", None)
       new_msg.pop("held", None)
       # This provenance is part of the durable transcript contract, not a UI
       # hint.  A normal Q1/A1/Q2/A2 exchange is indistinguishable from a
@@ -5701,6 +5930,7 @@ class ChatWriterActor:
     owner_input_at = datetime.fromisoformat(max(owner_inputs)) if owner_inputs else None
     agent_pending.pop("_owner_input_at", None)
     agent_pending.pop("_agent_input", None)
+    agent_pending.pop("_past_request_card", None)
     durable_run_token = (
       product_result_run_token(cmd.chat_id, agent_pending) or cmd.run_token
     )
@@ -6301,6 +6531,7 @@ class ChatWriterActor:
       )
 
     owner = self._run_token_owner.get(cmd.chat_id)
+    run = None
     run_changed = False
     if cmd.run_token:
       run = db.query(ChatRun).filter(
@@ -6342,6 +6573,25 @@ class ChatWriterActor:
           models.SavedSecureInput.chat_id == cmd.chat_id,
           models.SavedSecureInput.status.in_(("pending", "consuming")),
         ).all():
+          secret = db.get(models.OwnerInputRequest, request.request_id)
+          if secret is not None and secret.chat_id == cmd.chat_id:
+            # A secret request, which Stop leaves open: a waiting one stays
+            # waiting. One whose consumer already claimed execution may have
+            # acted, so it is settled with the unknown outcome and never
+            # offered again.
+            if request.status == "pending":
+              continue
+            if secret.status == "open":
+              from app.owner_input_requests import stage_answered, secure_settlement_record
+              from app.saved_secure_inputs import SAFE_OUTCOMES
+              outcome = SAFE_OUTCOMES["interrupted"]
+              if stage_answered(db, secret, {
+                "text": outcome, "status": "interrupted",
+              }) and chat is not None:
+                # Stop records history in this commit, but schedules no
+                # continuation; a late consumer outcome cannot add another.
+                transcript_rows.append(db, chat,
+                                       secure_settlement_record(secret, request, outcome))
           request.status = "cancelled"
           request.outcome = "Secure input was cancelled."
           changed = True
@@ -6371,7 +6621,7 @@ class ChatWriterActor:
               "cancelled" if cmd.terminal_status == "stopped" else "superseded") is not None:
             changed = True
           if chat.pending_question_id is not None:
-            chat.pending_question_id = None
+            set_pending_question_id(db, chat, None)
             changed = True
         if chat.active_assistant_message_id is not None:
           chat.active_assistant_message_id = None
@@ -6402,6 +6652,18 @@ class ChatWriterActor:
           display_name=chat.title or "Project agent",
         )
         changed = True
+    if run_changed and chat is not None and chat.deleted_at is None and chat.pending_question_id is None:
+      from app.owner_input_requests import stage_shown, restart_requirement_for_recovery
+      try:
+        # A broken projection must not roll back the terminal run itself.
+        # Recovery can retry every revision that remains unshown.
+        with db.begin_nested():
+          requirement = restart_requirement_for_recovery(db, chat.id, run)
+          shown = stage_shown(db, chat, run=run, restart_requirement=requirement,
+                              stopped=cmd.terminal_status == "stopped")
+        changed = bool(shown) or changed
+      except Exception:
+        log.exception("owner requests were not shown at FinishRun chat_id=%s", cmd.chat_id)
     if changed and not _commit_or_rollback(db):
       raise _PersistFailed("FinishRun did not persist")
     if changed:
@@ -6541,7 +6803,7 @@ class ChatWriterActor:
       pending_question_id, question_owner_id = _tail_open_question_state(
         transcript_rows.history(chat),
       )
-      chat.pending_question_id = pending_question_id
+      set_pending_question_id(db, chat, pending_question_id)
       chat.active_assistant_message_id = question_owner_id
       changed = True
 
@@ -7339,6 +7601,67 @@ def _pending_messages_for_transcript(
   return stored
 
 
+def _stamp_past_owner_requests(db, chat_id: str, msg: dict, owner_input: bool) -> None:
+  """Record on an owner message, as it is accepted, that the owner was shown
+  an open request: the owner wrote instead of answering it.
+
+  Decided here because the writer orders this append against the turn end
+  that shows requests; a message queued before any request was shown never
+  chose not to answer it. An answer is a hidden continuation, never stamped.
+  The transcript row keeps the stamp (promotion stores it), so the turn it
+  starts and a steer of it read the same fact
+  (`owner_input_requests.owner_wrote_past_open_card`).
+  """
+  msg.pop("_past_request_card", None)
+  if not owner_input or msg.get("hidden"):
+    return
+  from app.owner_input_requests import shows_owner_requests
+  if shows_owner_requests(db, chat_id):
+    msg["_past_request_card"] = True
+
+
+def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
+  """Record the owner's answers to open requests on the continuation that
+  carries them to the agent, in its commit.
+
+  The continuation's text says what was picked and what was typed, apart,
+  and keeps any upload note the route added (each attached file is named
+  under the answer it belongs to); `owner_answers`, with
+  `owner_unanswered` (the rest of the block answered on), is what the
+  transcript keeps as the answered block, where it was asked. Its Goal and
+  source are the answered requests' own when they share one.
+  """
+  from app.owner_input_requests import answers_message, asked_entry, owner_requests, stage_owner_answers, owner_record_fields
+
+  files: dict[str, list[str]] = {}
+  for attachment in new_msg.get("attachments") or []:
+    files.setdefault(attachment["request_id"], []).append(attachment["name"])
+  # The block as the owner was shown it, read before the answers settle it.
+  shown = {entry["id"]: asked_entry(entry) for entry in owner_requests(db, chat)}
+  # Freeze the one server-owned aggregate anchor before any answers settle.
+  reports = stage_owner_answers(
+    db, chat, cmd.owner_answers, owner=cmd.owner_input, files=files,
+  )
+  rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
+  # Each answer keeps what it answered, so the transcript can show the
+  # block where it was asked; the history row names a participant other
+  # than the owner as such.
+  answers = [{**report, "asked": shown[row.id],
+              **({} if cmd.owner_input else {"by": "participant"})}
+             for report, row in zip(reports, rows)]
+  # The rest of that block, still open: kept folded under the answers.
+  unanswered = [entry for request_id, entry in shown.items()
+                if request_id not in {row.id for row in rows}]
+  new_msg.update(owner_record_fields(chat.owner_block_run_id, answers=answers, unanswered=unanswered))
+  new_msg["content"] = "\n\n".join(part for part in (
+    answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
+  ) if part)
+  goals = {row.goal_id for row in rows}
+  sources = {row.created_by_run_id for row in rows}
+  new_msg["goal_id"] = goals.pop() if len(goals) == 1 else None
+  new_msg["source_work_id"] = sources.pop() if len(sources) == 1 else None
+
+
 def _stamp_provider_batch(messages: list[dict]) -> None:
   """Mark visible rows that reached the provider as one combined input.
 
@@ -7873,7 +8196,7 @@ def _cancel_activation_owners(db, chat, *, goal_id: str | None = None) -> int:
     wait.result_disposed_at = now
 
   if chat.pending_question_id in linked:
-    chat.pending_question_id = None
+    set_pending_question_id(db, chat, None)
   return len(waits)
 
 
@@ -8038,6 +8361,33 @@ def _platform_restart_card_envelope(
   if set(labels) != set(expected):
     raise _PersistFailed(f"{error_prefix}: server option envelope is invalid")
   return action, question, labels
+
+
+def _settle_activation_request(db, chat, activation_wait) -> bool:
+  """A later ready boot settles the restart request its wait was made for.
+
+  An unpressed request closes with an unanswered trace; only an owner's
+  actual press becomes an answer. The press moves to its activation outcome
+  (the check that saw the ready boot normally did so already). False when
+  the wait belongs to a legacy card.
+  """
+  from app import owner_input_requests as requests
+
+  row = db.get(models.OwnerInputRequest, activation_wait.linked_question_id or "")
+  if (row is None or row.chat_id != chat.id
+      or activation_wait.id != requests.restart_wait_id(row.id)):
+    return False
+  status = requests.restart_outcome(activation_wait)
+  if row.status == "open":
+    # A restart completed by somebody else is not an owner press. Leave the
+    # shown request's durable unanswered trace rather than inventing Yes.
+    row.status = "withdrawn"
+    row.outcome_json = {"reason": "restart completed without owner press", "by": "platform"}
+    requests.bump_owner_requests_version(db, chat.id)
+    requests._stage_unanswered_record(db, chat.id, row)
+  else:
+    requests.stage_restart_outcome(db, row, status)
+  return True
 
 
 def _question_answer_fields(block: dict) -> dict:

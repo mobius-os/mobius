@@ -159,8 +159,8 @@ def _pkey(role, *tools):
     (_pkey("read"), "GET", "/api/proxy", False),
     (_pkey("read", "web"), "GET", "/api/proxy", True),
     (_pkey("read", "notify"), "POST", "/api/notifications/send", True),
-    (_pkey("read", "ask"), "POST", "/api/chats/c/question", True),
-    (_pkey("read", "ask"), "POST", "/api/chats/other/question", False),
+    (_pkey("read", "ask"), "POST", "/api/chats/c/input-requests", True),
+    (_pkey("read", "ask"), "POST", "/api/chats/other/input-requests", False),
     (_pkey("edit", "web", "notify", "ask"), "GET", "/api/apps/", False),
   ],
 )
@@ -188,7 +188,7 @@ def test_the_project_prompt_states_its_reach_and_carries_the_project_context(tmp
   )
   assert "Read access" in prompt and str(tmp_path / "files") in prompt
   assert "not change them" in prompt and "no internet access" in prompt
-  assert "<project_context>" in prompt and "request_approval" in prompt
+  assert "<project_context>" in prompt and "owner_input" in prompt
   empty = project_agent_access.system_prompt(
     AgentRole("tools", (), ""), project_name="Game",
     room=Room.for_run(AgentRole("tools", (), ""), chat_dir=tmp_path / "c2", scratch=tmp_path / "s2", storage_dir=tmp_path / "f2"),
