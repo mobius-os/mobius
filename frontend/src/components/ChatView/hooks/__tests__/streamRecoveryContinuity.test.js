@@ -667,6 +667,30 @@ test('a twin that takes ownership cannot write its parked frame before catch-up'
   assert.equal(storedAnswer(), 'Newer live answer', 'the caught-up owner persists again')
 })
 
+test('a hidden twin retiring its own stale frame leaves the painted owner cache intact', async () => {
+  await setup()
+  hook.unmount()
+  const painted = { onSettled: () => {}, current: () => hook.result.current.painted }
+  hook = renderHook(active => ({
+    painted: useStreamConnection('a', { transportActive: active, onCatchUpSettled: () => painted.onSettled() }),
+    parked: useStreamConnection('a', { transportActive: !active }),
+  }), true)
+  await attachNewerFrame(painted)
+  window.dispatchEvent(new Event('pagehide'))
+  assert.equal(storedAnswer(), 'Newer live answer')
+
+  // ChatView's restored-question retirement runs in the hidden twin too: it
+  // drops that owner's local frame without touching the shared cache.
+  hook.result.current.parked.clearStreamItems()
+  assert.deepEqual(hook.result.current.parked.streamItems, [])
+  assert.equal(storedAnswer(), 'Newer live answer', 'hidden retirement keeps the painted cache')
+  assert.equal(text(hook.result.current.painted.streamItems), 'Newer live answer')
+
+  // The painted owner's own terminal clear still retires the shared cache.
+  hook.result.current.painted.clearStreamItems()
+  assert.equal(storedAnswer(), '')
+})
+
 test('an owner that is hidden hands its newest frame to storage and keeps it', async () => {
   const owner = { onSettled: () => {}, current: () => hook.result.current }
   await setup({ onCatchUpSettled: () => owner.onSettled() })
