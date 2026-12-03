@@ -507,6 +507,11 @@
    folded until its text arrives; then the reply takes its usual gap and
    footer, as the text itself starts to grow the conversation. */
 .chat__list { --owner-block-slot: 44px; }
+/* Desktop's larger activity text can make its first compact line 3px taller
+   than the phone slot. Reserve that room before Submit, not after it paints. */
+@media (min-width: 1024px) {
+  .chat__list { --owner-block-slot: 48px; }
+}
 .chat__list > :is(.owner-requests-row, .owner-requests-record) + .chat__reply.chat__reply--foot,
 .chat__list > :is(.owner-requests-row, .owner-requests-record)
   + :is(.chat__reply--opening, .chat__msg--pending-reply):not(.chat__reply--foot) {
