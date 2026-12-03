@@ -10,7 +10,8 @@ and merge it with local edits, or record a conflict),
 ``POST /overlay-finish`` (the backend-owned finish of a staged resolution),
 ``POST /conflict-resolver-chat`` (owner-clicked resolver chat), and
 ``POST /restart`` (owner-confirmed self-restart through the same drained,
-supervisor-handled path as the normal Settings restart). Read failures are
+supervisor-handled path as the normal Settings restart), and
+``GET``/``PUT /auto-update`` (the owner's automatic update schedule). Read failures are
 explicit so Settings cannot mistake an unavailable update source for an
 up-to-date installation. Conflict resolution
 is a separate owner-clicked endpoint so applying an update never silently starts an agent turn.
@@ -31,8 +32,9 @@ from starlette.background import BackgroundTask
 
 from app import (
   auth, deployment_control, launcher_side, models, platform_activation,
-  platform_update,
+  platform_auto_update, platform_update,
 )
+from app.platform_auto_schedule import AutoUpdateSchedule
 from app.config import get_settings
 from app.update_chat import UpdateAgentChoice
 from app.database import SessionLocal, get_db
@@ -501,6 +503,28 @@ def _restarting_response() -> JSONResponse:
     {"status": "restarting"},
     background=BackgroundTask(restart_this_worker),
   )
+
+
+@router.get("/auto-update")
+async def get_automatic_updates(
+  db: Session = Depends(get_db),
+  _: models.Owner = Depends(get_current_owner),
+) -> platform_auto_update.AutoUpdateView:
+  """The automatic update schedule, its next and last run, and chat activity
+  by hour for choosing a quiet time."""
+  return await asyncio.to_thread(platform_auto_update.view, db)
+
+
+@router.put("/auto-update", dependencies=[Depends(reject_cross_site)])
+async def save_automatic_updates(
+  schedule: AutoUpdateSchedule,
+  db: Session = Depends(get_db),
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+) -> platform_auto_update.AutoUpdateView:
+  """Save the schedule. Turning it on lets Möbius apply updates by itself, so
+  it needs the same access as Apply."""
+  await asyncio.to_thread(platform_auto_update.save_schedule, schedule)
+  return await asyncio.to_thread(platform_auto_update.view, db)
 
 
 class LauncherSideOut(BaseModel):
