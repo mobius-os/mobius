@@ -864,6 +864,21 @@ def get_owner_principal(principal: Principal = Depends(get_principal)) -> Princi
   return principal
 
 
+def require_settings_update_confirmation_for_repair(
+  principal: Principal = Depends(get_owner_principal),
+  db: Session = Depends(get_db),
+) -> None:
+  """A generic update repair can diagnose and edit, not dispatch activation."""
+  from app import platform_update
+
+  if platform_update.is_generic_platform_repair_chat(db, principal.chat_id):
+    raise HTTPException(status_code=409, detail={
+      "code": "confirm_update_in_settings",
+      "message": "Review and confirm this update in Settings → Updates.",
+      "apply_not_started": True,
+    })
+
+
 def get_current_owner_for_lifecycle_control(
   principal: Principal = Depends(get_principal),
 ) -> models.Owner:

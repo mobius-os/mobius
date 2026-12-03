@@ -235,8 +235,9 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     }
     if (path === '/version') return reply({})
     if (path === '/chats' && options?.method === 'POST') {
-      const { recovery_request_id: id } = JSON.parse(options.body)
+      const { recovery_request_id: id, settings_update_repair: repair } = JSON.parse(options.body)
       assert.ok(id)
+      assert.equal(repair, true)
       if (!repairRequests.has(id)) repairRequests.set(id, `agent-${repairRequests.size + 1}`)
       if (missingChats.has(repairRequests.get(id))) return reply({}, 409)
       if (holdCreate) { const held = holdCreate; holdCreate = null; return held }
@@ -1327,10 +1328,10 @@ test('a failed source update cannot send its repair to the earlier installed rel
   click(button('Ask Möbius'))
   await find(view, 'Update repair agent-1')
   assert.equal(prompts.length, 1)
-  assert.ok(prompts[0].includes(`Authorized release for update actions: ${reviewedTarget}.`))
-  assert.ok(!prompts[0].includes(`Authorized release for update actions: ${installed}.`))
-  assert.ok(prompts[0].includes('update-preview?intent=update'))
-  assert.match(prompts[0], /If no fresh review matches, stop and explain the mismatch/)
+  assert.ok(prompts[0].includes(`Release to diagnose: ${reviewedTarget}.`))
+  assert.ok(!prompts[0].includes(`Release to diagnose: ${installed}.`))
+  assert.match(prompts[0], /Settings → Updates to review the current attempt and confirm/)
+  assert.doesNotMatch(prompts[0], /update-preview\?intent=/)
 })
 
 test('a blocked replacement uses its own release, not a different release’s failed Apply', async () => {
@@ -1810,8 +1811,8 @@ test('repairing an ordinary restart does not approve the available release', asy
   click(button('Ask Möbius'))
   await find(view, 'Update repair agent-1')
   assert.ok(calls.includes('/admin/restart'))
-  assert.match(prompts[0], /Diagnose only; do not Apply, Restart, or Rebuild/)
-  assert.doesNotMatch(prompts[0], /Authorized release for update actions|\/api\/platform\/(apply|rebuild)/)
+  assert.match(prompts[0], /No exact release was confirmed.*Do not select one for the owner/)
+  assert.doesNotMatch(prompts[0], /Release to diagnose|\/api\/platform\/(apply|rebuild)/)
 })
 
 test('an exact Finish refusal returns to current Updates without waiting for a boot', async () => {

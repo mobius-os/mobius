@@ -40,7 +40,7 @@ from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
   get_current_owner_for_full_access_control, get_owner_principal,
   is_installation_owner_control, Principal, reject_cross_site,
-  require_owner_or_full_access_control,
+  require_owner_or_full_access_control, require_settings_update_confirmation_for_repair,
 )
 from app.platform_update import (
   PlatformApplyResult, PlatformConflictResolverChatOut, PlatformStatus,
@@ -320,7 +320,9 @@ async def get_platform_update_progress(
   return platform_update.current_update_progress()
 
 
-@router.post("/apply", dependencies=[Depends(reject_cross_site)])
+@router.post("/apply", dependencies=[
+  Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair),
+])
 async def apply_platform_update(
   request: PlatformApplyIn,
   db: Session = Depends(get_db),
@@ -350,7 +352,7 @@ async def apply_platform_update(
 
 @router.post(
   "/rebuild",
-  dependencies=[Depends(reject_cross_site)],
+  dependencies=[Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair)],
   status_code=202,
 )
 async def rebuild_reviewed_platform_update(
@@ -482,7 +484,7 @@ class PlatformOverlayFinishIn(BaseModel):
 
 @router.post(
   "/overlay-finish",
-  dependencies=[Depends(reject_cross_site)],
+  dependencies=[Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair)],
   status_code=202,
 )
 async def finish_platform_overlay_update(
@@ -539,7 +541,9 @@ async def create_platform_conflict_resolver_chat(
     raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@router.post("/restart", dependencies=[Depends(reject_cross_site)])
+@router.post("/restart", dependencies=[
+  Depends(reject_cross_site), Depends(require_settings_update_confirmation_for_repair),
+])
 async def restart_platform(
   restart_episode: str | None = None,
   _: models.Owner = Depends(get_current_owner_for_full_access_control),

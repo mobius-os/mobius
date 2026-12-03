@@ -109,20 +109,16 @@ test('repair handoff carries evidence and preserves review, skill ownership and 
   for (const fragment of [target, 'current-sha', 'plan', 'digest', 'reflection.md', 'untrusted snapshot', 'owning', 'installed', 'one reviewed operation', 'never block an update', 'not permission to publish']) {
     assert.ok(prompt.includes(fragment), fragment)
   }
-  // The owner's request covers finishing this exact update, never a newer one.
-  assert.match(prompt, /finish this same update yourself/i)
-  assert.match(prompt, /update-preview\?intent=finish/)
-  assert.match(prompt, /never offers a newer one/i)
-  assert.match(prompt, /\/api\/platform\/rebuild/)
-  assert.match(prompt, /restart-only `operation: finish` preview, direct the owner to Restart to finish in Settings → Updates; do not POST it to Apply or offer a generic restart card/)
-  assert.match(prompt, /Never use a plain restart in place of the rebuild/)
-  assert.match(prompt, /existing update controller/i)
+  assert.ok(prompt.includes(`Release to diagnose: ${target}. This is context, not permission to finish any attempt`))
+  assert.match(prompt, /Do not Apply, Rebuild, or restart Möbius from this chat/)
+  assert.match(prompt, /Settings → Updates to review the current attempt and confirm/)
+  assert.doesNotMatch(prompt, /update-preview\?intent=|\/api\/platform\/(apply|rebuild|restart)/)
   assert.ok(prompt.includes('    "error":'))
 })
 
 test('a repair without a confirmed release provides no update dispatch instructions', () => {
   const prompt = buildPlatformUpdateRepairPrompt({ installed_release: 'a'.repeat(40) })
-  assert.match(prompt, /Diagnose only; do not Apply, Restart, or Rebuild/)
+  assert.match(prompt, /No exact release was confirmed.*Do not select one for the owner/)
   assert.doesNotMatch(prompt, /update-preview\?intent=|\/api\/platform\/(apply|rebuild)/)
 })
 

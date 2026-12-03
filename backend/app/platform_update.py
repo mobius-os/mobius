@@ -7613,19 +7613,42 @@ def _conflict_units_guidance(overlay: dict) -> str:
 _PLATFORM_RESOLVER_MESSAGE_KIND = "platform_update_resolver"
 
 
+def _update_chat_opening(db: Session, chat_id: str | None) -> dict:
+  if not chat_id:
+    return {}
+  from app import transcript_rows
+
+  opening = transcript_rows.at(db, chat_id, 0)
+  return opening if isinstance(opening, dict) and opening.get("role") == "user" else {}
+
+
+def is_generic_platform_repair_chat(db: Session, chat_id: str | None) -> bool:
+  """Recognize the generated Settings repair request, including older chats.
+
+  New repairs keep their restriction independently of transcript changes.
+  The recognized older opening only restricts; it cannot grant authority.
+  """
+  if not chat_id:
+    return False
+  from app import models
+  from app.update_chat import SETTINGS_UPDATE_REPAIR_KEY
+
+  settings = db.query(models.Chat.agent_settings_json).filter(models.Chat.id == chat_id).scalar()
+  if isinstance(settings, dict) and settings.get(SETTINGS_UPDATE_REPAIR_KEY) is True:
+    return True
+  content = _update_chat_opening(db, chat_id).get("content")
+  return isinstance(content, str) and content.removeprefix("/goal ").startswith(
+    "Help me resolve this Möbius update blocker while preserving my local work.\n"
+  )
+
+
 def is_platform_resolver_chat(db: Session, chat_id: str | None) -> bool:
   """Recognize the resolver lane, including chats started before it was tagged.
 
   The old generated opening can only narrow a caller's actions. It never
   grants authority; the prepared record must still prove the same chat.
   """
-  if not chat_id:
-    return False
-  from app import transcript_rows
-
-  opening = transcript_rows.at(db, chat_id, 0)
-  if not isinstance(opening, dict) or opening.get("role") != "user":
-    return False
+  opening = _update_chat_opening(db, chat_id)
   if opening.get("kind") == _PLATFORM_RESOLVER_MESSAGE_KIND:
     return True
   content = opening.get("content")

@@ -83,7 +83,7 @@ export default function useAgentRepair({
     return () => window.removeEventListener('pageshow', onPageShow)
   }, [cancel, fingerprint, readAttempt])
 
-  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, admission, onRepairReady } = {}) => {
+  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, settingsUpdateRepair = false, admission, onRepairReady } = {}) => {
     if (!mountedRef.current || !fingerprint || activeRunRef.current) {
       admission?.finish()
       return
@@ -123,6 +123,7 @@ export default function useAgentRepair({
         prompt,
         agent,
         archiveOnGoalComplete,
+        settingsUpdateRepair,
       })
       if (controller.signal.aborted) return
       const accepted = admission?.accept(result.chatId, fingerprint)

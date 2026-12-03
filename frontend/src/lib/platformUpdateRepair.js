@@ -101,15 +101,10 @@ export function buildPlatformUpdateRepairPrompt(evidence, selectedTarget = null)
     'Do not install image-dependent source separately. Keep source and system replacement as one reviewed operation until the replacement executor can prove the new source with the new environment.',
     'Local changes to image-owned files (`local_image_paths`) never block an update: they stay in the source, and the official image does not run them. Do not hold the update for them; after it finishes, restore what they did through a live install or the owning skill or app, or an upstream contribution.',
     'Implement a targeted non-destructive repair when supported by the evidence and test it. Ask before destructive migrations, host-authority changes or paid external operations. This is not permission to publish, push, or move to a newer release.',
-    ...(target ? [
-      'When the blocker is resolved, finish this same update yourself through the existing update controller. This request covers that exact update, including its container replacement.',
-      `Authorized release for update actions: ${target}. Every fresh review must return this exact target_sha before you Apply, Restart, or Rebuild.`,
-      'For a prepared or already-applied release, read `mapi \'/api/platform/update-preview?intent=finish\'`. Finish never offers a newer one, but it can describe a different prepared or installed release. Do not act on a different target_sha.',
-      'For an unapplied or rolled-back release, request a fresh Update review with `mapi \'/api/platform/update-preview?intent=update\'`. Use it only when its target_sha matches the authorized release and it is actionable. If no fresh review matches, stop and explain the mismatch; do not substitute the installed or newest release.',
-      'On a matching actionable review, if `activation.required_actions` includes `image_rebuild`, POST its `plan_id`, `current_sha`, `target_sha` and `image_digest` to `/api/platform/rebuild`. For a matching restart-only `operation: finish` preview, direct the owner to Restart to finish in Settings → Updates; do not POST it to Apply or offer a generic restart card. Only POST an ordinary reviewed source update (`operation: update`, with no outstanding external activation requirement) to `/api/platform/apply`. If `server_restart` remains, direct the owner to the matching action in Settings → Updates. Never use a plain restart in place of the rebuild. Confirm the same release after boot. Re-read a stale plan or an uncertain attempt; never retry it blindly.',
-    ] : [
-      'No exact release was confirmed when this repair was requested. Diagnose only; do not Apply, Restart, or Rebuild without the owner confirming a fresh, exact review.',
-    ]),
+    target ? `Release to diagnose: ${target}. This is context, not permission to finish any attempt at that release.`
+      : 'No exact release was confirmed when this repair was requested. Do not select one for the owner.',
+    'Keep diagnosis and non-destructive repairs in this chat. Do not Apply, Rebuild, or restart Möbius from this chat, finish a parked update, or substitute a generic restart card.',
+    'When the blocker is fixed, direct the owner to Settings → Updates to review the current attempt and confirm its Apply, Restart to finish, or Rebuild action. Do not promise that the original attempt is still current.',
     'If it still cannot be finished safely, explain the concrete remaining step.',
   ].join('\n\n')
 }

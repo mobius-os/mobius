@@ -88,7 +88,7 @@ export default function UpdateRepairAction({ preview, platform, observedPlatform
     } finally {
       if (!agent) admission?.finish()
     }
-    if (agent) await repair({ agent, archiveOnGoalComplete: true, onRepairReady, admission })
+    if (agent) await repair({ agent, archiveOnGoalComplete: true, settingsUpdateRepair: true, onRepairReady, admission })
   }
   const opening = repairActive || admissionPending
   return <>

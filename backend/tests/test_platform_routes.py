@@ -712,6 +712,55 @@ def _resolver_agent_headers(db, chat_id: str, opening: dict) -> dict[str, str]:
   return {"Authorization": f"Bearer {token}"}
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_generic_settings_repair_can_read_status_but_cannot_dispatch_update(
+  client, auth, db, monkeypatch, legacy,
+):
+  from app import auth as tokens, models
+
+  if legacy:
+    headers = _resolver_agent_headers(db, "legacy-repair", {
+      "content": "/goal Help me resolve this Möbius update blocker while preserving my local work.\n"
+                 "An older chat instruction might offer to finish this release.",
+    })
+  else:
+    created = client.post("/api/chats", headers=auth, json={
+      "recovery_request_id": "settings-repair-attempt",
+      "settings_update_repair": True,
+    })
+    assert created.is_success, created.text
+    chat_id = created.json()["id"]
+    cleared = client.patch(f"/api/chats/{chat_id}", headers=auth, json={"clear_agent_settings": True})
+    assert cleared.is_success, cleared.text
+    owner = db.query(models.Owner).filter_by(username="test").one()
+    token = tokens.create_access_token({"sub": "test", "agent_chat": chat_id}, token_epoch=owner.token_epoch)
+    headers = {"Authorization": f"Bearer {token}"}
+
+  def must_not_dispatch(*_args, **_kwargs):
+    pytest.fail("A generic repair must hand update dispatch back to Settings.")
+
+  for owner, name in [
+    (platform_update, "apply_platform_update"),
+    (platform_update, "finish_platform_overlay_update"),
+    (deployment_control, "request_reviewed_rebuild"),
+  ]:
+    monkeypatch.setattr(owner, name, must_not_dispatch)
+  monkeypatch.setattr("app.routes.platform.restart_this_worker", must_not_dispatch)
+  monkeypatch.setattr("app.routes.admin.restart_this_worker", must_not_dispatch)
+
+  assert client.get("/api/platform/update-progress", headers=headers).is_success
+  for path, body in [
+    ("/api/platform/apply", _REVIEWED_REBUILD),
+    ("/api/platform/rebuild", _REVIEWED_REBUILD),
+    ("/api/platform/overlay-finish", {"target_sha": "a" * 40}),
+    (f"/api/platform/restart?restart_episode={'a' * 64}", None),
+    ("/api/admin/restart", None),
+  ]:
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == 409, (path, response.text)
+    assert response.json()["detail"]["code"] == "confirm_update_in_settings"
+
+
 def test_overlay_finish_admission_uses_the_authenticated_resolver_chat(client, auth, db, monkeypatch):
   headers = _resolver_agent_headers(db, "resolver-agent", {"content": "Finish the bound update."})
 
