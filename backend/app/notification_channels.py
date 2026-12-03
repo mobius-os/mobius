@@ -308,19 +308,23 @@ def record_outcome(target: Target, message: Message, error: str | None) -> None:
       "last_error": error,
     }, synchronize_session=False)
     if current:
-      db.add(models.ChannelDelivery(
-        channel_id=target.id, source=message.kind,
-        title=_clip(message.title, 200) or "(untitled)", error=error,
-      ))
-      db.flush()
-      stale = [row_id for (row_id,) in db.query(models.ChannelDelivery.id).filter(
-        models.ChannelDelivery.channel_id == target.id,
-      ).order_by(models.ChannelDelivery.id.desc()).offset(ACTIVITY_KEPT)]
-      if stale:
-        db.query(models.ChannelDelivery).filter(
-          models.ChannelDelivery.id.in_(stale),
-        ).delete(synchronize_session=False)
+      _add_activity(db, target.id, message.kind, message.title, error)
     db.commit()
+
+
+def _add_activity(db: Session, channel_id: str, source: str, title: str, error: str | None) -> None:
+  """Add one activity entry, keeping only the latest ``ACTIVITY_KEPT``."""
+  db.add(models.ChannelDelivery(
+    channel_id=channel_id, source=source, title=_clip(title, 200) or "(untitled)", error=error,
+  ))
+  db.flush()
+  stale = [row_id for (row_id,) in db.query(models.ChannelDelivery.id).filter(
+    models.ChannelDelivery.channel_id == channel_id,
+  ).order_by(models.ChannelDelivery.id.desc()).offset(ACTIVITY_KEPT)]
+  if stale:
+    db.query(models.ChannelDelivery).filter(
+      models.ChannelDelivery.id.in_(stale),
+    ).delete(synchronize_session=False)
 
 
 def send_now(target: Target, message: Message) -> str | None:
@@ -416,7 +420,7 @@ def _deliver_count(channel_id: str, count: int, apps: AppFilter, unattributable:
   """Send one "N more" message; False once the channel is gone.
 
   A count is true only for the app choice its notifications were chosen
-  under. If that choice has changed, no number is sent; the channel's status
+  under. If that choice has changed, no number is sent; the channel's activity
   says how many weren't copied instead.
   """
   with SessionLocal() as db:
@@ -433,7 +437,7 @@ def _deliver_count(channel_id: str, count: int, apps: AppFilter, unattributable:
     "changed while they waited; they are in Möbius."
   ) if unattributable else None
   if not count:
-    _record_status(target, note)
+    _record_omission(target, unattributable, note)
     return True
   noun = "notification is" if count == 1 else "notifications are"
   summary = Message(
@@ -450,19 +454,26 @@ def _deliver_count(channel_id: str, count: int, apps: AppFilter, unattributable:
   return True
 
 
-def _record_status(target: Target, note: str | None) -> None:
-  """Show a note on the channel without a send time, unless its link changed."""
+def _record_omission(target: Target, count: int, note: str | None) -> None:
+  """Note copies that were not sent in the channel's activity, unless its link changed.
+
+  Nothing went to the service, so ``last_sent_at`` and ``last_error`` stay
+  as they were, and the next successful copy does not erase the note.
+  """
   if not note:
     return
   try:
     with SessionLocal() as db:
-      db.query(models.NotificationChannel).filter(
+      current = db.query(models.NotificationChannel.id).filter(
         models.NotificationChannel.id == target.id,
         models.NotificationChannel.url_encrypted == target.url_encrypted,
-      ).update({"last_error": _clip(note, 300)}, synchronize_session=False)
-      db.commit()
+      ).first()
+      if current:
+        noun = "notification" if count == 1 else "notifications"
+        _add_activity(db, target.id, "notification", f"{count} {noun} not copied", _clip(note, 300))
+        db.commit()
   except Exception:
-    logger.exception("notification channel %s: status not recorded", target.id[:8])
+    logger.exception("notification channel %s: omission not recorded", target.id[:8])
 
 
 def _count_overflow(queue: _ChannelQueue, apps: AppFilter) -> None:

@@ -154,6 +154,18 @@ def test_counts_and_waiting_copies_take_turns_under_sustained_overflow():
   assert kinds == ["count", "copy", "count"]
 
 
+_OMITTED = (
+  "4 notifications weren't copied here because the channel's settings changed "
+  "while they waited; they are in Möbius."
+)
+
+
+def _activity(client, auth, channel):
+  response = client.get(f"/api/channels/{channel['id']}/activity", headers=auth)
+  assert response.status_code == 200, response.text
+  return response.json()
+
+
 def test_a_count_under_a_changed_app_choice_is_reported_not_sent(client, auth, db, gate):
   channel = _add(client, auth, SLACK, app_ids=[1])
   gate.held.add(SLACK)
@@ -169,12 +181,54 @@ def test_a_count_under_a_changed_app_choice_is_reported_not_sent(client, auth, d
   # Only the first copy went; the waiting ones no longer match, and no number
   # that might count another app's notifications is sent.
   assert len(gate.to(SLACK)) == 1
+  assert _OMITTED in [item["error"] for item in _activity(client, auth, channel)]
+
+
+def test_an_omitted_count_stays_in_activity_after_a_later_successful_copy(client, auth, db, gate):
+  channel = _add(client, auth, SLACK, app_ids=[1])
+  gate.held.add(SLACK)
+  selected = _selected(db)
+  channels.send_later(selected, _message(0))
+  assert gate.entered.wait(5)
+  for n in range(1, 15):
+    channels.send_later(selected, _message(n))
+  # Any change to the app choice, even a wider one, means the count is not sent.
+  assert client.patch(
+    f"/api/channels/{channel['id']}", headers=auth, json={"app_ids": [1, 2]},
+  ).status_code == 200
+  gate.release.set()
+  _drain()
+
+  texts = [payload["text"] for payload in gate.to(SLACK)]
+  assert len(texts) == 1 + channels._WAITING_PER_CHANNEL
+  assert not any("more notification" in text for text in texts)
   db.expire_all()
   row = db.get(models.NotificationChannel, channel["id"])
-  assert row.last_error == (
-    "4 notifications weren't copied here because the channel's settings changed "
-    "while they waited; they are in Möbius."
-  )
+  sent_at = row.last_sent_at
+  assert row.last_error is None  # the note is activity, not a failed send
+  omission = [item for item in _activity(client, auth, channel) if item["error"] == _OMITTED]
+  assert [item["title"] for item in omission] == ["4 notifications not copied"]
+
+  gate.held.clear()
+  channels.send_later(_selected(db), _message(99))
+  _drain()
+  assert gate.to(SLACK)[-1]["text"].startswith("*Notification 99*")
+  db.expire_all()
+  row = db.get(models.NotificationChannel, channel["id"])
+  assert row.last_error is None and row.last_sent_at >= sent_at
+  activity = _activity(client, auth, channel)
+  assert activity[0]["title"] == "Notification 99" and activity[0]["error"] is None
+  assert _OMITTED in [item["error"] for item in activity]
+
+
+def test_omission_notes_stay_within_the_activity_limit(client, auth, db, gate):
+  channel = _add(client, auth, SLACK)
+  target = channels.Target.of(db.get(models.NotificationChannel, channel["id"]))
+  for _ in range(channels.ACTIVITY_KEPT + 5):
+    channels._record_omission(target, 4, _OMITTED)
+  assert db.query(models.ChannelDelivery).filter(
+    models.ChannelDelivery.channel_id == channel["id"],
+  ).count() == channels.ACTIVITY_KEPT
 
 
 def test_no_count_goes_to_a_channel_that_stopped_copying(client, auth, db, gate):
