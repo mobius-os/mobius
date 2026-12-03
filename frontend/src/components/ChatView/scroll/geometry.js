@@ -406,12 +406,10 @@ export function modeForInlineEditorReveal({
   // keyboard-driven viewport changes do not supply a pre-keystroke position.
   if (Number.isFinite(beforeTypingScrollTop) && beforeTypingScrollTop <= maxScrollTop) {
     const shift = (scrollEl.scrollTop - beforeTypingScrollTop) * space.zoom
+    // Hold the field itself there, not the topmost row: a row above it that
+    // grows later must not push the field the owner is typing in.
     if (rect.top + shift >= topLimit && rect.bottom + shift <= bottomLimit) {
-      return _anchorModeForRow(
-        scrollEl,
-        _topmostVisibleMsg(scrollEl, beforeTypingScrollTop),
-        beforeTypingScrollTop,
-      )
+      return _editorHoldAt(scrollEl, editor, beforeTypingScrollTop, { ownField: true })
     }
   }
 
@@ -438,9 +436,11 @@ export function modeForInlineEditorReveal({
 /** The hold for a focused editor's view at `targetScrollTop`: on its entry
  * when it is in a row of entries (the owner-requests block), so a reply
  * streamed above the block after the keyboard opened does not push it down;
- * otherwise on the topmost row in view. */
-function _editorHoldAt(scrollEl, editor, targetScrollTop) {
+ * with `ownField`, on the field's own keyed card (or the field) wherever it
+ * is; otherwise on the topmost row in view. */
+function _editorHoldAt(scrollEl, editor, targetScrollTop, { ownField = false } = {}) {
   const entry = editor?.closest?.('[data-anchor-entries] [data-scroll-anchor-key]')
+    || (ownField ? editor?.closest?.('[data-scroll-anchor-key]') || editor : null)
   const mode = entry && scrollEl.contains?.(entry) ? anchorModeForElement(scrollEl, entry) : null
   if (mode) {
     const shift = scrollEl.scrollTop - targetScrollTop

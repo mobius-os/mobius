@@ -1261,6 +1261,126 @@ test('a focused inline editor keeps one current owner across keyboard and growth
   }
 })
 
+test('a caret nudge in a lower answer holds that answer when a row above it grows', () => {
+  const scrollListeners = new Map()
+  const frames = []
+  const observers = []
+  const restoreBrowser = installBrowserEnvironment({ observers, frames })
+
+  let scroll
+  let aboveHeight = 300
+  const placed = (fields, layoutTop) => fakeElement({
+    ...fields,
+    get offsetTop() { return layoutTop() },
+    getBoundingClientRect() {
+      const top = layoutTop() - scroll.scrollTop
+      return { top, bottom: top + this.offsetHeight, height: this.offsetHeight }
+    },
+  })
+  const list = fakeElement({ offsetHeight: 1000 })
+  // A is the topmost row in view; B below it holds the answer being typed.
+  const rowA = placed({ dataset: { key: 'assistant-a' }, get offsetHeight() { return aboveHeight } }, () => 0)
+  const rowB = placed({ dataset: { key: 'assistant-b' }, offsetHeight: 400 }, () => aboveHeight)
+  const card = placed({
+    dataset: { scrollAnchorKey: 'draft-b', questionId: 'q-b' }, offsetHeight: 200,
+  }, () => aboveHeight + 100)
+  const editor = placed({
+    dataset: { chatInlineEditor: 'question-answer' }, offsetHeight: 38,
+  }, () => aboveHeight + 150)
+  for (const row of [rowA, rowB]) row.parentElement = list
+  rowB.children = [card]
+  card.parentElement = rowB
+  card.children = [editor]
+  editor.parentElement = card
+  rowB.querySelectorAll = selector => (selector === '[data-scroll-anchor-key]' ? [card] : [])
+  const closest = chain => selector => chain.find(([match]) => selector === match)?.[1] ?? null
+  editor.closest = closest([
+    ['[data-scroll-anchor-key]', card], ['[data-question-id]', card], ['.chat__msg[data-key]', rowB],
+  ])
+  card.closest = closest([['[data-scroll-anchor-key]', card], ['.chat__msg[data-key]', rowB]])
+  const lastUser = fakeElement({ dataset: { cid: 'user-1', key: 'user-1' } })
+  scroll = fakeElement({
+    scrollTop: 100,
+    clientHeight: 500,
+    get scrollHeight() { return aboveHeight + 900 },
+    getBoundingClientRect() { return { top: 0, bottom: 500, height: 500 } },
+    addEventListener(type, listener) { scrollListeners.set(type, listener) },
+    removeEventListener(type, listener) {
+      if (scrollListeners.get(type) === listener) scrollListeners.delete(type)
+    },
+    querySelector(selector) {
+      if (selector === '.chat__list') return list
+      if (selector.includes('data-key="assistant-a"')) return rowA
+      if (selector.includes('data-key="assistant-b"')) return rowB
+      if (selector.includes('data-cid="user-1"')) return lastUser
+      return null
+    },
+    querySelectorAll(selector) {
+      if (selector === '.chat__msg[data-key]') return [rowA, rowB]
+      if (selector === '.chat__msg--user[data-cid]') return [lastUser]
+      return []
+    },
+    contains(node) { return [rowA, rowB, card, editor].includes(node) },
+  })
+  scroll.parentElement = fakeElement()
+  const messages = [
+    { role: 'user', cid: 'user-1', content: 'Question' },
+    { role: 'assistant', cid: 'assistant-a', content: 'Earlier' },
+    { role: 'assistant', cid: 'assistant-b', content: '' },
+  ]
+  const flushFrames = () => {
+    while (frames.length) frames.shift()()
+  }
+
+  try {
+    const hook = renderHook(useScrollMode, {
+      chatId: 'caret-nudge-editor-hold',
+      scrollRef: { current: scroll },
+      spacerRef: { current: fakeElement() },
+      lastUserMsgRef: { current: lastUser },
+      chatRef: { current: fakeElement() },
+      footRef: { current: fakeElement({
+        offsetHeight: 70,
+        getBoundingClientRect() { return { top: scroll.clientHeight - 70, bottom: scroll.clientHeight } },
+      }) },
+      messages,
+      messagesRef: { current: messages },
+      initialEntryPhase: 'ready',
+      hasTranscript: true,
+      ownsReadingPosition: true,
+    })
+    // The reader scrolls up from the tail so that A is the topmost row.
+    scrollListeners.get('pointerdown')({
+      type: 'pointerdown', pointerType: 'mouse', button: 0, target: scroll,
+    })
+    scroll.scrollTop = 100
+    scrollListeners.get('scroll')()
+    scrollListeners.get('pointerup')?.({ type: 'pointerup', pointerType: 'mouse', target: scroll })
+    flushFrames()
+    assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT')
+    assert.equal(scroll.scrollTop, 100)
+
+    globalThis.document.activeElement = editor
+    scrollListeners.get('focusin')({ target: editor })
+    const editorTop = editor.getBoundingClientRect().top
+
+    scrollListeners.get('beforeinput')({ target: editor })
+    scroll.scrollTop = 120 // A native caret nudge on a keystroke.
+    scrollListeners.get('input')({ target: editor })
+    flushFrames()
+    assert.equal(editor.getBoundingClientRect().top, editorTop,
+      'the still-visible field keeps its pre-keystroke place')
+
+    aboveHeight = 400 // Row A grows after the keystroke.
+    observers[0].callback()
+    assert.equal(editor.getBoundingClientRect().top, editorTop,
+      'growth above the field does not push the answer being typed')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
 test('visible FOLLOW_BOTTOM survives repeated Markdown-sized content growth', () => {
   const observers = []
   const restoreBrowser = installBrowserEnvironment({ observers })
