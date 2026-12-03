@@ -1190,16 +1190,23 @@ class UpdatePending(_Command):
   """Replace one queued message's text without changing its identity.
 
   The stable `cid`, ordering `ts`, attachments, and queue position stay
-  untouched. A non-owner rewrite drops direct-owner authority. Returns
-  `{"updated", "pending"}`; `updated` is False when a
-  racing promotion or cancellation already pulled the row from the queue, so
-  the caller can tell a real edit from a no-op instead of assuming success.
+  untouched. The latest editor decides the row's provenance, as if it had
+  queued the text itself. Returns `{"updated", "pending"}`; `updated` is
+  False when a racing promotion or cancellation already pulled the row from
+  the queue, so the caller can tell a real edit from a no-op instead of
+  assuming success. `refused` is True when a non-owner may not edit the row.
   """
 
   chat_id: str = ""
   run_token: str = ""
   cid: str = ""
   content: str = ""
+  # Whether the editor is direct owner input; any other editor's text loses
+  # the row's owner-input proof and becomes an agent's row.
+  owner_input: bool = False
+  # The guest grant a browser guest's own send would stamp; a non-owner may
+  # only rewrite a row carrying exactly this grant (None: no guest's row).
+  browser_grant_id: str | None = None
 
 
 @dataclass
@@ -6263,7 +6270,9 @@ class ChatWriterActor:
     mirroring `_cancel_pending`. `updated` is False only when a racing promote
     or cancel already removed the row, so the caller can distinguish a real
     edit from a message that has already left the queue. A non-owner editor
-    cannot carry the original owner's steering authority onto rewritten text.
+    cannot carry the original owner's steering authority onto rewritten text,
+    and cannot rewrite a row a Stop held for the owner or another sender's
+    guest row: neither has a provenance that editor's own send could produce.
     """
     from datetime import UTC, datetime
 
@@ -6278,11 +6287,30 @@ class ChatWriterActor:
     next_pending = []
     for message in pending:
       if not updated and cid_of(message) == cmd.cid:
+        if not cmd.owner_input and (
+          message.get("held")
+          or message.get("_browser_grant_id") != cmd.browser_grant_id
+        ):
+          return {
+            "updated": False, "refused": True, "pending": pending,
+            "pending_revision": chat.pending_revision,
+          }
         updated = True
         if message.get("content") == cmd.content:
           next_pending.append(message)
         else:
-          next_pending.append({**message, "content": cmd.content})
+          replacement = {**message, "content": cmd.content}
+          # Same provenance AppendPending gives a row this editor queues.
+          if cmd.owner_input:
+            replacement.pop("_agent_input", None)
+            replacement["_owner_input_at"] = datetime.now(UTC).isoformat()
+          else:
+            replacement.pop("_owner_input_at", None)
+            if (replacement.get("_initiated_by_app_id") is None
+                and replacement.get("_browser_grant_id") is None
+                and not replacement.get("hidden")):
+              replacement["_agent_input"] = True
+          next_pending.append(replacement)
           changed = True
       else:
         next_pending.append(message)
