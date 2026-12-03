@@ -830,6 +830,8 @@ export default function ChatInputBar({
       {!attachmentsDisabled && (
         <input
           type="file"
+          data-attach="composer"
+          aria-label="Attach files to message"
           multiple
           ref={fileInputRef}
           onChange={handleFileSelect}
