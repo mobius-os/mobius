@@ -104,6 +104,27 @@ def test_a_reused_scope_never_answers_with_different_access(
   assert wider.json()["detail"]["code"] == "access_mismatch"
 
 
+def test_a_scope_stays_usable_after_its_app_is_narrowed(
+  client, owner_token, db, monkeypatch
+):
+  app_id, token = _make_app(client, owner_token, "slack-narrowed")
+  _accept_first_turns(monkeypatch)
+  stored = {"scope": "edit", "allow_tools": ["web"]}
+  assert _start(client, token, "slack:T1:C1:5.0", agent_access=stored).status_code == 200
+  app = db.get(models.App, app_id)
+  app.capability_contract = {**(app.capability_contract or {}), **_contract("read", "web")}
+  db.commit()
+  # The same access still reuses the chat; every run is intersected with the
+  # app's current (narrower) role anyway.
+  again = _start(client, token, "slack:T1:C1:5.0", agent_access=stored)
+  assert again.status_code == 200, again.text
+  assert again.json()["outcome"] == "reused"
+  other = _start(client, token, "slack:T1:C1:5.0",
+                 agent_access={"scope": "tools", "allow_tools": ["web"]})
+  assert other.status_code == 409
+  assert other.json()["detail"]["code"] == "access_mismatch"
+
+
 def _key_on_chat(db, app, chat, role, *tools):
   owner = db.query(models.Owner).first()
   run = models.ChatRun(id=str(uuid.uuid4()), root_run_id="r", chat_id=chat.id,

@@ -4123,7 +4123,20 @@ def _require_same_access(
 ) -> None:
   """A reused scope keeps the access its chat was created with, so a start
   asking for different access is refused rather than silently answered by a
-  chat that reaches more (or less) than the app asked for."""
+  chat that reaches more (or less) than the app asked for.
+
+  The same access is compared before it is checked against the app's current
+  role: an app narrowed since the chat was created can still reuse its scope,
+  because every run is intersected with the app's current role anyway."""
+  from app.agent_roles import normalize_chat_access
+  try:
+    same = chat.agent_access == (
+      None if requested is None else normalize_chat_access(requested)
+    )
+  except ValueError:
+    same = False
+  if same:
+    return
   if chat.agent_access != _app_chat_access(requested, app_id, db):
     raise HTTPException(status_code=409, detail={
       "code": "access_mismatch",
