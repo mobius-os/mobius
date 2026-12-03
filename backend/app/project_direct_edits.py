@@ -16,7 +16,24 @@ looked the same on two scans in a row (a file being written settles first).
 A scan and its record happen under the project's source lock. Every other
 writer writes and records its change under that same lock, so a scan never
 mistakes their edits for direct ones: by the time it runs they are in the
-change log, and only revisions the log does not hold are recorded.
+change log, and only changes the log does not account for are recorded. A
+move or a folder delete is recorded once, under the path it names, so the
+log accounts for a path that is gone when its latest change moved it (or a
+folder holding it) away or deleted a folder holding it, and for a file that
+appeared when it was moved there with the content it had before.
+
+What counts as the project's files is ``project_scan``'s rule, read afresh
+each scan, the project's ``.gitignore`` included: a file that is ignored (or
+grows past the size limit) simply stops being followed, and nothing it does
+is recorded. Only a file the scan observed gone (``Scan.gone``) is recorded
+as deleted: a missing or unreadable folder, or a file the scan could not
+read, is unknown, never deleted. A partial scan (over the tracked-file cap)
+records nothing, and says so once in the log.
+
+The watch's memory of the files (``known``) moves on only for changes that
+were recorded (or that the log already held), after they are committed, so
+a failed record is retried rather than lost. A burst over
+``MAX_CHANGES_PER_SCAN`` is recorded in successive scans straight away.
 
 This is detection, not enforcement. A direct write that replaced the lines of
 someone else's accepted edit is recorded as a clash (the person is told and
@@ -49,9 +66,8 @@ BURST_MAX_MS = 1000
 WATCH_STOP_CHECK_MS = 300
 MAX_CHANGES_PER_SCAN = 200
 SHARED_PROJECTS_CHECK_S = 60.0
-# The owner's .gitignore is not applied: collaborators' views and copies
-# filter by their own rules.
-_NO_IGNORES = project_scan.IgnoreRules()
+# After a failed scan, how long the event watcher waits before trying again.
+RETRY_S = SCAN_S
 
 DIRECT_ACTOR = "owner"
 DIRECT_NAME = "Owner (direct edit)"
@@ -66,15 +82,59 @@ class _Watch:
   # The project's files as last accounted for, and changes seen once.
   known: dict[str, str] = field(default_factory=dict)
   seen: dict[str, str | None] = field(default_factory=dict)
+  # Changes found but not yet accounted for (a burst cut at the cap, or a
+  # record that failed): scanned again without waiting for a file event.
+  behind: bool = False
+  retry_at: float = 0.0
+  # Whether the last scan accounted for anything, so catching up stops
+  # when a pass makes no progress.
+  progressed: bool = False
+  # Whether the last scan was partial, so that is logged once, not each scan.
+  partial: bool = False
+  # Whether ``known`` holds a usable scan yet. Until then the first usable
+  # scan is the starting point: the files already there are nobody's edit.
+  baseline: bool = False
   task: asyncio.Task | None = None
 
 
 _watches: dict[str, _Watch] = {}
 
 
-def _scan(watch: _Watch) -> dict[str, str] | None:
-  result = project_scan.scan(watch.root, _NO_IGNORES, watch.cache)
-  return result.files if result.complete else None
+@dataclass
+class _Observed:
+  """One usable scan of the project's files, and the rules it used."""
+  files: dict[str, str]
+  scan: project_scan.Scan
+  rules: project_scan.IgnoreRules
+
+  def gone(self, path: str) -> bool:
+    """Observed deleted, not merely ignored now or too big to follow."""
+    return (
+      self.scan.gone(path) and path not in self.scan.oversized
+      and project_scan.included(path, self.rules)
+    )
+
+
+def _scan(watch: _Watch) -> _Observed | None:
+  """The project's files now, or None when this scan says nothing about
+  deletions: the folder is missing or unreadable, or the scan is partial."""
+  try:
+    rules = project_scan.IgnoreRules.for_root(watch.root)
+  except OSError:
+    return None  # an unreadable .gitignore: which files count is unknown
+  result = project_scan.scan(watch.root, rules, watch.cache)
+  if "" in result.unread:
+    return None  # the folder itself is missing or unreadable: nothing is known
+  if not result.complete:
+    if not watch.partial:
+      log.warning(
+        "project %s has over %s files; its direct edits are not recorded until it has fewer",
+        watch.project_id, project_scan.MAX_TRACKED_FILES,
+      )
+    watch.partial = True
+    return None
+  watch.partial = False
+  return _Observed(result.files, result, rules)
 
 
 def _latest(db, project_id: str, path: str) -> models.ProjectChange | None:
@@ -83,19 +143,53 @@ def _latest(db, project_id: str, path: str) -> models.ProjectChange | None:
   ).order_by(models.ProjectChange.id.desc()).first()
 
 
+def _ancestry(path: str) -> list[str]:
+  """``path`` and every folder holding it: ``a/b/c`` -> ``a``, ``a/b``, ``a/b/c``."""
+  parts = path.split("/")
+  return ["/".join(parts[:depth]) for depth in range(1, len(parts) + 1)]
+
+
+def _accounted(db, watch: _Watch, path: str, revision: str | None) -> bool:
+  """Whether the change log already holds this change to ``path`` (now at
+  ``revision``, or gone when None), including a move or a folder delete
+  recorded under another path."""
+  ancestry = _ancestry(path)
+  latest = db.query(models.ProjectChange).filter(
+    models.ProjectChange.project_id == watch.project_id,
+    models.ProjectChange.path.in_(ancestry) | models.ProjectChange.prior_path.in_(ancestry),
+  ).order_by(models.ProjectChange.id.desc()).first()
+  if latest is None:
+    return False
+  if revision is None:
+    # Gone: deleted, a folder holding it deleted, or moved (with a folder) away.
+    return (
+      (latest.kind == "path_deleted" and latest.path in ancestry)
+      or (latest.kind == "path_moved" and latest.prior_path in ancestry)
+    )
+  if latest.path == path and latest.revision == revision:
+    return True
+  if latest.kind == "path_moved" and latest.path in ancestry and latest.prior_path:
+    # Moved here (with a folder): the content it had at its old path.
+    return watch.known.get(latest.prior_path + path[len(latest.path):]) == revision
+  return False
+
+
 def _agreed_versions(project_id: str) -> dict[str, str]:
   from app import live_copy_sync
   return live_copy_sync._bases(project_id)
 
 
 def _record(
-  watch: _Watch, changes: dict[str, str | None], prior: dict[str, str | None],
-) -> list[int]:
-  """Record the direct edits the change log does not already hold, keeping
-  each version, and any edit of someone else's they replaced; returns the
-  recorded change ids. The caller holds the project's source lock."""
+  watch: _Watch, changes: dict[str, str | None],
+) -> tuple[list[int], dict[str, str | None]]:
+  """Record the direct edits the change log does not already account for,
+  keeping each version, and any edit of someone else's they replaced.
+  Returns the recorded change ids and every change now accounted for (at the
+  revision it was accounted at), for the caller to remember once this
+  returns. The caller holds the project's source lock."""
   from app.project_activity import append_project_change
   clashes: list[dict] = []
+  handled: dict[str, str | None] = {}
   # On a live copy the sync writes what it pulls, then records the version
   # both sides agreed on at once and the pulled change at the end of its
   # pass: a file at its agreed version (or gone with none) is the sync's.
@@ -104,22 +198,22 @@ def _record(
     rows = []
     for path, revision in sorted(changes.items()):
       if agreed is not None and agreed.get(path) == revision:
+        handled[path] = revision
         continue
-      previous = _latest(db, watch.project_id, path)
-      if previous is not None and (
-        (revision is None and previous.kind == "path_deleted")
-        or (revision is not None and previous.revision == revision)
-      ):
+      if _accounted(db, watch, path, revision):
+        handled[path] = revision
         continue  # a write path already recorded it
+      previous = _latest(db, watch.project_id, path)
       if revision is not None:
         # What the file holds now is the truth; keep exactly that.
         revision = project_versions.keep_file(watch.project_id, watch.root / path)
         if revision is None:
           continue  # gone again already: the next scan records that
+      handled[path] = revision
       row = append_project_change(
         db, project_id=watch.project_id,
         kind="path_deleted" if revision is None else "file_saved", path=path,
-        revision=revision, base_revision=prior.get(path),
+        revision=revision, base_revision=watch.known.get(path),
         actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME,
       )
       rows.append(row)
@@ -135,7 +229,7 @@ def _record(
     ids = [row.id for row in rows]
   for clash in clashes:
     edit_clashes.record_clash(**clash)
-  return ids
+  return ids, handled
 
 
 def _replaced_edit(
@@ -203,40 +297,69 @@ async def scan_once(watch: _Watch, *, quiet: bool = False) -> int:
   ``quiet`` means the files just went quiet after a burst of file events, so
   every change found is settled; otherwise a change must look the same on two
   scans in a row."""
+  watch.progressed = False
   async with fs_locks.source_dir_lock(str(watch.root)):
-    files = await settled.run_settled(_scan, watch)
-    if files is None:
-      return 0  # a partial scan never implies a deletion
+    observed = await settled.run_settled(_scan, watch)
+    if observed is None:
+      watch.behind = False
+      return 0  # nothing is known, so nothing is recorded (least of all a deletion)
+    files = observed.files
+    if not watch.baseline:
+      watch.known, watch.baseline = dict(files), True
+      watch.behind = False
+      return 0
     current: dict[str, str | None] = {
       path: revision for path, revision in files.items() if watch.known.get(path) != revision
     }
-    current.update({path: None for path in watch.known if path not in files})
+    for path in [path for path in watch.known if path not in files]:
+      if observed.gone(path):
+        current[path] = None
+      elif not observed.scan.unknown(path):
+        watch.known.pop(path, None)  # no longer a project file: followed no more
     ready = current if quiet else {
       path: revision for path, revision in current.items() if watch.seen.get(path, "") == revision
     }
-    watch.seen = {path: revision for path, revision in current.items() if path not in ready}
+    # Until accounted for, every change counts as seen: a cut or failed
+    # batch is ready on the next scan.
+    watch.seen = dict(current)
     if not ready:
+      watch.behind = False
       return 0
     batch = dict(sorted(ready.items())[:MAX_CHANGES_PER_SCAN])
-    prior = {path: watch.known.get(path) for path in batch}
-    for path, revision in batch.items():
+    watch.behind = True
+    ids, handled = await settled.run_settled(_record, watch, batch)
+    for path, revision in handled.items():
+      watch.seen.pop(path, None)
       if revision is None:
         watch.known.pop(path, None)
       else:
         watch.known[path] = revision
-    ids = await settled.run_settled(_record, watch, batch, prior)
-  if ids and watch.live_copy:
-    from app import live_copy_sync
-    live_copy_sync.nudge(watch.project_id)
+    watch.progressed = bool(handled)
+    watch.behind = len(ready) > len(handled)
+  if ids:
+    # The owner's open views follow these broadcasts; live copies the feed.
+    from app.routes.projects import _publish_change_rows
+    with SessionLocal() as db:
+      _publish_change_rows(db, watch.project_id, ids)
+    if watch.live_copy:
+      from app import live_copy_sync
+      live_copy_sync.nudge(watch.project_id)
   return len(ids)
 
 
 async def _scan_logged(watch: _Watch, *, quiet: bool) -> None:
+  """Scan until the watch has caught up or a pass makes no progress; a scan
+  that fails is tried again after ``RETRY_S``."""
   try:
-    await scan_once(watch, quiet=quiet)
+    while True:
+      await scan_once(watch, quiet=quiet)
+      if not watch.behind or not watch.progressed:
+        return
   except asyncio.CancelledError:
     raise
   except Exception:
+    watch.behind = True
+    watch.retry_at = asyncio.get_running_loop().time() + RETRY_S
     log.exception("could not scan project %s for direct edits", watch.project_id)
 
 
@@ -254,7 +377,8 @@ async def _follow_file_events(watch: _Watch) -> None:
       watch.root, stop_event=stop, debounce=BURST_MAX_MS, step=QUIET_MS,
       rust_timeout=WATCH_STOP_CHECK_MS, yield_on_timeout=True,
     ):
-      if events or not caught_up:
+      retry = watch.behind and asyncio.get_running_loop().time() >= watch.retry_at
+      if events or not caught_up or retry:
         caught_up = True
         await _scan_logged(watch, quiet=True)
   finally:
@@ -275,10 +399,18 @@ async def _keep_scanning(watch: _Watch) -> None:
     await _scan_logged(watch, quiet=False)
 
 
+def take_baseline(watch: _Watch) -> None:
+  """Start from the files there now, when a usable scan shows them; else
+  the first usable scan does."""
+  observed = _scan(watch)
+  if observed is not None:
+    watch.known, watch.baseline = dict(observed.files), True
+
+
 async def watch_project(project_id: str, root: Path, is_copy: bool) -> _Watch:
   """Start following one shared project's folder."""
   watch = _watches[project_id] = _Watch(project_id, root, is_copy)
-  watch.known = dict(await asyncio.to_thread(_scan, watch) or {})
+  await asyncio.to_thread(take_baseline, watch)
   watch.task = asyncio.get_running_loop().create_task(
     _keep_scanning(watch), name=f"project-direct-edits-{project_id}",
   )
