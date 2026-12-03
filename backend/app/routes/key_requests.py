@@ -79,6 +79,16 @@ async def request_key(
   ask = body.model_dump(exclude={"message"}, exclude_none=True)
 
   answer = await agent_asks(ask, principal)
+  if (answer.get("status") == "granted"
+      and await key_request_cards.locked_now(answer.get("key") or ask["key"])):
+    # Platform-authored Unlock card: the owner enters the vault password on
+    # the card, never into the agent's request or its answer transcript.
+    receipt = await _save_key_card(
+      chat_id, key_request_cards.unlock_card_payload(
+        answer.get("key") or ask["key"], ask.get("reason") or "", ask.get("sites") or [],
+      ), principal, db, closing_message=body.message,
+    )
+    return {**receipt, "answer": {**answer, "status": "locked"}}
   if not key_request_cards.needs_owner(answer):
     return {"state": "answered_without_card", "answer": answer}
   waiting = await key_request_cards.waiting_elsewhere(answer, chat_id)
