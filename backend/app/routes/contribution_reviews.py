@@ -1737,10 +1737,9 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     if claim["state"] in {"completed", "held_by_peer"}:
       return claim
     normalized["acquisition"] = claim["acquisition_id"]
-    from app.timeutil import now_naive_utc
     row = models.OwnerInputRequest(id=str(uuid.uuid4()), chat_id=principal.chat_id,
       goal_id=claim["owner_goal_id"], created_by_run_id=principal.run_id,
-      last_asked_run_id=principal.run_id, last_asked_at=now_naive_utc(), key=key, revision=1,
+      key=key, revision=1,
       spec_json=normalized, blocks_json={}, status="open")
     db.add(row)
     db.commit()
