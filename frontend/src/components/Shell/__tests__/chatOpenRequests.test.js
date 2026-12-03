@@ -7,6 +7,7 @@ import { createServer as createViteServer } from 'vite'
 import { mkdtemp, rm, access, constants } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import * as paneModel from '../paneModel.js'
 
 const root = resolve(import.meta.dirname, '../../../..')
 const FIXTURE = '/src/components/Shell/__tests__/chatOpen.fixture.jsx'
@@ -54,11 +55,12 @@ async function setup() {
 // The viewport is the narrow phone where the slow open was measured. Playwright
 // keeps the page focused, so window focus (a real reconciliation trigger) never
 // fires at a load-dependent moment inside a measured window.
-async function freshVisit(path) {
+async function freshVisit(path, { desktop = false, init } = {}) {
   await context?.close()
-  context = await browser.newContext({
-    viewport: { width: 426, height: 900 }, deviceScaleFactor: 1, isMobile: true,
-  })
+  context = await browser.newContext(desktop
+    ? { viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1 }
+    : { viewport: { width: 426, height: 900 }, deviceScaleFactor: 1, isMobile: true })
+  if (init) await context.addInitScript(...init)
   page = await context.newPage()
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
   await page.goto(`${origin}${path}`)
@@ -158,4 +160,46 @@ test('a drawer tap reads the chat it opens once', { skip }, async () => {
   assert.equal(count(requests, '/api/chats'), 0, 'opening a chat does not re-read the chat list')
   assert.deepEqual(requests.filter(request => request.includes('/chats/target')), [],
     'the chat left behind does not refresh')
+})
+
+// Two Builder panes, both chats running. Focusing the sibling's pane keeps the
+// other pane's ChatView mounted but hidden: that retained owner must hold no
+// stream, even through a network wake, while the painted sibling keeps one.
+test('a hidden pane stays detached through a wake its painted sibling reconnects on', { skip }, async () => {
+  const seeded = paneModel.moveTab(paneModel.setViewMode(paneModel.seedFromFlatTabs([
+    { kind: 'chat', id: 'target' }, { kind: 'chat', id: 'other' },
+  ]), 'panes'), 'chat:other', { root: true, edge: 'right' })
+  const siblingPane = Object.values(seeded.panes).find(pane => pane.activeTabKey === 'chat:other').id
+  const workspace = paneModel.serializeWorkspace(paneModel.focusPane(seeded, siblingPane))
+  await freshVisit('/shell/?live=target,other', { desktop: true, init: [
+    ([key, value]) => localStorage.setItem(key, value), [paneModel.STORAGE_KEY, workspace],
+  ] })
+  const streams = () => evaluate('window.chatOpen.streams()')
+  const text = (chatId, content) => `[...document.querySelectorAll('[data-chat-surface="painted"][data-chat-id="${chatId}"]')]
+    .some(surface => surface.textContent.includes(${JSON.stringify(content)}))`
+  await until(`${text('target', 'target attachment 1')} && ${text('other', 'other attachment 1')}`)
+
+  await page.locator(`[data-pane-strip="${siblingPane}"]`).getByRole('button', { name: 'Focus pane' }).click()
+  await until(`!${painted('target')} && window.chatOpen.streams().target.open === 0`)
+  const parked = await streams()
+  assert.equal(parked.other.open, 1)
+
+  // offline marks every socket stale, so online makes each runtime owner
+  // reattach synchronously. The sibling painting its next attachment is the
+  // wake's completion: the hidden owner would have requested before then.
+  await evaluate(`window.dispatchEvent(new Event('offline')); window.dispatchEvent(new Event('online'))`)
+  await until(text('other', `other attachment ${parked.other.requests + 1}`))
+  const woken = await streams()
+  assert.equal(woken.target.requests, parked.target.requests, 'the hidden pane does not reattach on wake')
+  assert.equal(woken.target.open, 0)
+  assert.equal(woken.other.requests, parked.other.requests + 1, 'the painted sibling reattaches once')
+  assert.equal(woken.other.open, 1, 'the painted sibling stays connected')
+
+  // Revealing the pane reattaches it, and it paints the newer catch-up.
+  await page.getByRole('button', { name: 'Show all panes' }).click()
+  await until(text('target', `target attachment ${parked.target.requests + 1}`))
+  assert.deepEqual(await streams(), {
+    target: { requests: parked.target.requests + 1, open: 1 },
+    other: { requests: parked.other.requests + 1, open: 1 },
+  })
 })

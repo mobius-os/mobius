@@ -1,6 +1,8 @@
 // The real App over an in-page fake backend. Records every /api request so a
 // test can pin which reads opening a chat costs. `?skew=<ms>` runs the clock
 // ahead, so everything the previous visit persisted is past its staleTime.
+// `?live=<id>,<id>` marks chats running: each stream attachment stays open and
+// paints a snapshot naming its ordinal, and window.chatOpen.streams counts them.
 const json = (value, status = 200) => new Response(JSON.stringify(value), {
   status, headers: { 'Content-Type': 'application/json' },
 })
@@ -10,11 +12,12 @@ if (skewMs) {
   Date.now = () => nativeNow() + skewMs
 }
 
+const live = new Set((new URLSearchParams(location.search).get('live') || '').split(',').filter(Boolean))
 const now = Date.now()
 const iso = offset => new Date(now - offset).toISOString()
 const chatRow = (id, offset) => ({
   id, title: `Chat ${id}`, created_at: iso(offset + 1000), updated_at: iso(offset),
-  running: false, has_messages: true, provider: 'claude', model: null,
+  running: live.has(id), has_messages: true, provider: 'claude', model: null,
 })
 const chats = [chatRow('target', 1000), chatRow('previous', 2000), chatRow('other', 3000)]
 const message = (chatId, i) => i % 2
@@ -24,7 +27,8 @@ const detail = chatId => {
   const messages = Array.from({ length: 6 }, (_, i) => message(chatId, i))
   return {
     ...chats.find(chat => chat.id === chatId), messages, offset: 0, total: messages.length,
-    run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null,
+    run_id: live.has(chatId) ? `run-${chatId}` : null, run_status: live.has(chatId) ? 'running' : null,
+    runtime_revision: 3, active_assistant_message_id: null,
     goal: null, handoff: null, pending_messages: [], pending_question_id: null,
     waits: [], background_helpers: [],
   }
@@ -37,6 +41,7 @@ const runtimeOf = chatId => {
 const requests = []
 const nativeFetch = window.fetch.bind(window)
 let systemOpened = false
+const streams = Object.fromEntries([...live].map(id => [id, { requests: 0, open: 0 }]))
 const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
 
 window.fetch = async (input, options = {}) => {
@@ -45,6 +50,9 @@ window.fetch = async (input, options = {}) => {
   const method = (options.method || input?.method || 'GET').toUpperCase()
   const path = parsed.pathname
   requests.push(`${method === 'GET' ? '' : `${method} `}${path}${parsed.search}`)
+  // A stream attachment counts when it is requested, before the network delay.
+  const liveStream = streams[path.match(/^\/api\/chats\/([^/]+)\/stream$/)?.[1]]
+  const attachment = liveStream && ++liveStream.requests
   // Every response takes a little time, as it does over a real network.
   await new Promise(resolve => setTimeout(resolve, 20))
   if (path === '/api/events/system') {
@@ -58,6 +66,21 @@ window.fetch = async (input, options = {}) => {
   if (match) return chats.some(chat => chat.id === match[1]) ? json(detail(match[1])) : json({ detail: 'Not found' }, 404)
   match = path.match(/^\/api\/chats\/([^/]+)\/runtime$/)
   if (match) return json(runtimeOf(match[1]))
+  if (liveStream) {
+    const chatId = path.split('/')[3]
+    const signal = options.signal || input?.signal
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    return new Response(new ReadableStream({ start(controller) {
+      liveStream.open++
+      signal?.addEventListener('abort', () => {
+        liveStream.open--
+        controller.error(new DOMException('Aborted', 'AbortError'))
+      }, { once: true })
+      controller.enqueue(encode({ type: 'stream_snapshot', assistant_message_id: `${chatId}-live`,
+        items: [{ type: 'text', content: `${chatId} attachment ${attachment}` }] }))
+      controller.enqueue(encode({ type: 'catch_up_done' }))
+    } }), { headers: { 'Content-Type': 'text/event-stream' } })
+  }
   if (/^\/api\/chats\/[^/]+\/stream$/.test(path)) return new Response(null, { status: 204 })
   if (/\/activity$/.test(path)) return json({ events: [], next_before: null })
   if (/\/compact-progress$/.test(path)) return json({ progress: null })
@@ -76,6 +99,7 @@ localStorage.setItem('token', 'fixture-token')
 
 window.chatOpen = {
   get systemOpened() { return systemOpened },
+  streams: () => structuredClone(streams),
   peek() { return requests.slice() },
   take() { return requests.splice(0) },
 }
