@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   answeredBlockView, askedItem, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord, isOwnerPendingMessage,
-  asksOwner, ownerBlockAside, ownerBlockHome, ownerBlockPlace, ownerRequestsDrawn, ownerRequestsReducer, recordPlaces, replyHostAt, rescuedDrafts, withAsked, withLingering,
+  ownerBlockAside, ownerBlockHome, ownerBlockPlace, ownerRequestsDrawn, ownerRequestsReducer, recordPlaces, replyHostAt, rescuedDrafts, withAsked, withLingering,
   withOwnerBlock, withRecordsInPlace, withTraces,
 } from '../ownerRequests.js'
 
@@ -16,11 +16,13 @@ const reply = id => ({ id, role: 'assistant' })
 const owner = id => ({ id, role: 'user' })
 const record = id => ({ id, role: 'user', hidden: true, kind: 'continuation', owner_answers: [{ key: 'tone' }] })
 const wait = id => ({ id, role: 'user', kind: 'continuation' })
-const place = (messages, more) => ownerBlockPlace({ messages, matches, rootOf, isTurnStart, rest: undefined, turnStarting: false, engaged: false, ...more })
+const askingRunsOf = messages => new Set(messages.filter(msg => msg._asked).map(rootOf))
+const place = (messages, more) => ownerBlockPlace({ messages, matches, rootOf, isTurnStart, rest: undefined,
+  turnStarting: false, engaged: false, askingRuns: askingRunsOf(messages), ...more })
 // A reply whose owner_input call asked something (`op`, its saved `result`).
 const askTool = (op = 'add', result = 'created', key = 'tone') => ({ type: 'tool', tool: 'mcp__mobius_control__owner_input', tool_use_id: `t-${key}`,
   status: 'done', input: JSON.stringify({ op, key, prompt: 'How formal?' }), output: JSON.stringify({ result, key }) })
-const asking = (id, op, result) => ({ id, role: 'assistant', blocks: [{ type: 'text', content: 'One thing is yours.' }, askTool(op, result)] })
+const asking = id => ({ id, role: 'assistant', _asked: true, blocks: [{ type: 'text', content: 'One thing is yours.' }] })
 // A run nobody typed for: a helper's result, with no row before it.
 const helper = id => ({ id, role: 'assistant', blocks: [{ type: 'text', content: 'The helper reported.' }] })
 
@@ -29,23 +31,6 @@ test('at rest the block follows the last asking reply regardless of focus or old
   for (const engaged of [false, true]) for (const rest of [undefined, 'a2'])
     assert.deepEqual(place(messages, { engaged, rest }), { after: 1 })
   assert.deepEqual(place([]), { after: null })
-})
-
-test('a reply asks when its owner_input call added a request or reworded one', () => {
-  assert.equal(asksOwner(asking('a', 'add', 'created')), true)
-  assert.equal(asksOwner(asking('a', 'update', 'revised')), true)
-  // An add on an open key that changed nothing, a failed call, other ops.
-  assert.equal(asksOwner(asking('a', 'update', 'unchanged')), false)
-  assert.equal(asksOwner(asking('a', 'withdraw', 'withdrawn')), false)
-  assert.equal(asksOwner(asking('a', 'resolve', 'resolved')), false)
-  assert.equal(asksOwner({ id: 'a', role: 'assistant', blocks: [{ ...askTool(), output: 'owner_input failed: prompt must be a non-empty string', output_exit_code: 1 }] }), false)
-  // Codex keeps the MCP envelope; the live stream keeps the input as an object.
-  assert.equal(asksOwner({ id: 'a', role: 'assistant', blocks: [{ type: 'tool', tool: 'mobius_control:owner_input', status: 'done',
-    input: { op: 'add', key: 'k' }, output: JSON.stringify({ content: [{ type: 'text', text: JSON.stringify({ result: 'created', key: 'k' }) }] }) }] }), true)
-  assert.equal(asksOwner({ id: 'a', role: 'assistant', blocks: [{ type: 'tool', tool: 'Bash', input: 'owner_input add', output: '"result":"created"' }] }), false)
-  assert.equal(asksOwner(owner('u1')), false)
-  assert.equal(asksOwner(asking('a', 'add', 'created'), new Set(['other'])), false)
-  assert.equal(asksOwner(asking('a', 'add', 'created'), new Set(['tone'])), true)
 })
 
 test('compact replies keep the block at the server-stamped asking run, not visible tool rows', () => {
@@ -79,12 +64,12 @@ test('the last asking reply anchors through quiet and owner turns, until a later
   const isOwnerMessage = msg => msg.role === 'user' && !msg.hidden && msg.kind !== 'continuation'
   const asked = [owner('u1'), asking('a1')]
   const later = [...asked, owner('u2'), reply('r2:assistant:1'), helper('h1')]
-  assert.equal(ownerBlockHome(later, { rootOf, isOwnerMessage }), 1)
+  assert.equal(ownerBlockHome(later, { rootOf, askingRuns: askingRunsOf(later) }), 1)
   assert.deepEqual(place(later, { isOwnerMessage }), { after: 1 })
   assert.deepEqual(place([...later, asking('h2')], { isOwnerMessage }), { after: 5 })
   assert.deepEqual(place([...asked, asking('r3:assistant:1'), reply('r3:assistant:2')]), { after: 3 }, 'the block follows the end of the asking reply, not its tool row')
   const secondRequest = [...asked, { ...reply('a2'), blocks: [askTool('add', 'created', 'other')] }]
-  assert.deepEqual(place(secondRequest, { asks: msg => asksOwner(msg, new Set(['tone'])) }), { after: 1 }, 'a later withdrawn request cannot move the still-open one')
+  assert.deepEqual(place(secondRequest), { after: 1 }, 'a later tool row cannot move the still-open one')
   assert.deepEqual(place([...asked, owner('u2'), reply('r2:assistant:1')], { turnStarting: true, runningRoot: 'r2', isOwnerMessage }), { after: 1 })
   // Fresh opening before run metadata or a first row is available: the saved ask wins.
   assert.deepEqual(place([...asked, owner('u2'), reply('a2-live')], { turnStarting: true, isOwnerMessage }), { after: 1 })
@@ -207,7 +192,8 @@ test('a lost response marks its answers unsent while their drafts are unchanged'
 // A message the owner wrote instead of answering folds the block during its turn.
 const isOwnerMessage = msg => msg.role === 'user' && !msg.hidden && msg.kind !== 'continuation'
 const aside = (messages, more = {}) => {
-  const placing = { messages, rootOf, isOwnerMessage, turnStarting: true, ...more }
+  const placing = { messages, rootOf, isOwnerMessage, turnStarting: true,
+    askingRuns: askingRunsOf(messages), ...more }
   const natural = ownerBlockPlace(placing)
   const stepped = ownerBlockAside({ messages, after: natural.after, turnStarting: placing.turnStarting,
     ownerQueued: more.ownerQueued, isOwnerMessage, engaged: more.engaged })

@@ -1,6 +1,4 @@
 /* The owner-requests panel's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
-import { ownerInputAsked } from './toolActivityLabel.js'
-import { toolBlockFailed } from './toolResultFormat.js'
 
 // The chat's open requests (`owner_requests`) are the server's projection;
 // `local` is this tab's part: drafts, the files attached to them (`files`,
@@ -468,31 +466,9 @@ function pastRecords(messages, after) {
   return after
 }
 
-// What an owner_input call did, from its saved result; a call whose result
-// is not readable counts by its op unless it failed.
-const ASKED_RESULT = /\\?"result\\?"\s*:\s*\\?"(\w+)/
-
-/** Whether the saved reply `msg` asked the owner something: one of its
- * owner_input calls added a request or reworded one (a new revision). */
-export function asksOwner(msg, openKeys = null) {
-  if (msg?.role !== 'assistant' || !Array.isArray(msg.blocks)) return false
-  return msg.blocks.some(block => {
-    if (block?.type !== 'tool') return false
-    const asked = ownerInputAsked(typeof block.input === 'string' || block.input == null ? block
-      : { ...block, input: JSON.stringify(block.input) })
-    if (!asked || (asked.op !== 'add' && asked.op !== 'update')) return false
-    if (openKeys && !openKeys.has(asked.key)) return false
-    const output = typeof block.output === 'string' ? block.output : JSON.stringify(block.output ?? '')
-    const result = output.match(ASKED_RESULT)?.[1]
-    if (result) return result === 'created' || result === 'revised'
-    return block.status !== 'running' && !toolBlockFailed(block)
-  })
-}
-
-/** Last saved reply that added or revised an open request. With its ask row
- * outside the loaded window, retain the end fallback. */
-export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = () => null, asks = asksOwner, askingRuns = null }) {
-  for (let i = upTo; i >= 0; i -= 1) if (askingRuns ? askingRuns.has(rootOf(messages[i])) : asks(messages[i])) {
+/** Last loaded reply whose root the server stamps on an open request. */
+export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = () => null, askingRuns = new Set() }) {
+  for (let i = upTo; i >= 0; i -= 1) if (askingRuns.has(rootOf(messages[i]))) {
     const root = rootOf(messages[i])
     if (!root) return i
     for (let end = upTo; end > i; end -= 1) if (rootOf(messages[end]) === root) return end
@@ -504,8 +480,8 @@ export function ownerBlockHome(messages, { upTo = messages.length - 1, rootOf = 
 /** A saved ask fixes the block's place, independently of focus and this tab's
  * render history. During a run, exclude that run's rows until it completes so
  * a new ask changes content and place in the same commit. */
-export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null, asks = asksOwner, askingRuns = null }) {
-  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, asks, askingRuns })
+export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null, askingRuns = new Set() }) {
+  const home = upTo => ownerBlockHome(messages, { upTo, rootOf, askingRuns })
   if (!turnStarting) return { after: messages.length ? home(messages.length - 1) : null }
   const first = runningRoot ? messages.findIndex(msg => rootOf(msg) === runningRoot) : -1
   // A fresh tab may know a run is starting before it knows its first row.
