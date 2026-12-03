@@ -236,6 +236,8 @@ test('the chat steps the block aside from its transcript and queue, and leaves t
   assert.match(source, /isOwnerMessage: isOwnerUserMessage/)
   assert.doesNotMatch(source, /ownerBlockPlace\(\{ \.\.\.ownerBlockPlacing, aside: true \}\)/)
   assert.match(source, /collapsed=\{ownerAside\}/)
+  assert.match(source, /trace\.asked\.filter\(request => !liveRequestIds\.has\(String\(request\.id\)\)\)/)
+  assert.doesNotMatch(source, /trace\.after !== ownerBlockAt/, 'unrelated history at the same row must survive')
 })
 
 // The old request card was part of the message that asked: below it, that
