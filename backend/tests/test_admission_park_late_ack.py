@@ -123,7 +123,7 @@ def _finish(cid, token, status='failed', **kwargs):
   )).result(timeout=5)
 
 
-def test_current_only_finish_spares_parked_run_but_stop_still_stops_it():
+def test_running_only_finish_spares_parked_run_but_stop_still_stops_it():
   cid = 'admission-park-then-stop'
   token = f'rt-{cid}'
   _seed(cid)
@@ -133,39 +133,79 @@ def test_current_only_finish_spares_parked_run_but_stop_still_stops_it():
     row.park_reason = 'storage'
     row.parked_until = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1)
     db.commit()
-  _finish(cid, token, only_if_current=True)
+  _finish(cid, token, only_if_running=True)
   assert _run(token)[:2] == ('parked', 'storage')
   _finish(cid, token, 'stopped')
   assert _run(token)[0] == 'stopped'
 
 
-def test_current_only_finish_fails_current_run_and_spares_successor():
-  cid = 'admission-park-current'
-  _seed(cid)
-  _finish(cid, f'rt-{cid}', only_if_current=True)
-  assert _run(f'rt-{cid}')[0] == 'failed'
-
-  cid = 'admission-park-successor'
-  old, successor = f'rt-{cid}', f'new-{cid}'
-  _seed(cid)
+def _add_successor(cid, successor):
   with SessionLocal() as db:
-    prior = db.get(models.ChatRun, old)
+    prior = db.get(models.ChatRun, f'rt-{cid}')
     db.add(models.ChatRun(
       id=successor, chat_id=cid, status='running', provider='claude',
       started_at=prior.started_at + timedelta(seconds=1),
     ))
     db.get(models.Chat, cid).active_assistant_message_id = successor
     db.commit()
-  _finish(cid, old, only_if_current=True)
-  assert _run(old)[0] == 'running'
+
+
+def _assert_successor_untouched_then_idle(cid, old, successor):
+  """The predecessor row is closed exactly; the successor keeps the chat,
+  and once it finishes nothing is left to keep the chat busy."""
+  assert _run(old)[0] == 'failed'
   assert _run(successor)[0] == 'running'
   with SessionLocal() as db:
     assert db.get(models.Chat, cid).active_assistant_message_id == successor
+    assert db.get(models.ChatFailureActivity, cid) is None
+    assert chat_mod.is_chat_busy(db, db.get(models.Chat, cid))
+  _finish(cid, successor, 'completed')
+  assert _run(successor)[0] == 'completed'
+  with SessionLocal() as db:
+    assert not chat_mod.is_chat_busy(db, db.get(models.Chat, cid))
 
 
-def test_current_only_finish_requires_a_run_token():
+def test_running_only_finish_fails_current_run():
+  cid = 'admission-park-current'
+  _seed(cid)
+  _finish(cid, f'rt-{cid}', only_if_running=True)
+  assert _run(f'rt-{cid}')[0] == 'failed'
+  with SessionLocal() as db:
+    assert db.get(models.ChatFailureActivity, cid).run_id == f'rt-{cid}'
+
+
+def test_running_only_finish_closes_stale_row_without_touching_successor():
+  cid = 'admission-park-successor'
+  old, successor = f'rt-{cid}', f'new-{cid}'
+  _seed(cid)
+  _add_successor(cid, successor)
+  _finish(cid, old, only_if_running=True)
+  _assert_successor_untouched_then_idle(cid, old, successor)
+
+
+def test_park_that_really_failed_behind_a_successor_leaves_chat_idle(monkeypatch):
+  """Stop handed the chat to a successor while the park was failing; the
+  fallback closes only the predecessor row, so the chat is not left busy."""
+  cid = 'admission-park-failed-successor'
+  old, successor = f'rt-{cid}', f'new-{cid}'
+  _seed(cid)
+  _defer_admission(monkeypatch, cid)
+  writer = get_writer()
+
+  class SuccessorThenRefusePark:
+    def submit(self, command):
+      if isinstance(command, RecoverWedgedRun):
+        _add_successor(cid, successor)
+        raise OSError('park did not commit')
+      return writer.submit(command)
+  monkeypatch.setattr(chat_mod, 'get_writer', lambda: SuccessorThenRefusePark())
+  asyncio.run(_turn(cid))
+  _assert_successor_untouched_then_idle(cid, old, successor)
+
+
+def test_running_only_finish_requires_a_run_token():
   cid = 'admission-park-tokenless'
   _seed(cid)
   with pytest.raises(Exception, match='requires a run token'):
-    _finish(cid, '', only_if_current=True)
+    _finish(cid, '', only_if_running=True)
   assert _run(f'rt-{cid}')[0] == 'running'

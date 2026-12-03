@@ -760,7 +760,7 @@ async def _finish_run_strict(
   terminal_status: str = "completed",
   end_reason: str | None = None,
   *,
-  only_if_current: bool = False,
+  only_if_running: bool = False,
 ) -> None:
   """Strict terminal variant of `_finish_run`: surfaces a failed ack.
 
@@ -777,8 +777,8 @@ async def _finish_run_strict(
   No-op (no raise) when there's no chat_id — nothing to finish.
 
   `run_token` (when given) is the ending run's identity. Tokenless finishes are
-  reserved for lifecycle cleanup. ``only_if_current`` closes the run only
-  while it is still the current running attempt (see `FinishRun`).
+  reserved for lifecycle cleanup. ``only_if_running`` closes the run only
+  while its row is still running (see `FinishRun`).
   """
   if not chat_id:
     return
@@ -788,7 +788,7 @@ async def _finish_run_strict(
       run_token=run_token,
       terminal_status=terminal_status,
       end_reason=end_reason,
-      only_if_current=only_if_current,
+      only_if_running=only_if_running,
     )
   )
   await _await_ack(ack)
@@ -5434,13 +5434,14 @@ async def run_chat(
         _publish_chat_run_finished(chat_id)
       if chat_id and not recovered:
         # The durable resumable pause could not persist; fall back to durably
-        # failing the run so it is never stranded 'running'. Fail it only if
-        # it is still the current running attempt: a park committed after its
-        # ack timed out must stay parked.
+        # failing the run so it is never stranded 'running'. Fail it only while
+        # its row is still running: a park committed after its ack timed out
+        # must stay parked. When a successor already owns the chat, only this
+        # run's own row closes; the successor's chat state is left alone.
         try:
           await _finish_run_strict(
             chat_id, run_token or "", terminal_status="failed",
-            only_if_current=True,
+            only_if_running=True,
           )
         except Exception:
           _get_logger().warning(
