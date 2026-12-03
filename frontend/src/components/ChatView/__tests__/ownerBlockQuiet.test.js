@@ -171,6 +171,7 @@ for (const [device, viewport, mobile] of SIZES) {
         await page.evaluate(() => window.turn.end())
         await pause(page, 100)
         await page.keyboard.press('Tab')
+        await page.evaluate(() => document.querySelector('[aria-label="Message Möbius…"]').focus())
         await page.evaluate(() => document.querySelector('.chat__text').click())
         await page.evaluate(() => document.querySelector('.chat__scroll').click())
         await page.evaluate(() => {
