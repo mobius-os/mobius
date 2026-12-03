@@ -6366,6 +6366,24 @@ def test_a_parked_update_is_the_only_one_until_it_finishes(clone_env):
   assert pu.unfinished_update(platform) is None
 
 
+def test_park_click_cannot_adopt_an_existing_park_at_the_same_release(clone_env):
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  release = _advance_origin(origin, edits={"release.txt": "reviewed\n"})
+  pu._fetch(platform)
+  plan = _apply_plan(current, release, platform)
+  first = pu.park_update_for_agent(**plan)
+  pu.cancel_unfinished_update(platform, cancel_episode=first["cancel_episode"])
+  other = pu.park_update_for_agent(**plan)
+  assert first["resolver_episode"] != other["resolver_episode"]
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.park_update_for_agent(**plan)
+
+  assert pu.unfinished_update(platform) == other
+  assert _served_sha(platform) == current
+
+
 def test_only_an_owed_container_replacement_blocks_newer_updates(clone_env):
   origin, platform = clone_env
   script = "backend/scripts/init_chat_summaries.py"
@@ -7097,10 +7115,11 @@ def test_finishing_needs_only_a_restart_once_the_target_image_runs(clone_env):
   assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
 
 
-def test_bound_late_edit_resolution_offers_an_exact_restart_before_replacement_retirement(
+@pytest.mark.asyncio
+async def test_bound_late_edit_resolution_offers_an_exact_restart_before_replacement_retirement(
   clone_env, monkeypatch,
 ):
-  from app import restart_util
+  from app import deployment_control, restart_util
 
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
@@ -7132,7 +7151,41 @@ def test_bound_late_edit_resolution_offers_an_exact_restart_before_replacement_r
   episode = pending["restart_episode"]
   monkeypatch.setattr(restart_util, "_RESTART_ADMITTED", False)
   monkeypatch.setattr(restart_util, "_REVIEWED_RESTART_ADMITTED", False)
-  pu.admit_reviewed_restart(episode)
+  settled = _succeeded(kept, request_nonce="d" * 32)
+  requested = asyncio.Event()
+  deliver_status = asyncio.Event()
+  dispatched = []
+
+  async def controller_verifying():
+    requested.set()
+    await deliver_status.wait()
+    return {**settled, "state": "verifying"}
+
+  async def worker(*, restart_episode):
+    dispatched.append(restart_episode)
+
+  monkeypatch.setattr(restart_util, "validate_restart_source", lambda: None)
+  monkeypatch.setattr(restart_util, "_restart_admitted_worker", worker)
+  monkeypatch.setattr(restart_util, "_reviewed_restart_task", None)
+  monkeypatch.setattr(deployment_control, "read_rebuild_status", controller_verifying)
+  admission = asyncio.create_task(restart_util.schedule_reviewed_restart(episode))
+  await asyncio.wait_for(requested.wait(), timeout=3)
+  assert not dispatched and not restart_util.restart_admission_in_progress()
+  deliver_status.set()
+  with pytest.raises(pu.PlatformUpdateError, match="update_replacement_unconfirmed"):
+    await admission
+  assert not dispatched and restart_util._reviewed_restart_task is None
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_replacement_unconfirmed"):
+    pu.admit_reviewed_restart(episode, replacement_status={**settled, "request_nonce": "a" * 32})
+
+  async def controller_confirmed():
+    return settled
+
+  monkeypatch.setattr(deployment_control, "read_rebuild_status", controller_confirmed)
+  await restart_util.schedule_reviewed_restart(episode)
+  await restart_util._reviewed_restart_task
+  assert dispatched == [episode]
   # This is a boot of source already in the checkout, not a second swap.
   assert not pu.swap_in_prepared_update(cutover=False, repo=platform, restart_episode=episode)
   assert pu.read_prepared_update() == kept

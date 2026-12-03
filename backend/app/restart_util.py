@@ -360,13 +360,18 @@ async def _drain_exact_restart(
 
 async def schedule_reviewed_restart(restart_episode: str) -> None:
   """Reserve the exact update and hand it to the worker before replying."""
-  from app.platform_update import admit_reviewed_restart
+  from app import deployment_control, platform_update
 
   await asyncio.to_thread(validate_restart_source)
-  # This is the final admission decision, not a read before a later attempt.
-  # No await between reserving the update and transferring ownership. Retain
-  # the one task for this worker's lifetime, independent of the HTTP reply.
-  admit_reviewed_restart(restart_episode)
+  evidence = {}
+  if platform_update.reviewed_restart_needs_controller_confirmation(restart_episode):
+    try:
+      evidence["replacement_status"] = await deployment_control.read_rebuild_status()
+    except deployment_control.DeploymentControlError as exc:
+      raise platform_update.PlatformUpdateError("update_replacement_unconfirmed") from exc
+  # The controller read may wait. Recheck the exact publication and proof
+  # under the reconciliation lock; never await after reserving the restart.
+  platform_update.admit_reviewed_restart(restart_episode, **evidence)
   global _reviewed_restart_task
   _reviewed_restart_task = asyncio.create_task(
     _restart_admitted_worker(restart_episode=restart_episode),

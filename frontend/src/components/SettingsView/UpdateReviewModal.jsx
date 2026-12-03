@@ -134,9 +134,12 @@ export default function UpdateReviewModal({
         }
       }
     } catch (error) {
-      if (mountedRef.current) setFixError(error instanceof TypeError
-        ? 'Couldn’t reach Möbius. Check the update status before trying again.'
-        : error.message || 'Couldn’t confirm whether this update was prepared. Check its status before trying again.')
+      if (mountedRef.current) {
+        if (error.code === 'update_plan_stale' || error.code === 'finish_update_first') setParkNeedsRecheck(true)
+        setFixError(error instanceof TypeError
+          ? 'Couldn’t reach Möbius. Check the update status before trying again.'
+          : error.message || 'Couldn’t confirm whether this update was prepared. Check its status before trying again.')
+      }
     } finally {
       parkingRef.current = false
       if (mountedRef.current) setParking(false)

@@ -632,7 +632,7 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
   async function restart(episode) {
     if (pending.current || busy) return
     pending.current = true
-    setPhase('restarting'); clearError(); setSlow(false)
+    setPhase('restarting'); clearError(); setCheckResult(''); setSlow(false)
     const before = await health()
     try {
       await responseBody(await (episode ? api.platform.restart(episode) : api.admin.restart()))
@@ -643,7 +643,11 @@ export default function usePlatformUpdates({ active, refreshToken, chooseAgent }
         kind: episode ? 'update-restart' : 'maintenance-restart',
       })
       if (!cause.definitive) setReconnect({ kind: 'restart', bootId: before.bootId })
-      else if (cause.code === 'update_plan_stale' || cause.code === 'platform_update_in_progress'
+      else if (cause.code === 'update_replacement_unconfirmed') {
+        setCheckResult(cause.message)
+        await refreshUpdateStatus()
+        setPhase('idle')
+      } else if (cause.code === 'update_plan_stale' || cause.code === 'platform_update_in_progress'
         || cause.code === 'reviewed_restart_in_progress') {
         setErrorCode(cause.code)
         await refreshPlatform()

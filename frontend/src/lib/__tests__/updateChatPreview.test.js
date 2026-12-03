@@ -283,7 +283,9 @@ function controllerFixture(initialPlatform, { activation = { level: 'live', requ
     holdPark: () => {
       let release
       holdPark = new Promise(resolve => { release = resolve })
-      return pending => release(reply(resolverFixtureStatus({ state: 'conflict', unfinished_update: pending }).unfinished_update))
+      return (pending, status) => release(status
+        ? reply(pending, status)
+        : reply(resolverFixtureStatus({ state: 'conflict', unfinished_update: pending }).unfinished_update))
     },
     holdResolver: () => {
       let release
@@ -575,6 +577,28 @@ test('a legacy conflict offers explicit marker recovery rather than starting an 
   assert.ok(calls.includes(`/platform/unfinished-update?legacy_episode=${'e'.repeat(64)}`))
   assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
   assert.ok(button('Check for updates'))
+})
+
+test('a stale Park refusal returns to Updates without opening a different resolver', async () => {
+  const { view, button, calls, holdPark, setPlatform } = controllerFixture({
+    state: 'available', available: true,
+  }, { overlaps: true })
+  await act(async () => {})
+  click(button('Review update'))
+  await act(async () => {})
+  const refusePark = holdPark()
+  click(button('Fix with an agent'))
+  await act(async () => {})
+  setPlatform({ state: 'conflict', unfinished_update: {
+    stage: 'resolve', target_sha: reviewedTarget, resolver_episode: 'f'.repeat(64),
+  } })
+  await act(async () => {
+    refusePark({ detail: { code: 'update_plan_stale', message: 'Review the current update.' } }, 409)
+  })
+  assert.match(view.container.textContent, /Review the current update/)
+  assert.equal(button('Fix with an agent'), undefined)
+  assert.ok(button('Back to Updates'))
+  assert.ok(!calls.includes('/platform/conflict-resolver-chat'))
 })
 
 test('a stale available read during Park triggers one exact reconciliation before resolver start', async () => {
@@ -1904,6 +1928,35 @@ test('a pinned restart refusal offers scoped repair rather than hiding the new e
   click(button('Open chat'))
   await find(view, 'Update repair agent-1')
   assert.equal(sentRepairs.size, 1)
+})
+
+test('a late-edit restart refused while deployment status is delayed does not reconnect or repair', async () => {
+  const episode = '7'.repeat(64)
+  const { view, button, update, holdRebuild, calls } = controllerFixture({
+    state: 'restart_needed', installed_release_sha: reviewedTarget,
+    activation: { level: 'server_restart', required_actions: ['server_restart'] },
+    unfinished_update: { stage: 'finish', action: 'restart', target_sha: reviewedTarget, restart_episode: episode },
+  }, { finishRefusal: {
+    code: 'update_replacement_unconfirmed',
+    message: 'The container replacement is not confirmed yet.',
+  } })
+  await act(async () => {})
+  const deliverOldRead = holdRebuild()
+  await act(async () => { await update().refreshUpdateStatus() })
+  click(button('Restart to finish'))
+  await act(() => new Promise(resolve => setTimeout(resolve, 530)))
+  const deliverRecheck = holdRebuild()
+  click(button('Confirm restart'))
+  await act(async () => {})
+  assert.equal(update().reconnecting, false)
+  assert.equal(button('Ask Möbius'), undefined)
+  assert.match(view.container.textContent, /The container replacement is not confirmed yet/)
+  assert.deepEqual(calls.filter(path => path.includes('/restart')), [`/platform/restart?restart_episode=${episode}`])
+  await act(async () => {
+    deliverOldRead({ state: 'verifying', expected_sha: reviewedTarget })
+    deliverRecheck({ state: 'succeeded', expected_sha: reviewedTarget })
+  })
+  assert.ok(button('Restart to finish'))
 })
 
 test('a bound replay offers exact restart instead of waiting for the replacement', async () => {

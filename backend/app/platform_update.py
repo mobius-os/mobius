@@ -5850,15 +5850,29 @@ def _reviewed_restart_publication(episode: str) -> PreparedUpdate | None:
   return record if pending and pending.get("restart_episode") == episode else None
 
 
-def admit_reviewed_restart(episode: str) -> None:
+def reviewed_restart_needs_controller_confirmation(episode: str) -> bool:
+  """Avoid a controller read for a restart without a replacement binding."""
+  record = _reviewed_restart_publication(episode)
+  return record is not None and record["operation"] is not None
+
+
+def admit_reviewed_restart(episode: str, *, replacement_status: dict | None = None) -> None:
   """Reserve the exact preparation in publication order, not click order.
 
+  A bound replay needs terminal success for this exact controller operation:
+  a new boot before the controller captures its boot proof could strand it.
   Once Finish wins the lock, competing Apply and Cancel cannot replace
   the candidate during drain. The swap rechecks it under the same lock.
   """
   with _reconcile_flock(blocking=False):
-    if _reviewed_restart_publication(episode) is None:
+    record = _reviewed_restart_publication(episode)
+    if record is None:
       raise PlatformUpdateError("update_plan_stale")
+    if record["operation"] is not None and (
+      not replacement_status or replacement_status.get("state") != "succeeded"
+      or not status_reports_bound_operation(replacement_status, record)
+    ):
+      raise PlatformUpdateError("update_replacement_unconfirmed")
     if not claim_reviewed_update_restart():
       raise PlatformUpdateError("reviewed_restart_in_progress")
 
@@ -6126,14 +6140,18 @@ def park_update_for_agent(
   finish until the resolver continues it or abandons it.
   """
   with _reconcile_flock():
+    _require_no_reviewed_restart()
+    if unfinished_update(repo) is not None:
+      # An existing park has its own confirmation through the resolver
+      # endpoint. Even a matching release may be a different attempt.
+      raise PlatformUpdateError("update_plan_stale")
     _validate_update_plan(
       repo, plan_id=plan_id, current_sha=current_sha,
       target_sha=target_sha, image_digest=image_digest,
     )
-    if not unfinished_update(repo):
-      _park_for_repair(repo, target_sha, image_digest)
+    _park_for_repair(repo, target_sha, image_digest)
     pending = unfinished_update(repo)
-    if not pending or pending["target_sha"] != target_sha:
+    if not pending or pending["stage"] != "resolve" or pending["target_sha"] != target_sha:
       raise PlatformUpdateError("update_plan_stale")
     return pending
 

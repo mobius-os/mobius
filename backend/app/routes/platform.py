@@ -96,6 +96,9 @@ _PLAN_ERROR_MESSAGES = {
   "resolver_attempt_changed": (
     "This repair chat is not tied to the current update attempt. Return to Updates to review it."
   ),
+  "update_replacement_unconfirmed": (
+    "The container replacement is not confirmed yet. Check Updates before restarting."
+  ),
   "reviewed_restart_in_progress": (
     "Möbius is already restarting. Check Updates when it comes back."
   ),
