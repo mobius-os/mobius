@@ -645,7 +645,8 @@ def test_a_press_whose_restart_was_not_confirmed_never_reads_as_restarted(chat, 
   db.commit()
   db.expire_all()
   assert db.get(models.OwnerInputRequest, "unconfirmed").answer_json == {
-    "text": "Restart not confirmed", "status": "activation_uncertain", "pressed": True, "recorded_in": None}
+    "text": "Restart not confirmed", "status": "activation_uncertain", "pressed": True,
+    "recorded_in": None, "block_run_id": None}
 
 
 # ---- Secret -----------------------------------------------------------------
