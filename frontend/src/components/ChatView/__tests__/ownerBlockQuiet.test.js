@@ -193,6 +193,13 @@ for (const [device, viewport, mobile] of SIZES) {
       const box = await scroller.boundingBox()
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
       await page.mouse.wheel(0, -4000)
+      await page.waitForTimeout(300)
+      const offscreen = await page.evaluate(() => {
+        const row = document.querySelector('.owner-requests-row')
+        const view = row.closest('.chat__scroll')
+        return { rowTop: Math.round(row.getBoundingClientRect().top), viewBottom: Math.round(view.getBoundingClientRect().bottom), scrollTop: Math.round(view.scrollTop) }
+      })
+      assert.ok(offscreen.rowTop >= offscreen.viewBottom, `the reader scrolled above the block: ${JSON.stringify(offscreen)}`)
       const nudge = page.getByRole('button', { name: /Möbius is waiting for your answer/ })
       await nudge.waitFor({ timeout: 5000 })
       await page.evaluate(() => window.turn.start())
