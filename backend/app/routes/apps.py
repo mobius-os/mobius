@@ -570,6 +570,11 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
   service_preload.retire(deleted_app_id)
   await asyncio.to_thread(_rmtree_strict, runtime_parent(deleted_app_id))
   await asyncio.to_thread(remove_app_envs, settings.data_dir, deleted_app_id)
+  from app.providers import forget_app_model_connection_settings
+  if not await asyncio.to_thread(
+    forget_app_model_connection_settings, settings.data_dir, deleted_app_id,
+  ):
+    raise OSError(f"Could not clear app {deleted_app_id}'s model connection settings")
 
   # Storage is gone; only now free the row and its reusable id. A partial
   # cleanup of the slug-keyed source tree below leaves harmless orphans — those
