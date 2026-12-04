@@ -337,6 +337,28 @@
   display: block;
 }
 
+/* With navigation open, the slot becomes the ordinary Möbius header: a full
+   strip with the logo and wordmark above the drawer, as on every other page.
+   The logo keeps its place, so only the wordmark and strip appear. */
+.shell--compact-menu-open .shell__bar::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: var(--drawer-top-offset);
+  z-index: -1;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border-light);
+}
+
+.shell--compact-menu-open .shell__bar > .shell__brand {
+  display: flex;
+  width: auto;
+  padding: 0 8px;
+  background: transparent;
+}
+
 /* Floating exit affordance, provided by the SHELL (never the app) so
    immersive mode can't trap the user — with the bar hidden this is the
    only chrome on screen. Safe-area-inset so the notch/punch-hole can't

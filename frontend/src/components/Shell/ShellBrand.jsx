@@ -1,5 +1,4 @@
 import { memo, useEffect, useRef, useState } from 'react'
-import { Menu } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useLogoModeGesture } from './useLogoModeGesture.js'
 import { isEditableTarget } from './workspaceOnboarding.js'
@@ -129,22 +128,22 @@ const ShellBrand = memo(function ShellBrand({
         }}
         onAnimationEnd={logoGesture.onAnimationEnd}
       >
-        {compactMenu ? (
-          <Menu width={22} height={22} aria-hidden="true" />
-        ) : (
+        <span className="shell__logo-wrap">
+          {/* Decorative and pointer-inert: the button owns long presses, so mobile
+              browsers cannot raise a native image preview over the gesture. */}
+          <img
+            className="shell__logo"
+            src="/moebius.png"
+            alt=""
+            width="28"
+            height="28"
+            draggable={false}
+          />
+        </span>
+        {/* A compact app keeps only the mark in its floating slot until
+            navigation opens; then it reads as the ordinary Möbius header. */}
+        {(!compactMenu || navigationOpen) && (
           <>
-            <span className="shell__logo-wrap">
-              {/* Decorative and pointer-inert: the button owns long presses, so mobile
-                  browsers cannot raise a native image preview over the gesture. */}
-              <img
-                className="shell__logo"
-                src="/moebius.png"
-                alt=""
-                width="28"
-                height="28"
-                draggable={false}
-              />
-            </span>
             <span className="shell__wordmark">Möbius</span>
             {onStaging && (
               <span className="shell__launcher-badge" title="Signed in through the staging launcher">
