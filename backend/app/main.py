@@ -97,6 +97,8 @@ from app.routes import (
   secure_inputs_router,
   model_relay_router,
   connectors_router, connectors_public_router,
+  google_connection_router,
+  connector_confirmations_router,
   community_router,
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
@@ -1195,6 +1197,8 @@ app.include_router(owner_input_requests_router)
 app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)
+app.include_router(google_connection_router)
+app.include_router(connector_confirmations_router)
 app.include_router(app_chat_router)
 app.include_router(notify_router)
 app.include_router(screen_control_router)

@@ -72,6 +72,8 @@ model_relay_router = _load("model_relay")
 chat_logs_router = _load("chat_logs")
 connectors_router = _load("connectors")
 connectors_public_router = _load("connectors", "public_router")
+google_connection_router = _load("google_connection")
+connector_confirmations_router = _load("connector_confirmations")
 proxy_router = _load("proxy")
 public_apps_router = _load("public_apps")
 public_storage_router = _load("public_storage")
@@ -150,6 +152,8 @@ __all__ = [
   "chat_logs_router",
   "connectors_router",
   "connectors_public_router",
+  "google_connection_router",
+  "connector_confirmations_router",
   "proxy_router",
   "public_apps_router",
   "public_storage_router",

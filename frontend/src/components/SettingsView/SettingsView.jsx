@@ -28,6 +28,7 @@ import PlatformUpdates from './PlatformUpdates.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
 import ProviderPage from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
+import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
 import AccountCredits from './AccountCredits.jsx'
@@ -274,6 +275,7 @@ export default function SettingsView({
   const [signOutConfirm, setSignOutConfirm] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
   const [githubAccountOpen, setGithubAccountOpen] = useState(false)
+  const [googleAccountOpen, setGoogleAccountOpen] = useState(false)
   // null shows the overview; a provider id shows that provider's page, and
   // `key:<name>` a vault key's page (`key:` alone adds a key). A page is one
   // Back-stack entry, so the phone's back gesture returns to Settings.
@@ -757,6 +759,8 @@ export default function SettingsView({
     setGithubAccountOpen(value => !value)
   }, [])
   const expandGithub = useCallback(() => setGithubAccountOpen(true), [])
+  const toggleGoogle = useCallback(() => setGoogleAccountOpen(value => !value), [])
+  const expandGoogle = useCallback(() => setGoogleAccountOpen(true), [])
   const onProviderConnected = useCallback(async (provider) => {
     const providersBefore = authProvidersAtStartRef.current || configuredProviders
     const newlyConnected = !providersBefore.has(provider)
@@ -1170,6 +1174,15 @@ export default function SettingsView({
               onExpand={expandGithub}
               focusRef={(node) => setSetupFocusRef('github', node)}
               attention={attentionSection === 'github'}
+            />
+            <GoogleConnection
+              active={active}
+              expanded={googleAccountOpen}
+              onToggle={toggleGoogle}
+              onExpand={expandGoogle}
+              onOpenKey={name => openDetailPage(`key:${name}`)}
+              focusRef={(node) => setSetupFocusRef('google', node)}
+              attention={attentionSection === 'google'}
             />
           </div>
         </section>}

@@ -31,9 +31,6 @@ from app import connectors as core
 from app.config import get_settings
 from app.timeutil import now_naive_utc
 
-# The scope that lets a client keep a refresh token past the browser session.
-# We request it only when advertised; MCP servers SHOULD NOT gate on it.
-_OFFLINE_SCOPE = "offline_access"
 _MAX_SCOPES_CHARS = 4096
 # Refresh this far before the access token actually expires, so a token handed
 # to a provider turn stays valid for the whole exchange.
@@ -347,9 +344,7 @@ async def ensure_client(db, discovery: Discovery) -> tuple[str, str | None]:
     .first()
   )
   if existing is not None:
-    secret = (core.decrypt_oauth(existing.client_secret_encrypted)
-              if existing.client_secret_encrypted else None)
-    return existing.client_id, secret
+    return existing.client_id, registration_secret(existing)
 
   if not discovery.registration_endpoint:
     # No self-registration and no stored owner credentials for this issuer.
@@ -442,18 +437,25 @@ def open_flow(state: str) -> dict | None:
     return None
 
 
-def _requested_scopes(discovery: Discovery) -> str:
-  scopes = list(discovery.scopes)
-  if _OFFLINE_SCOPE in scopes:
-    # Keep it; helps public clients keep a refresh token.
-    pass
-  joined = " ".join(scopes)
+def _requested_scopes(discovery: Discovery, scopes: list[str] | None) -> str:
+  # An explicit list is the owner's chosen access (Settings › Google asks for
+  # exactly what each access level needs); otherwise ask for everything the
+  # resource advertises, the generic Integrations behaviour.
+  chosen = list(scopes) if scopes is not None else list(discovery.scopes)
+  joined = " ".join(chosen)
   return joined[:_MAX_SCOPES_CHARS]
 
 
 def authorization_url(
   discovery: Discovery, client_id: str, challenge: str, state: str,
+  scopes: list[str] | None = None,
+  resources: list[str] | None = None,
+  incremental: bool = False,
 ) -> str:
+  """``resources`` names every MCP server one shared sign-in is for (RFC 8707
+  allows several); by default the sign-in is for the discovered one alone.
+  ``incremental`` adds ``scopes`` to what the account already granted
+  (Google's incremental authorization) instead of replacing the grant."""
   params = {
     "response_type": "code",
     "client_id": client_id,
@@ -461,9 +463,9 @@ def authorization_url(
     "state": state,
     "code_challenge": challenge,
     "code_challenge_method": "S256",
-    "resource": discovery.resource,
+    "resource": resources or discovery.resource,
   }
-  scope = _requested_scopes(discovery)
+  scope = _requested_scopes(discovery, scopes)
   if scope:
     params["scope"] = scope
   # Google issues a refresh token ONLY when the authorize request carries
@@ -475,8 +477,10 @@ def authorization_url(
   if urlparse(discovery.issuer).hostname == "accounts.google.com":
     params["access_type"] = "offline"
     params["prompt"] = "consent"
+    if incremental:
+      params["include_granted_scopes"] = "true"
   sep = "&" if "?" in discovery.authorization_endpoint else "?"
-  return discovery.authorization_endpoint + sep + urlencode(params)
+  return discovery.authorization_endpoint + sep + urlencode(params, doseq=True)
 
 
 async def exchange_code(
@@ -527,10 +531,37 @@ def _client_for_refresh(db, oauth_row):
     .first()
   )
   if reg is not None:
-    secret = (core.decrypt_oauth(reg.client_secret_encrypted)
-              if reg.client_secret_encrypted else None)
-    return reg.client_id, secret
+    return reg.client_id, registration_secret(reg)
   return client_metadata_url(), None
+
+
+VAULT_MODE_PREFIX = "vault:"
+VAULT_SECRET_PART = "client_secret"
+
+
+def registration_secret(reg) -> str | None:
+  """The client secret of an issuer registration, wherever it is kept.
+
+  ``mode="vault:<key>"`` keeps it in the owner's key vault (Settings › Keys),
+  part ``client_secret`` of that key, read for each exchange or refresh so a
+  rotation or removal there takes effect at once. Other modes seal it here.
+  """
+  mode = str(reg.mode or "")
+  if mode.startswith(VAULT_MODE_PREFIX):
+    from urllib.parse import quote
+
+    from app import key_vault
+    key = mode[len(VAULT_MODE_PREFIX):]
+    try:
+      return key_vault.vault_call_sync(
+        "GET", f"/keys/{quote(key, safe='')}/value?part={VAULT_SECRET_PART}",
+        caller="platform:oauth-client",
+      )["value"]
+    except (key_vault.VaultUnavailable, key_vault.VaultRefused) as exc:
+      raise core.ConnectorError(
+        f"The sign-in client “{key}” in Settings › Keys is unavailable.",
+      ) from exc
+  return core.decrypt_oauth(reg.client_secret_encrypted) if reg.client_secret_encrypted else None
 
 
 def _store_tokens(oauth_row, tokens: dict) -> None:

@@ -6964,6 +6964,7 @@ async def _run_chat_impl_with_db(
       db, include_owner_connectors=include_owner_connectors,
       owner_id=owner.id, owner_epoch=owner.token_epoch,
       browser_grant_id=run_lineage.browser_grant_id,
+      chat_id=chat_id or None,
     )
   except Exception:
     log.warning(
