@@ -2437,7 +2437,9 @@ class ToolOutput(Base):
   are correctly EXCLUDED from the nightly `/data` git safety-net (we do not want
   megabytes of tool output versioned every night), and the rows ride the chat
   lifecycle for free — soft-delete keeps them (a recovered chat re-shows its
-  outputs), the hard-purge sweep drops them with their chat. Written via the
+  outputs), the hard-purge sweep drops them with their chat, and
+  `tool_output_retention` releases those of long-idle chats under the owner's
+  window (the transcript excerpt stays). Written via the
   single-writer actor's `StashToolOutput` command as an insert/upsert on the
   composite PK (race-immune; see chat_writer.py). The TEXT payload is a
   self-describing compressed frame; the read boundary also accepts legacy
