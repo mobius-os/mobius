@@ -1477,6 +1477,28 @@ def _read_pending_update(repo: Path, app_id: int) -> tuple[
   return receipt, state
 
 
+def _update_check_access_change(
+  app_id: int, candidate_manifest: dict,
+) -> Literal["widens", "changed", "unchanged"] | None:
+  """Compare access under the source lock, after the unlocked network fetch."""
+  from app import database
+
+  with database.SessionLocal() as db:
+    row = db.get(models.App, app_id)
+    installed = row.capability_contract if row is not None else None
+  if not isinstance(installed, dict):
+    return None
+  try:
+    difference = diff_contracts(installed, contract_from_manifest(candidate_manifest))
+  except (AttributeError, KeyError, TypeError, ValueError, HTTPException):
+    return None
+  if difference["widens"]:
+    return "widens"
+  if any(difference[key] for key in ("added", "removed", "changed")):
+    return "changed"
+  return "unchanged"
+
+
 def _update_candidate_rejection(
   app_id: int,
   manifest: dict,
@@ -1680,6 +1702,7 @@ async def update_check(
   # This lock is the response's linearization point. A concurrent install
   # cannot advance ``upstream`` or create a receipt between reading the
   # candidate and comparing it with the recorded baseline.
+  access_change = None
   async with fs_locks.source_dir_lock(str(repo)):
     try:
       # Discovery needs only the complete package identity, not its payload.
@@ -1709,6 +1732,10 @@ async def update_check(
       # Real legacy owner data has no package manifest. Preserve its bridge /
       # executable-source comparison, while ordinary packages stream bytes.
       recorded_tree = None
+      if recorded_package is None or recorded_package[1] != candidate.source_digest:
+        access_change = await settled.run_settled(
+          _update_check_access_change, target_app_id, candidate.manifest,
+        )
       if recorded_package is None:
         # Only real pre-manifest owner data needs source bytes. Re-read the
         # immutable candidate already fetched above, never another network ref.
@@ -1763,6 +1790,7 @@ async def update_check(
     local_version=local_version,
     installed_source_revision=installed_source_revision,
     candidate_source_digest=candidate.source_digest,
+    access_change=access_change if update_available else None,
     checked_at=checked_at,
   )
 
