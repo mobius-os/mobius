@@ -127,6 +127,100 @@ def test_get_settings_surfaces_cli_versions(client, auth, monkeypatch):
   assert body["codex_version"] == "0.134.0 (2026-05-26)"
 
 
+def _fake_cli(tmp_path, monkeypatch, name: str, banner: str) -> Path:
+  """A `<name> --version` executable on PATH that records each run."""
+  bin_dir = tmp_path / "bin"
+  bin_dir.mkdir(exist_ok=True)
+  runs = tmp_path / f"{name}.runs"
+  cli = bin_dir / name
+  cli.write_text(
+    f"#!/bin/sh\necho run >> '{runs}'\necho '{banner}'\n", encoding="utf-8",
+  )
+  cli.chmod(0o755)
+  monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+  return cli
+
+
+def _runs(tmp_path, name: str) -> int:
+  runs = tmp_path / f"{name}.runs"
+  return len(runs.read_text().splitlines()) if runs.exists() else 0
+
+
+def test_cli_version_is_probed_once_per_installed_executable(tmp_path, monkeypatch):
+  from app.routes import settings as settings_route
+
+  reclaimed = []
+  monkeypatch.setattr(
+    "app.file_cache.reclaim_provider_cache_sync", reclaimed.append,
+  )
+  _fake_cli(tmp_path, monkeypatch, "claude", "2.1.173 (Claude Code)")
+
+  assert settings_route._cli_version("claude") == "2.1.173 (Claude Code)"
+  assert settings_route._cli_version("claude") == "2.1.173 (Claude Code)"
+  assert _runs(tmp_path, "claude") == 1
+  # Page-cache advice follows each real run, as before.
+  assert reclaimed == ["claude"]
+
+
+def test_cli_version_is_probed_again_after_an_in_place_upgrade(tmp_path, monkeypatch):
+  from app.routes import settings as settings_route
+
+  monkeypatch.setattr("app.file_cache.reclaim_provider_cache_sync", lambda _cmd: None)
+  cli = _fake_cli(tmp_path, monkeypatch, "codex", "codex-cli 0.134.0")
+  assert settings_route._cli_version("codex") == "codex-cli 0.134.0"
+
+  replacement = tmp_path / "codex.new"
+  replacement.write_text(cli.read_text().replace("0.134.0", "0.135.10"))
+  replacement.chmod(0o755)
+  os.replace(replacement, cli)
+
+  assert settings_route._cli_version("codex") == "codex-cli 0.135.10"
+  assert _runs(tmp_path, "codex") == 2
+
+
+def test_cli_version_follows_a_moved_link_to_a_new_release(tmp_path, monkeypatch):
+  from app.routes import settings as settings_route
+
+  monkeypatch.setattr("app.file_cache.reclaim_provider_cache_sync", lambda _cmd: None)
+  releases = tmp_path / "releases"
+  releases.mkdir()
+  for version in ("1.0.0", "1.0.1"):
+    target = releases / version
+    target.write_text(f"#!/bin/sh\necho '{version} (Claude Code)'\n")
+    target.chmod(0o755)
+  bin_dir = tmp_path / "bin"
+  bin_dir.mkdir()
+  link = bin_dir / "claude"
+  link.symlink_to(releases / "1.0.0")
+  monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+  assert settings_route._cli_version("claude") == "1.0.0 (Claude Code)"
+  link.unlink()
+  link.symlink_to(releases / "1.0.1")
+  assert settings_route._cli_version("claude") == "1.0.1 (Claude Code)"
+
+
+def test_failed_cli_version_probe_is_not_remembered(tmp_path, monkeypatch):
+  from app.routes import settings as settings_route
+
+  monkeypatch.setattr("app.file_cache.reclaim_provider_cache_sync", lambda _cmd: None)
+  failing = tmp_path / "failing"
+  bin_dir = tmp_path / "bin"
+  bin_dir.mkdir()
+  cli = bin_dir / "claude"
+  cli.write_text(
+    f"#!/bin/sh\n[ -e '{failing}' ] && exit 3\necho '2.1.173 (Claude Code)'\n",
+  )
+  cli.chmod(0o755)
+  monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+  failing.touch()
+  assert settings_route._cli_version("claude") is None
+  # The same unchanged executable answering later is reported.
+  failing.unlink()
+  assert settings_route._cli_version("claude") == "2.1.173 (Claude Code)"
+
+
 def test_format_cli_version_parses_claude_banner(monkeypatch):
   """The Claude banner "<v> (Claude Code)" → "<v> (<date>)"."""
   from app.routes import settings as settings_route
