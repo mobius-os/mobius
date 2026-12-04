@@ -181,6 +181,17 @@ def update_state(mutate, path: Path | None = None) -> dict:
     return state
 
 
+def automatic_run_awaits_agent(target_sha: str | None, path: Path | None = None) -> bool:
+  """Whether a scheduled run waits for an update agent to prepare this exact
+  release. That run, not the agent, then finishes it by the owner's choices
+  (restart when no chat is working, container replacement or Finish update)."""
+  pending = read_state(path).get("pending")
+  return bool(
+    target_sha and pending and pending["stage"] == "agent"
+    and pending["target_sha"] == target_sha
+  )
+
+
 def save_schedule(schedule: AutoUpdateSchedule, path: Path | None = None) -> dict:
   """Save the owner's choices. Times already past count as handled, so saving
   at 09:00 a schedule for 03:00 waits for the next 03:00 instead of starting now."""

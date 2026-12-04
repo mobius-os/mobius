@@ -6995,7 +6995,7 @@ _resolver_creation_lock = asyncio.Lock()
 
 async def create_platform_conflict_resolver_chat(
   db: Session, repo: Path = PLATFORM_REPO, *, replace_chat_id: str | None = None,
-  agent=None,
+  agent=None, automatic: bool | None = None,
 ) -> PlatformConflictResolverChatOut:
   """Create or return the owner-clicked resolver chat for a platform conflict.
 
@@ -7020,14 +7020,17 @@ async def create_platform_conflict_resolver_chat(
     parked = flag.get("overlay")
     if not target_sha:
       raise PlatformUpdateError("Platform conflict target is unavailable.")
-    if agent is None:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked,
-      )
-    else:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked, agent=agent,
-      )
+    # The scheduled run passes True before it records its wait; every other
+    # caller (Settings, boot recovery) reads whether a run waits on this release.
+    if automatic is None:
+      automatic = _automatic_run_awaits_agent(target_sha)
+    # Only set choices are passed, so the manual path calls exactly as before.
+    choices: dict = {"agent": agent} if agent is not None else {}
+    if automatic:
+      choices["automatic"] = True
+    result = await spawn_platform_conflict_chat(
+      db, conflict_paths, target_sha, parked, **choices,
+    )
     if result is None:
       raise PlatformUpdateError("Could not open resolver chat.")
 
@@ -7069,6 +7072,18 @@ async def resume_platform_conflict_resolver(
   return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=started)
 
 
+def _automatic_run_awaits_agent(target_sha) -> bool:
+  # Imported here: the automatic update modules import this one.
+  from app.platform_auto_update import automatic_run_awaits_agent
+
+  try:
+    return automatic_run_awaits_agent(target_sha)
+  except Exception:
+    # An unreadable schedule record never blocks the owner's own resolver.
+    log.warning("could not read the automatic update record", exc_info=True)
+    return False
+
+
 def _platform_conflict_resolver_resume_message(flag: dict) -> str:
   """Where the stopped resolution stands, then the same instructions this
   kind of conflict was opened with (``_platform_conflict_resolver_message``):
@@ -7088,6 +7103,7 @@ def _platform_conflict_resolver_resume_message(flag: dict) -> str:
     "can retry or cancel the update in Settings.\n\n"
     + _platform_conflict_resolver_message(
       str(flag.get("upstream") or ""), list(flag.get("paths") or []), overlay,
+      automatic=_automatic_run_awaits_agent(flag.get("upstream")),
     )
   )
 
@@ -7107,6 +7123,16 @@ FINISH_UPDATE_INSTRUCTIONS = (
   "A plain restart never swaps in an update that needs a new image. If it "
   "cannot finish, say exactly why: Settings keeps offering Finish update for "
   "this release until it does, and Cancel update until it is swapped in."
+)
+
+# For an agent a scheduled automatic update is waiting on: that run finishes
+# the update by the owner's Settings choices, so the agent must not.
+AUTOMATIC_UPDATE_STOP_INSTRUCTIONS = (
+  "stop there. A scheduled automatic update is waiting for this merge and "
+  "finishes it by the owner's choices in Settings: a restart when no chat is "
+  "working, the container replacement, or Finish update for the owner. Do not "
+  "request a restart and do not POST to `/api/platform/rebuild`. Tell the "
+  "owner the merge is ready and that the automatic update will finish it."
 )
 
 
@@ -7149,8 +7175,11 @@ def _platform_conflict_resolver_message(
   target_sha: str,
   conflict_paths: list[str],
   overlay: dict | None = None,
+  *, automatic: bool = False,
 ) -> str:
-  """Instructions bound to the exact release the owner reviewed and applied."""
+  """Instructions bound to the exact release the owner reviewed and applied.
+  ``automatic``: a scheduled run waits on this agent and finishes the update
+  itself, so the agent prepares it and stops."""
   files = ", ".join(conflict_paths) if conflict_paths else "some files"
   review = ""
   # Working-edit conflicts include the saved uncommitted snapshot; the
@@ -7192,8 +7221,10 @@ def _platform_conflict_resolver_message(
       + "It merges your answer into the live checkout with the normal build "
       "and import checks. If `result` is `conflict`, newer live edits "
       "overlap your answer; resolve the fresh markers and finish again. When "
-      "it is `updated`, request a restart so the server loads the merged "
-      "edits."
+      "it is `updated`, " + (
+        AUTOMATIC_UPDATE_STOP_INSTRUCTIONS if automatic else
+        "request a restart so the server loads the merged edits."
+      )
     )
   if overlay and overlay.get("mode") == "net":
     opening = (
@@ -7218,7 +7249,7 @@ def _platform_conflict_resolver_message(
       "the next boot will, without touching the live checkout. Edits other "
       "chats make meanwhile are not part of this update; they are merged "
       "back after it boots. When `result` is `prepared`, "
-      + FINISH_UPDATE_INSTRUCTIONS
+      + (AUTOMATIC_UPDATE_STOP_INSTRUCTIONS if automatic else FINISH_UPDATE_INSTRUCTIONS)
     )
   return (
     "This platform update conflict was recorded by an older updater "
@@ -7269,7 +7300,7 @@ async def spawn_platform_conflict_chat(
   conflict_paths: list[str],
   target_sha: str,
   overlay: dict | None = None,
-  *, agent=None,
+  *, agent=None, automatic: bool = False,
 ) -> PlatformConflictResolverChatOut | None:
   """Open a visible agent chat to reconcile the new platform version into
   the checked-out working branch — the platform analogue of a per-app
@@ -7292,7 +7323,7 @@ async def spawn_platform_conflict_chat(
   agent_settings = _bg_choice["agent_settings"]
 
   content = _platform_conflict_resolver_message(
-    target_sha, conflict_paths, overlay,
+    target_sha, conflict_paths, overlay, automatic=automatic,
   )
 
   chat_id = str(uuid.uuid4())

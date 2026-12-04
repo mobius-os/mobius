@@ -229,7 +229,9 @@ async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) ->
   if park:
     await asyncio.to_thread(platform_update.park_update_for_agent, **plan)
   with session_factory() as db:
-    chat = await platform_update.create_platform_conflict_resolver_chat(db, agent=schedule.agent)
+    chat = await platform_update.create_platform_conflict_resolver_chat(
+      db, agent=schedule.agent, automatic=True,
+    )
   chat_id = chat["chat_id"]
   return RunResult("agent_fixing", target, chat_id, pending=pending_step("agent", target, chat_id))
 

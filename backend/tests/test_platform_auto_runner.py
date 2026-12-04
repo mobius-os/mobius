@@ -57,8 +57,8 @@ def world(tmp_path, monkeypatch):
     calls.append(("apply", plan))
     return state["apply"]
 
-  async def resolver(db, *, agent=None):
-    calls.append(("resolver", agent))
+  async def resolver(db, *, agent=None, automatic=None):
+    calls.append(("resolver", agent, automatic))
     return {"chat_id": "resolver-chat", "created": True, "started": True}
 
   def park(**plan):
@@ -122,7 +122,9 @@ def test_overlap_goes_to_an_update_agent_on_a_frozen_copy(world):
 
   result = _run()
 
-  assert calls == [("park", PLAN), ("resolver", None)]
+  # Marked automatic: the agent only prepares, and this run finishes the
+  # update by the owner's restart and container choices.
+  assert calls == [("park", PLAN), ("resolver", None, True)]
   assert result.outcome == "agent_fixing" and result.chat_id == "resolver-chat"
   assert result.pending["stage"] == "agent"
 
@@ -455,3 +457,12 @@ def test_a_run_waiting_for_the_owner_keeps_its_line_until_installed(world):
   asyncio.run(runner.tick(_Session))
 
   assert record.read_state()["last_run"]["outcome"] == "needs_review"
+
+
+def test_only_a_run_waiting_on_that_exact_release_owns_the_agents_finish(world):
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("agent", "2" * 40, "c")})
+
+  assert record.automatic_run_awaits_agent("2" * 40)
+  assert not record.automatic_run_awaits_agent("3" * 40)
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("restart", "2" * 40)})
+  assert not record.automatic_run_awaits_agent("2" * 40)

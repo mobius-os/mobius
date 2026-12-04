@@ -3039,6 +3039,38 @@ def test_platform_conflict_resolver_message_points_at_the_parked_worktree():
   assert "A plain restart never swaps in an update that needs a new image" in content
 
 
+def test_an_agent_an_automatic_update_waits_on_prepares_and_stops():
+  parked = {
+    "mode": "net", "worktree": "/data/platform/.git/mobius-overlay-candidate",
+    "served": "c" * 40, "stage": "committed", "paths": ["backend/app/main.py"],
+  }
+
+  manual = pu._platform_conflict_resolver_message("a" * 40, ["backend/app/main.py"], parked)
+  automatic = pu._platform_conflict_resolver_message(
+    "a" * 40, ["backend/app/main.py"], parked, automatic=True,
+  )
+
+  # Fix with an agent is unchanged: the agent finishes the update itself.
+  assert manual.endswith(pu.FINISH_UPDATE_INSTRUCTIONS)
+  # A scheduled run finishes it by the owner's choices instead.
+  assert automatic.endswith(pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS)
+  assert "finish this same update yourself" not in automatic
+  assert automatic.replace(pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS, "") == manual.replace(
+    pu.FINISH_UPDATE_INSTRUCTIONS, "",
+  )
+
+
+def test_resuming_an_agent_an_automatic_update_waits_on_keeps_it_preparing_only(monkeypatch):
+  flag = {"upstream": "a" * 40, "paths": ["backend/app/main.py"], "overlay": {
+    "mode": "net", "worktree": "/w", "served": "c" * 40, "stage": "committed",
+  }}
+  monkeypatch.setattr(pu, "_automatic_run_awaits_agent", lambda target: target == "a" * 40)
+  assert pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS in pu._platform_conflict_resolver_resume_message(flag)
+
+  monkeypatch.setattr(pu, "_automatic_run_awaits_agent", lambda target: False)
+  assert pu.FINISH_UPDATE_INSTRUCTIONS in pu._platform_conflict_resolver_resume_message(flag)
+
+
 @pytest.fixture
 def parked_resolution():
   return {
