@@ -121,9 +121,9 @@ class RuntimeSupervisors:
         )
       except Exception:
         self.log.debug("boot file cache advice failed", exc_info=True)
-      from app.database import reclaim_startup_database_file_cache
+      from app.database import reclaim_database_file_cache
       try:
-        result = await asyncio.to_thread(reclaim_startup_database_file_cache)
+        result = await asyncio.to_thread(reclaim_database_file_cache)
       except Exception:
         self.log.debug("startup database file cache advice failed", exc_info=True)
         return
@@ -565,26 +565,24 @@ class RuntimeSupervisors:
         run_capacity_tick,
       )
       from app.config import get_settings
-      from app.file_cache import reclaim_accumulated_cache
+      from app.idle_cache_sweep import IdleCacheSweeper
 
       data_dir = get_settings().data_dir
 
+      sweeper = IdleCacheSweeper(data_dir)
+
       async def release_accumulated_cache() -> None:
         # Railway meters page cache as memory, and turn-end cleanup waits for
-        # the turn to end; release what long turns keep hot in the meantime.
+        # the turn to end; release what long turns keep hot in the meantime,
+        # and more while the instance is idle. The pass logs itself.
+        from app.runner_registry import registry
+
+        # The registry belongs to this loop: snapshot it before leaving.
+        live_chat_ids = registry.all_alive_chat_ids()
         try:
-          advice = await asyncio.to_thread(reclaim_accumulated_cache, data_dir)
+          await asyncio.to_thread(sweeper.run, live_chat_ids)
         except Exception:
           self.log.debug("periodic file cache advice failed", exc_info=True)
-          return
-        if not advice or not advice["observed_drop_bytes"]:
-          # Silence is the signal that nothing reclaimable accumulated; a pass
-          # that keeps achieving nothing should not read as if it worked.
-          return
-        self.log.info(
-          "periodic file cache advice: container file cache %d -> %d bytes",
-          advice["file_cache_before_bytes"], advice["file_cache_after_bytes"],
-        )
 
       tick = 0
       while True:

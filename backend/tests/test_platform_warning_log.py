@@ -61,6 +61,7 @@ def test_server_start_installs_the_platform_warning_log_before_startup_work():
   "app.claude_helper_host",
   "app.platform_update",
   "app.boot_timing",
+  "app.idle_cache_sweep",
 ])
 def test_startup_diagnostics_reach_the_shared_log_exactly_once(platform_logger, monkeypatch, name):
   """These loggers also sit under `app`, so wiring both would write each record twice."""

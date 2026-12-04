@@ -420,27 +420,16 @@ async def test_boot_file_cache_reclaim_runs_off_the_event_loop_and_failure_stays
   await supervisors.stop()
 
 
-@pytest.mark.asyncio
-async def test_capacity_tick_releases_accumulated_cache_after_the_boot_pass(
-  monkeypatch,
-):
-  """The whole point of the periodic release is that it rides the existing
-  capacity tick, off the event loop, and skips the first tick because boot
-  just advised the same paths. Without this the wiring could be deleted and
-  every file_cache unit test would still pass."""
+def _patch_capacity_loop(monkeypatch, events):
+  """Run the capacity loop with every collaborator but the cache pass inert."""
   import app.broadcast as broadcast_module
   import app.capacity_monitor as capacity_module
   import app.chat as chat_module
   import app.chat_writer as chat_writer_module
-  import app.file_cache as file_cache_module
   import app.resource_pressure as pressure_module
   import app.runtime_supervisors as supervisors_module
-  from app.config import get_settings
 
   broadcast = SystemBroadcast()
-  events = []
-  release_threads = []
-  loop_thread = threading.get_ident()
 
   async def no_chats(*_args, **_kwargs):
     return chat_module.ContinuationSweepResult()
@@ -448,11 +437,6 @@ async def test_capacity_tick_releases_accumulated_cache_after_the_boot_pass(
   def capacity_tick(*_args, **_kwargs):
     events.append("tick")
     return {"alerted": False, "notification_id": None, "tier": None, "snapshot": {}}
-
-  def release(data_dir):
-    events.append(data_dir)
-    release_threads.append(threading.get_ident())
-    return None
 
   monkeypatch.setattr(broadcast_module, "get_system_broadcast", lambda: broadcast)
   monkeypatch.setattr(supervisors_module, "SessionLocal", _EmptySession)
@@ -466,19 +450,71 @@ async def test_capacity_tick_releases_accumulated_cache_after_the_boot_pass(
   monkeypatch.setattr(
     chat_writer_module, "rearm_transcript_conversion", lambda *_a: False,
   )
-  monkeypatch.setattr(file_cache_module, "reclaim_accumulated_cache", release)
 
+
+async def _run_capacity_loop_until(events, count):
   supervisors = _supervisors()
   await supervisors._start_chat_supervisors()
   for _ in range(200):
-    if len(events) >= 3:
+    if len(events) >= count:
       break
     await asyncio.sleep(0.01)
   await supervisors.stop()
 
+
+@pytest.mark.asyncio
+async def test_capacity_tick_releases_accumulated_cache_after_the_boot_pass(
+  monkeypatch,
+):
+  """The whole point of the periodic release is that it rides the existing
+  capacity tick, off the event loop, and skips the first tick because boot
+  just advised the same paths. Without this the wiring could be deleted and
+  every file_cache unit test would still pass."""
+  import app.file_cache as file_cache_module
+  from app.config import get_settings
+
+  events = []
+  release_threads = []
+  loop_thread = threading.get_ident()
+
+  def release(data_dir):
+    events.append(data_dir)
+    release_threads.append(threading.get_ident())
+    return None
+
+  _patch_capacity_loop(monkeypatch, events)
+  monkeypatch.setattr(file_cache_module, "reclaim_accumulated_cache", release)
+
+  await _run_capacity_loop_until(events, 3)
+
   data_dir = get_settings().data_dir
   assert events[:3] == ["tick", "tick", data_dir]
   assert release_threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
+async def test_capacity_tick_tells_the_sweeper_which_chats_are_alive(monkeypatch):
+  """Idleness is decided from the runner registry, which belongs to the event
+  loop: the loop snapshots it and hands the copy to the worker thread."""
+  import app.idle_cache_sweep as sweep_module
+  from app.runner_registry import registry
+
+  events = []
+  seen = []
+
+  def run(_sweeper, live_chat_ids):
+    events.append("pass")
+    seen.append(set(live_chat_ids))
+
+  _patch_capacity_loop(monkeypatch, events)
+  monkeypatch.setattr(sweep_module.IdleCacheSweeper, "run", run)
+  assert registry.mark_starting("alive-chat")
+  try:
+    await _run_capacity_loop_until(events, 3)
+  finally:
+    registry.discard_starting("alive-chat")
+
+  assert seen[0] == {"alive-chat"}
 
 
 @pytest.mark.asyncio

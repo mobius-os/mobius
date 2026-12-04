@@ -769,6 +769,9 @@ def _route_diagnostics_to_chat_log(_context: StartupContext) -> None:
     ("app.platform_update", logging.INFO),
     # One summary line per boot; the full step list is in boot-timings.jsonl.
     ("app.boot_timing", logging.INFO),
+    # One line per periodic cache pass: whether it achieves anything is the
+    # evidence the sweep exists to produce.
+    ("app.idle_cache_sweep", logging.INFO),
   ):
     logging.getLogger(name).setLevel(level)
   # Outside `app`, so it needs the handler itself.

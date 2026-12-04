@@ -76,6 +76,23 @@ def _files(paths: Iterable[Path]):
         yield Path(base) / name
 
 
+def files_at_least(paths: Iterable[str | Path], min_bytes: int) -> list[Path]:
+  """Regular files of at least ``min_bytes`` beneath ``paths``, never symlinks.
+
+  Walking is the cost worth sharing between passes: advising a file the walk
+  found is one open and one syscall, while finding it touches every directory.
+  """
+  large: list[Path] = []
+  for path in _files(Path(value) for value in paths):
+    try:
+      status = path.lstat()
+    except OSError:
+      continue
+    if stat.S_ISREG(status.st_mode) and status.st_size >= min_bytes:
+      large.append(path)
+  return large
+
+
 def reclaim_file_cache(
   paths: Iterable[str | Path],
   *,
@@ -270,12 +287,13 @@ def reclaim_accumulated_cache(data_dir: str | Path) -> dict | None:
 
   The settled-turn, app-job and boot boundaries run only after work ends, so
   one long turn, or several overlapping ones, leaves these pages billable for
-  hours. The capacity monitor's existing tick calls this; it does nothing
-  while the container's file cache is under the floor or unreadable.
+  hours. The idle cache sweeper, on the capacity monitor's tick, calls this
+  first on every pass; it does nothing while the container's file cache is
+  under the floor or unreadable.
 
   Returns the container's file-cache reading on each side of the pass so the
-  caller can log what it achieved, or ``None`` when the floor declined to run
-  one. Like every reading here that pair is an observation, not attribution:
+  caller can report what it achieved, or ``None`` when the floor declined to
+  run one. Like every reading here that pair is an observation, not attribution:
   concurrent work moves the same counter, so a pass that races a busy turn can
   show no drop at all.
   """

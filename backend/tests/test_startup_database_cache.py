@@ -32,7 +32,7 @@ def test_startup_advice_uses_exact_main_filename_without_connecting(tmp_path, mo
     monkeypatch.setattr(
       engine, "connect", lambda: pytest.fail("cache advice must not open SQLite"),
     )
-    assert database.reclaim_startup_database_file_cache() == {"files": 1}
+    assert database.reclaim_database_file_cache() == {"files": 1}
     assert calls == [[str(path)]]
   finally:
     engine.dispose()
@@ -55,7 +55,7 @@ def test_ambiguous_or_memory_databases_are_not_file_cache_targets(monkeypatch, u
     lambda _: pytest.fail("ambiguous database must not produce a file target"),
   )
   try:
-    assert database.reclaim_startup_database_file_cache() is None
+    assert database.reclaim_database_file_cache() is None
   finally:
     engine.dispose()
 
@@ -65,7 +65,7 @@ def test_non_sqlite_database_is_not_opened_for_cache_advice(monkeypatch):
     dialect=SimpleNamespace(name="postgresql"),
     connect=lambda: pytest.fail("must not connect to a remote database"),
   ))
-  assert database.reclaim_startup_database_file_cache() is None
+  assert database.reclaim_database_file_cache() is None
 
 
 def test_advice_is_read_only_and_preserves_wal_contents_and_cache_policy(
@@ -91,7 +91,7 @@ def test_advice_is_read_only_and_preserves_wal_contents_and_cache_policy(
       wal = Path(str(path) + "-wal")
       before = path.read_bytes(), wal.read_bytes()
       cache_size = keeper.exec_driver_sql("PRAGMA cache_size").scalar()
-      result = database.reclaim_startup_database_file_cache()
+      result = database.reclaim_database_file_cache()
       assert result["files"] == 1
       assert advised == [path.stat().st_ino]
       assert (path.read_bytes(), wal.read_bytes()) == before
@@ -124,7 +124,7 @@ async def test_database_cache_advice_runs_off_loop_at_boot(monkeypatch, caplog):
       "file_cache_before_bytes": 9000, "file_cache_after_bytes": 5000,
     }
 
-  monkeypatch.setattr(database, "reclaim_startup_database_file_cache", advise)
+  monkeypatch.setattr(database, "reclaim_database_file_cache", advise)
   caplog.set_level(logging.INFO, logger="test.startup-cache")
   owner.reclaim_boot_file_cache()
   await owner._tasks["boot-file-cache-reclaim"]
@@ -149,7 +149,7 @@ async def test_optional_cache_advice_failures_stay_inside_the_boot_task(monkeypa
     raise OSError("optional advice unavailable")
 
   monkeypatch.setattr(file_cache, "reclaim_background_work_cache", fail_tools)
-  monkeypatch.setattr(database, "reclaim_startup_database_file_cache", fail_database)
+  monkeypatch.setattr(database, "reclaim_database_file_cache", fail_database)
   owner.reclaim_boot_file_cache()
   task = owner._tasks["boot-file-cache-reclaim"]
   await task

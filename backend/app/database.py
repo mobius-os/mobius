@@ -171,17 +171,19 @@ def _make_engine():
 engine = _make_engine()
 
 
-def reclaim_startup_database_file_cache() -> dict | None:
-  """Advise away clean pages of the main SQLite file after a healthy boot.
+def reclaim_database_file_cache() -> dict | None:
+  """Advise away clean pages of the main SQLite file.
 
-  Migrations and startup reconciliation read much of the database once; on
-  hosts that charge page cache to the container those clean pages stay
-  billable long after boot. This is a one-shot startup policy, not pool or
-  per-request cleanup. Only an ordinary absolute filename from the active
-  engine qualifies: opening a connection to ask SQLite for its filename could
-  checkpoint WAL when that last connection closes, so URI, relative and
-  in-memory configurations get no advice. WAL/SHM files, attached databases
-  and SQLite's own page-cache settings stay untouched.
+  Migrations and startup reconciliation read much of the database once, and an
+  occasional scan reads more; on hosts that charge page cache to the container
+  those clean pages stay billable long after. Called once after a healthy boot
+  and after the instance has been idle for a long while, never from the pool or
+  per request: the pages a busy instance reads again are worth keeping. Only an
+  ordinary absolute filename from the active engine qualifies: opening a
+  connection to ask SQLite for its filename could checkpoint WAL when that last
+  connection closes, so URI, relative and in-memory configurations get no
+  advice. WAL/SHM files, attached databases and SQLite's own page-cache
+  settings stay untouched.
   """
   if engine.dialect.name != "sqlite":
     return None
