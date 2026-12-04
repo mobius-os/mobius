@@ -2565,7 +2565,10 @@ class OAuthClientRegistration(Base):
   The spec requires client credentials to be keyed by AS issuer and never
   reused across servers. ``mode`` records how the identity was obtained:
   ``cimd`` (the instance's client-metadata URL — no stored secret) or
-  ``dcr`` (RFC 7591 registration; secret encrypted when one was issued).
+  ``dcr`` (RFC 7591 registration; secret encrypted when one was issued),
+  ``byo`` (the owner's own client; secret encrypted here) or ``vault:<key>``
+  (the owner's own client, its secret part ``client_secret`` of that key in
+  the key vault; see ``connector_oauth.registration_identity``).
   """
 
   __tablename__ = "oauth_client_registrations"
