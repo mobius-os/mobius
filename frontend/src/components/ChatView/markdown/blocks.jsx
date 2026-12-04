@@ -331,6 +331,8 @@ export function BlockToken({ token, onInternalNav, mediaDimensions, allowAppBloc
       />
     )
     case 'hr': return <HorizontalRule />
+    // Display math, at the top level and nested in a quote or list item.
+    case 'blockKatex': return <MathBlock tex={token.text} />
     case 'html': return null
     case 'space': return null
     default: return token.raw ? <p className="md-paragraph">{token.raw}</p> : null
