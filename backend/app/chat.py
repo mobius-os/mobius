@@ -5779,7 +5779,10 @@ MIN_VIEWPORT_PIXEL_RATIO = 0.5
 MAX_VIEWPORT_PIXEL_RATIO = 4.0
 AVAILABLE_SKILLS_CONTEXT_LIMIT = 64
 DEFAULT_AGENT_BROWSER_CONFIG = "/app/agent-browser-config.json"
-DEFAULT_AGENT_BROWSER_IDLE_TIMEOUT_MS = "600000"
+# An idle browser holds 0.3-1.4 GB the container is billed for, and the next
+# command relaunches it in about two seconds, so it closes after a few minutes
+# without a command. The turn's own end still closes it first.
+DEFAULT_AGENT_BROWSER_IDLE_TIMEOUT_MS = "180000"
 # Same threshold and wrapper as agent-screenshot.sh's desktop pointer switch.
 DESKTOP_POINTER_MIN_WIDTH = 1024
 DESKTOP_POINTER_WRAPPER = (

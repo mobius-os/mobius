@@ -22,7 +22,9 @@ variables or `MOBIUS_SCREENSHOT_REAL_BROWSER` on commands for this chat's
 session: a command with different launch settings restarts that browser on a
 blank page, and the prepared state is lost. A separate named session, like the
 full-Chrome recipe below, is unaffected. A `--current-page` capture of a blank page fails
-immediately with that message.
+immediately with that message. The browser also closes itself after about three
+minutes without a command to free the server's memory, so after a longer pause
+open the page again before a `--current-page` capture.
 
 `preview_app.sh <id>` and `preview_shell.sh [chat_id]` are thin wrappers over it
 for those two common cases. `preview_app.sh` is readiness-gated and uses
