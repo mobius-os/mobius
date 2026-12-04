@@ -157,3 +157,20 @@ test('a press on a paperclip opens the chooser with no client error', { skip }, 
     assert.deepEqual(await page.evaluate(() => window.clientErrors), [])
   } finally { await context.close() }
 })
+
+// The two chat-owned choosers may coexist; E2E must target the composer by role,
+// whether or not an answer block is drawn.
+test('composer attach hook selects exactly one input with and without an owner request', { skip }, async () => {
+  for (const requests of [true, false]) {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    try {
+      const page = await context.newPage()
+      await page.goto(`${origin}/shell/?chat=chat-secret-alpha&requests=${requests ? '1' : '0'}`)
+      const surface = page.locator('[data-chat-surface="painted"]')
+      await page.getByRole('textbox', { name: 'Message Möbius…' }).waitFor()
+      assert.equal(await surface.locator('input[data-attach="composer"]').count(), 1)
+      assert.equal(await surface.locator('input[data-attach="owner-answer"]').count(), 1)
+      assert.equal(await surface.locator('input[type="file"]').count(), 2)
+    } finally { await context.close() }
+  }
+})
