@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
+import { Menu } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { useLogoModeGesture } from './useLogoModeGesture.js'
 import { isEditableTarget } from './workspaceOnboarding.js'
@@ -14,6 +15,7 @@ import {
  */
 const ShellBrand = memo(function ShellBrand({
   brandRef,
+  compactMenu,
   navigationOpen,
   builderModeActive,
   // The live mode descriptor (modeMachine transition) or null. The logo's hold hands
@@ -69,6 +71,7 @@ const ShellBrand = memo(function ShellBrand({
         // Navigation remains the primary, stable accessible name. The builder
         // gesture is supplementary and its state is announced below.
         aria-label="Toggle navigation"
+        title={compactMenu ? 'Navigation menu' : undefined}
         aria-description="Hold or press Shift+Enter for builder mode"
         aria-controls="navigation-drawer"
         aria-expanded={navigationOpen}
@@ -126,23 +129,29 @@ const ShellBrand = memo(function ShellBrand({
         }}
         onAnimationEnd={logoGesture.onAnimationEnd}
       >
-        <span className="shell__logo-wrap">
-          {/* Decorative and pointer-inert: the button owns long presses, so mobile
-              browsers cannot raise a native image preview over the gesture. */}
-          <img
-            className="shell__logo"
-            src="/moebius.png"
-            alt=""
-            width="28"
-            height="28"
-            draggable={false}
-          />
-        </span>
-        <span className="shell__wordmark">Möbius</span>
-        {onStaging && (
-          <span className="shell__launcher-badge" title="Signed in through the staging launcher">
-            Staging
-          </span>
+        {compactMenu ? (
+          <Menu width={22} height={22} aria-hidden="true" />
+        ) : (
+          <>
+            <span className="shell__logo-wrap">
+              {/* Decorative and pointer-inert: the button owns long presses, so mobile
+                  browsers cannot raise a native image preview over the gesture. */}
+              <img
+                className="shell__logo"
+                src="/moebius.png"
+                alt=""
+                width="28"
+                height="28"
+                draggable={false}
+              />
+            </span>
+            <span className="shell__wordmark">Möbius</span>
+            {onStaging && (
+              <span className="shell__launcher-badge" title="Signed in through the staging launcher">
+                Staging
+              </span>
+            )}
+          </>
         )}
       </button>
       <span className="shell__sr-only" role="status" aria-live="polite">

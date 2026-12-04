@@ -69,6 +69,9 @@
 //     .hidden getter, .subscribe(cb), and .holdToToggle(el) (long-press an
 //     element — e.g. the app's own logo — to toggle). Sessional; standalone
 //     ignores it. See src/lib/immersive.js + AppCanvas.jsx.
+//     set(true, { mode: 'menu' }) keeps a shell-owned drawer button in the
+//     top-left of a compact app header. Subscribe with (hidden, appliedMode)
+//     to check whether the workspace accepted 'menu' before combining chrome.
 //   window.mobius.capabilities.available(name, version?)
 //   window.mobius.capabilities.open(name, input)  -> capability session
 //     session.ready, session.result, session.on(event, cb), finish(), cancel()
@@ -206,6 +209,7 @@ export const runtimeFeatures = Object.freeze({
   appActivity: true,
   authoritativeVersionedReads: true,
   frameVisibility: true,
+  immersiveMenu: true,
   idleDocument: true,
   navLocation: true,
   projects: true,
