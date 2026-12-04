@@ -523,3 +523,49 @@ def test_chat_logs_list_counts_live_replies_without_a_lazy_load_per_chat(
   assert [item["message_count"] for item in r.json()["items"]] == [3, 3, 3]
   live_reads = [s for s in statements if "FROM chat_live_assistants" in s]
   assert len(live_reads) == 1, live_reads
+
+
+def test_chat_logs_list_pages_by_covering_index_and_loads_only_the_page(
+  client, owner_token, db,
+):
+  """Sorting the list must not fetch every live chat's row.
+
+  SQLite keeps each chat's inline legacy transcript ahead of its later columns,
+  so a statement that selects whole chats walks every transcript before the
+  page is cut (seconds on a cold page cache). The ordering statement selects
+  ids only, answered from the drawer's covering index; the full rows are then
+  read for the requested page alone.
+  """
+  from sqlalchemy import event
+
+  from app import schema_migrations
+  from app.database import engine
+
+  # A real install has the drawer's covering index; create_all does not make it.
+  schema_migrations._add_chat_archive(engine)
+  for index in range(4):
+    _seed_chat(db, chat_id=f"paged{index}")
+  statements = []
+
+  def record(_conn, _cursor, statement, params, *_args):
+    if statement.lstrip().startswith("SELECT") and "FROM chats" in statement:
+      statements.append((statement, params))
+
+  event.listen(engine, "before_cursor_execute", record)
+  try:
+    r = client.get(
+      "/api/chat-logs?limit=2", headers={"Authorization": f"Bearer {owner_token}"},
+    )
+  finally:
+    event.remove(engine, "before_cursor_execute", record)
+
+  assert r.status_code == 200, r.text
+  assert len(r.json()["items"]) == 2
+  assert r.json()["next_cursor"] == 2
+  (ordering, params), = [item for item in statements if "ORDER BY" in item[0]]
+  assert ordering.startswith("SELECT chats.id AS chats_id \nFROM chats")
+  with engine.connect() as conn:
+    plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + ordering, params)]
+  assert any("COVERING INDEX ix_chats_drawer_v2" in line for line in plan), plan
+  loads = [item for item in statements if item is not (ordering, params) and "chats.id IN" in item[0]]
+  assert len(loads) == 1 and len(loads[0][1]) == 2, loads

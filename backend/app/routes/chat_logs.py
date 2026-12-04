@@ -61,6 +61,19 @@ def _iso(dt) -> str | None:
   return dt.isoformat() if dt else None
 
 
+def _load_page(db: Session, chat_ids: list[str]) -> list[models.Chat]:
+  """The page's chats in listing order, with their live reply overlays loaded
+  in one query rather than one lazy load per chat. A chat purged since the id
+  query is simply absent."""
+  chats = {
+    chat.id: chat
+    for chat in db.query(models.Chat)
+    .options(selectinload(models.Chat.live_snapshot))
+    .filter(models.Chat.id.in_(chat_ids))
+  }
+  return [chats[chat_id] for chat_id in chat_ids if chat_id in chats]
+
+
 @router.get("")
 def list_chat_logs(
   principal: Principal = Depends(get_principal),
@@ -117,12 +130,13 @@ def list_chat_logs(
   if before_recency is not None and before_recency.tzinfo is not None:
     before_recency = before_recency.astimezone(UTC).replace(tzinfo=None)
 
-  # Every listed chat reads its live reply overlay; load them in one query
-  # rather than one lazy load per chat.
+  # Page over ids alone: every column of this query is in the drawer's
+  # covering index. Selecting whole chats here made SQLite fetch every live
+  # chat's row, and with it that chat's inline legacy transcript, before it
+  # could sort and cut the page (a cold page cache held one request for
+  # seconds). Only the page's own chats are loaded below.
   # A project member's own chats are theirs alone (project_guest_chats).
-  base = project_guest_chats.exclude(
-    db.query(models.Chat).options(selectinload(models.Chat.live_snapshot)),
-  )
+  base = project_guest_chats.exclude(db.query(models.Chat.id))
   if include_deleted:
     cutoff = now_naive_utc() - SOFT_DELETE_TTL
     base = base.filter(or_(
@@ -139,9 +153,9 @@ def list_chat_logs(
   base = base.order_by(recency.desc(), models.Chat.id.desc())
   if before_recency is None:
     base = base.offset(cursor)
-  rows = base.limit(limit + 1).all()
-  has_more = len(rows) > limit
-  rows = rows[:limit]
+  page_ids = [chat_id for (chat_id,) in base.limit(limit + 1)]
+  has_more = len(page_ids) > limit
+  rows = _load_page(db, page_ids[:limit])
   transcript_rows.pin_read_snapshot(db)
 
   items = []
