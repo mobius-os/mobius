@@ -26,8 +26,10 @@ export function resolveComposerEnterAction(event, {
  * treat this Enter as "send". Reuses the composer's own decision so every
  * inline editor sends on the same chord: plain Enter on desktop, Shift+Enter
  * always a newline, Enter a newline on touch, and Cmd/Ctrl+Enter always sends. These editors have no queued-steer affordance,
- * so only a real submit counts. */
+ * so only a real submit counts. As in the composer, an Enter that confirms an
+ * input method composition belongs to the input method, never to send. */
 export function isInlineEditorSubmit(event, { isTouchPrimary = false } = {}) {
+  if (event?.isComposing || event?.nativeEvent?.isComposing || event?.keyCode === 229) return false
   const action = resolveComposerEnterAction(event, { hasInput: true, isTouchPrimary })
   return action === 'submit' || action === 'submit-steer'
 }

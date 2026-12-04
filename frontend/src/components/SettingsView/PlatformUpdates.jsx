@@ -9,6 +9,7 @@ import usePlatformUpdates from './usePlatformUpdates.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import UpdateReviewModal from './UpdateReviewModal.jsx'
 import UpdateRepairAction from './UpdateRepairAction.jsx'
+import AutomaticUpdatesRow from './AutomaticUpdatesRow.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import './PlatformUpdates.css'
 
@@ -17,12 +18,13 @@ const RESTART_CONFIRM_MIN_MS = 500
 export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
-  return <><PlatformUpdatesView update={update} onOpenChat={onOpenChat} inertBoundaryRef={inertBoundaryRef} />{agentPicker}</>
+  const automatic = <AutomaticUpdatesRow active={active} chooseAgent={chooseAgent} />
+  return <><PlatformUpdatesView update={update} onOpenChat={onOpenChat} inertBoundaryRef={inertBoundaryRef} automatic={automatic} />{agentPicker}</>
 }
 
 // Rendered with the real controller hook in Settings; an injected snapshot lets
 // isolated tests exercise recovery presentation without mutating owner state.
-export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
+export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, automatic = null }) {
   const { platform, cachedPlatform, rebuild, version, phase, busy } = update
   const [review, setReview] = useState(null)
   const [confirmRestart, setConfirmRestart] = useState(null)
@@ -236,6 +238,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
           onResolve={update.resolve} onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
+      {automatic}
       </div>
     </section>
   )

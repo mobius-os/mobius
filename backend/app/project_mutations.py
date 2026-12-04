@@ -36,6 +36,8 @@ Callers hold the project's source lock (``apply_changes``) or let
 
 from __future__ import annotations
 
+import asyncio
+import os
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -76,7 +78,10 @@ class Change:
   opened_revision: str | None = None
   expected_revision: str | None = None
   check_expected: bool = False
-  executable: bool = False
+  # The mode the file should have: executable or not. None keeps the file's
+  # own (a new file is not executable). A requested mode is honored even
+  # when the content is unchanged: a chmod is a change.
+  executable: bool | None = None
   # Move the file from this path to ``path`` in the same transaction (with
   # ``content`` as its content there; ``base_revision`` names the version
   # it was made from, as for an edit).
@@ -90,6 +95,31 @@ class MoveBlocked(Exception):
   def __init__(self, path: str):
     super().__init__(f"{path} is already taken")
     self.path = path
+
+
+class AuthorMayNotWrite(Exception):
+  """The changeset's author is a project member who may no longer edit it
+  (demoted or removed since they began): nothing of it lands."""
+
+  def __init__(self, actor_key: str):
+    super().__init__(f"{actor_key} may no longer edit this project")
+    self.actor_key = actor_key
+
+
+def _may_still_write(project_id: str, actor_key: str) -> bool:
+  """Whether the changeset's author may edit the project now. The owner and
+  her agents always may; a member only while they still may write, read
+  fresh, since a role can change while their edits are on the way."""
+  if not actor_key.startswith("member:"):
+    return True
+  from app import models, project_guest_chats
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    member = db.get(models.ProjectMember, actor_key.removeprefix("member:"))
+    return (
+      member is not None and str(member.project_id) == str(project_id)
+      and project_guest_chats.may_write(member)
+    )
 
 
 @dataclass(frozen=True)
@@ -147,6 +177,8 @@ def apply_changes(
     ).exists():
       raise MoveBlocked(change.path)
     current = workspace_files.file_revision(target)
+    current_executable = current is not None and bool(os.lstat(target).st_mode & 0o111)
+    executable = current_executable if change.executable is None else change.executable
     if change.check_expected and current != change.expected_revision:
       raise ExpectedRevisionChanged(change.path, change.expected_revision, current)
     base = change.opened_revision or change.base_revision
@@ -166,10 +198,10 @@ def apply_changes(
       plans.append((change, REFUSED, None))
       continue
     revision = project_versions.revision_of(change.content)
-    if current == revision and not moving:
+    landed, result, clash = change.content, APPLIED, None
+    if current == revision and not moving and executable == current_executable:
       plans.append((change, UNCHANGED, None))
       continue
-    landed, result, clash = change.content, APPLIED, None
     # The file moved on from what the change was made from (or both sides
     # created it): combine. A file removed since simply comes back.
     if current is not None and current != base and current != revision:
@@ -184,7 +216,7 @@ def apply_changes(
       # file where both edits alone did not is a clash too (``file_checks``).
       merged = file_checks.combine(change.path, theirs_base, ours, change.content)
       if merged is not None:
-        if merged == ours and not moving:
+        if merged == ours and not moving and executable == current_executable:
           plans.append((change, UNCHANGED, None))
           continue
         landed, result = merged, (APPLIED if merged == change.content else MERGED)
@@ -198,7 +230,7 @@ def apply_changes(
     writes.append(project_writes.Write(
       project_id=project_id, root=root, path=change.path, content=landed,
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-      executable=change.executable, clash=clash, moves_from=moving,
+      executable=executable, clash=clash, moves_from=moving,
     ))
     plans.append((change, result, landed))
   landed_list = project_writes.land_many(writes, txn_id) if writes else []
@@ -244,8 +276,11 @@ async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None,
 ) -> tuple[str, list[Outcome]]:
-  """``apply_changes`` under the project's source lock."""
+  """``apply_changes`` under the project's source lock, once its author is
+  confirmed to still be allowed to edit (``AuthorMayNotWrite``)."""
   async with fs_locks.source_dir_lock(str(root)):
+    if not await asyncio.to_thread(_may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
+      raise AuthorMayNotWrite(actor_key)
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
       actor_key=actor_key, display_name=display_name, txn_id=txn_id,

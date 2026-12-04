@@ -283,7 +283,17 @@ export function makeEmbedAuthorizationHandoff({
 // Overridable per mount via opts.bootstrapTimeoutMs (tests, unusual hosts).
 const EMBED_BOOTSTRAP_TIMEOUT_MS = 15000
 
-export function makeChat({ appId, getToken, storage }) {
+// `embedUrls` lets a host other than an app open existing chats in the same
+// embedded chat: a project member's page mints its grants from the project
+// (``routes/project_guest_chats``). Defaults to the app's own chat routes.
+const APP_EMBED_URLS = {
+  capability: chatId => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+  sessions: (chatId, instanceId) => (
+    `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`
+  ),
+}
+
+export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
   const CONTROL_TIMEOUT_MS = 20_000
   let controlSequence = 0
   const pendingControls = new Map()
@@ -406,7 +416,7 @@ export function makeChat({ appId, getToken, storage }) {
 
   async function mintEmbedCapability(chatId, instanceId) {
     const res = await appChatFetch(
-      `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+      embedUrls.capability(chatId),
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -427,7 +437,7 @@ export function makeChat({ appId, getToken, storage }) {
     if (!chatId || !instanceId) return
     try {
       await appChatFetch(
-        `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`,
+        embedUrls.sessions(chatId, instanceId),
         { method: 'DELETE' },
       )
     } catch (e) {}
@@ -852,14 +862,14 @@ export function makeChat({ appId, getToken, storage }) {
       const chrome = document.createElement('div')
       chrome.style.cssText = (
         'display:flex;align-items:center;gap:6px;flex:0 0 auto;'
-        + 'padding:6px 8px;border-bottom:1px solid rgba(148,163,184,.28);'
-        + 'background:rgba(248,250,252,.94);'
+        + 'padding:6px 8px;border-bottom:1px solid var(--border-light);'
+        + 'background:var(--surface);'
       )
       selectEl = document.createElement('select')
       selectEl.setAttribute('aria-label', 'Chat')
       selectEl.style.cssText = (
-        'min-width:0;flex:1 1 auto;height:28px;border:1px solid rgba(148,163,184,.55);'
-        + 'border-radius:6px;background:#fff;color:#111827;font:500 12px system-ui,sans-serif;'
+        'min-width:0;flex:1 1 auto;height:28px;border:1px solid var(--border);'
+        + 'border-radius:6px;background:var(--surface-2);color:var(--text);font:500 12px var(--font);'
         + 'padding:0 26px 0 8px;'
       )
       newChatButton = document.createElement('button')
@@ -868,8 +878,8 @@ export function makeChat({ appId, getToken, storage }) {
       newChatButton.title = 'New chat'
       newChatButton.setAttribute('aria-label', 'New chat')
       newChatButton.style.cssText = (
-        'width:28px;height:28px;flex:0 0 28px;border:1px solid rgba(148,163,184,.55);'
-        + 'border-radius:6px;background:#fff;color:#111827;font:600 18px/1 system-ui,sans-serif;'
+        'width:28px;height:28px;flex:0 0 28px;border:1px solid var(--border);'
+        + 'border-radius:6px;background:var(--surface-2);color:var(--text);font:600 18px/1 var(--font);'
         + 'display:grid;place-items:center;cursor:pointer;'
       )
       onChatSelectChange = () => { switchToChat(selectEl.value).catch(() => {}) }
