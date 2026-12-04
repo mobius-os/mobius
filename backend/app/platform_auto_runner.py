@@ -21,8 +21,8 @@ from app import (
 )
 from app.platform_auto_schedule import AutoUpdateSchedule, due_slot
 from app.platform_auto_update import (
-  OUTCOMES, PendingStep, claim_slot, now, parse_time, pending_step, read_state,
-  record_run, update_state,
+  OUTCOMES, WAITS_FOR_OWNER, PendingStep, claim_slot, now, parse_time, pending_step,
+  read_state, record_run, update_state,
 )
 from app.run_state import running_chat_ids
 
@@ -66,6 +66,7 @@ async def tick(session_factory) -> None:
   else:
     slot = due_slot(state["schedule"], now(), parse_time(state.get("last_handled")))
     if slot is None:
+      await _catch_up_finished(state)
       return
     await asyncio.to_thread(claim_slot, slot)
     result = await run_update(session_factory, state["schedule"], state.get("owed_restart"))
@@ -253,6 +254,31 @@ async def _hand_container(
   if result.get("state") in ("conflict", "rolled_back"):
     return await _after_apply(session_factory, schedule, plan, result)
   return RunResult(None, pending=pending_step("container", target, chat_id))
+
+
+async def _catch_up_finished(state: dict) -> None:
+  """A run that stopped for the owner is often finished another way: Finish
+  update, Review update, or an update agent. Once that release is installed,
+  Last run says Updated (at the run's own time) instead of asking for a step
+  that no longer exists."""
+  last = state.get("last_run")
+  if not last or last["outcome"] not in WAITS_FOR_OWNER:
+    return
+  try:
+    status = await asyncio.to_thread(platform_update.platform_status)
+  except Exception as exc:
+    log.warning("automatic update could not read status: %r", exc)
+    return
+  if not _installed(status, last["target_sha"]):
+    return
+
+  def mutate(fresh: dict) -> None:
+    if fresh.get("pending") or fresh.get("last_run") != last:
+      return
+    record_run(fresh, "updated", target_sha=last["target_sha"], chat_id=last["chat_id"])
+    fresh["last_run"]["at"] = last["at"]
+
+  await asyncio.to_thread(update_state, mutate)
 
 
 # ── steps that wait ───────────────────────────────────────────────────────

@@ -25,9 +25,9 @@ def test_schedule_is_off_by_default_so_nothing_is_ever_due():
   moment = datetime(2026, 12, 6, 2, 1, tzinfo=UTC)
 
   assert schedule.enabled is False
-  # Owner's chosen defaults once it is on: restart at the set time, and
-  # finish container updates too.
-  assert (schedule.on_conflict, schedule.restart, schedule.container) == ("agent", "at_time", "automatic")
+  # Owner's chosen defaults once it is on: an agent fixes overlaps, the
+  # restart waits until no chat is working, and container updates run too.
+  assert (schedule.on_conflict, schedule.restart, schedule.container) == ("agent", "when_idle", "automatic")
   assert next_slot(schedule, moment) is None
   assert due_slot(schedule, moment, None) is None
 

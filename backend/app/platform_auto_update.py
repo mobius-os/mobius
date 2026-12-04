@@ -82,6 +82,14 @@ OUTCOMES: dict[str, OutcomeText] = {
   "failed": OutcomeText("warn", "Failed. Nothing changed.", "Automatic update failed"),
 }
 
+# Outcomes where the run stopped and left the update to the owner. Settings'
+# own controls (Finish update, Review update) or an update agent can still
+# finish it, so the runner watches for that release being installed.
+WAITS_FOR_OWNER = frozenset({
+  "stopped_overlap", "checks_failed", "needs_help", "needs_review",
+  "container_ready", "restart_postponed", "skipped_unfinished", "turned_off",
+})
+
 PENDING_TEXT = {
   "restart": "Ready. Restarts when no chat is working.",
   "restarting": "Restarting to finish the update.",
