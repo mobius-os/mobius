@@ -3,8 +3,8 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app import models, schemas
-from app.chat import stop_chat
+from app import schemas
+from app.chat import stop_chat_tree
 from app.database import get_db
 from app.deps import (
   Principal, get_owner_or_chat_embed_principal, reject_cross_site, is_owner_input_principal,
@@ -28,6 +28,11 @@ async def chat_stop(
   `cleared_pending_cids` is always `[]`: an older cached client resends only
   what it lists, so the queue is never sent twice during a rolling upgrade.
 
+  Once the chat stopped, Stop cancels its direct helpers that are still
+  working, each with everything below it, and lists them in
+  `cancelled_delegations`. Every helper below the chat is held: nothing starts
+  it again by itself and no result wakes the chat until someone resumes it.
+
   A per-chat Stop that ended the chat's run and settled its queue also
   returns `stop_receipt: {chat_id, run_id}`, the chat's latest run at Stop's
   serialized boundary (`None` if it never ran). It certifies only that run:
@@ -45,30 +50,17 @@ async def chat_stop(
     raise HTTPException(status_code=403, detail="Embedded chat id is required.")
   if body.chat_id:
     require_active_chat_access(db, body.chat_id, principal)
-  outcome = await stop_chat(
+  # This route is the owner's explicit Stop. Planned restart draining bypasses
+  # it and therefore leaves durable child tasks parked/resumable.
+  outcome = await stop_chat_tree(
     body.chat_id or None, db=db,
     actor="owner" if is_owner_input_principal(principal) else "agent",
     actor_id=principal.run_id or principal.chat_id or principal.embed_session_id,
   )
-  stopped = outcome.stopped
-  cancelled_delegations = []
-  if body.chat_id and stopped:
-    # This route is the owner's explicit Stop. Planned restart draining bypasses
-    # it and therefore leaves durable child tasks parked/resumable.
-    from app.routes.delegations import cancel_active_for_parent
-    cancelled_delegations = await cancel_active_for_parent(db, body.chat_id)
-  elif not body.chat_id and stopped:
-    from app.routes.delegations import cancel_active_for_parent
-    parent_ids = {
-      row[0] for row in db.query(models.Delegation.parent_chat_id).distinct()
-    }
-    for parent_chat_id in parent_ids:
-      cancelled_delegations.extend(
-        await cancel_active_for_parent(db, parent_chat_id)
-      )
+  db.rollback()
   return {
-    "stopped": stopped,
+    "stopped": outcome.chat.stopped,
     "cleared_pending_cids": [],
-    "cancelled_delegations": cancelled_delegations,
-    "stop_receipt": outcome.receipt,
+    "cancelled_delegations": outcome.cancelled,
+    "stop_receipt": outcome.chat.receipt,
   }

@@ -7595,6 +7595,36 @@ def _add_chat_agent_access(eng) -> None:
       conn.execute(text("ALTER TABLE chats ADD COLUMN agent_access JSON NULL"))
 
 
+def _add_delegation_stop_boundary(eng) -> None:
+  """Helpers recorded before Stop boundaries existed have none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "delegations" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("delegations")}
+  if "stop_boundary_run_id" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE delegations ADD COLUMN stop_boundary_run_id VARCHAR(64)"
+      ))
+
+
+def _add_delegation_stop_resume(eng) -> None:
+  """No answer recorded before this column existed resumes a stopped helper."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "delegations" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("delegations")}
+  if "stop_resume_question_id" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE delegations ADD COLUMN stop_resume_question_id VARCHAR(64)"
+      ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7734,6 +7764,8 @@ _SCHEMA_MIGRATIONS = (
   ("0115_owner_block_projection", _add_owner_block_projection),
   ("0116_chat_embed_member_grants", _let_project_members_embed_chats),
   ("0117_chat_agent_access", _add_chat_agent_access),
+  ("0116_delegation_stop_boundary", _add_delegation_stop_boundary),
+  ("0117_delegation_stop_resume", _add_delegation_stop_resume),
 )
 
 

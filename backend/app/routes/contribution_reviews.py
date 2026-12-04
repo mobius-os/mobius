@@ -1403,7 +1403,7 @@ async def core_report_outcome(run_id: str, body: ReviewOutcome, db: Session = De
              dependencies=[Depends(reject_cross_site), Depends(require_nondelegated_owner_or_app_control)])
 async def stop_review(app_id: int | None, run_id: str, db: Session = Depends(get_db),
                       principal: Principal = Depends(get_principal)):
-  from app.chat import stop_chat_for
+  from app.chat import stop_chat_tree
   row = _row(db, app_id, run_id, principal)
   # An app may stop only the dedicated app-created review chat, never the
   # owner's chat where a conversational approval happened to be recorded.
@@ -1426,11 +1426,14 @@ async def stop_review(app_id: int | None, run_id: str, db: Session = Depends(get
     db.refresh(row)
     if not _review_stop_requested(row):
       reviews.save_outcome(db, row, REVIEW_STOP_KEY, {"state": "requested", "actor": actor})
-  parent_stopped, _ = await stop_chat_for(row.chat_id, db=db, actor=actor,
-                                          actor_id=principal.run_id or principal.chat_id)
+  # One hold covers the parent's Stop and its helpers, which a review's Stop
+  # reaches even when the parent's own Stop did not settle.
+  parent_stopped = (await stop_chat_tree(
+    row.chat_id, db=db, actor=actor,
+    actor_id=principal.run_id or principal.chat_id, helpers_if_unstopped=True,
+  )).chat.stopped
+  db.rollback()
   from app.delegations import ACTIVE_DELEGATION_STATUSES, derived_status
-  from app.routes.delegations import cancel_active_for_parent
-  await cancel_active_for_parent(db, row.chat_id)
   remaining = db.query(models.Delegation).filter(
     models.Delegation.parent_chat_id == row.chat_id,
     models.Delegation.cancelled_at.is_(None),
