@@ -5440,7 +5440,7 @@ async def _release_published_checkout(app_id: int, record_id: str) -> dict:
     source = contribution_checkout.source_repo(record)
     async with fs_locks.source_dir_lock(str(source)):
       kept_for = (
-        await asyncio.to_thread(checkout_kept_for, app_id, record_id, repo)
+        await asyncio.to_thread(checkout_kept_for, app_id, record_id, repo)  # unsettled: read-only (other records' checkout paths)
         if repo is not None else None
       )
       outcome = await settled.run_settled(
