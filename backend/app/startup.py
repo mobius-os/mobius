@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable, Protocol
 
+from app.boot_timing import BootStopwatch
 from app.database import SessionLocal
 from app.memory_observability import record_memory_checkpoint
 from app.storage_io import atomic_write
@@ -81,6 +82,8 @@ class StartupContext:
   failed_tasks: list[str] = field(default_factory=list)
   # Default apps that failed only transiently, retried once serving.
   bootstrap_retry: BootstrapOutcome | None = None
+  # Times every task below and the lifespan phases around them (boot_timing).
+  stopwatch: BootStopwatch = field(default_factory=BootStopwatch)
 
 
 TaskAction = Callable[[StartupContext], object | Awaitable[object]]
@@ -123,6 +126,8 @@ async def run_startup_tasks(
     else:
       if task.checkpoint:
         record_memory_checkpoint(task.checkpoint)
+    finally:
+      context.stopwatch.lap(task.name)
 
 
 async def run_startup_plan(context: StartupContext) -> DatabaseBootResult:
@@ -762,6 +767,8 @@ def _route_diagnostics_to_chat_log(_context: StartupContext) -> None:
     # Update phases, durations, local-test verdicts and client disconnects:
     # the progress file keeps only the latest phase.
     ("app.platform_update", logging.INFO),
+    # One summary line per boot; the full step list is in boot-timings.jsonl.
+    ("app.boot_timing", logging.INFO),
   ):
     logging.getLogger(name).setLevel(level)
   # Outside `app`, so it needs the handler itself.

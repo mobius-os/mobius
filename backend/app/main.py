@@ -60,6 +60,7 @@ from app.frontend_assets import (
   resolve_frontend_dir,
 )
 from app.managed_paths import SERVED_STATIC_DIR
+from app.boot_timing import BootStopwatch
 from app.memory_observability import record_memory_checkpoint
 from app.net_utils import rate_limit_client
 from app.runtime_provenance import (
@@ -304,6 +305,7 @@ async def lifespan(app):
   _log = logging.getLogger(__name__)
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
+  stopwatch = BootStopwatch.started_in_this_process()
   # Before anything is spawned: no agent or tool may inherit server secrets.
   from app.config import withhold_server_secrets_from_children
   withhold_server_secrets_from_children()
@@ -330,13 +332,16 @@ async def lifespan(app):
     install_pm_commit_launcher=_install_pm_commit_launcher,
     assert_provider_defaults=_assert_provider_defaults,
     logger=_log,
+    stopwatch=stopwatch,
   )
+  stopwatch.lap("prepare process")
   database_boot = await run_startup_plan(startup_context)
   _set_database_boot_state(database_boot)
   if database_boot.serviceable:
     # A database that failed its boot check is left untouched for Recovery.
     from app.database import open_wal_anchor
     open_wal_anchor()
+  stopwatch.lap("open database anchor")
   from app.runtime_supervisors import RuntimeSupervisors
   supervisors = RuntimeSupervisors(
     settings=settings,
@@ -347,6 +352,7 @@ async def lifespan(app):
   app.state.runtime_supervisors = supervisors
   await supervisors.start_process_services()
   record_memory_checkpoint("startup_frontend_watcher_started")
+  stopwatch.lap("start process services")
   if database_boot.serviceable:
     await supervisors.start_database_services()
     # Like cron mutation and restoration, the retry never runs in the test
@@ -356,8 +362,10 @@ async def lifespan(app):
       and os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
     ):
       supervisors.retry_bootstrap_apps(startup_context.bootstrap_retry)
+    stopwatch.lap("start database services")
     from app.saved_secure_inputs import recover_interrupted
     await recover_interrupted()
+    stopwatch.lap("recover interrupted secure inputs")
     from app.startup import _capture_platform_activation_snapshot
     try:
       _capture_platform_activation_snapshot(startup_context)
@@ -368,8 +376,15 @@ async def lifespan(app):
         "platform restart receipt could not be recorded: %s", exc,
         exc_info=True,
       )
+    stopwatch.lap("record ready boot snapshot")
     record_memory_checkpoint("startup_ready")
     supervisors.reclaim_boot_file_cache()
+  stopwatch.finish(
+    settings.data_dir,
+    boot_id=_BOOT_ID,
+    outcome="ready" if database_boot.serviceable else "degraded",
+    failed_tasks=startup_context.failed_tasks,
+  )
   from app import app_setup
   # Like cron mutation, restoration never runs inside the test runtime (its
   # readiness probe would reach other tests' HTTP doubles); its own tests
