@@ -7,12 +7,13 @@ import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js
 import { drawerNameMaxLength } from './drawerRename.js'
 import { appTileLabel, reconcileStripOrder, wheelRowScrollDelta } from './drawerInformationArchitecture.js'
 import { PRESS_DRAG_HOLD_MS } from '../Shell/dragController.js'
+import { dpx } from '../../lib/desktopDensity.js'
 
 const STORAGE_KEY = 'mobius.drawer.appsExpanded'
 const ORDER_KEY = 'mobius.drawer.appsOrder'
 const TILE = 48
-// Fixed spacing between icons; it never stretches with the sidebar width.
-const GAP = 10
+// Minimum grid gap, and fixed spacing in the collapsed strip.
+const GAP = 8
 
 function readOrder() {
   try {
@@ -341,14 +342,19 @@ export default function DrawerAppsStrip({
     const measure = () => {
       // Measure the section (not the row, whose width we set below); the row's
       // 4px side padding is not room for a tile.
-      const width = host.clientWidth - 8
-      const fit = Math.max(2, Math.floor((width + GAP) / (TILE + GAP)))
+      // TILE, GAP and the padding mirror Drawer.css: read them as rendered
+      // (the desktop density copy inside the dense shell).
+      const tile = dpx(TILE, { even: true })
+      const gap = dpx(GAP)
+      const pad = 2 * dpx(4)
+      const width = host.clientWidth - pad
+      const fit = Math.max(2, Math.floor((width + gap) / (tile + gap)))
       setPerRow(fit)
       // The collapsed row grows and shrinks in whole-icon steps, always ending
       // half-way through the next icon, so resizing the sidebar never slides a
       // partial icon along the faded edge.
-      const full = Math.max(1, Math.floor((width - TILE / 2) / (TILE + GAP)))
-      setRowWidth(full * (TILE + GAP) + TILE / 2 + 8)
+      const full = Math.max(1, Math.floor((width - tile / 2) / (tile + gap)))
+      setRowWidth(full * (tile + gap) + tile / 2 + pad)
       setVisibleCount(full)
       updateEdges()
     }

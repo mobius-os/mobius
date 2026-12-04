@@ -97,6 +97,15 @@ const MAX_GLOBAL_PENDING_SIGNALS = 2e3;
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8388608;
 const SIGNAL_SEND_BATCH = 100;
 const MAX_BLOB_BYTES = 26214400;
+const encodePath = (path) => String(path ?? "").replace(/[#?]/g, encodeURIComponent);
+const SERVER_NAME_RE = /^[\p{L}\p{N}_.\-\/]+$/u;
+function assertStorableName(path) {
+	let name = String(path ?? "").replace(/\\/g, "/");
+	try {
+		name = decodeURIComponent(name);
+	} catch {}
+	if (!SERVER_NAME_RE.test(name)) throw new TypeError(`mobius.storage: ${JSON.stringify(String(path))} is not a valid storage name; use letters, digits, "_", ".", "-" and "/"`);
+}
 function overlayPending(ops, path, fallback) {
 	let pending;
 	for (const op of ops) if (op.path === path) pending = op;
@@ -946,7 +955,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		} catch (e) {}
 	}
 	async function send(op) {
-		const url = `/api/storage/apps/${appId}/${op.path}`;
+		const url = `/api/storage/apps/${appId}/${encodePath(op.path)}`;
 		const init = {
 			method: op.method,
 			headers: {}
@@ -1253,7 +1262,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			let cursor = null;
 			for (let guard = 0; guard < 1e4; guard++) {
 				const q = `?limit=500${options.includeContent ? "&include_content=true" : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${prefix || ""}${q}`, {}, fetchBounded);
+				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${encodePath(prefix || "")}${q}`, {}, fetchBounded);
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const body = await res.json();
 				for (const e of body.entries || []) entries.push(e);
@@ -1385,7 +1394,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function fetchValueWithVersion(path, kind = "json", wantVersion = false) {
 		const headers = {};
 		if (wantVersion) headers["X-Mobius-Version"] = "1";
-		const res = await fetchWithAppToken(getToken, `/api/storage/apps/${appId}/${path}`, {
+		const res = await fetchWithAppToken(getToken, `/api/storage/apps/${appId}/${encodePath(path)}`, {
 			headers,
 			...wantVersion ? { cache: "no-store" } : {}
 		}, fetchBounded);
@@ -1453,6 +1462,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		}
 	}
 	async function writeDirect(path, data, kind, contentType, opts = {}) {
+		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("durableWrite", [
 			path,
 			data,
@@ -1478,6 +1488,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return sent || {};
 	}
 	async function removeDirect(path) {
+		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("remove", [path]);
 		if (!onlineNow()) throw new Error("mobius.storage: offline saving is unavailable in this sandbox");
 		const sent = await send({
@@ -1489,6 +1500,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return sent || {};
 	}
 	async function writeLocal(path, data, kind, contentType, opts = {}) {
+		assertStorableName(path);
 		let conflictContext = null;
 		if (opts.conflictContext !== void 0) {
 			let encoded;
@@ -1532,6 +1544,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		};
 	}
 	async function removeLocal(path) {
+		assertStorableName(path);
 		const prev = await cacheGet(path);
 		const kind = prev ? prev.kind : null;
 		const ver = nextVer();
@@ -2445,7 +2458,11 @@ function makeEmbedAuthorizationHandoff({ mint, post, onAttemptError = () => {}, 
 	};
 }
 const EMBED_BOOTSTRAP_TIMEOUT_MS = 15e3;
-function makeChat({ appId, getToken, storage }) {
+const APP_EMBED_URLS = {
+	capability: (chatId) => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+	sessions: (chatId, instanceId) => `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`
+};
+function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 	const CONTROL_TIMEOUT_MS = 2e4;
 	let controlSequence = 0;
 	const pendingControls = /* @__PURE__ */ new Map();
@@ -2533,7 +2550,7 @@ function makeChat({ appId, getToken, storage }) {
 		if (!res.ok) throw new Error(`window.mobius.chat: update failed (${res.status})`);
 	}
 	async function mintEmbedCapability(chatId, instanceId) {
-		const res = await appChatFetch(`/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`, {
+		const res = await appChatFetch(embedUrls.capability(chatId), {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ instance_id: instanceId })
@@ -2546,7 +2563,7 @@ function makeChat({ appId, getToken, storage }) {
 	async function revokeEmbed(chatId, instanceId) {
 		if (!chatId || !instanceId) return;
 		try {
-			await appChatFetch(`/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`, { method: "DELETE" });
+			await appChatFetch(embedUrls.sessions(chatId, instanceId), { method: "DELETE" });
 		} catch (e) {}
 	}
 	async function scopedChatError(method, summary, res) {
@@ -2861,16 +2878,16 @@ function makeChat({ appId, getToken, storage }) {
 			controlsShell = document.createElement("div");
 			controlsShell.style.cssText = "width:100%;height:100%;min-height:0;display:flex;flex-direction:column;";
 			const chrome = document.createElement("div");
-			chrome.style.cssText = "display:flex;align-items:center;gap:6px;flex:0 0 auto;padding:6px 8px;border-bottom:1px solid rgba(148,163,184,.28);background:rgba(248,250,252,.94);";
+			chrome.style.cssText = "display:flex;align-items:center;gap:6px;flex:0 0 auto;padding:6px 8px;border-bottom:1px solid var(--border-light);background:var(--surface);";
 			selectEl = document.createElement("select");
 			selectEl.setAttribute("aria-label", "Chat");
-			selectEl.style.cssText = "min-width:0;flex:1 1 auto;height:28px;border:1px solid rgba(148,163,184,.55);border-radius:6px;background:#fff;color:#111827;font:500 12px system-ui,sans-serif;padding:0 26px 0 8px;";
+			selectEl.style.cssText = "min-width:0;flex:1 1 auto;height:28px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text);font:500 12px var(--font);padding:0 26px 0 8px;";
 			newChatButton = document.createElement("button");
 			newChatButton.type = "button";
 			newChatButton.textContent = "+";
 			newChatButton.title = "New chat";
 			newChatButton.setAttribute("aria-label", "New chat");
-			newChatButton.style.cssText = "width:28px;height:28px;flex:0 0 28px;border:1px solid rgba(148,163,184,.55);border-radius:6px;background:#fff;color:#111827;font:600 18px/1 system-ui,sans-serif;display:grid;place-items:center;cursor:pointer;";
+			newChatButton.style.cssText = "width:28px;height:28px;flex:0 0 28px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text);font:600 18px/1 var(--font);display:grid;place-items:center;cursor:pointer;";
 			onChatSelectChange = () => {
 				switchToChat(selectEl.value).catch(() => {});
 			};
@@ -3331,7 +3348,7 @@ function makeSplit() {
 			"background:transparent"
 		].join(";");
 		const bar = document.createElement("div");
-		bar.style.cssText = "width:40px;height:4px;border-radius:2px;background:var(--border,rgba(128,128,128,.5))";
+		bar.style.cssText = "width:40px;height:4px;border-radius:2px;background:var(--border)";
 		handle.appendChild(bar);
 		function updateAria() {
 			handle.setAttribute("aria-valuenow", String(Math.round((1 - ratio) * 100)));

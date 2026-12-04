@@ -34,6 +34,7 @@ none at all.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
 import sys
@@ -45,11 +46,13 @@ from urllib.parse import parse_qs, urlparse
 from app.platform_tools import (
   APP_SCREENSHOT_TOOL_NAME,
   HELPER_TOOL_NAMES,
-  APPROVAL_TOOL_NAME,
   NOTIFY_OWNER_TOOL_NAME,
   OPEN_PAGE_TOOL_NAME,
-  QUESTION_TOOL_NAME,
+  OWNER_INPUT_TOOL_NAME,
 )
+from app.upload_lifecycle import chat_uploads
+
+_log = logging.getLogger(__name__)
 
 FENCE_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "mobius_fence.py"
 _BACKEND = FENCE_SCRIPT.parent.parent
@@ -124,13 +127,9 @@ TOOLS: dict[str, Tool] = {
   "ask": Tool(
     "Approvals",
     "Ask you a question or for approval before a key step.",
-    control_tools=(QUESTION_TOOL_NAME, APPROVAL_TOOL_NAME),
-    routes=(
-      ("POST", r"/api/chats/{chat}/question"),
-      ("POST", r"/api/chats/{chat}/approval"),
-      # Codex ends its turn at the saved card through this rendezvous.
-      ("POST", r"/api/chats/{chat}/turn-end"),
-    ),
+    # Requests are shown on one card when the turn ends by itself.
+    control_tools=(OWNER_INPUT_TOOL_NAME,),
+    routes=(("POST", r"/api/chats/{chat}/input-requests"),),
   ),
   "screenshot": Tool(
     "Screenshots",
@@ -225,17 +224,46 @@ class AgentRole:
     """Whether this role reaches everything ``other`` does (Admin reaches all)."""
     if not self.confined:
       return True
-    data = (None, "read", "write")
     return (
       other.confined
-      and data.index(other.spec.data) <= data.index(self.spec.data)
+      and _DATA_REACH.index(other.spec.data) <= _DATA_REACH.index(self.spec.data)
       and set(other.tools) <= set(self.tools)
     )
+
+  def narrowed_to(self, other: AgentRole) -> AgentRole:
+    """What two confined roles both reach: the lesser data reach and the
+    shared tools."""
+    data = min(
+      _DATA_REACH.index(self.spec.data), _DATA_REACH.index(other.spec.data)
+    )
+    role = next(name for name, spec in ROLES.items()
+                if spec.confined and spec.data == _DATA_REACH[data])
+    tools = tuple(tool for tool in self.tools if tool in other.tools)
+    return AgentRole(role, tools, self.reason)
 
   @property
   def grant(self) -> str:
     """What this role reaches, e.g. ``read+notify+web``; names its room."""
     return "+".join((self.role, *self.tools))
+
+
+_DATA_REACH = (None, "read", "write")
+
+
+def _checked_tools(tools: Any, where: str) -> list[str]:
+  if (
+    not isinstance(tools, list)
+    or not all(
+      isinstance(tool, str) and (tool in TOOLS or is_app_tool(tool)) for tool in tools
+    )
+    or len(set(tools)) != len(tools)
+  ):
+    raise ValueError(
+      f"{where}.allow_tools` may list "
+      + ", ".join(TOOLS)
+      + ", or another app's tool as <app>.<tool>."
+    )
+  return sorted(tools)
 
 
 def normalize_declaration(value: Any) -> dict[str, Any]:
@@ -254,19 +282,7 @@ def normalize_declaration(value: Any) -> dict[str, Any]:
       "mobius.json `agent.allow_tools`: the admin scope omits it; "
       "its agents have full access."
     )
-  tools = value.get("allow_tools", [])
-  if (
-    not isinstance(tools, list)
-    or not all(
-      isinstance(tool, str) and (tool in TOOLS or is_app_tool(tool)) for tool in tools
-    )
-    or len(set(tools)) != len(tools)
-  ):
-    raise ValueError(
-      "mobius.json `agent.allow_tools` may list "
-      + ", ".join(TOOLS)
-      + ", or another app's tool as <app>.<tool>."
-    )
+  tools = _checked_tools(value.get("allow_tools", []), "mobius.json `agent")
   reason = value.get("reason")
   if (
     not isinstance(reason, str)
@@ -274,7 +290,7 @@ def normalize_declaration(value: Any) -> dict[str, Any]:
     or len(reason.strip()) > REASON_MAX
   ):
     raise ValueError(f"mobius.json `agent.reason` must be 1-{REASON_MAX} characters.")
-  declared = {"scope": scope, "allow_tools": sorted(tools), "reason": reason.strip()}
+  declared = {"scope": scope, "allow_tools": tools, "reason": reason.strip()}
   if scope == "admin":
     del declared["allow_tools"]
   return declared
@@ -304,6 +320,56 @@ def confined_role_for_app(app: Any) -> AgentRole | None:
   """The role an app's agents run confined by, or None when they do not."""
   role = role_from_contract(getattr(app, "capability_contract", None))
   return role if role is not None and role.confined else None
+
+
+# --- one chat's narrower access ------------------------------------------------
+#
+# An app may start one chat with less reach than its own role: a Slack bridge
+# gives a colleague's thread Tools+web while the owner's threads keep Admin.
+# The access is fixed when the chat is created (``Chat.agent_access``) and
+# every run of that chat, its helpers included, is confined to what both the
+# chat's access and the app's current role reach. It never widens: a chat that
+# needs more reach is a new chat, so a narrower agent never inherits a wider
+# one's transcript.
+
+
+def normalize_chat_access(value: Any) -> dict[str, Any]:
+  """Validate one chat's requested ``agent_access`` and return its stored form."""
+  if not isinstance(value, dict) or set(value) - {"scope", "allow_tools"}:
+    raise ValueError("agent_access must be an object with scope and allow_tools.")
+  scope = value.get("scope")
+  if not isinstance(scope, str) or scope not in ROLES or not ROLES[scope].confined:
+    raise ValueError(
+      "agent_access.scope must be one of "
+      + ", ".join(name for name, spec in ROLES.items() if spec.confined)
+      + "; omit agent_access for the app's own access."
+    )
+  return {
+    "scope": scope,
+    "allow_tools": _checked_tools(value.get("allow_tools", []), "`agent_access"),
+  }
+
+
+def chat_access_role(app: Any, access: Any) -> AgentRole | None:
+  """The confined role a chat with this stored access runs by, or None for
+  the app's own unconfined access."""
+  app_role = confined_role_for_app(app)
+  if access is None:
+    return app_role
+  try:
+    norm = normalize_chat_access(access)
+  except ValueError:
+    return _NARROWEST
+  declared = role_from_contract(getattr(app, "capability_contract", None))
+  chat_role = AgentRole(
+    norm["scope"], tuple(norm["allow_tools"]), declared.reason if declared else ""
+  )
+  return app_role.narrowed_to(chat_role) if app_role is not None else chat_role
+
+
+def confined_role_for_chat(app: Any, chat: Any) -> AgentRole | None:
+  """The role one app chat's agents run confined by, or None when they do not."""
+  return chat_access_role(app, getattr(chat, "agent_access", None))
 
 
 # --- the agent key -------------------------------------------------------------
@@ -389,6 +455,10 @@ class AgentKey:
       )
       rules += [(methods, rf"/api/storage/apps(-list)?/{self.app_id}(/.*)?")]
     chat = re.escape(self.chat) if self.chat else "(?!)"
+    if self.project:
+      # A project's room adds the routes of its own copy and tools.
+      from app.project_agent_access import room_routes
+      rules += room_routes(self, chat)
     for name in sorted(self.tools & set(TOOLS)):
       rules += [
         (frozenset({m}), p.replace("{chat}", chat)) for m, p in TOOLS[name].routes
@@ -504,6 +574,8 @@ ROOM_ENV = (
   "CHAT_ID",
   "MOBIUS_RUN_TOKEN",
   "MOBIUS_RUN_MARKER",
+  # The chat's deliverables inbox, the one place a room hands over files.
+  "MOBIUS_GENERATED_DIR",
   # A helper defaults to its parent's provider and model (spawn_agent).
   "MOBIUS_AGENT_PROVIDER",
   "MOBIUS_AGENT_MODEL",
@@ -560,6 +632,14 @@ class Room:
   config: Path  # settings Möbius writes for the runtime; read-only inside
   data: Path | None  # the app's files, read-only or writable by role
   url: str  # this server as the room reaches it (room_url)
+  # The chat's deliverables inbox ($MOBIUS_GENERATED_DIR), writable. Safe to
+  # open: the room may leave only ordinary files there, and Möbius copies
+  # out only flat regular files, never following a link
+  # (generated_files._freeze_file).
+  outbox: Path
+  # The chat's own uploads (the files its messages attach), read-only, so a
+  # confined agent can open what it was sent and nothing else of the chat's.
+  uploads: Path
 
   @classmethod
   def for_run(
@@ -569,6 +649,7 @@ class Room:
     chat_dir: Path,
     scratch: Path,
     storage_dir: Path,
+    outbox: Path,
   ) -> "Room":
     home = chat_dir / "agent-rooms" / role.grant
     for sub in (".claude", ".codex"):
@@ -581,7 +662,9 @@ class Room:
     if role.spec.data is not None:
       storage_dir.mkdir(parents=True, exist_ok=True)
       data = storage_dir
-    return cls(role, home, tmp, config, data, room_url())
+    uploads = chat_uploads(chat_dir)
+    uploads.mkdir(parents=True, exist_ok=True)
+    return cls(role, home, tmp, config, data, room_url(), outbox, uploads)
 
   @property
   def cwd(self) -> Path:
@@ -607,8 +690,8 @@ class Room:
 
   @property
   def asks_owner(self) -> bool:
-    """Whether the agent may save owner cards, which end its turn."""
-    return QUESTION_TOOL_NAME in self.control_tools
+    """Whether the agent may ask the owner (``owner_input``)."""
+    return OWNER_INPUT_TOOL_NAME in self.control_tools
 
   @property
   def web(self) -> bool:
@@ -637,6 +720,7 @@ class Room:
     ]
     if self.data is not None:
       args += ["--rw" if self.role.spec.data == "write" else "--ro", str(self.data)]
+    args += ["--rw", str(self.outbox), "--ro", str(self.uploads)]
     for name in ROOM_ENV:
       args += ["--keep-env", name]
     return [*args, "--"]
@@ -748,6 +832,10 @@ def system_prompt(
       f" Its stored data is at $API_BASE_URL/api/storage/apps/{app_id}/<key>, "
       "with the bearer in $AGENT_TOKEN."
     )
+  reach += (
+    f" Files attached to this chat's messages are in {room.uploads}, which "
+    "you can read but not change."
+  )
   prompt = (
     f'You are an AI agent of the Möbius app "{app_name}", with '
     f"{role.spec.label} access. {reach} {web_sentence(room)} Other apps, the "
@@ -784,8 +872,9 @@ def tools_prompt(role: AgentRole, room: Room) -> str:
     )
   if room.asks_owner:
     prompt += (
-      " Before a key step, ask the owner with request_approval or "
-      "request_question: the card ends your turn, and their answer starts the next."
+      " Before a key step, ask the owner with owner_input (a question or an "
+      "approval), then end your turn: the request is shown after your reply, "
+      "and their answer starts the next."
     )
   return prompt
 
@@ -796,16 +885,16 @@ def tools_prompt(role: AgentRole, room: Room) -> str:
 _run_grants: dict[str, str | None] = {}
 
 
-def effective_grant(app: Any) -> str | None:
-  """What an app's agents may run with now: a confined grant or ``admin``,
-  under one consent acceptance, or None when they may not run at all."""
+def effective_grant(app: Any, chat: Any = None) -> str | None:
+  """What one of an app's chats may run with now: a confined grant or
+  ``admin``, under one consent acceptance, or None when it may not run at all."""
   from app import app_consent
 
   if app is None or getattr(app, "deleted_at", None) is not None:
     return None
   if app_consent.dormant(app):
     return None
-  role = confined_role_for_app(app)
+  role = confined_role_for_chat(app, chat)
   return f"{role.grant if role else 'admin'}@{app_consent.session_id(app) or ''}"
 
 
@@ -829,8 +918,9 @@ async def stop_runs_outside_grant(db: Any, app_id: int) -> bool:
   """
   from app import models
 
-  def current(state_db: Any) -> str | None:
-    return effective_grant(state_db.get(models.App, app_id))
+  def current(state_db: Any, chat_id: str) -> str | None:
+    # A chat started with narrower access keeps it, so its grant is its own.
+    return effective_grant(state_db.get(models.App, app_id), state_db.get(models.Chat, chat_id))
 
   return await stop_runs_not_under(
     db, models.Chat.created_by_app_id == app_id, current
@@ -839,8 +929,12 @@ async def stop_runs_outside_grant(db: Any, app_id: int) -> bool:
 
 async def stop_runs_not_under(db: Any, chats: Any, current: Any) -> bool:
   """Stop the running agent turns of the ``chats`` (a filter on chats) whose
-  recorded grant is not ``current(db)``'s (None: none may run), through the
-  ordinary chat Stop. Returns False when a turn could not be stopped."""
+  recorded grant is not ``current(db, chat_id)``'s (None: none may run), through the
+  ordinary chat Stop. Returns False when a turn could not be stopped.
+
+  A Stop that raises (a chat writer that does not acknowledge in time) counts
+  as not stopped, and the sweep goes on: one stuck chat must not leave the
+  others running with a reach they no longer have."""
   from app import chat_queue, models
   from app.chat import _stop_chat_for_locked
   from app.database import SessionLocal
@@ -859,12 +953,16 @@ async def stop_runs_not_under(db: Any, chats: Any, current: Any) -> bool:
       # Re-read under the lock: a replacement run admitted meanwhile started
       # under the current grant and must keep running.
       with SessionLocal() as state_db:
-        grant = current(state_db)
+        grant = current(state_db, chat_id)
       if grant is not None and _run_grants.get(chat_id) == grant:
         continue
-      # Queued messages are the owner's intent, not this run's reach.
-      stopped, _receipt = await _stop_chat_for_locked(
-        chat_id, db=db, preserve_pending=True
-      )
+      try:
+        # Queued messages are the owner's intent, not this run's reach.
+        stopped, _receipt = await _stop_chat_for_locked(
+          chat_id, db=db, preserve_pending=True
+        )
+      except Exception:
+        _log.exception("Could not stop chat %s after its agent grant changed", chat_id)
+        stopped = False
     stopped_all = stopped_all and stopped
   return stopped_all

@@ -508,7 +508,9 @@ def _gh(cwd: Path, *args: str, check: bool = True,
 
 
 def _assert_clean_worktree(repo: Path) -> None:
-  status = _git(repo, "status", "--porcelain").stdout.strip()
+  status = _git(
+    repo, "status", "--porcelain", "--ignore-submodules=none",
+  ).stdout.strip()
   if status:
     raise ContributionSubmitError(
       "This staged branch has uncommitted source changes. Ask your agent "

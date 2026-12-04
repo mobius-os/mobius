@@ -1,7 +1,9 @@
-"""An agent's key request is an ordinary saved owner card in its own chat.
+"""An agent's key request is a saved owner card in its own chat.
 
-The card waits for the owner like every other card, and it only records an
-answer the owner already gave the vault through the owner-only key routes.
+It is the one owner ask outside the `owner_input` request list: the card is
+saved mid-turn, bars the chat until the owner answers, and ends the turn. It
+only records an answer the owner already gave the vault through the
+owner-only key routes.
 """
 import uuid
 from datetime import timedelta
@@ -14,6 +16,8 @@ from app.chat_event_sink import ChatEventSink, register_active_sink, unregister_
 from app.chat_writer import Barrier, StartTurn, get_writer
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
+from tests import owner_input_fixtures as inputs
+from tests.owner_input_fixtures import no_wake  # noqa: F401 (fixture)
 from tests.test_keys_routes import DUMMY, nudges, vault  # noqa: F401 (fixtures)
 
 APOD = {"host": "api.nasa.gov", "methods": ["GET"], "paths": ["/planetary/apod"]}
@@ -64,6 +68,48 @@ def other_chat(db, chat):
   return other
 
 
+def test_a_saved_key_card_is_the_turn_ending_result_of_its_own_turn(
+  client, chat, vault, nudges,
+):
+  """Unlike an owner_input request, the saved key card ends the turn: the
+  run's sink recognizes its receipt, and the tool that saved it folds into
+  the card."""
+  from app.chat_event_sink import get_active_sink
+  from app.owner_card_receipts import turn_end_receipt_id
+
+  run_id = f"key-turn-end-{chat.id}"
+  get_writer().submit(StartTurn(
+    chat_id=chat.id, run_token=run_id,
+    user_msg={"role": "user", "content": "Try my key", "ts": 1},
+  )).result(timeout=5)
+  sink = ChatEventSink(create_broadcast(chat.id), chat.id, run_token=run_id)
+  register_active_sink(chat.id, sink)
+  try:
+    with SessionLocal() as db:
+      owner = db.query(models.Owner).first()
+      token = auth_mod.create_agent_token(
+        chat_id=chat.id, owner_username=owner.username,
+        token_epoch=owner.token_epoch, run_id=run_id,
+        expires_delta=timedelta(minutes=5),
+      )
+    headers = {"Authorization": f"Bearer {token}"}
+    sink.publish({"type": "tool_start", "tool": "mcp__mobius_control__request_key",
+                  "tool_use_id": "key-call", "input": {"key": "nasa"}})
+    asked = client.post(f"/api/chats/{chat.id}/key-request", headers=headers, json=ASK)
+    assert asked.status_code == 200, asked.text
+    receipt = asked.json()
+    assert get_active_sink(chat.id) is sink
+    assert turn_end_receipt_id(asked.text) == receipt["question_id"]
+    assert sink.ends_turn(receipt["question_id"]) is True
+    assert sink.has_key_card("some-other-card") is False
+    sink.publish({"type": "tool_output", "tool_use_id": "key-call", "content": asked.text,
+                  "output_complete": True, "output_exit_code": 0})
+    tool = next(b for b in sink.assistant_blocks if b.get("tool_use_id") == "key-call")
+    assert tool["owner_card_question_id"] == receipt["question_id"]
+  finally:
+    unregister_active_sink(chat.id, sink)
+
+
 def _card(chat_id):
   get_writer().submit(Barrier()).result(timeout=5)
   with SessionLocal() as db:
@@ -88,7 +134,7 @@ def test_a_new_key_ask_saves_a_waiting_key_card_in_the_agents_chat(client, chat,
   assert receipt["answer"] == {"status": "pending", "key": "nasa", "id": "agent-nasa",
                                "sites": [APOD], "reason": ASK["reason"]}
   marker, [card] = _card(chat.id)
-  # The same waiting marker every saved card sets, so the chat waits for the owner.
+  # The barring marker, so the chat waits for the owner.
   assert marker == receipt["question_id"] == card["question_id"]
   assert card["key_request"] == {"id": "agent-nasa", "key": "nasa", "reason": ASK["reason"], "sites": [APOD]}
   assert card["message"] == ASK["message"]
@@ -96,6 +142,55 @@ def test_a_new_key_ask_saves_a_waiting_key_card_in_the_agents_chat(client, chat,
   assert question["question"] == "Let your agent send **nasa** to **api.nasa.gov**?"
   assert [option["id"] for option in question["options"]] == ["allow", "deny"]
   assert nudges == [{"type": "key_requests_changed"}]
+
+
+@pytest.mark.asyncio
+async def test_a_key_card_hides_the_open_requests_until_it_is_answered(
+  client, chat, db, auth, start_agent_run, vault, no_wake, monkeypatch,
+):
+  """The key card bars the chat: while it waits the owner is offered no
+  request (and answers to them are refused), the turn that saved it shows
+  none, and once it is answered the requests are offered again, unchanged."""
+  from app import owner_input_requests as requests
+
+  chat_id = chat.id
+  for key, prompt in (("target", "Which release target?"), ("tone", "How formal?")):
+    requests.record_request(db, chat_id=chat_id, run_id=None, goal_id=None, key=key,
+                            spec={"prompt": prompt})
+  start_agent_run(chat)
+  await inputs.complete_turn(chat_id, monkeypatch, f"key-{chat_id}-0", db=db)
+  assert [item["key"] for item in inputs.shown(chat_id)] == ["target", "tone"]
+
+  asked = client.post(f"/api/chats/{chat_id}/key-request", headers=start_agent_run(chat), json=ASK)
+  assert asked.status_code == 200, asked.text
+  key_id = asked.json()["question_id"]
+  assert inputs.pending_card(chat_id) == key_id
+  assert inputs.shown(chat_id) == []
+  refused = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Casual"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "request_changed"
+
+  # The turn that saved the key card ends showing nothing over it.
+  from app import chat as chat_mod
+  from app.chat_event_sink import get_active_sink
+
+  monkeypatch.setattr(chat_mod, "_schedule_continuation", lambda **kwargs: None)
+  monkeypatch.setattr(chat_mod, "_publish_chat_run_finished", lambda *_: None)
+  sink = get_active_sink(chat_id)
+  sink.publish({"type": "text", "content": "Waiting on the key."})
+  with SessionLocal() as session:
+    await chat_mod._complete_turn(
+      bc=sink.bc, sink=sink, db=session, chat_id=chat_id, run_gen=None,
+      provider_id="claude", cost_usd=0, close_browser=False,
+    )
+  assert [card["question_id"] for card in inputs.cards(chat_id)] == [key_id]
+  assert inputs.shown(chat_id) == []
+
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  denied = client.post("/api/keys/requests/agent-nasa/deny", headers=auth, json={"ticket": request["ticket"]})
+  assert denied.status_code == 200, denied.text
+  assert _answer(client, chat, auth, key_id, "deny").status_code == 202
+  assert inputs.pending_card(chat_id) is None
+  assert [item["key"] for item in inputs.shown(chat_id)] == ["target", "tone"]
 
 
 def test_allow_is_recorded_only_after_the_owner_allowed_it_in_the_vault(client, chat, auth, agent_run, vault):
@@ -409,3 +504,103 @@ def test_a_card_whose_save_failed_midway_leaves_no_request_behind(client, chat, 
   failed = client.post(f"/api/chats/{chat.id}/key-request", headers=headers, json=ASK)
   assert failed.status_code == 503, failed.text
   assert vault.list_requests() == []
+
+
+def test_a_key_ask_names_the_parts_the_owner_pastes(client, chat, agent_run, auth, vault):
+  ask = {**ASK, "key": "pair", "inject": {"type": "basic", "username": "user", "password": "pass"},
+         "parts": [{"name": "user", "label": "User", "secret": False}, {"name": "pass", "label": "Password"}]}
+  asked = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ask)
+  assert asked.status_code == 200, asked.text
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  assert [part["name"] for part in request["parts"]] == ["user", "pass"]
+# -- a locked key: the Unlock card ---------------------------------------------
+
+UNLOCK_PASSWORD = "correct horse battery"
+
+
+def _unlock_answer(client, chat, auth, qid, option):
+  label = {"allow": "Unlock", "deny": "Not now"}[option]
+  return client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={
+    "content": f"- key: {label}", "hidden": True, "answers": {"key": label},
+    "selected_options": {"key": [option]}, "question_id": qid,
+  })
+
+
+def _locked_nasa(vault, monkeypatch):
+  from tests.test_keys_routes import kv
+  monkeypatch.setattr(kv, "LOCK_KDF", {"name": "argon2id", "iterations": 1, "lanes": 1, "memory_kib": 8})
+  vault.set_lock_password({"password": UNLOCK_PASSWORD}, actor="owner")
+  vault.put_key("nasa", {"value": DUMMY, "inject": {"type": "query", "name": "api_key"},
+                         "grants": {"apps": [], "agents": True, "sites": [APOD]}})
+  assert vault.list_keys()[0]["locked"], "a new key starts locked once a password is set"
+
+
+def test_a_locked_key_the_agent_may_use_asks_the_owner_on_an_unlock_card(
+  client, chat, auth, agent_run, vault, monkeypatch,
+):
+  _locked_nasa(vault, monkeypatch)
+  asked = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK)
+  assert asked.status_code == 200, asked.text
+  receipt = asked.json()
+  assert receipt["state"] == "waiting_for_owner" and receipt["answer"]["status"] == "locked"
+  marker, [card] = _card(chat.id)
+  assert marker == receipt["question_id"]
+  assert card["key_request"] == {"unlock": True, "id": "unlock:nasa", "key": "nasa",
+                                 "reason": ASK["reason"], "sites": [APOD]}
+  assert [o["label"] for o in card["questions"][0]["options"]] == ["Unlock", "Not now"]
+  qid = receipt["question_id"]
+  # Unlock counts only once the vault shows the key open.
+  early = _unlock_answer(client, chat, auth, qid, "allow")
+  assert early.status_code == 409 and "still locked" in early.text
+  unlocked = client.post("/api/keys/nasa/unlock", headers=auth, json={"password": UNLOCK_PASSWORD})
+  assert unlocked.status_code == 200, unlocked.text
+  assert _unlock_answer(client, chat, auth, qid, "allow").status_code == 202
+  marker, [card] = _card(chat.id)
+  assert marker is None and card["answers"] == {"key": "Unlock"}
+  assert UNLOCK_PASSWORD not in str(card)
+
+
+def test_not_now_leaves_a_locked_key_locked(client, chat, auth, agent_run, vault, monkeypatch):
+  _locked_nasa(vault, monkeypatch)
+  qid = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK).json()["question_id"]
+  assert _unlock_answer(client, chat, auth, qid, "deny").status_code == 202
+  assert vault.list_keys()[0]["unlocked_until"] is None
+
+
+def test_an_unlocked_key_answers_without_a_card(client, chat, agent_run, vault, monkeypatch):
+  _locked_nasa(vault, monkeypatch)
+  vault.unlock_key("nasa", UNLOCK_PASSWORD, actor="owner")
+  asked = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK)
+  assert asked.json() == {"state": "answered_without_card", "answer": {"status": "granted", "key": "nasa"}}
+
+
+def test_a_new_key_pasted_on_a_card_is_confirmed_with_the_vault_password(
+  client, chat, auth, agent_run, vault, monkeypatch,
+):
+  from tests.test_keys_routes import kv
+  monkeypatch.setattr(kv, "LOCK_KDF", {"name": "argon2id", "iterations": 1, "lanes": 1, "memory_kib": 8})
+  vault.set_lock_password({"password": UNLOCK_PASSWORD}, actor="owner")
+  qid = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK).json()["question_id"]
+  [request] = client.get("/api/keys", headers=auth).json()["requests"]
+  answer = {"ticket": request["ticket"], "sites": request["sites"], "value": DUMMY,
+            "inject": {"type": "query", "name": "api_key"}}
+  for password in (None, "not the password"):
+    refused = client.post("/api/keys/requests/agent-nasa/approve", headers=auth,
+                          json={**answer, **({"password": password} if password else {})})
+    assert refused.status_code == 403, refused.text
+  assert vault.list_keys() == []
+  approved = client.post("/api/keys/requests/agent-nasa/approve", headers=auth,
+                         json={**answer, "password": UNLOCK_PASSWORD})
+  assert approved.status_code == 200, approved.text
+  [saved] = vault.list_keys()
+  assert saved["locked"] is True and saved["unlocked_until"], "confirmed with the password: open for the hour"
+  assert _answer(client, chat, auth, qid, "allow").status_code == 202
+
+
+def test_unlock_is_refused_for_a_key_deleted_while_its_card_waited(client, chat, auth, agent_run, vault, monkeypatch):
+  _locked_nasa(vault, monkeypatch)
+  qid = client.post(f"/api/chats/{chat.id}/key-request", headers=agent_run, json=ASK).json()["question_id"]
+  vault.revoke_key("nasa")
+  refused = _unlock_answer(client, chat, auth, qid, "allow")
+  assert refused.status_code == 409 and "no longer exists" in refused.text
+  assert _unlock_answer(client, chat, auth, qid, "deny").status_code == 202

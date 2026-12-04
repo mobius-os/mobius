@@ -97,6 +97,8 @@ from app.routes import (
   secure_inputs_router,
   model_relay_router,
   connectors_router, connectors_public_router,
+  google_connection_router,
+  connector_confirmations_router,
   community_router,
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
@@ -106,7 +108,9 @@ from app.routes import (
   reviewer_router,
   identity_router,
   credits_router,
-  owner_approvals_router,
+  turn_end_router,
+  key_requests_router,
+  owner_input_requests_router,
   media_router,
   local_services_router, notifications_router, notify_router, proxy_router, push_router,
   channels_router, location_router,
@@ -124,6 +128,12 @@ from app.routes import (
   projects_router,
   project_copies_router,
   project_handle_invites_router,
+  project_clashes_router,
+  project_agent_router,
+  live_copy_source_router,
+  project_change_stream_router,
+  project_guest_chats_router,
+  live_copies_router,
   shared_apps_router,
   router_import_failures,
 )
@@ -1160,6 +1170,12 @@ app.include_router(fs_router)
 app.include_router(projects_router)
 app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
+app.include_router(project_clashes_router)
+app.include_router(project_agent_router)
+app.include_router(live_copy_source_router)
+app.include_router(project_change_stream_router)
+app.include_router(project_guest_chats_router)
+app.include_router(live_copies_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
 app.include_router(chat_continuity_router)
@@ -1175,10 +1191,14 @@ app.include_router(app_agent_router)
 app.include_router(delegations_router)
 app.include_router(chat_waits_router)
 app.include_router(goal_plans_router)
-app.include_router(owner_approvals_router)
+app.include_router(turn_end_router)
+app.include_router(key_requests_router)
+app.include_router(owner_input_requests_router)
 app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)
+app.include_router(google_connection_router)
+app.include_router(connector_confirmations_router)
 app.include_router(app_chat_router)
 app.include_router(notify_router)
 app.include_router(screen_control_router)
