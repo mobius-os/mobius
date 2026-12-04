@@ -51,14 +51,14 @@
   flex: 0 0 auto;
 }
 
-.csp__usage-key-line--provider { background: var(--accent); }
+.csp__usage-key-line--provider { background: var(--brain-provider); }
 /* Outlined: listed in the key but not drawn in the brain. */
 .csp__usage-key-line--provider-reference {
   box-sizing: border-box;
-  border: 1px solid var(--accent);
+  border: 1px solid var(--brain-provider);
   opacity: 0.6;
 }
-.csp__usage-key-line--context { background: #d97757; }
+.csp__usage-key-line--context { background: var(--brain-context); }
 .csp__usage-key-line--extra { background: #2b9e83; }
 
 .csp__automation {
