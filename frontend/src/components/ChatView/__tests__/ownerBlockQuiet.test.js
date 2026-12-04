@@ -225,6 +225,10 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.deepEqual(runs(list, frame => (frame.live ? `live:${frame.node}` : 'gone')), [`live:${list[0].node}`, 'gone'], show(list))
       assert.ok(list.at(-1).lines >= 0, `the closed request has a saved record: ${show(list)}`)
       assert.equal(await page.locator('.owner-requests-record').count(), 1, 'saved closure is drawn where the block was')
+      const record = page.locator('.owner-requests-record')
+      assert.equal(await record.locator('.qcard, .owner-requests__foot').count(), 0, 'unanswered closure has no block frame or footer')
+      assert.equal(await record.locator('.chat__tool-header').textContent(), 'Asked, not answered here')
+      assert.equal(await record.evaluate(node => getComputedStyle(node.nextElementSibling).minHeight), 'auto', 'a folded line reserves no block footer slot')
     })
   })
 }

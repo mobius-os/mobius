@@ -622,11 +622,12 @@ export function SecretEntry({ chatId, entry, onDone }) {
 }
 
 /**
- * The record an answer leaves where its block was asked: the block as it was
+ * The record a request leaves where its block was asked: the block as it was
  * answered, read-only, in the block's own layout (the picks marked, the typed
  * reply in its box, the files under it), and the rest of the block folded
- * into one line that opens to what was asked. `answers` and `unanswered` are
- * a hidden answer continuation's `owner_answers` and `owner_unanswered`.
+ * into one line that opens to what was asked. With no answers, only that line
+ * remains. `answers` and `unanswered` are a hidden request continuation's
+ * `owner_answers` and `owner_unanswered`.
  */
 export function AnsweredBlock({ answers, unanswered = [], attachments = [], chatId, onInternalNav }) {
   const baseId = useId()
@@ -636,6 +637,12 @@ export function AnsweredBlock({ answers, unanswered = [], attachments = [], chat
   // no option rows and was never this block greyed in place: it is drawn
   // compactly, the question and the reply, with no foot to hold a size.
   const bare = !(Array.isArray(answers) ? answers : []).some(item => item && typeof item.asked === 'object' && item.asked)
+  // A closure without an answer leaves a folded trace, not an empty card.
+  if (!view.entries.length) {
+    if (!view.unanswered.length) return null
+    return <UnansweredTrace asked={view.unanswered} onInternalNav={onInternalNav}
+      label={view.unanswered.length === 1 ? 'Asked, not answered here' : `${view.unanswered.length} asked, not answered here`} />
+  }
   return (
     <section className={`qcard qcard--grouped owner-requests owner-requests--record${bare ? ' owner-requests--record-bare' : ''}`} aria-label="Your answers">
       {view.byParticipant && <div className="owner-requests__by">An agent or app answered</div>}

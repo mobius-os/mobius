@@ -440,6 +440,9 @@ export default function ChatView({
   onVoiceListeningChange,
   showPicker = true,
   embedded = false,
+  // An embedded chat whose session may not send (someone else's shared
+  // project chat): no composer.
+  readOnly = false,
   guidance = null,
   quickActions = null,
   getContext = null,
@@ -3434,12 +3437,10 @@ export default function ChatView({
       freezeQueuedSubmission()
     }
 
-    // Keep the mobile keyboard open for queue-only sends so another follow-up
-    // can be typed immediately. Fresh sends and explicit queue+steer submits
-    // dismiss it; desktop retains its existing cursor-ready behaviour.
+    // Ordinary Send leaves the composer focused for the next message.
+    // Only an explicit steer dismisses the touch keyboard.
     if (fromComposer && shouldDismissComposerKeyboardOnSubmit({
       isTouchPrimary: isTouchPrimary(),
-      queuesBehindActiveTurn,
       directSteer,
     })) {
       inputRef.current?.blur()
@@ -6641,11 +6642,10 @@ export default function ChatView({
               ? [...peerRows, renderAssistantReply(replyGroup)] : []
             const projectedMsg = peerTimeline.messages[i] || msg
             if (projectedMsg.hidden) {
-              // An owner answer's hidden continuation keeps the answered
-              // block, where it was asked; not while this tab's block still
-              // shows those answers as sent.
+              // A hidden request continuation keeps its answer block or folded
+              // closure where it was asked, unless this tab still shows it live.
               return isAnswerRecord(projectedMsg) && !ownerBlockHeldCids.includes(projectedMsg.cid) ? [...peerRows, (
-                <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className="chat__msg chat__msg--assistant owner-requests-record" data-key={messageKey(msg, offset + i)}>
+                <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className={`chat__msg chat__msg--assistant owner-requests-record${!projectedMsg.owner_answers?.length ? ' owner-requests-record--line' : ''}`} data-key={messageKey(msg, offset + i)}>
                   <AnsweredBlock answers={projectedMsg.owner_answers} unanswered={projectedMsg.owner_unanswered}
                     attachments={projectedMsg.attachments} chatId={chatId} onInternalNav={internalNav} />
                 </li>
@@ -6951,7 +6951,14 @@ export default function ChatView({
           onCancel={uploadGate.cancel}
           onShared={uploadGate.folderShared}
         />
-        <ChatInputBar
+        {readOnly && (
+          <section className="chat__waits" aria-label="Read-only chat">
+            <div className="chat__wait-card chat__archived-card">
+              <p className="chat__archived-text">Read only: you can follow this chat but not write in it</p>
+            </div>
+          </section>
+        )}
+        {!readOnly && <ChatInputBar
           chatId={chatId}
           input={input}
           onInputChange={handleComposerInputChange}
@@ -7060,7 +7067,7 @@ export default function ChatView({
               )}
             </BrainUsageButton>
           }
-        />
+        />}
       </div>
     </div>
   )

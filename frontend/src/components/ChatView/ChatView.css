@@ -726,6 +726,20 @@
   word-break: break-word;
 }
 
+/* Keep desktop drafting and reading at one regular type size. The desktop
+   density transform renders 16px source text at 14px; phone and embeds keep
+   their existing metrics. */
+@media (min-width: 1024px) {
+  .chat:not(.chat-embed *) :is(.chat__text--assistant, .chat__text--user, .chat__input) {
+    --reading-leading: 1.625;
+    font-size: 16px;
+    line-height: var(--reading-leading);
+    font-weight: 400;
+  }
+  .chat:not(.chat-embed *) .chat__text--user { --reading-leading: calc(20 / 14); }
+  .chat:not(.chat-embed *) .chat__input { --reading-leading: calc(24 / 14); }
+}
+
 /* Bubble layout only — background/color/box-shadow live in index.css
    (gradient + accent-dim halo) so the visual treatment is owned in
    one place. Do NOT re-declare those here. */
@@ -2407,6 +2421,22 @@
 .chat__activity-timeline .chat__tool-header {
   min-height: 28px;
   padding: var(--activity-row-gap, 4px) 0;
+}
+
+@media (min-width: 1024px) {
+  /* The prose gutter, not a wider transcript, sets command-row alignment. */
+  .chat:not(.chat-embed *) .chat__tools { padding-left: 8px; }
+  .chat:not(.chat-embed *) :is(.chat__activity-header, .chat__tool--compact .chat__tool-header) {
+    min-height: 36px;
+    gap: 8px;
+  }
+  .chat:not(.chat-embed *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
+    position: relative;
+    top: 1px;
+  }
+  .chat:not(.chat-embed *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
+    font: 400 16px/1.5 var(--font);
+  }
 }
 
 /* Full-size touch targets belong to explicit actions. Full-width activity
