@@ -831,6 +831,9 @@
    model-busy and refusal cards all carry an expandable "Technical details",
    so a centred icon would move when it opens. */
 .chat__text--error > .chat__lifecycle-icon { height: 18px; }
+/* Card titles are mostly lowercase, so a glyph centred on the 18px title line
+   reads high: draw it 1px lower. A paint offset only; the card keeps its height. */
+.chat__text--error > .chat__lifecycle-icon svg { translate: 0 1px; }
 /* A plain error's head row is 24px tall when it carries the copy button,
    so the icon box takes that height and sits on the title's centre. */
 .chat__text--error:has(.chat__error-head .chat__msg-copy) > .chat__lifecycle-icon { height: 24px; }
@@ -2516,10 +2519,13 @@
   outline-offset: -2px;
 }
 
+/* The context line sits beside the title when both fit on one line and wraps
+   under it when they do not, so a short event stays one row tall. */
 .chat__marker-label {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 1px 8px;
   min-width: 0;
   flex: 1;
 }
@@ -4972,6 +4978,14 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__lifecycle-icon svg {
   width: 16px;
   height: 16px;
+}
+/* The flag of a Goal card and the clock of a Wait card are identity marks,
+   not status: they take the 14px size of the card's own chevron, one step
+   below the 16px status glyphs, and keep the 28px slot. */
+.chat__goal-history > .chat__lifecycle-icon svg,
+.chat__goal-history-summary > .chat__lifecycle-icon svg {
+  width: 14px;
+  height: 14px;
 }
 .chat__lifecycle-icon svg,
 .chat__lifecycle-outcome {

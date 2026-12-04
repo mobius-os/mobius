@@ -1,20 +1,22 @@
-/* Simple update rows keep source/container identity and restart directly visible. */
-.platform-updates { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; align-items: center; }
-.platform-updates > * { grid-column: 1 / -1; min-width: 0; }
-.platform-updates__heading { grid-column: 1; }
-.platform-updates > .platform-updates__actions { grid-column: 2; align-items: center; justify-content: flex-end; }
-.platform-updates__status { margin: 0; color: var(--text); font-size: 14px; font-weight: 500; }
+/* Updates is a grouped list like the other Settings sections: the update row
+   (status, code version, the one next action) and the restart row (container
+   version, Restart). Each row's notes sit in an attached panel under it. */
+/* The status needs room to read: it keeps at least 160px beside the actions,
+   and when two actions or a long label leave less, the actions wrap onto
+   their own line under it instead of squeezing it. The actions themselves
+   can shrink and wrap, so the row is never wider than the list. */
+.platform-updates__row { flex-wrap: wrap; row-gap: 10px; }
+.platform-updates__row > .settings-item__body { flex: 1 1 160px; }
+.platform-updates__actions { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
+/* On a narrow Settings pane every row stacks, actions start-aligned under
+   their status, as the card did before it became a list. */
+@container settings (max-width: 340px) {
+  .platform-updates__row { flex-direction: column; align-items: stretch; }
+  .platform-updates__row > .settings-item__body { flex-basis: auto; }
+  .platform-updates__actions { justify-content: flex-start; }
+}
+.platform-updates .settings__btn { margin: 0; white-space: nowrap; }
+.platform-updates__notes { display: grid; gap: 8px; }
+.platform-updates__notes:empty { display: none; }
 .platform-updates__description { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .platform-updates__description p { margin: 0 0 8px; }
-.platform-updates__actions { display: flex; gap: 10px; flex-wrap: wrap; }
-.platform-updates .settings__btn { margin: 0; white-space: nowrap; }
-.platform-updates__version-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; }
-.platform-updates__versions { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
-.platform-updates__versions dt { color: var(--text); }
-.platform-updates__versions dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.platform-updates code { font-family: var(--mono); font-size: 12px; }
-.platform-updates__versions code { margin-inline-start: 6px; color: var(--green); }
-@container settings (max-width: 340px) {
-  .platform-updates { grid-template-columns: minmax(0, 1fr); }
-  .platform-updates > .platform-updates__actions { grid-column: 1; align-items: center; justify-content: flex-start; }
-}

@@ -57,12 +57,19 @@
 .settings-link:hover { text-decoration: underline; }
 
 /* ── Grouped list ─────────────────────────────────────────────────────── */
+/* --settings-list-fill is the one fill for a grouped list and the rows that
+   paint their own background inside it. Dark sits on the page colour: the 1px
+   border and row lines draw the box, so no second surface is stacked on the
+   black page. Light keeps the card surface, so the list still reads as a
+   raised card on the white page. */
 .settings-list {
+  --settings-list-fill: var(--surface);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--surface);
+  background: var(--settings-list-fill);
 }
+[data-theme="dark"] .settings-list { --settings-list-fill: var(--bg); }
 [data-theme="light"] .settings-list {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.04);
 }

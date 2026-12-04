@@ -48,7 +48,7 @@ function oldestPinnedFirst(a, b) {
   return pinnedAt(a.item).localeCompare(pinnedAt(b.item))
 }
 
-function recentAt({ kind, item }) {
+export function recentAt({ kind, item }) {
   if (kind === 'chat') {
     return item?.activity_at || item?.updated_at || item?.created_at || ''
   }

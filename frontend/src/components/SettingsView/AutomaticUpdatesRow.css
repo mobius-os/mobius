@@ -1,6 +1,6 @@
-/* The folded Automatic updates row: it bleeds to the Updates card's edges like
-   the GitHub row, and its choices reuse Settings' fields, links and switch. */
-.auto-update { margin: 4px -16px -16px; border-top: 1px solid var(--border-light, var(--border)); }
+/* Automatic updates is the last edge-to-edge row in the grouped Updates
+   list. Its choices reuse Settings' fields, links and switch. */
+.auto-update { border-top: 1px solid var(--border-light, var(--border)); }
 .auto-update__row { border-radius: 0 0 12px 12px; }
 .auto-update__row[aria-expanded="true"] { border-radius: 0; }
 .auto-update__row { align-items: center; }
