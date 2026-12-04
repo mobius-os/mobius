@@ -119,15 +119,25 @@ def _call(row, *, chat_id="chat-123", method="tools/call"):
 
 @pytest.fixture
 def owner(monkeypatch):
-  """The owner's side of the chat card: records each card, answers from a script."""
+  """The owner's side of the chat card: records each card, answers from a script.
+
+  ``stop_after_answer`` ends the chat's running turn once the owner answers.
+  """
   asked, answers = [], []
+  state = SimpleNamespace(asked=asked, answers=answers, turn=object(), stop_after_answer=False)
 
   async def ask_in_chat(chat_id, question):
     asked.append((chat_id, question))
-    return answers.pop(0) if answers else None
+    answer = answers.pop(0) if answers else None
+    if isinstance(answer, Exception):
+      raise answer
+    if state.stop_after_answer:
+      state.turn = None
+    return answer
 
   monkeypatch.setattr(confirmations, "_ask_in_chat", ask_in_chat)
-  return SimpleNamespace(asked=asked, answers=answers)
+  monkeypatch.setattr(confirmations, "running_turn", lambda chat_id: state.turn)
+  return state
 
 
 def test_a_held_send_is_asked_in_the_agents_chat_and_replayed_with_the_owners_allow(db, gmail, owner):
@@ -166,6 +176,32 @@ def test_an_unanswered_card_is_a_cancellation(db, gmail, owner):
   reply = _call(_connection(db)).json()
   assert reply["result"]["content"][0]["text"] == "cancelled"
   assert gmail.calls[-1]["params"]["inputResponses"] == {"approval_choice": {"action": "cancel"}}
+
+
+def test_an_allow_after_the_turn_stopped_runs_nothing(db, gmail, owner):
+  owner.answers.append("Allow once")
+  owner.stop_after_answer = True
+  reply = _call(_connection(db)).json()
+  assert reply["result"]["isError"] is True
+  assert "did not run" in reply["result"]["content"][0]["text"]
+  assert len(gmail.calls) == 1  # asked, never replayed with the Allow
+
+
+def test_a_card_waiting_on_another_asks_the_agent_to_retry_not_a_refusal(db, gmail, owner):
+  owner.answers.append(confirmations.OwnerBusy())
+  reply = _call(_connection(db)).json()
+  assert reply["result"]["isError"] is True
+  assert reply["result"]["content"][0]["text"] == confirmations.OwnerBusy.message
+  assert len(gmail.calls) == 1  # Google's held request is left to expire, never cancelled as refused
+
+
+def test_a_response_too_large_to_relay_fails_the_call(db, gmail, owner, monkeypatch):
+  from app.routes import connectors as routes
+  monkeypatch.setattr(routes, "_MANAGED_RESPONSE_LIMIT", 64)
+  reply = _call(_connection(db)).json()
+  assert reply["result"]["isError"] is True
+  assert "too much to relay" in reply["result"]["content"][0]["text"]
+  assert owner.asked == []
 
 
 class FakeSink:

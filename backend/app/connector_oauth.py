@@ -344,7 +344,7 @@ async def ensure_client(db, discovery: Discovery) -> tuple[str, str | None]:
     .first()
   )
   if existing is not None:
-    return existing.client_id, registration_secret(existing)
+    return existing.client_id, await registration_identity(existing).secret()
 
   if not discovery.registration_endpoint:
     # No self-registration and no stored owner credentials for this issuer.
@@ -509,7 +509,7 @@ async def exchange_code(
   return body
 
 
-def _client_for_refresh(db, oauth_row):
+def _client_for_refresh(db, oauth_row) -> "ClientIdentity":
   """Resolve stored client identity for an existing connection's refresh.
 
   A signed-in connection already has its client identity, resolved in this
@@ -517,13 +517,13 @@ def _client_for_refresh(db, oauth_row):
   installed-app client — kept off the issuer-shared table so a later
   bring-your-own Google client cannot collide), then a stored DCR/BYO
   registration keyed by issuer, then (implicitly) this instance's CIMD URL.
+  Its secret is read separately (``ClientIdentity.secret``), after the caller
+  has released its database session.
   """
   from app import models
 
   if oauth_row.client_id:
-    secret = (core.decrypt_oauth(oauth_row.client_secret_encrypted)
-              if oauth_row.client_secret_encrypted else None)
-    return oauth_row.client_id, secret
+    return ClientIdentity(oauth_row.client_id, sealed_secret=oauth_row.client_secret_encrypted)
 
   reg = (
     db.query(models.OAuthClientRegistration)
@@ -531,37 +531,59 @@ def _client_for_refresh(db, oauth_row):
     .first()
   )
   if reg is not None:
-    return reg.client_id, registration_secret(reg)
-  return client_metadata_url(), None
+    return registration_identity(reg)
+  return ClientIdentity(client_metadata_url())
 
 
 VAULT_MODE_PREFIX = "vault:"
 VAULT_SECRET_PART = "client_secret"
 
 
-def registration_secret(reg) -> str | None:
-  """The client secret of an issuer registration, wherever it is kept.
+class ClientUnavailable(core.ConnectorError):
+  """The owner's sign-in client was removed or locked where it is kept."""
 
-  ``mode="vault:<key>"`` keeps it in the owner's key vault (Settings › Keys),
-  part ``client_secret`` of that key, read for each exchange or refresh so a
-  rotation or removal there takes effect at once. Other modes seal it here.
-  """
-  mode = str(reg.mode or "")
-  if mode.startswith(VAULT_MODE_PREFIX):
+
+@dataclass(frozen=True)
+class ClientIdentity:
+  """A client id and where its secret is kept (sealed here, or in the key vault)."""
+
+  client_id: str
+  sealed_secret: str | None = None
+  vault_key: str | None = None
+
+  async def secret(self) -> str | None:
+    """The client secret, read for each exchange or refresh.
+
+    A vault secret is read then, so a rotation or removal in Settings › Keys
+    takes effect at once. A vault that is down or slow is transient; a vault
+    that refuses the key means the client is gone (``ClientUnavailable``).
+    """
+    if self.vault_key is None:
+      return core.decrypt_oauth(self.sealed_secret) if self.sealed_secret else None
     from urllib.parse import quote
 
     from app import key_vault
-    key = mode[len(VAULT_MODE_PREFIX):]
     try:
-      return key_vault.vault_call_sync(
-        "GET", f"/keys/{quote(key, safe='')}/value?part={VAULT_SECRET_PART}",
+      return (await key_vault.vault_call(
+        "GET", f"/keys/{quote(self.vault_key, safe='')}/value?part={VAULT_SECRET_PART}",
         caller="platform:oauth-client",
-      )["value"]
-    except (key_vault.VaultUnavailable, key_vault.VaultRefused) as exc:
-      raise core.ConnectorError(
-        f"The sign-in client “{key}” in Settings › Keys is unavailable.",
+      ))["value"]
+    except key_vault.VaultRefused as exc:
+      raise ClientUnavailable(
+        f"The sign-in client “{self.vault_key}” in Settings › Keys is unavailable.",
       ) from exc
-  return core.decrypt_oauth(reg.client_secret_encrypted) if reg.client_secret_encrypted else None
+    except (key_vault.VaultUnavailable, key_vault.VaultTimeout) as exc:
+      raise core.ConnectorError("The key vault is unavailable.", transient=True) from exc
+
+
+def registration_identity(reg) -> ClientIdentity:
+  """The client of an issuer registration: ``mode="vault:<key>"`` keeps its
+  secret in the owner's key vault (part ``client_secret`` of that key); other
+  modes seal it here."""
+  mode = str(reg.mode or "")
+  if mode.startswith(VAULT_MODE_PREFIX):
+    return ClientIdentity(reg.client_id, vault_key=mode[len(VAULT_MODE_PREFIX):])
+  return ClientIdentity(reg.client_id, sealed_secret=reg.client_secret_encrypted)
 
 
 def _store_tokens(oauth_row, tokens: dict) -> None:
@@ -669,7 +691,7 @@ async def usable_access_token(
       if not oauth_row.refresh_token_encrypted:
         return core.decrypt_oauth(oauth_row.access_token_encrypted)
       discovery = Discovery.from_row(oauth_row)
-      client_id, client_secret = _client_for_refresh(snapshot, oauth_row)
+      client = _client_for_refresh(snapshot, oauth_row)
       credential_fingerprint = (
         oauth_row.access_token_encrypted,
         oauth_row.refresh_token_encrypted,
@@ -679,13 +701,18 @@ async def usable_access_token(
       snapshot.close()
 
     outcome = "success"
+    signed_out_detail = "Sign in again to reconnect."
     tokens: dict | None = None
     try:
       tokens = await refresh_tokens(
-        discovery, client_id, client_secret, refresh_token,
+        discovery, client.client_id, await client.secret(), refresh_token,
       )
     except OAuthError:
       outcome = "revoked"
+    except ClientUnavailable as exc:
+      # The owner removed or locked the client: no refresh can succeed
+      # until it is set up again, so sign out with that reason.
+      outcome, signed_out_detail = "revoked", str(exc)
     except core.ConnectorError:
       outcome = "transient"
 
@@ -716,7 +743,7 @@ async def usable_access_token(
         oauth_row.access_expires_at = None
         oauth_row.scopes_granted = []
         connector.status = "oauth_required"
-        connector.status_detail = "Sign in again to reconnect."
+        connector.status_detail = signed_out_detail
         final.commit()
         return None
       assert tokens is not None

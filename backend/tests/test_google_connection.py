@@ -104,7 +104,13 @@ class FakeVault:
   async def call(self, method, path, payload=None, *, caller=None):
     if method == "GET" and path == "/keys":
       return {"keys": [{"name": name, **record} for name, record in self.keys.items()]}
-    name = path.split("/")[2]
+    name = path.split("/")[2].split("?")[0]
+    if method == "GET" and "/value?part=" in path:
+      part = path.split("?part=")[1]
+      if name not in self.keys:
+        raise key_vault.VaultRefused(404, f"No key named {name}")
+      self.reads.append((name, part, caller))
+      return {"value": next(p["value"] for p in self.keys[name]["parts"] if p["name"] == part)}
     if method == "PUT":
       self.keys[name] = {**payload, "caller": caller}
       return {"name": name}
@@ -113,19 +119,16 @@ class FakeVault:
       return {"ok": True}
     raise AssertionError((method, path))
 
-  def call_sync(self, method, path, *, caller=None):
-    name, _, query = path.split("/")[2], None, path.split("?part=")[1]
-    if name not in self.keys:
-      raise key_vault.VaultRefused(404, f"No key named {name}")
-    self.reads.append((name, query, caller))
-    return {"value": next(p["value"] for p in self.keys[name]["parts"] if p["name"] == query)}
+
+def _no_blocking_vault_call(*args, **kwargs):
+  raise AssertionError("the Google client is read without blocking the server")
 
 
 @pytest.fixture
 def vault(monkeypatch):
   fake = FakeVault()
   monkeypatch.setattr(key_vault, "vault_call", fake.call)
-  monkeypatch.setattr(key_vault, "vault_call_sync", fake.call_sync)
+  monkeypatch.setattr(key_vault, "vault_call_sync", _no_blocking_vault_call)
   return fake
 
 
@@ -220,6 +223,10 @@ def test_each_service_holds_exactly_what_was_allowed_on_google(client, auth, goo
 
 
 def _broker(db, url, method, params, rpc_id=4):
+  return _broker_response(db, url, method, params, rpc_id).json()
+
+
+def _broker_response(db, url, method, params, rpc_id=4):
   from fastapi.testclient import TestClient
 
   from app.main import app
@@ -230,7 +237,7 @@ def _broker(db, url, method, params, rpc_id=4):
     return loopback.post(f"/api/connectors/{row.id}/broker", headers={
       "Authorization": f"Bearer {capability}", "Content-Type": "application/json",
       "Accept": "application/json, text/event-stream",
-    }, json={"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params}).json()
+    }, json={"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params})
 
 
 def _granting(client, auth, google, *scopes):
@@ -277,7 +284,9 @@ class Owner:
 def owner(monkeypatch):
   from app import connector_confirmations
   fake = Owner()
+  fake.turn = object()  # the agent's running turn; None once it ends
   monkeypatch.setattr(connector_confirmations, "_ask_in_chat", fake.ask_in_chat)
+  monkeypatch.setattr(connector_confirmations, "running_turn", lambda chat_id: fake.turn)
   return fake
 
 
@@ -328,6 +337,37 @@ def test_a_missing_permission_is_granted_by_the_owner_and_the_call_continues(cli
   assert services["calendar"]["access"] == ["Edit events"]  # the earlier grant kept
   # The sign-in ends with its call.
   assert client.post(f"/api/connector-confirmations/sign-in/{card['sign_in']}", headers=auth).status_code == 404
+
+
+def test_stopping_the_turn_after_allow_runs_nothing_even_once_google_grants_it(client, auth, db, google, owner):
+  before = _granting(client, auth, google, "gmail.readonly")
+  thread, results = _in_background(db, GMAIL, "trash_thread")
+  _, card = _card(owner)
+  started = client.post(f"/api/connector-confirmations/sign-in/{card['sign_in']}", headers=auth)
+  owner.choose("Allow")
+  owner.turn = None  # the owner pressed Stop
+  # …then finished Google's screen anyway, to keep the permission for later.
+  _consent(client, google, started.json()["authorize_url"], "code-2", granted=f"{before} {AUTH}gmail.modify")
+  thread.join(10)
+  result = results[0]["result"]
+  assert result["isError"] is True and "did not run" in result["content"][0]["text"]
+  assert google.tool_calls == []  # nothing was trashed
+  assert "Full access" in _status(client, auth)["services"]["gmail"]["access"]  # kept for later
+
+
+def test_a_client_removed_from_the_vault_signs_the_services_out_with_the_reason(client, auth, db, google, vault):
+  _granting(client, auth, google, "gmail.readonly")
+  for oauth in db.query(models.ConnectorOAuth).all():
+    oauth.access_expires_at = cox.now_naive_utc()  # due for its hourly refresh
+  db.commit()
+  vault.keys.pop("Google")  # removed in Settings › Keys
+  reply = _broker_response(db, GMAIL, "tools/call", {"name": "search_threads", "arguments": {}})
+  assert reply.status_code == 404  # signed out, not a server error
+  db.expire_all()
+  gmail = db.query(models.Connector).filter(models.Connector.url == GMAIL).one()
+  assert gmail.status == "oauth_required"
+  assert gmail.status_detail == "The sign-in client “Google” in Settings › Keys is unavailable."
+  assert google.tool_calls == []
 
 
 def test_the_agent_cannot_open_a_permission_sign_in(client, auth, db, google, owner, chat):

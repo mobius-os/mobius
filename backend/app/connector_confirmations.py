@@ -122,6 +122,24 @@ class _SignIn:
 _sign_ins: dict[str, _SignIn] = {}
 
 
+class OwnerBusy(Exception):
+  """The owner is already answering another card in this chat."""
+
+  message = "The owner is already answering another request in this chat. Try this again after it."
+
+
+def running_turn(chat_id: str | None) -> object | None:
+  """The chat's live turn (its event sink), or None when no turn is running."""
+  from app.chat_event_sink import get_active_sink
+  return get_active_sink(chat_id) if chat_id else None
+
+
+def turn_still_running(chat_id: str | None, turn: object | None) -> bool:
+  """Whether ``turn`` is still the chat's live turn: Stop, or the turn ending,
+  ends every call that waited on the owner within it."""
+  return turn is not None and running_turn(chat_id) is turn
+
+
 def owner_only_card(card: dict | None) -> bool:
   """Whether a saved question card may be answered only by direct owner input."""
   return bool(card) and any(
@@ -189,7 +207,9 @@ async def _ask_in_chat(chat_id: str | None, question: dict) -> str | None:
   """Ask one owner-only question card in the chat's running turn.
 
   Returns the chosen option's label, or None when it could not be asked or
-  was not answered in time (the card then says so).
+  was not answered in time (the card then says so). Raises ``OwnerBusy`` when
+  another card already waits for the owner in this chat (parallel calls), so
+  the agent is not told the owner refused something never asked.
   """
   from app import questions
   from app.chat_event_sink import get_active_sink
@@ -212,7 +232,9 @@ async def _ask_in_chat(chat_id: str | None, question: dict) -> str | None:
     except Exception:
       pass
     return None
-  except (QuestionOverlapError, QuestionPersistenceError):
+  except QuestionOverlapError as exc:
+    raise OwnerBusy() from exc
+  except QuestionPersistenceError:
     log.warning("the owner could not be asked in chat_id=%s", chat_id, exc_info=True)
     return None
   except asyncio.CancelledError:

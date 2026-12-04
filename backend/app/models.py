@@ -2568,7 +2568,7 @@ class OAuthClientRegistration(Base):
   ``dcr`` (RFC 7591 registration; secret encrypted when one was issued),
   ``byo`` (the owner's own client; secret encrypted here) or ``vault:<key>``
   (the owner's own client, its secret part ``client_secret`` of that key in
-  the key vault; see ``connector_oauth.registration_secret``).
+  the key vault; see ``connector_oauth.registration_identity``).
   """
 
   __tablename__ = "oauth_client_registrations"

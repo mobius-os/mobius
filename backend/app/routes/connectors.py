@@ -631,6 +631,39 @@ async def _read_broker_body(request: Request) -> bytes:
   return bytes(body)
 
 
+# A managed exchange reads the whole response to inspect it (granted tools,
+# held actions). Drive downloads arrive inline as base64, so this is larger
+# than the request cap; past it the call fails instead of buffering on.
+_MANAGED_RESPONSE_LIMIT = 32 * 1024 * 1024
+
+
+class _ResponseTooLarge(Exception):
+  pass
+
+
+async def _read_managed_response(
+  connector_id: int, snapshot: _BrokerSnapshot,
+  client: httpx.AsyncClient, upstream: httpx.Response,
+) -> bytes:
+  """The whole upstream response, capped, and only while the capability is live.
+
+  The streamed path rechecks revocation as it relays; a read-whole response
+  rechecks once it has it, before any of it reaches the agent.
+  """
+  body = bytearray()
+  try:
+    async for chunk in upstream.aiter_bytes():
+      body.extend(chunk)
+      if len(body) > _MANAGED_RESPONSE_LIMIT:
+        raise _ResponseTooLarge()
+  finally:
+    await upstream.aclose()
+    await client.aclose()
+  if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
+    raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
+  return bytes(body)
+
+
 def _redacted_body(body: bytes, echoes) -> bytes:
   if echoes is None:
     return body
@@ -639,7 +672,7 @@ def _redacted_body(body: bytes, echoes) -> bytes:
 
 
 async def _granted_tool_list(
-  request: Request, snapshot: _BrokerSnapshot, echoes, message: dict,
+  request: Request, connector_id: int, snapshot: _BrokerSnapshot, echoes, message: dict,
   manager: connection_managers.Manager,
 ):
   """List a managed service's tools, each saying whether its permission is granted.
@@ -652,10 +685,9 @@ async def _granted_tool_list(
 
   client, upstream = await _open_broker_upstream(request, snapshot, body=json.dumps(message).encode())
   try:
-    body = await upstream.aread()
-  finally:
-    await upstream.aclose()
-    await client.aclose()
+    body = await _read_managed_response(connector_id, snapshot, client, upstream)
+  except _ResponseTooLarge:
+    raise HTTPException(status_code=502, detail="The MCP response is too large.") from None
   headers = _broker_response_headers(upstream, echoes)
   rpc = confirmations.rpc_from_response(body, upstream.headers.get("content-type", ""), message.get("id"))
   result = rpc.get("result") if rpc else None
@@ -701,13 +733,16 @@ async def _step_up(
   service: connection_managers.Service,
   tool: str,
   permission: connection_managers.Permission,
+  chat_id: str | None,
+  turn: object | None,
 ) -> str | None:
   """Ask the owner for ``permission`` and wait for the provider's sign-in to add it.
 
   None once it is granted; otherwise why the call cannot run, for the agent.
+  The wait belongs to the turn that made the call: when that turn ends (Stop,
+  say) the call ends with it, even if the owner later finishes the sign-in.
   """
   scope = permission.scope
-  lineage = snapshot.lineage or {}
   _, signed_in_before = await asyncio.to_thread(_grant_state, connector_id)
   deadline = asyncio.get_running_loop().time() + _STEP_UP_SECONDS
 
@@ -717,7 +752,7 @@ async def _step_up(
 
   allowed = await confirmations.ask_owner_to_grant(
     permission.label,
-    chat_id=lineage.get("chat_id") if isinstance(lineage.get("chat_id"), str) else None,
+    chat_id=chat_id,
     service=service.name,
     provider=manager.connection,
     tool=tool,
@@ -732,6 +767,8 @@ async def _step_up(
   closed = confirmations.sign_in_closed(allowed)
   try:
     while asyncio.get_running_loop().time() < deadline:
+      if not confirmations.turn_still_running(chat_id, turn):
+        return _turn_ended(tool)
       window_closed = closed is not None and closed.is_set()
       granted, signed_in = await asyncio.to_thread(_grant_state, connector_id)
       if scope in granted:
@@ -751,6 +788,10 @@ async def _step_up(
     f"The owner allowed the {service.name} permission “{permission.label}” but did not finish "
     f"the {manager.connection} sign-in in time, so {tool} did not run. Ask them before trying again."
   )
+
+
+def _turn_ended(tool: str) -> str:
+  return f"This turn ended while {tool} waited for the owner, so it did not run."
 
 
 def _tool_error(rpc_id: object, text: str):
@@ -779,8 +820,6 @@ async def _broker_managed_exchange(
   then replayed with the service's state and the owner's answer; the provider
   only ever sees the final reply. Anything else is forwarded unchanged.
   """
-  from fastapi.responses import Response
-
   raw = await _read_broker_body(request)
   try:
     message = json.loads(raw) if raw else None
@@ -799,21 +838,60 @@ async def _broker_managed_exchange(
     return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
 
   if method == "tools/list":
-    return await _granted_tool_list(request, snapshot, echoes, message, manager)
+    return await _granted_tool_list(request, connector_id, snapshot, echoes, message, manager)
 
   lineage = snapshot.lineage or {}
+  chat_id = lineage.get("chat_id") if isinstance(lineage.get("chat_id"), str) else None
   params = message.get("params")
   tool = str(params.get("name") or "") if isinstance(params, dict) else ""
   original_id = message.get("id")
+  try:
+    return await _managed_call(
+      request, connector_id, snapshot, echoes, manager, message,
+      chat_id=chat_id, tool=tool, original_id=original_id,
+      # The turn that made this call; a call that waited on the owner runs
+      # only while it is still that chat's live turn.
+      turn=confirmations.running_turn(chat_id),
+    )
+  except confirmations.OwnerBusy:
+    return _tool_error(original_id, confirmations.OwnerBusy.message)
+  except _ResponseTooLarge:
+    return _tool_error(
+      original_id,
+      f"{snapshot.name or 'The service'} answered with more than "
+      f"{_MANAGED_RESPONSE_LIMIT // (1024 * 1024)} MB, too much to relay.",
+    )
+
+
+async def _managed_call(
+  request: Request,
+  connector_id: int,
+  snapshot: _BrokerSnapshot,
+  echoes,
+  manager: connection_managers.Manager,
+  message: dict,
+  *,
+  chat_id: str | None,
+  tool: str,
+  original_id: object,
+  turn: object | None,
+):
+  """One managed ``tools/call``: step-up if needed, then held-action rounds."""
+  from fastapi.responses import Response
+
   service = manager.service(snapshot.url)
   if (
     service is not None and snapshot.granted_scopes is not None
     and not service.allows_tool(tool, snapshot.granted_scopes)
     and (permission := service.permission_for(tool)) is not None
   ):
-    refusal = await _step_up(connector_id, snapshot, manager, service, tool, permission)
+    refusal = await _step_up(
+      connector_id, snapshot, manager, service, tool, permission, chat_id, turn,
+    )
     if refusal is not None:
       return _tool_error(original_id, refusal)
+    if not confirmations.turn_still_running(chat_id, turn):
+      return _tool_error(original_id, _turn_ended(tool))
     # The new grant carries a new access token.
     if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
       raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
@@ -824,11 +902,7 @@ async def _broker_managed_exchange(
     client, upstream = await _open_broker_upstream(
       request, snapshot, body=json.dumps(message).encode(),
     )
-    try:
-      body = await upstream.aread()
-    finally:
-      await upstream.aclose()
-      await client.aclose()
+    body = await _read_managed_response(connector_id, snapshot, client, upstream)
     headers = _broker_response_headers(upstream, echoes)
     rpc = confirmations.rpc_from_response(
       body, upstream.headers.get("content-type", ""), message.get("id"),
@@ -848,10 +922,13 @@ async def _broker_managed_exchange(
     held_request, state = held
     answer = await confirmations.ask_owner(
       held_request,
-      chat_id=lineage.get("chat_id") if isinstance(lineage.get("chat_id"), str) else None,
+      chat_id=chat_id,
       service=snapshot.name or "This connection",
       provider=manager.connection,
     )
+    if answer.get("action") == "accept" and not confirmations.turn_still_running(chat_id, turn):
+      # Allowed, then the turn ended: nothing runs. The held state expires.
+      return _tool_error(original_id, _turn_ended(tool))
     # The owner may have disconnected while deciding, and the access token may
     # have aged past its refresh margin: recheck both before replaying.
     if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
@@ -2172,11 +2249,11 @@ async def oauth_callback(
       return _oauth_result_page(ok=False)
 
     discovery = connector_oauth.Discovery.from_row(oauth)
-    _client_id, client_secret = connector_oauth._client_for_refresh(db, oauth)
+    client = connector_oauth._client_for_refresh(db, oauth)
     db.close()
     try:
       tokens = await connector_oauth.exchange_code(
-        discovery, str(flow["client_id"]), client_secret,
+        discovery, str(flow["client_id"]), await client.secret(),
         code, str(flow["verifier"]),
       )
     except core.ConnectorError:
