@@ -41,6 +41,10 @@ class BootStopwatch:
 
   def __init__(self, *, process_age_seconds: float | None = None) -> None:
     self.process_age_seconds = process_age_seconds
+    # Fixed now: the age is this moment's, and the record is written at the end.
+    self._process_started_at = (
+      None if process_age_seconds is None else time.time() - process_age_seconds
+    )
     self.laps: list[tuple[str, float]] = []
     self._origin = self._mark = time.monotonic()
 
@@ -72,7 +76,7 @@ class BootStopwatch:
       "total_seconds": round(self.total_seconds, 3),
       "process_age_seconds": _rounded(self.process_age_seconds),
       "boot_checks_seconds": _rounded(
-        boot_checks_seconds_before_process(boot_id, self.process_age_seconds)
+        boot_checks_seconds_before_process(boot_id, self._process_started_at)
       ),
       "failed_tasks": list(failed_tasks),
       "steps": [[name, round(seconds, 3)] for name, seconds in self.laps],
@@ -115,7 +119,7 @@ def summary_line(record: dict[str, Any]) -> str:
 
 
 def boot_checks_seconds_before_process(
-  boot_id: str, process_age_seconds: float | None,
+  boot_id: str, process_started_at: float | None,
 ) -> float | None:
   """How long this boot's checks ran before the server process was started.
 
@@ -125,7 +129,7 @@ def boot_checks_seconds_before_process(
   entrypoint spent before its first check is not recorded anywhere and is not
   counted here.
   """
-  if process_age_seconds is None:
+  if process_started_at is None:
     return None
   try:
     from app.platform_boot import BOOT_LOG
@@ -139,8 +143,7 @@ def boot_checks_seconds_before_process(
     return None
   if not started:
     return None
-  process_started = time.time() - process_age_seconds
-  return max(0.0, process_started - min(started))
+  return max(0.0, process_started_at - min(started))
 
 
 def _rounded(value: float | None) -> float | None:

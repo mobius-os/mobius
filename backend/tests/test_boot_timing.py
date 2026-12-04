@@ -103,12 +103,23 @@ def test_boot_checks_are_dated_from_this_boots_platform_boot_records(
   )) + "\n")
   monkeypatch.setattr(platform_boot, "BOOT_LOG", log)
 
-  seconds = boot_timing.boot_checks_seconds_before_process("this-boot", 20.0)
+  process_started_at = time.time() - 20.0
+  seconds = boot_timing.boot_checks_seconds_before_process("this-boot", process_started_at)
 
   # Checks began 30 s ago; the process began 20 s ago: they ran for about 10 s.
   assert seconds == pytest.approx(10.0, abs=1.5)
-  assert boot_timing.boot_checks_seconds_before_process("unknown-boot", 20.0) is None
+  assert boot_timing.boot_checks_seconds_before_process(
+    "unknown-boot", process_started_at,
+  ) is None
   assert boot_timing.boot_checks_seconds_before_process("this-boot", None) is None
+
+  # The record is written at the end of the boot: a long lifespan must not be
+  # counted as checks that ran before the process.
+  stopwatch = boot_timing.BootStopwatch(process_age_seconds=20.0)
+  later = time.time() + 100.0
+  monkeypatch.setattr(boot_timing.time, "time", lambda: later)
+  record = stopwatch.record(boot_id="this-boot", outcome="ready")
+  assert record["boot_checks_seconds"] == pytest.approx(10.0, abs=1.5)
 
 
 def test_summary_line_names_the_total_and_the_slowest_steps_first():
