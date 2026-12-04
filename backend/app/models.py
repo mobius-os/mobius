@@ -210,12 +210,22 @@ class Chat(Base):
   # The idle-queue sweep pins this partial index with INDEXED BY (see
   # chat._nonempty_pending_queues), so every SQLite database must have it:
   # migration 0069 adds it to existing ones and create_all to fresh ones.
+  # The two startup backfills read these indexes alone: any other plan walks
+  # every chat's inline legacy transcript on a cold page cache (migration 0118).
   __table_args__ = (
     Index(
       "ix_chats_pending_queue", "id",
       sqlite_where=text(
         "deleted_at IS NULL AND CAST(pending_messages AS TEXT) != '[]'"
       ),
+    ).ddl_if(dialect="sqlite"),
+    Index(
+      "ix_chats_session_claims", "id", "provider", "session_id",
+      sqlite_where=text("session_id IS NOT NULL"),
+    ).ddl_if(dialect="sqlite"),
+    Index(
+      "ix_chats_without_prompt_snapshot", "created_at", "id",
+      sqlite_where=text("system_prompt_snapshot_id IS NULL"),
     ).ddl_if(dialect="sqlite"),
   )
 

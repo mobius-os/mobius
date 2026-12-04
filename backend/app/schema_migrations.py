@@ -7595,6 +7595,40 @@ def _add_chat_agent_access(eng) -> None:
       conn.execute(text("ALTER TABLE chats ADD COLUMN agent_access JSON NULL"))
 
 
+def _add_chat_startup_backfill_indexes(eng) -> None:
+  """Let the startup backfills find their chats without reading transcripts.
+
+  SQLite stores each chat's inline legacy transcript before most later
+  columns, so any statement reading such a column from every row walks every
+  transcript's overflow chain. On a cold page cache (every boot, since boot
+  advises the database file out of cache) the session-link backfill alone
+  took about 13 s on a mature instance. Both partial indexes hold only what
+  the backfills read: each chat's provider session claim, and the chats still
+  lacking a prompt snapshot (normally drafts). The queries repeat each index
+  predicate term for term so SQLite can use it.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if eng.dialect.name != "sqlite":
+    return
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("chats")}
+  needed = {"id", "provider", "session_id", "created_at", "system_prompt_snapshot_id"}
+  if not needed <= columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chats_session_claims "
+      "ON chats (id, provider, session_id) WHERE session_id IS NOT NULL"
+    ))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chats_without_prompt_snapshot "
+      "ON chats (created_at, id) WHERE system_prompt_snapshot_id IS NULL"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -7734,6 +7768,7 @@ _SCHEMA_MIGRATIONS = (
   ("0115_owner_block_projection", _add_owner_block_projection),
   ("0116_chat_embed_member_grants", _let_project_members_embed_chats),
   ("0117_chat_agent_access", _add_chat_agent_access),
+  ("0118_chat_startup_backfill_indexes", _add_chat_startup_backfill_indexes),
 )
 
 
