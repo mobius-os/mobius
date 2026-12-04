@@ -9,9 +9,12 @@ bookkeeping around these helpers.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import mimetypes
+import os
 import re
+import stat
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -220,12 +223,59 @@ def read_file(target: Path, path: str) -> tuple[dict | None, str]:
   return None, media_type
 
 
+# What an open of the final name may fail with when there is no plain file
+# there: nothing at the name or a folder of it, a link (``O_NOFOLLOW``), or a
+# socket. Every other failure (no permission, too many open files, I/O)
+# says nothing about whether the file exists.
+_NOT_A_FILE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO})
+
+
+def _plain_file_at(target: Path) -> bool:
+  """Whether a regular file stands at the name (never following a link);
+  raises when even that cannot be told."""
+  try:
+    return stat.S_ISREG(os.lstat(target).st_mode)
+  except OSError as error:
+    if error.errno in _NOT_A_FILE:
+      return False
+    raise
+
+
 def file_revision(target: Path) -> str | None:
-  """Content identity for one regular file, or ``None`` when it is absent."""
-  if not target.is_file():
+  """Content identity for one regular file, or ``None`` when there is no
+  plain file at the name. A file that is there but cannot be read raises
+  ``OSError``: callers must never take "could not read" for "absent", which
+  would turn an unreadable file into a deletion.
+
+  The final name is opened without following a link and without blocking, so a
+  link, FIFO or device swapped in at the path (an agent can do this in its own
+  copy between a scan's lstat and here) yields ``None`` rather than being hashed
+  through or waited on, and a file that vanishes reads as absent. Size is not
+  judged here: the identity of a large regular file is still real, and this
+  helper serves every caller (the project write path, the delete route and live
+  copies, not only the copy's scan), so the scan applies its own size limit
+  rather than this returning ``None`` for a large file. Only a plain file is
+  read, in bounded chunks, so nothing unbounded is held."""
+  try:
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+  except OSError as error:
+    # A folder or device it may not open is still "no plain file here".
+    if error.errno in _NOT_A_FILE or not _plain_file_at(target):
+      return None
+    raise
+  # Confirm a plain file on the raw descriptor first: a link, FIFO, device or
+  # directory at the name is not a tracked file, and opening a directory as a
+  # stream would raise rather than return None.
+  try:
+    regular = stat.S_ISREG(os.fstat(fd).st_mode)
+  except BaseException:
+    os.close(fd)
+    raise
+  if not regular:
+    os.close(fd)
     return None
-  digest = hashlib.sha256()
-  with target.open("rb") as handle:
+  with os.fdopen(fd, "rb") as handle:  # fdopen now owns the fd and closes it
+    digest = hashlib.sha256()
     for chunk in iter(lambda: handle.read(128 * 1024), b""):
       digest.update(chunk)
   return digest.hexdigest()
@@ -326,7 +376,13 @@ def write_file(
   path = target.relative_to(root).as_posix()
   if not force:
     require_revision(target, path, expected_revision)
-  storage_io.atomic_write(target, content)
+  # A save replaces the file, so carry its permission bits (an executable
+  # script, a private 0600 file) onto the new inode; new files stay 0644.
+  try:
+    mode = stat.S_IMODE(target.stat().st_mode)
+  except OSError:
+    mode = 0o644
+  storage_io.atomic_write(target, content, mode=mode)
   return {
     "ok": True,
     "path": path,

@@ -1,0 +1,427 @@
+"""Automatic platform updates take the same reviewed path as Settings.
+
+Each test drives one scheduled run (``platform_auto_runner``) against the
+owning update functions replaced by fakes, and checks the run's recorded
+outcome and the step it still waits on. The invariants: nothing is applied
+outside the reviewed plan, overlaps go to an update agent or stop, a restart
+waits for quiet chats when asked, and "no update" never notifies.
+"""
+
+import asyncio
+from datetime import timedelta
+
+import pytest
+
+from app import platform_auto_runner as runner
+from app import platform_auto_update as record
+from app.platform_auto_schedule import AutoUpdateSchedule
+
+PLAN = {"plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40, "image_digest": None}
+
+
+def _status(**fields) -> dict:
+  return {"state": "up_to_date", "needs_restart": False, "unfinished_update": None,
+          "checked_target_sha": "2" * 40, "installed_release_sha": "2" * 40,
+          "rollback_error": None, **fields}
+
+
+def _preview(**fields) -> dict:
+  return {**PLAN, "available": True, "conflict_paths": [],
+          "activation": {"required_actions": ["server_restart"], "level": "server_restart"},
+          **fields}
+
+
+class _Session:
+  def __enter__(self):
+    return self
+
+  def __exit__(self, *exc):
+    return False
+
+  def query(self, *_):
+    return self
+
+  def first(self):
+    return None
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+  """Fake update functions; ``calls`` records every mutation requested."""
+  monkeypatch.setattr(record, "STATE_PATH", tmp_path / "auto-update.json")
+  calls: list[tuple] = []
+  state = {"status": _status(), "preview": _preview(), "apply": {"state": "restart_needed"},
+           "running": set()}
+
+  async def apply(db, **plan):
+    calls.append(("apply", plan))
+    return state["apply"]
+
+  async def resolver(db, *, agent=None):
+    calls.append(("resolver", agent))
+    return {"chat_id": "resolver-chat", "created": True, "started": True}
+
+  def park(**plan):
+    calls.append(("park", plan))
+
+  async def notify(_factory, run):
+    calls.append(("notify", run["outcome"]))
+
+  monkeypatch.setattr(runner.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", lambda **_: state["status"])
+  monkeypatch.setattr(runner.platform_update, "platform_status", lambda **_: state["status"])
+  monkeypatch.setattr(runner.platform_update, "platform_update_preview", lambda **_: state["preview"])
+  monkeypatch.setattr(runner.platform_update, "apply_platform_update", apply)
+  monkeypatch.setattr(runner.platform_update, "park_update_for_agent", park)
+  monkeypatch.setattr(runner.platform_update, "create_platform_conflict_resolver_chat", resolver)
+  monkeypatch.setattr(runner.restart_util, "validate_restart_source", lambda: None)
+  monkeypatch.setattr(runner, "running_chat_ids", lambda db: state["running"])
+  monkeypatch.setattr(runner, "_notify", notify)
+  monkeypatch.setattr(runner, "_start_restart", lambda: calls.append(("restart",)))
+  return state, calls
+
+
+# Path tests pin the quiet-restart, wait-for-review choices; the defaults
+# themselves are pinned in test_platform_auto_schedule.py.
+def _schedule(**fields) -> AutoUpdateSchedule:
+  return AutoUpdateSchedule(**{"enabled": True, "restart": "when_idle", "container": "ask", **fields})
+
+
+def _run(schedule=None):
+  return asyncio.run(runner.run_update(_Session, schedule or _schedule()))
+
+
+def _advance(pending, schedule=None):
+  state = {"schedule": schedule or _schedule(), "pending": pending}
+  return asyncio.run(runner.advance_pending(_Session, state))
+
+
+def test_no_update_records_quietly_and_changes_nothing(world):
+  state, calls = world
+  state["preview"] = _preview(available=False)
+
+  result = _run()
+
+  assert result.outcome == "no_update" and result.pending is None
+  assert calls == []
+
+
+def test_clean_update_applies_the_exact_reviewed_plan_then_waits_to_restart(world):
+  _, calls = world
+
+  result = _run()
+
+  assert calls == [("apply", PLAN)]
+  assert result.outcome is None
+  assert result.pending["stage"] == "restart"
+
+
+def test_overlap_goes_to_an_update_agent_on_a_frozen_copy(world):
+  state, calls = world
+  state["preview"] = _preview(conflict_paths=["backend/app/main.py"])
+
+  result = _run()
+
+  assert calls == [("park", PLAN), ("resolver", None)]
+  assert result.outcome == "agent_fixing" and result.chat_id == "resolver-chat"
+  assert result.pending["stage"] == "agent"
+
+
+def test_overlap_with_stop_choice_changes_nothing(world):
+  state, calls = world
+  state["preview"] = _preview(conflict_paths=["backend/app/main.py"])
+
+  result = _run(_schedule(on_conflict="stop"))
+
+  assert calls == []
+  assert result.outcome == "stopped_overlap" and result.pending is None
+
+
+def test_failed_checks_are_reported_and_nothing_waits(world):
+  state, _ = world
+  state["apply"] = {"state": "rolled_back", "error": "import probe failed"}
+
+  result = _run()
+
+  assert result.outcome == "checks_failed" and result.pending is None
+
+
+def test_container_update_waits_for_the_owners_review_by_default(world):
+  state, calls = world
+  state["preview"] = _preview(activation={"required_actions": ["image_rebuild"], "level": "image_rebuild"})
+
+  result = _run()
+
+  assert calls == []
+  # Nothing is prepared, so the owner's next step is Review update, not Finish.
+  assert result.outcome == "needs_review"
+  assert "Review update" in record.OUTCOMES["needs_review"].text
+
+
+def test_another_unfinished_update_is_never_touched(world):
+  state, calls = world
+  state["status"] = _status(unfinished_update={"stage": "resolve", "action": "none"})
+
+  result = _run()
+
+  assert calls == [] and result.outcome == "skipped_unfinished"
+
+
+def test_restart_waits_while_a_chat_is_working(world):
+  state, calls = world
+  state["status"] = _status(needs_restart=True)
+  state["running"] = {"busy-chat"}
+
+  result = _advance(record.pending_step("restart", "2" * 40))
+
+  assert result.outcome is None and result.pending["stage"] == "restart"
+
+
+def test_restart_is_postponed_after_two_quiet_hours_never_come(world):
+  state, _ = world
+  state["status"] = _status(needs_restart=True)
+  state["running"] = {"busy-chat"}
+  pending = record.pending_step("restart", "2" * 40)
+  pending["since"] = record.iso(record.now() - timedelta(hours=3))
+
+  result = _advance(pending)
+
+  assert result.outcome == "restart_postponed" and result.pending is None
+
+
+def test_quiet_chats_start_the_restart(world):
+  state, calls = world
+  state["status"] = _status(needs_restart=True)
+
+  result = _advance(record.pending_step("restart", "2" * 40))
+
+  assert result.pending["stage"] == "restarting"
+
+
+def test_at_set_time_restarts_even_while_chats_work(world):
+  state, _ = world
+  state["status"] = _status(needs_restart=True)
+  state["running"] = {"busy-chat"}
+
+  result = _advance(record.pending_step("restart", "2" * 40),
+                    _schedule(restart="at_time"))
+
+  assert result.pending["stage"] == "restarting"
+
+
+def test_restart_is_judged_only_after_the_new_boot(world, monkeypatch):
+  state, _ = world
+  state["status"] = _status(needs_restart=True)
+  pending = record.pending_step("restarting", "2" * 40)
+
+  assert _advance(pending).pending == pending
+
+  monkeypatch.setattr(runner, "_PROCESS_STARTED", record.now() + timedelta(seconds=1))
+  state["status"] = _status()
+  assert _advance(pending).outcome == "updated"
+
+
+def test_agent_prepared_update_then_restarts_when_quiet(world):
+  state, _ = world
+  state["status"] = _status(unfinished_update={"stage": "finish", "action": "restart", "target_sha": "2" * 40})
+
+  result = _advance(record.pending_step("agent", "2" * 40, "resolver-chat"))
+
+  assert result.pending["stage"] == "restart" and result.pending["chat_id"] == "resolver-chat"
+
+
+def test_tick_runs_a_due_time_once_and_notifies_its_outcome(world, monkeypatch):
+  state, calls = world
+  state["preview"] = _preview(available=False, conflict_paths=["x"])
+  state["preview"]["available"] = True
+  schedule = AutoUpdateSchedule(enabled=True, frequency="daily", on_conflict="stop")
+  record.write_state({"schedule": schedule, "last_handled": None})
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  assert saved["last_run"]["outcome"] == "stopped_overlap"
+  assert saved["last_handled"] is not None
+  assert ("notify", "stopped_overlap") in calls
+
+
+def test_saving_a_time_already_past_today_does_not_start_a_run(world):
+  schedule = AutoUpdateSchedule(enabled=True, frequency="daily", time="00:00", timezone="UTC")
+
+  saved = record.save_schedule(schedule)
+
+  assert record.parse_time(saved["last_handled"]) <= record.now()
+  assert runner.due_slot(schedule, record.now(), record.parse_time(saved["last_handled"])) is None
+
+
+def test_a_started_restart_is_never_started_again_while_waiting(world):
+  state, calls = world
+  state["status"] = _status(needs_restart=True)
+  saved = {"schedule": AutoUpdateSchedule(enabled=True), "pending": record.pending_step("restart", "2" * 40)}
+  record.write_state(saved)
+
+  asyncio.run(runner._settle(_Session, saved, runner.RunResult(None, pending=record.pending_step("restarting", "2" * 40))))
+  asyncio.run(runner._settle(_Session, saved, runner.RunResult(None, pending=saved["pending"])))
+
+  assert calls.count(("restart",)) == 1
+
+
+def test_local_edits_waiting_for_their_restart_card_are_never_restarted(world):
+  state, calls = world
+  state["preview"] = _preview(available=False)
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+
+  result = _run()
+
+  assert result.outcome == "no_update" and result.pending is None
+
+
+def test_a_rolled_back_agent_merge_is_not_reported_as_updated(world):
+  state, _ = world
+  state["status"] = _status(state="rolled_back", installed_release_sha="1" * 40,
+                            rollback_error="import probe failed")
+
+  result = _advance(record.pending_step("agent", "2" * 40, "resolver-chat"))
+
+  assert result.outcome == "checks_failed"
+
+
+def test_updated_only_when_the_target_release_is_installed(world, monkeypatch):
+  state, _ = world
+  monkeypatch.setattr(runner, "_PROCESS_STARTED", record.now() + timedelta(seconds=1))
+  state["status"] = _status(installed_release_sha="1" * 40)
+
+  assert _advance(record.pending_step("restarting", "2" * 40)).outcome == "needs_help"
+
+
+def test_turning_the_schedule_off_hands_a_waiting_restart_back(world):
+  state, calls = world
+  state["status"] = _status(needs_restart=True)
+  record.write_state({"schedule": AutoUpdateSchedule(enabled=False),
+                      "pending": record.pending_step("restart", "2" * 40)})
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "turned_off"
+  assert ("restart",) not in calls and not any(call[0] == "notify" for call in calls)
+
+
+def test_a_schedule_saved_during_a_run_is_not_lost(world, monkeypatch):
+  state, calls = world
+  record.write_state({"schedule": AutoUpdateSchedule(enabled=True), "last_handled": None})
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+
+  async def apply_while_owner_turns_off(db, **plan):
+    # The owner switches automatic updates off while the apply is running.
+    record.save_schedule(AutoUpdateSchedule(enabled=False))
+    return {"state": "restart_needed"}
+
+  monkeypatch.setattr(runner.platform_update, "apply_platform_update", apply_while_owner_turns_off)
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  # The off switch survives the run's final write, and the restart the run
+  # would have waited for is handed back to the owner instead of going ahead.
+  assert saved["schedule"].enabled is False
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "turned_off"
+  assert ("restart",) not in calls
+
+
+def test_a_prepared_update_is_finished_at_the_next_run_not_skipped(world):
+  state, _ = world
+  state["status"] = _status(unfinished_update={"stage": "finish", "action": "restart", "target_sha": "2" * 40})
+
+  result = _run()
+
+  assert result.outcome is None and result.pending["stage"] == "restart"
+
+
+def test_a_postponed_in_place_restart_is_retried_at_the_next_run(world):
+  state, _ = world
+  state["preview"] = _preview(available=False)
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+
+  result = asyncio.run(runner.run_update(_Session, AutoUpdateSchedule(enabled=True), "2" * 40))
+
+  assert result.pending["stage"] == "restart"
+
+
+def test_settings_reads_each_outcome_in_words(world):
+  record.write_state({"schedule": AutoUpdateSchedule(enabled=True),
+                      "last_run": {"at": record.iso(record.now()), "outcome": "updated",
+                                   "target_sha": None, "chat_id": None, "detail": None}})
+
+  last = record._with_text(record.read_state()["last_run"])
+
+  assert last["tone"] == "ok" and last["text"] == "Updated. Your local changes are kept."
+
+
+class _OwnerSession(_Session):
+  def first(self):
+    return type("Owner", (), {"username": "owner", "token_epoch": 1})()
+
+
+def test_automatic_container_update_falls_back_to_review_when_the_server_cannot_replace(world, monkeypatch):
+  state, _ = world
+  state["preview"] = _preview(activation={"required_actions": ["image_rebuild"], "level": "image_rebuild"})
+
+  async def unsupported(**_):
+    raise runner.deployment_control.DeploymentControlError("rebuild_unsupported", "This server cannot replace its container.")
+
+  monkeypatch.setattr(runner.auth, "write_service_token", lambda *_: None)
+  monkeypatch.setattr(runner.deployment_control, "request_reviewed_rebuild", unsupported)
+
+  result = asyncio.run(runner.run_update(_OwnerSession, _schedule(container="automatic")))
+
+  assert result.outcome == "needs_review" and result.pending is None
+
+
+_PREPARED_REPLACE = {"stage": "finish", "action": "replace", "target_sha": "2" * 40}
+_IMAGE_PREVIEW = {"required_actions": ["image_rebuild"], "level": "image_rebuild"}
+
+
+def _replace_world(world, monkeypatch, *, rebuilds):
+  state, _ = world
+  state["status"] = _status(unfinished_update=_PREPARED_REPLACE)
+  state["preview"] = _preview(available=False, activation=_IMAGE_PREVIEW)
+
+  async def rebuild(**plan):
+    rebuilds.append(plan)
+    return {"state": "queued"}
+
+  monkeypatch.setattr(runner.auth, "write_service_token", lambda *_: None)
+  monkeypatch.setattr(runner.deployment_control, "request_reviewed_rebuild", rebuild)
+
+
+def test_a_prepared_container_update_is_replaced_when_the_owner_chose_automatic(world, monkeypatch):
+  rebuilds: list[dict] = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+
+  result = asyncio.run(runner.run_update(_OwnerSession, _schedule(container="automatic")))
+
+  assert [{k: v for k, v in plan.items() if k != "db"} for plan in rebuilds] == [PLAN]
+  assert result.outcome is None and result.pending["stage"] == "container"
+
+
+def test_a_prepared_container_update_waits_for_finish_when_the_owner_chose_ask(world, monkeypatch):
+  rebuilds: list[dict] = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+
+  result = asyncio.run(runner.run_update(_OwnerSession, _schedule(container="ask")))
+
+  assert rebuilds == [] and result.outcome == "container_ready"
+
+
+def test_an_agent_prepared_container_update_is_replaced_when_automatic(world, monkeypatch):
+  rebuilds: list[dict] = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+  state = {"schedule": _schedule(container="automatic"),
+           "pending": record.pending_step("agent", "2" * 40, "resolver-chat")}
+
+  result = asyncio.run(runner.advance_pending(_OwnerSession, state))
+
+  assert len(rebuilds) == 1
+  assert result.pending["stage"] == "container" and result.pending["chat_id"] == "resolver-chat"

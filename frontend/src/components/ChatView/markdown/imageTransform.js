@@ -1,3 +1,4 @@
+import { dpx } from '../../../lib/desktopDensity.js'
 /** Pure geometry helpers for the chat image lightbox. */
 
 export const MIN_IMAGE_SCALE = 1
@@ -81,7 +82,7 @@ export function wheelScrollPans(transform, deltaX, deltaY, metrics, { wheelZoomi
  * is not blown up into blur. */
 export function readingZoomScale(metrics) {
   if (!(metrics.baseWidth > 0)) return 2
-  const fitWidth = Math.max(0, metrics.viewportWidth - LIGHTBOX_GUTTER) / metrics.baseWidth
+  const fitWidth = Math.max(0, metrics.viewportWidth - dpx(LIGHTBOX_GUTTER)) / metrics.baseWidth
   const native = metrics.naturalWidth > 0
     ? metrics.naturalWidth / (metrics.baseWidth * (metrics.dpr || 1))
     : 2
