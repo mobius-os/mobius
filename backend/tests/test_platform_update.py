@@ -3039,6 +3039,34 @@ def test_platform_conflict_resolver_message_points_at_the_parked_worktree():
   assert "A plain restart never swaps in an update that needs a new image" in content
 
 
+def test_the_agents_stop_brief_holds_whether_or_not_a_run_is_still_waiting():
+  brief = pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS
+  # It never promises a run that may be gone, and it points to Settings.
+  assert "will finish it" not in brief and "is waiting" not in brief
+  assert "automatic updates were turned off" in brief and "Finish update" in brief
+
+
+def test_release_contains_follows_ancestry_and_fails_closed(tmp_path):
+  def git(*args):
+    return subprocess.run(
+      ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+      check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+  git("init", "-q", "-b", "main")
+  git("commit", "-q", "--allow-empty", "-m", "one")
+  first = git("rev-parse", "HEAD")
+  git("commit", "-q", "--allow-empty", "-m", "two")
+  second = git("rev-parse", "HEAD")
+
+  assert pu.release_contains(first, second, tmp_path)
+  assert pu.release_contains(first, first, tmp_path)
+  assert not pu.release_contains(second, first, tmp_path)
+  assert not pu.release_contains("f" * 40, second, tmp_path)
+  assert not pu.release_contains(None, second, tmp_path)
+  assert not pu.release_contains(first, None, tmp_path)
+
+
 def test_an_agent_an_automatic_update_waits_on_prepares_and_stops():
   parked = {
     "mode": "net", "worktree": "/data/platform/.git/mobius-overlay-candidate",

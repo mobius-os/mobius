@@ -903,6 +903,17 @@ def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
   ).returncode == 0
 
 
+def release_contains(ancestor: str | None, descendant: str | None, repo: Path = PLATFORM_REPO) -> bool:
+  """Whether the ``descendant`` release carries ``ancestor`` (equal counts).
+
+  False when either is unknown or a commit is not in this clone, so a caller
+  never treats an unproven release as installed.
+  """
+  if not ancestor or not descendant:
+    return False
+  return ancestor == descendant or _is_ancestor(repo, ancestor, descendant)
+
+
 def _unmerged_paths(repo: Path = PLATFORM_REPO) -> list[str]:
   """Paths with unmerged index entries, read without writing the index.
 
@@ -7128,11 +7139,13 @@ FINISH_UPDATE_INSTRUCTIONS = (
 # For an agent a scheduled automatic update is waiting on: that run finishes
 # the update by the owner's Settings choices, so the agent must not.
 AUTOMATIC_UPDATE_STOP_INSTRUCTIONS = (
-  "stop there. A scheduled automatic update is waiting for this merge and "
-  "finishes it by the owner's choices in Settings: a restart when no chat is "
-  "working, the container replacement, or Finish update for the owner. Do not "
-  "request a restart and do not POST to `/api/platform/rebuild`. Tell the "
-  "owner the merge is ready and that the automatic update will finish it."
+  "stop there. A scheduled automatic update started this merge and finishes "
+  "it by the owner's choices in Settings: a restart when no chat is working, "
+  "the container replacement, or Finish update for the owner. Do not request "
+  "a restart and do not POST to `/api/platform/rebuild`. Tell the owner the "
+  "merge is ready and that Settings shows how it finishes: the scheduled "
+  "update, or Restart / Finish update there if automatic updates were "
+  "turned off meanwhile."
 )
 
 

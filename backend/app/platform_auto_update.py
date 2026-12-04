@@ -82,12 +82,13 @@ OUTCOMES: dict[str, OutcomeText] = {
   "failed": OutcomeText("warn", "Failed. Nothing changed.", "Automatic update failed"),
 }
 
-# Outcomes where the run stopped and left the update to the owner. Settings'
-# own controls (Finish update, Review update) or an update agent can still
-# finish it, so the runner watches for that release being installed.
+# Outcomes where the run stopped on a release and left the update to the owner.
+# Settings' own controls (Finish update, Review update) or an update agent can
+# still finish it, so the runner watches for that release being installed. A
+# skipped run names no release, so it has nothing to watch for.
 WAITS_FOR_OWNER = frozenset({
   "stopped_overlap", "checks_failed", "needs_help", "needs_review",
-  "container_ready", "restart_postponed", "skipped_unfinished", "turned_off",
+  "container_ready", "restart_postponed", "turned_off",
 })
 
 PENDING_TEXT = {

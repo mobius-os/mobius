@@ -271,7 +271,7 @@ async def _catch_up_finished(state: dict) -> None:
   except Exception as exc:
     log.warning("automatic update could not read status: %r", exc)
     return
-  if not _installed(status, last["target_sha"]):
+  if not await asyncio.to_thread(_installed, status, last["target_sha"]):
     return
 
   def mutate(fresh: dict) -> None:
@@ -301,10 +301,12 @@ async def advance_pending(session_factory, state: dict) -> RunResult:
 
 
 def _installed(status: dict, target: str | None) -> bool:
-  """This exact release is installed and nothing is owed for it."""
+  """The run's release is installed, itself or inside a newer one, and nothing
+  is owed. Review update offers the latest release, which may be newer than the
+  one a run stopped on."""
   return (
-    status["installed_release_sha"] == target
-    and not status["needs_restart"] and status["unfinished_update"] is None
+    not status["needs_restart"] and status["unfinished_update"] is None
+    and platform_update.release_contains(target, status["installed_release_sha"])
   )
 
 

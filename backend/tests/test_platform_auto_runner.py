@@ -51,7 +51,7 @@ def world(tmp_path, monkeypatch):
   monkeypatch.setattr(record, "STATE_PATH", tmp_path / "auto-update.json")
   calls: list[tuple] = []
   state = {"status": _status(), "preview": _preview(), "apply": {"state": "restart_needed"},
-           "running": set()}
+           "running": set(), "contained": set()}
 
   async def apply(db, **plan):
     calls.append(("apply", plan))
@@ -71,6 +71,13 @@ def world(tmp_path, monkeypatch):
   monkeypatch.setattr(runner.platform_update, "check_for_updates", lambda **_: state["status"])
   monkeypatch.setattr(runner.platform_update, "platform_status", lambda **_: state["status"])
   monkeypatch.setattr(runner.platform_update, "platform_update_preview", lambda **_: state["preview"])
+  # Release ancestry: a release carries itself, and the (ancestor, descendant)
+  # pairs a test lists in ``state["contained"]``.
+  monkeypatch.setattr(
+    runner.platform_update, "release_contains",
+    lambda ancestor, descendant, **_: bool(ancestor) and (
+      ancestor == descendant or (ancestor, descendant) in state["contained"]),
+  )
   monkeypatch.setattr(runner.platform_update, "apply_platform_update", apply)
   monkeypatch.setattr(runner.platform_update, "park_update_for_agent", park)
   monkeypatch.setattr(runner.platform_update, "create_platform_conflict_resolver_chat", resolver)
@@ -457,6 +464,46 @@ def test_a_run_waiting_for_the_owner_keeps_its_line_until_installed(world):
   asyncio.run(runner.tick(_Session))
 
   assert record.read_state()["last_run"]["outcome"] == "needs_review"
+
+
+def test_a_newer_installed_release_finishes_a_run_that_waited_for_review(world):
+  # Review update offers the latest release, often newer than the run's target.
+  state, _ = world
+  state["status"] = _status(installed_release_sha="3" * 40)
+  state["contained"].add(("2" * 40, "3" * 40))
+  stopped = _stopped_for_owner("needs_review")
+
+  asyncio.run(runner.tick(_Session))
+  last = record.read_state()["last_run"]
+
+  assert (last["outcome"], last["at"]) == ("updated", stopped["at"])
+
+
+def test_a_newer_release_that_does_not_carry_the_target_keeps_the_line(world):
+  state, _ = world
+  state["status"] = _status(installed_release_sha="3" * 40)
+  _stopped_for_owner("needs_review")
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state()["last_run"]["outcome"] == "needs_review"
+
+
+def test_a_skipped_run_names_no_release_so_nothing_watches_for_one(world, monkeypatch):
+  state, calls = world
+  state["status"] = _status(installed_release_sha="3" * 40)
+  saved = {"schedule": _schedule(), "last_handled": record.iso(record.now()), "pending": None}
+  record.record_run(saved, "skipped_unfinished")
+  record.write_state(saved)
+  statuses: list[int] = []
+  monkeypatch.setattr(
+    runner.platform_update, "platform_status", lambda **_: statuses.append(1) or state["status"],
+  )
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state()["last_run"]["outcome"] == "skipped_unfinished"
+  assert statuses == []
 
 
 def test_only_a_run_waiting_on_that_exact_release_owns_the_agents_finish(world):
