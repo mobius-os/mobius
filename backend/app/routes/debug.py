@@ -19,6 +19,7 @@ from app.broadcast import (
   get_all_active_broadcasts,
 )
 from app.browser_profiles import browser_profile_status
+from app.cache_inventory import cache_inventory
 from app.chat import active_sink_memory_diagnostics
 from app.chat_writer import writer_memory_diagnostics
 from app.config import get_settings
@@ -287,6 +288,8 @@ def debug_memory(
   processes and, when requested, GC-tracked object types. If opt-in
   tracemalloc was enabled before process import, ``allocation_limit`` source
   locations are included; otherwise its report explains that tracing is off.
+  ``retained`` sizes the known long-lived in-process caches and counts loaded
+  modules, to be read at two moments of one process's life and compared.
   """
   from app.oom_diagnostics import recent_oom_events
 
@@ -296,6 +299,7 @@ def debug_memory(
     "processes": process_inventory(limit=process_limit),
     "runtime_memory": _runtime_memory_ownership(),
     "gc": gc_diagnostics(deep=deep),
+    "retained": cache_inventory(),
     "allocations": allocation_report(limit=allocation_limit),
     "oom_events": recent_oom_events(get_settings().data_dir, limit=10),
   }
