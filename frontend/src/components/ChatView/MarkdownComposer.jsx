@@ -2,18 +2,20 @@
 import { useLayoutEffect, useRef } from 'react'
 import { Annotation, EditorState, Prec, Compartment } from '@codemirror/state'
 import { EditorView, keymap, placeholder } from '@codemirror/view'
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
-import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
-import { composerMarkdown } from './composerMarkdown.js'
+import { defaultKeymap, history, historyKeymap, isolateHistory } from '@codemirror/commands'
+import { composerMarkdown, composerMarkdownLanguage } from './composerMarkdown.js'
 import { syncComposerTallState } from './composerTextareaSizing.js'
+import { attachMarkdownEditor } from './textEditor.js'
 import './MarkdownComposer.css'
 
 // Marks a value set from outside (send, history, restored draft, voice) so
 // it is not reported back as typing.
 const controlledValue = Annotation.define()
 
+// `initialSelection` and `takeFocus` let the plain textarea that stands in
+// while this editor loads hand over its caret and focus (ComposerEditor.jsx).
 export default function MarkdownComposer({ inputRef, value, onChange, onInputIntent, onKeyDown, onKeyUp,
-  onPaste, onFocus, onBlur, spellCheck, ...attributes }) {
+  onPaste, onFocus, onBlur, spellCheck, initialSelection, takeFocus, ...attributes }) {
   const hostRef = useRef(null)
   const viewRef = useRef(null)
   const attributesRef = useRef(new Compartment())
@@ -37,15 +39,19 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
       }
     }
     const extensions = [
-      markdown({ base: markdownLanguage, addKeymap: false }),
+      composerMarkdownLanguage,
       historyRef.current.of(history()), keymap.of([...historyKeymap, ...defaultKeymap]),
       EditorView.lineWrapping, placeholder('Message Möbius…'), composerMarkdown,
       Prec.highest(EditorView.domEventHandlers(handlers)),
       attributesRef.current.of(EditorView.contentAttributes.of(JSON.parse(contentAttributes))),
     ]
     const initial = props.current.value
+    const clamp = position => Math.max(0, Math.min(Number.isInteger(position) ? position : initial.length, initial.length))
+    const selection = initialSelection
+      ? { anchor: clamp(initialSelection.anchor), head: clamp(initialSelection.head) }
+      : { anchor: initial.length }
     const view = new EditorView({
-      state: EditorState.create({ doc: initial, selection: { anchor: initial.length }, extensions }),
+      state: EditorState.create({ doc: initial, selection, extensions }),
       parent: hostRef.current,
       dispatchTransactions(transactions, editor) {
         // Paste/formatting/undo can be editor transactions without a DOM input
@@ -67,11 +73,22 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
     })
     viewRef.current = view
     inputRef.current = view.contentDOM
+    const detach = attachMarkdownEditor(view.contentDOM, {
+      view,
+      replaceSelection: text => view.dispatch({
+        ...view.state.replaceSelection(text),
+        annotations: isolateHistory.of('full'),
+        userEvent: 'input.paste',
+        scrollIntoView: true,
+      }),
+    })
+    if (takeFocus) view.focus()
     const observer = typeof ResizeObserver === 'undefined' ? null
       : new ResizeObserver(() => syncComposerTallState(view.contentDOM, view.dom.offsetHeight))
     observer?.observe(view.dom)
     return () => {
       observer?.disconnect()
+      detach()
       if (inputRef.current === view.contentDOM) inputRef.current = null
       viewRef.current = null
       view.destroy()

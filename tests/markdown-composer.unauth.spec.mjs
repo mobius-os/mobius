@@ -23,7 +23,9 @@ test.beforeAll(async () => {
   }
 })
 
-async function open(page, { touch = false } = {}) {
+// `holdEditor` (an empty object) delays the lazily loaded Markdown editor
+// until `holdEditor.release()`, leaving the stand-in textarea in place.
+async function open(page, { touch = false, holdEditor = null } = {}) {
   if (touch) await page.addInitScript(() => {
     const original = window.matchMedia.bind(window)
     window.matchMedia = query => {
@@ -43,8 +45,13 @@ async function open(page, { touch = false } = {}) {
       * { box-sizing:border-box; }
       </style><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div><script type="module" src="/${assets.entry}"></script></body></html>` })
   })
+  if (holdEditor) {
+    const released = new Promise(resolve => { holdEditor.release = resolve })
+    await page.route(/\/MarkdownComposer-[^/]*\.js$/, async route => { await released; await route.fallback() })
+  }
   await page.goto('http://composer-fixture.test/')
   const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
+  if (!holdEditor) await expect(page.locator('.cm-content')).toBeVisible()
   await expect(editor).toBeVisible()
   await editor.focus()
   return editor
@@ -166,6 +173,64 @@ test('Enter sends exact Markdown, Shift+Enter inserts a line, sent text cannot r
   expect(await page.evaluate(()=>window.composerFixture.submissions)).toEqual(['**message**\nsecond line'])
   await page.keyboard.press('Control+z')
   expect(await text(page)).toBe('')
+})
+
+test.describe('while the Markdown editor is still loading', () => {
+  test('the composer swap preserves the draft, caret, selection direction and focus', async ({ page }) => {
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    const hold = {}
+    await open(page, { holdEditor: hold })
+    const textarea = page.locator('textarea.chat__input')
+    await expect(textarea).toBeFocused()
+    await page.keyboard.type('hello world')
+    // A backward selection over "world": typing replaces it after the swap.
+    for (let i = 0; i < 5; i++) await page.keyboard.press('Shift+ArrowLeft')
+    expect(await text(page)).toBe('hello world')
+    hold.release()
+    const content = page.locator('.cm-content')
+    await expect(content).toBeVisible()
+    await expect(textarea).toHaveCount(0)
+    await expect(content).toBeFocused()
+    expect(await text(page)).toBe('hello world')
+    expect(await page.evaluate(() => window.composerFixture.selection())).toEqual({ start: 6, end: 11 })
+    // The handed-over selection keeps its anchor at the end it started from.
+    await page.keyboard.press('Shift+ArrowLeft')
+    expect(await page.evaluate(() => window.composerFixture.selection())).toEqual({ start: 5, end: 11 })
+    await page.keyboard.type('X')
+    await expect.poll(() => text(page)).toBe('helloX')
+    expect(errors).toEqual([])
+  })
+
+  test('the composer does not swap mid-composition and keeps the committed word', async ({ page }) => {
+    const hold = {}
+    await open(page, { holdEditor: hold, touch: true })
+    const ime = await page.context().newCDPSession(page)
+    await page.keyboard.type('draft ')
+    await ime.send('Input.imeSetComposition', { text: 'wor', selectionStart: 3, selectionEnd: 3 })
+    const editorArrived = page.waitForResponse(/\/MarkdownComposer-[^/]*\.js$/)
+    hold.release()
+    // Give the editor chunk time to arrive; the textarea must stay while composing.
+    await editorArrived
+    await page.waitForTimeout(200)
+    await expect(page.locator('textarea.chat__input')).toHaveCount(1)
+    await ime.send('Input.insertText', { text: 'word' })
+    await expect(page.locator('.cm-content')).toBeFocused()
+    expect(await text(page)).toBe('draft word')
+    await page.keyboard.type('!')
+    await expect.poll(() => text(page)).toBe('draft word!')
+  })
+
+  test('a send from the stand-in textarea submits the typed draft', async ({ page }) => {
+    const hold = {}
+    await open(page, { holdEditor: hold })
+    await page.keyboard.type('sent early')
+    await page.keyboard.press('Enter')
+    await expect.poll(() => page.evaluate(() => window.composerFixture.submissions.slice())).toEqual(['sent early'])
+    expect(await text(page)).toBe('')
+    hold.release()
+    await expect(page.locator('.cm-content')).toBeVisible()
+  })
 })
 
 test.describe('Android Chrome', () => {
