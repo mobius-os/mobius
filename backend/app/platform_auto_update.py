@@ -82,6 +82,14 @@ OUTCOMES: dict[str, OutcomeText] = {
   "failed": OutcomeText("warn", "Failed. Nothing changed.", "Automatic update failed"),
 }
 
+# Outcomes where the run stopped and left the update to the owner. Settings'
+# own controls (Finish update, Review update) or an update agent can still
+# finish it, so the runner watches for that release being installed.
+WAITS_FOR_OWNER = frozenset({
+  "stopped_overlap", "checks_failed", "needs_help", "needs_review",
+  "container_ready", "restart_postponed", "skipped_unfinished", "turned_off",
+})
+
 PENDING_TEXT = {
   "restart": "Ready. Restarts when no chat is working.",
   "restarting": "Restarting to finish the update.",
@@ -171,6 +179,17 @@ def update_state(mutate, path: Path | None = None) -> dict:
     mutate(state)
     write_state(state, path)
     return state
+
+
+def automatic_run_awaits_agent(target_sha: str | None, path: Path | None = None) -> bool:
+  """Whether a scheduled run waits for an update agent to prepare this exact
+  release. That run, not the agent, then finishes it by the owner's choices
+  (restart when no chat is working, container replacement or Finish update)."""
+  pending = read_state(path).get("pending")
+  return bool(
+    target_sha and pending and pending["stage"] == "agent"
+    and pending["target_sha"] == target_sha
+  )
 
 
 def save_schedule(schedule: AutoUpdateSchedule, path: Path | None = None) -> dict:
