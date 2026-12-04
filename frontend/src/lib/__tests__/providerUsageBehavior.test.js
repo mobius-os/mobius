@@ -17,10 +17,24 @@ import { providerExtraUsage, rowUsage, signInExpiryNotice } from '../../componen
 
 // Settings and its provider page rendered with real React and a seeded cache.
 const vite = await createSsrRenderServer()
-const { default: SettingsView } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
-const { default: ProviderPage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderPage.jsx')
+const { default: SettingsView, modelsForProvider } = await vite.ssrLoadModule('/src/components/SettingsView/SettingsView.jsx')
+const { default: ProviderPage, backgroundModelEffort } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderPage.jsx')
 const { default: ProviderUsage } = await vite.ssrLoadModule('/src/components/SettingsView/ProviderUsage.jsx')
 after(() => vite.close())
+
+test('background model picker keeps the catalogue default through Settings projection', () => {
+  const registry = { providers: { mobius: [
+    { id: 'flow', label: 'Flow', effort_levels: ['low', 'high', 'max'], default_effort: 'low' },
+    { id: 'reflect', label: 'Reflect', effort_levels: ['none', 'low', 'high', 'max'], default_effort: 'low' },
+  ] } }
+  const rows = modelsForProvider(registry, 'mobius')
+  assert.equal(rows[1].default_effort, 'low')
+  const providerEfforts = [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }]
+  assert.equal(backgroundModelEffort(providerEfforts, rows[1], undefined), 'low')
+  assert.equal(backgroundModelEffort(providerEfforts, rows[1], 'none'), 'none')
+  assert.equal(backgroundModelEffort(providerEfforts, rows[0], 'none'), 'low')
+  assert.equal(backgroundModelEffort(providerEfforts, rows[1], 'max'), 'max')
+})
 
 
 test('plan providers follow typed weekly meaning, not display labels or other limits', () => {

@@ -65,6 +65,20 @@ const DEFAULT_BACKGROUND_MODELS = {
   codex: 'gpt-5.6-terra',
 }
 
+export function modelsForProvider(registry, provider) {
+  if (!provider) return []
+  const providerRows = catalogProviders(registry)?.[provider]
+  const rows = Array.isArray(providerRows) ? providerRows : null
+  if (!rows?.length) return []
+  return rows.map((m) => ({
+    id: m.id,
+    label: m.label || m.id,
+    available: m.available,
+    effort_levels: m.effort_levels,
+    default_effort: m.default_effort,
+  }))
+}
+
 function defaultEffort(provider) {
   const efforts = PROVIDER_INFO[provider]?.efforts || []
   return efforts.find(e => e.value === 'medium')?.value || efforts[0]?.value || ''
@@ -485,20 +499,10 @@ export default function SettingsView({
     setAttentionSection,
   })
 
-  const modelsForProvider = useCallback((provider) => {
-    if (!provider) return []
-    const providerRows = catalogProviders(modelRegistryQuery.data)?.[provider]
-    const rows = Array.isArray(providerRows) ? providerRows : null
-    if (rows && rows.length) {
-      return rows.map((m) => ({
-        id: m.id,
-        label: m.label || m.id,
-        available: m.available,
-        effort_levels: m.effort_levels,
-      }))
-    }
-    return []
-  }, [modelRegistryQuery.data])
+  const providerModels = useCallback(
+    (provider) => modelsForProvider(modelRegistryQuery.data, provider),
+    [modelRegistryQuery.data],
+  )
 
   const persistBackgroundAgents = useCallback((draft, companionSettings = {}) => {
     const rows = Array.isArray(draft) ? draft : []
@@ -1077,7 +1081,7 @@ export default function SettingsView({
         <ProviderPage
           provider={selectedProvider}
           info={info}
-          models={modelsForProvider(selectedProvider)}
+          models={providerModels(selectedProvider)}
           configured={configured}
           enabled={configured && row.enabled !== false}
           model={selectedCatalogModel(modelRegistryQuery.data, selectedProvider, row.model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data))}
@@ -1204,7 +1208,7 @@ export default function SettingsView({
                   defaultModel={defaultBackgroundModel(row.provider, modelRegistryQuery.data)}
                   providerInfo={modelProviderInfo[row.provider]}
                   index={index}
-                  models={modelsForProvider(row.provider)}
+                  models={providerModels(row.provider)}
                   usage={rowUsage(usageQueries[row.provider]?.data)}
                   dragging={backgroundDrag?.fromIndex === index}
                   dropTarget={

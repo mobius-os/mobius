@@ -82,6 +82,7 @@ import {
   isProviderSwitchBlocking,
   providerSwitchPayload,
   providerSwitchResponseData,
+  resolveSwitchEffort,
   restorableProviderSwitch,
   stageProviderSwitch,
 } from './providerSwitch.js'
@@ -360,16 +361,16 @@ export default function ChatSettingsPanel({
   }, [draftProvider, draftEffortByProvider, patchChat])
 
   const switchProviderModel = useCallback(async (
-    value, providerValue, allowedEfforts, switchId = createProviderSwitchId(),
+    value, providerValue, allowedEfforts, modelDefault, switchId = createProviderSwitchId(),
   ) => {
     if (isProviderSwitchBlocking(chatId)) return false
     // Cross-provider switch: restore this provider's last-known effort and
     // normalize it against the selected model's declared scale.
-    const nextEffort = validEffort(
-      allowedEfforts,
-      draftEffortByProvider[providerValue] ?? draftEffort,
+    const { effort: nextEffort, effortByProvider: nextEffortByProvider } = resolveSwitchEffort(
+      { provider: providerValue, efforts: allowedEfforts, modelDefault },
+      draftEffort,
+      draftEffortByProvider,
     )
-    const nextEffortByProvider = rememberEffort(draftEffortByProvider, providerValue, nextEffort)
 
     if (!hasAssistantTurns) {
       setDraftModel(value)
@@ -411,7 +412,7 @@ export default function ChatSettingsPanel({
     switchProviderWithHandoff,
   ])
 
-  const handlePickModel = useCallback(async (value, providerValue, allowedEfforts) => {
+  const handlePickModel = useCallback(async (value, providerValue, allowedEfforts, modelDefault) => {
     if (providerValue !== draftProvider) {
       if (hasAssistantTurns) {
         if (providerSwitchInFlightRef.current) return
@@ -429,12 +430,13 @@ export default function ChatSettingsPanel({
           model: value,
           provider: providerValue,
           efforts: allowedEfforts,
+          modelDefault,
           switchId: createProviderSwitchId(),
         }
         stageProviderSwitch(chatId, request)
         return
       }
-      await switchProviderModel(value, providerValue, allowedEfforts)
+      await switchProviderModel(value, providerValue, allowedEfforts, modelDefault)
       return
     }
     clearProviderSwitch(chatId)
@@ -442,7 +444,7 @@ export default function ChatSettingsPanel({
     // captured prior selection too, so a later Cancel reverts to THIS choice, not
     // a stale earlier one (#7 ensemble finding).
     pendingSwitchPreviousRef.current = null
-    const nextEffort = validEffort(allowedEfforts, draftEffort)
+    const nextEffort = validEffort(allowedEfforts, draftEffort, modelDefault)
     const nextEffortByProvider = rememberEffort(draftEffortByProvider, providerValue, nextEffort)
     setDraftModel(value)
     setDraftEffort(nextEffort)
@@ -474,6 +476,7 @@ export default function ChatSettingsPanel({
       pendingSwitch.model,
       pendingSwitch.provider,
       pendingSwitch.efforts,
+      pendingSwitch.modelDefault,
       pendingSwitch.switchId,
     )
     if (ok) {
@@ -671,7 +674,7 @@ export default function ChatSettingsPanel({
                   ? 'App chats keep their original provider. Create a new app chat to use this provider.'
                   : (isCrossProvider ? 'Switch this chat to this provider' : undefined)}
                 onSelect={() => {
-                  if (!appCrossProvider) handlePickModel(m.id, pid, rowEfforts)
+                  if (!appCrossProvider) handlePickModel(m.id, pid, rowEfforts, m.default_effort)
                 }}
               />
               {isSelected && !isPendingRow && (
