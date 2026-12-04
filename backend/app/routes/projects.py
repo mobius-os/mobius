@@ -3036,9 +3036,11 @@ async def delete_project_file(
     # files that no longer exist, and a dependency tree would only cost time
     # under the lock and disk.
     shutil.rmtree(target)
-  project.updated_at = now_naive_utc()
-  change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
-  db.commit()
+    # Recorded under the lock, so the direct-edit watcher
+    # (``project_direct_edits``) never sees the removal unrecorded.
+    project.updated_at = now_naive_utc()
+    change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
+    db.commit()
   _publish_project_change(project.id, change)
   return {"ok": True}
 
@@ -3083,14 +3085,16 @@ async def move_project_path(
       revision = workspace_files.file_revision(dest)
     except OSError:
       revision = None  # moved, but unreadable: recorded with no known revision
-  project.updated_at = now_naive_utc()
-  change = _record_project_change(
-    db, project, principal, kind="path_moved",
-    path=dest.relative_to(root).as_posix(),
-    prior_path=source.relative_to(root).as_posix(),
-    revision=revision,
-  )
-  db.commit()
+    # Recorded under the lock, so the direct-edit watcher
+    # (``project_direct_edits``) never sees the move unrecorded.
+    project.updated_at = now_naive_utc()
+    change = _record_project_change(
+      db, project, principal, kind="path_moved",
+      path=dest.relative_to(root).as_posix(),
+      prior_path=source.relative_to(root).as_posix(),
+      revision=revision,
+    )
+    db.commit()
   _publish_project_change(project.id, change)
   return {
     "ok": True,
