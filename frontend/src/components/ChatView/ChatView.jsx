@@ -5505,13 +5505,20 @@ export default function ChatView({
   // streamItems, BOTH the persisted message row AND the streaming <li>
   // render the card — the duplicate is impossible by construction when
   // MsgContent skips blocks whose key is already in streamItems.
-  const streamItemQuestionKeys = (turnActive && streamItems.length > 0)
-    ? new Set(
+  // The Set keeps one identity while its keys are unchanged: every memoised
+  // reply in the transcript receives it, so a fresh Set on each streamed frame
+  // would re-render all of them.
+  const streamItemQuestionKeyList = (turnActive && streamItems.length > 0)
+    ? JSON.stringify(
         streamItems
           .filter(it => it.type === 'question')
           .map(it => questionKey(it))
       )
     : null
+  const streamItemQuestionKeys = useMemo(
+    () => (streamItemQuestionKeyList == null ? null : new Set(JSON.parse(streamItemQuestionKeyList))),
+    [streamItemQuestionKeyList],
+  )
   // A safe cached window can prepare while its freshness check runs. History
   // and progressive preparation remain hidden; `cached` is granted only after
   // the saved-coordinate coverage check above. A coordinate-validated cached
@@ -6694,7 +6701,7 @@ export default function ChatView({
               />
               <MessageMetaRow
                 timestamp={ownerUserMessage ? renderedMsg.ts : null}
-                copy={copyText ? () => ({ plainText: copyText }) : null}
+                copyText={copyText}
                 visible={visibleMessageMetaKey === dataKey}
               />
             </li>
@@ -6757,7 +6764,7 @@ export default function ChatView({
                 />
                 <MessageMetaRow
                   timestamp={reservedSteerMessage.ts || null}
-                  copy={copyText ? () => ({ plainText: copyText }) : null}
+                  copyText={copyText}
                   visible={visibleMessageMetaKey === dataKey}
                 />
               </li>
