@@ -540,7 +540,13 @@ VAULT_SECRET_PART = "client_secret"
 
 
 class ClientUnavailable(core.ConnectorError):
-  """The owner's sign-in client was removed or locked where it is kept."""
+  """The owner's sign-in client was removed where it is kept: signing in
+  again needs it set up again."""
+
+
+class ClientBlocked(core.ConnectorError):
+  """The key vault holds the client but will not give it out right now (a
+  locked key, say). The owner can undo that, so the grant is kept."""
 
 
 @dataclass(frozen=True)
@@ -555,8 +561,10 @@ class ClientIdentity:
     """The client secret, read for each exchange or refresh.
 
     A vault secret is read then, so a rotation or removal in Settings › Keys
-    takes effect at once. A vault that is down or slow is transient; a vault
-    that refuses the key means the client is gone (``ClientUnavailable``).
+    takes effect at once. A vault that is down or slow is transient. Only a
+    missing key or part means the client is gone (``ClientUnavailable``); any
+    other refusal, such as a locked key, is the owner's to undo
+    (``ClientBlocked``, with the vault's reason).
     """
     if self.vault_key is None:
       return core.decrypt_oauth(self.sealed_secret) if self.sealed_secret else None
@@ -569,9 +577,11 @@ class ClientIdentity:
         caller="platform:oauth-client",
       ))["value"]
     except key_vault.VaultRefused as exc:
-      raise ClientUnavailable(
-        f"The sign-in client “{self.vault_key}” in Settings › Keys is unavailable.",
-      ) from exc
+      if exc.status == 404:
+        raise ClientUnavailable(
+          f"The sign-in client “{self.vault_key}” in Settings › Keys is unavailable.",
+        ) from exc
+      raise ClientBlocked(exc.reason) from exc
     except (key_vault.VaultUnavailable, key_vault.VaultTimeout) as exc:
       raise core.ConnectorError("The key vault is unavailable.", transient=True) from exc
 
@@ -710,9 +720,13 @@ async def usable_access_token(
     except OAuthError:
       outcome = "revoked"
     except ClientUnavailable as exc:
-      # The owner removed or locked the client: no refresh can succeed
-      # until it is set up again, so sign out with that reason.
+      # The owner removed the client: no refresh can succeed until it is set
+      # up again, so sign out with that reason.
       outcome, signed_out_detail = "revoked", str(exc)
+    except ClientBlocked:
+      # Kept but not given out now (locked): the grant stays for when the
+      # owner unlocks it, and this call fails with the vault's reason.
+      raise
     except core.ConnectorError:
       outcome = "transient"
 

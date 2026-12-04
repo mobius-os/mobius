@@ -16,6 +16,7 @@ added to the existing grant.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -111,20 +112,41 @@ async def _account_email(db: Session, row: models.Connector, oauth: models.Conne
   return _account_emails[key]
 
 
-async def _client_kept(reg: models.OAuthClientRegistration | None) -> bool:
-  """The registration points at the vault key, and the owner has not removed it there."""
+@dataclass(frozen=True)
+class _Client:
+  kept: bool = False    # the registration points at the vault key, still there
+  locked: bool = False  # sealed to the vault password (Settings › Keys)
+  open: bool = True     # usable now: not locked, or unlocked for the hour
+
+
+async def _client(reg: models.OAuthClientRegistration | None) -> _Client:
   if reg is None or reg.mode != CLIENT_MODE:
-    return False
+    return _Client()
   try:
     keys = (await key_vault.vault_call("GET", "/keys"))["keys"]
   except (key_vault.VaultUnavailable, key_vault.VaultTimeout, key_vault.VaultRefused):
-    return True  # Unknown: keep showing the saved client rather than asking again.
-  return any(key.get("name") == VAULT_KEY for key in keys)
+    return _Client(kept=True)  # Unknown: keep showing the saved client rather than asking again.
+  record = next((key for key in keys if key.get("name") == VAULT_KEY), None)
+  if record is None:
+    return _Client()
+  locked = bool(record.get("locked"))
+  return _Client(kept=True, locked=locked, open=not locked or bool(record.get("unlocked_until")))
+
+
+async def _require_open_client(reg: models.OAuthClientRegistration | None) -> None:
+  """A sign-in reads the client when Google answers: refuse one now that would
+  fail then, with what the owner can do about it."""
+  if not (await _client(reg)).open:
+    raise HTTPException(
+      status_code=409,
+      detail=f"“{VAULT_KEY}” is locked in Settings › Keys. Unlock it there, then try again.",
+    )
 
 
 async def _status(db: Session) -> dict:
   reg = _registration(db)
-  kept = await _client_kept(reg)
+  client = await _client(reg)
+  kept = client.kept
   services, account = {}, ""
   for service in SERVICES:
     row = _connection(db, service)
@@ -153,6 +175,10 @@ async def _status(db: Session) -> dict:
     "client_id": reg.client_id if kept else "",
     "client_key": VAULT_KEY if kept else "",
     "vault_key": VAULT_KEY,
+    # With a vault password, the client key is locked: Google works only while
+    # it is unlocked, so Settings asks the owner to unlock it for good.
+    "client_locked": client.locked,
+    "client_open": client.open,
     "account": account,
     "services": services,
   }
@@ -207,8 +233,9 @@ async def connect_google(
     db.add(reg)
     db.commit()
     log.info("Google client saved to the key vault")
-  elif reg is None or reg.client_id != client_id or not await _client_kept(reg):
+  elif reg is None or reg.client_id != client_id or not (await _client(reg)).kept:
     raise HTTPException(status_code=400, detail="Enter the client secret.")
+  await _require_open_client(reg)
 
   members: list[SignInMember] = []
   for service in SERVICES:
@@ -238,6 +265,7 @@ async def permission_sign_in_url(db: Session, scope: str) -> str:
   )
   if not members:
     raise HTTPException(status_code=409, detail="Google is not connected.")
+  await _require_open_client(_registration(db))
   try:
     return await begin_sign_in(
       db, members[0].connector_id, members[0].generation,

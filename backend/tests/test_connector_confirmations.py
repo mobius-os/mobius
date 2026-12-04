@@ -124,15 +124,18 @@ def owner(monkeypatch):
   ``stop_after_answer`` ends the chat's running turn once the owner answers.
   """
   asked, answers = [], []
-  state = SimpleNamespace(asked=asked, answers=answers, turn=object(), stop_after_answer=False)
+  # The chat's live turn: its sink and run generation (connector_confirmations.running_turn).
+  state = SimpleNamespace(asked=asked, answers=answers, turn=(object(), 1), stop_after_answer=None)
 
   async def ask_in_chat(chat_id, question):
     asked.append((chat_id, question))
     answer = answers.pop(0) if answers else None
     if isinstance(answer, Exception):
       raise answer
-    if state.stop_after_answer:
-      state.turn = None
+    if state.stop_after_answer == "ended":
+      state.turn = None  # the runner finished and dropped its sink
+    elif state.stop_after_answer == "stopping":
+      state.turn = (state.turn[0], state.turn[1] + 1)  # Stop advanced the run, still tearing down
     return answer
 
   monkeypatch.setattr(confirmations, "_ask_in_chat", ask_in_chat)
@@ -178,9 +181,10 @@ def test_an_unanswered_card_is_a_cancellation(db, gmail, owner):
   assert gmail.calls[-1]["params"]["inputResponses"] == {"approval_choice": {"action": "cancel"}}
 
 
-def test_an_allow_after_the_turn_stopped_runs_nothing(db, gmail, owner):
+@pytest.mark.parametrize("stop", ["ended", "stopping"])
+def test_an_allow_after_the_turn_stopped_runs_nothing(db, gmail, owner, stop):
   owner.answers.append("Allow once")
-  owner.stop_after_answer = True
+  owner.stop_after_answer = stop
   reply = _call(_connection(db)).json()
   assert reply["result"]["isError"] is True
   assert "did not run" in reply["result"]["content"][0]["text"]

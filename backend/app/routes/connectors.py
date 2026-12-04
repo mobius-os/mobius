@@ -581,9 +581,14 @@ async def _attach_oauth_token(
     return snapshot  # a static API key
   if _oauth_row(db, connector_id) is None:
     return snapshot  # a keyless service
-  token = await connector_oauth.usable_access_token(
-    db, connector_id, generation=snapshot.generation,
-  )
+  try:
+    token = await connector_oauth.usable_access_token(
+      db, connector_id, generation=snapshot.generation,
+    )
+  except connector_oauth.ClientBlocked as exc:
+    # The owner's client is kept but not given out now (a locked key): say
+    # so, so the agent can tell the owner what to unlock.
+    raise HTTPException(status_code=503, detail=str(exc)) from exc
   if token is None:
     raise HTTPException(status_code=404, detail="MCP connection unavailable.")
   return dataclasses.replace(
@@ -879,6 +884,7 @@ async def _managed_call(
   """One managed ``tools/call``: step-up if needed, then held-action rounds."""
   from fastapi.responses import Response
 
+  waited = False  # on the owner: a permission card, or a held action's card
   service = manager.service(snapshot.url)
   if (
     service is not None and snapshot.granted_scopes is not None
@@ -890,8 +896,7 @@ async def _managed_call(
     )
     if refusal is not None:
       return _tool_error(original_id, refusal)
-    if not confirmations.turn_still_running(chat_id, turn):
-      return _tool_error(original_id, _turn_ended(tool))
+    waited = True
     # The new grant carries a new access token.
     if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
       raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
@@ -899,6 +904,10 @@ async def _managed_call(
       snapshot = await _attach_oauth_token(db, connector_id, snapshot)
     echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
   for round_number in range(confirmations.MAX_CONFIRMATION_ROUNDS + 1):
+    # After any wait on the owner, the call goes out only if its turn is
+    # still the chat's live one, checked last, just before it is sent.
+    if waited and not confirmations.turn_still_running(chat_id, turn):
+      return _tool_error(original_id, _turn_ended(tool))
     client, upstream = await _open_broker_upstream(
       request, snapshot, body=json.dumps(message).encode(),
     )
@@ -926,9 +935,7 @@ async def _managed_call(
       service=snapshot.name or "This connection",
       provider=manager.connection,
     )
-    if answer.get("action") == "accept" and not confirmations.turn_still_running(chat_id, turn):
-      # Allowed, then the turn ended: nothing runs. The held state expires.
-      return _tool_error(original_id, _turn_ended(tool))
+    waited = True
     # The owner may have disconnected while deciding, and the access token may
     # have aged past its refresh margin: recheck both before replaying.
     if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
@@ -1282,9 +1289,12 @@ async def refresh_connector(
     grant_state = _oauth_state_fingerprint(oauth)
     # May refresh the token. The helper releases this request Session before
     # waiting on its single-flight lock or the provider.
-    token = await connector_oauth.usable_access_token(
-      db, connector_id, generation=generation,
-    )
+    try:
+      token = await connector_oauth.usable_access_token(
+        db, connector_id, generation=generation,
+      )
+    except connector_oauth.ClientBlocked as exc:
+      raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.close()
     if token is None:
       # ``None`` can also mean a newer same-generation sign-in superseded an

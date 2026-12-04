@@ -31,6 +31,7 @@ class FakeGoogle:
   def __init__(self):
     self.codes = {}       # code -> the scope the owner granted
     self.issued = 0
+    self.refreshable = {}  # refresh token -> the scope it was granted
     self.revoked = []
     self.secrets_seen = []
     self.tool_calls = []  # (tool, the access token it carried)
@@ -78,10 +79,19 @@ class FakeGoogle:
       })
     if host == "oauth2.googleapis.com" and path == "/token":
       self.secrets_seen.append(form.get("client_secret"))
+      if form.get("grant_type") == "refresh_token":
+        granted = self.refreshable.get(form.get("refresh_token"))
+        if granted is None:
+          return httpx.Response(400, json={"error": "invalid_grant"})
+        self.issued += 1
+        return httpx.Response(200, json={
+          "access_token": f"access-{self.issued}", "expires_in": 3599, "token_type": "Bearer", "scope": granted,
+        })
       granted = self.codes.pop(form.get("code"), None)
       if granted is None:
         return httpx.Response(400, json={"error": "invalid_grant"})
       self.issued += 1
+      self.refreshable[f"refresh-{self.issued}"] = granted
       return httpx.Response(200, json={
         "access_token": f"access-{self.issued}", "refresh_token": f"refresh-{self.issued}",
         "expires_in": 3599, "token_type": "Bearer", "scope": granted,
@@ -100,15 +110,19 @@ class FakeVault:
   def __init__(self):
     self.keys = {}
     self.reads = []
+    self.locked = set()  # sealed to the vault password and not unlocked now
 
   async def call(self, method, path, payload=None, *, caller=None):
     if method == "GET" and path == "/keys":
-      return {"keys": [{"name": name, **record} for name, record in self.keys.items()]}
+      return {"keys": [{"name": name, **record, "locked": name in self.locked, "unlocked_until": None}
+                       for name, record in self.keys.items()]}
     name = path.split("/")[2].split("?")[0]
     if method == "GET" and "/value?part=" in path:
       part = path.split("?part=")[1]
       if name not in self.keys:
         raise key_vault.VaultRefused(404, f"No key named {name}")
+      if name in self.locked:
+        raise key_vault.VaultRefused(423, f"{name} is locked. The owner unlocks it in Settings › Keys.")
       self.reads.append((name, part, caller))
       return {"value": next(p["value"] for p in self.keys[name]["parts"] if p["name"] == part)}
     if method == "PUT":
@@ -284,7 +298,7 @@ class Owner:
 def owner(monkeypatch):
   from app import connector_confirmations
   fake = Owner()
-  fake.turn = object()  # the agent's running turn; None once it ends
+  fake.turn = (object(), 1)  # the agent's live turn (sink, run generation); None once it ends
   monkeypatch.setattr(connector_confirmations, "_ask_in_chat", fake.ask_in_chat)
   monkeypatch.setattr(connector_confirmations, "running_turn", lambda chat_id: fake.turn)
   return fake
@@ -368,6 +382,32 @@ def test_a_client_removed_from_the_vault_signs_the_services_out_with_the_reason(
   assert gmail.status == "oauth_required"
   assert gmail.status_detail == "The sign-in client “Google” in Settings › Keys is unavailable."
   assert google.tool_calls == []
+
+
+def test_a_locked_client_keeps_the_grant_and_says_to_unlock_it(client, auth, db, google, vault):
+  _granting(client, auth, google, "gmail.readonly")
+  for oauth in db.query(models.ConnectorOAuth).all():
+    oauth.access_expires_at = cox.now_naive_utc()  # due for its hourly refresh
+  db.commit()
+  vault.locked.add("Google")  # the vault password's hour is over
+  reply = _broker_response(db, GMAIL, "tools/call", {"name": "search_threads", "arguments": {}})
+  assert reply.status_code == 503
+  assert reply.json()["detail"] == "Google is locked. The owner unlocks it in Settings › Keys."
+  db.expire_all()
+  gmail = db.query(models.Connector).filter(models.Connector.url == GMAIL).one()
+  assert gmail.status == "ok"
+  assert db.query(models.ConnectorOAuth).filter_by(connector_id=gmail.id).one().refresh_token_encrypted  # kept
+  status = _status(client, auth)
+  assert status["client_locked"] is True and status["client_open"] is False
+  assert status["services"]["gmail"]["connected"] is True
+  # A sign-in would fail when Google answers, so it is refused now, with why.
+  refused = _connect(client, auth, secret="")
+  assert refused.status_code == 409
+  assert refused.json()["detail"] == "“Google” is locked in Settings › Keys. Unlock it there, then try again."
+  # Unlocked again: the same grant refreshes and the call runs.
+  vault.locked.discard("Google")
+  assert _broker(db, GMAIL, "tools/call", {"name": "search_threads", "arguments": {}})["result"]
+  assert google.tool_calls == [("search_threads", "Bearer access-2")]
 
 
 def test_the_agent_cannot_open_a_permission_sign_in(client, auth, db, google, owner, chat):

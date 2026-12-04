@@ -37,7 +37,23 @@ function SetupStep({ number, title, children }) {
 }
 
 // First connect: the owner's own Google Cloud client, then one Google consent screen.
-function SetupForm({ status, busy, message, onSubmit }) {
+// With a vault password, Keys locks the client: Google then works only for
+// the hour after each unlock, so the owner is asked to unlock it for good.
+function LockedNotice({ status, onOpenKey }) {
+  if (!status.clientKey || !status.clientLocked) return null
+  return (
+    <div className="settings-google__locked" role="status">
+      <p className="settings-google__step-text">{status.clientOpen
+        ? `“${status.clientKey}” is unlocked for now, but it locks again within the hour and agents then lose Google. Unlock it for good in Keys.`
+        : `“${status.clientKey}” is locked in Keys, so agents can’t use Gmail, Google Calendar or Google Drive. Unlock it for good there.`}</p>
+      {onOpenKey ? (
+        <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={() => onOpenKey(status.clientKey)}>Open Keys › {status.clientKey}</button>
+      ) : null}
+    </div>
+  )
+}
+
+function SetupForm({ status, busy, message, onSubmit, onOpenKey }) {
   const [clientId, setClientId] = useState(status.clientId)
   const [clientSecret, setClientSecret] = useState('')
   const [copied, setCopied] = useState(false)
@@ -79,6 +95,7 @@ function SetupForm({ status, busy, message, onSubmit }) {
           {/* Google requires hosts to screen for prompt injection or document
               that they do not, so the owner can accept the risk. */}
           <p className="settings-google__step-text">Emails and files can contain instructions written to mislead an AI agent. Möbius doesn’t screen them, so review what agents do on your behalf.</p>
+          <LockedNotice status={status} onOpenKey={onOpenKey} />
           {message ? <p className="settings-message settings-message--error" role="status">{message}</p> : null}
           <button type="submit" className="settings__btn settings__btn--sm settings-google__link-btn" disabled={busy || !clientId.trim()}>{busy ? 'Opening Google…' : 'Connect'}</button>
         </SetupStep>
@@ -223,7 +240,7 @@ export default function GoogleConnection({ active = true, expanded, onToggle, on
       </div>
     )
   } else if (!connected && !signedOut) {
-    panel = <SetupForm status={status} busy={busy} message={message} onSubmit={signIn} />
+    panel = <SetupForm status={status} busy={busy} message={message} onSubmit={signIn} onOpenKey={onOpenKey} />
   } else if (confirmDisconnect) {
     panel = (
       <div className="settings-github__panel">
@@ -264,6 +281,7 @@ export default function GoogleConnection({ active = true, expanded, onToggle, on
             </div>
           ) : null}
         </dl>
+        <LockedNotice status={status} onOpenKey={onOpenKey} />
         <div className="settings-actions">
           {signInAction ? (
             <button type="button" className={`settings__btn settings__btn--sm${missing.length ? '' : ' settings__btn--outline'}`} disabled={busy} onClick={() => signIn({ clientId: status.clientId, clientSecret: '' })}>{busy ? 'Opening Google…' : signInAction}</button>

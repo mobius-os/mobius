@@ -305,6 +305,17 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   font: inherit;
   cursor: pointer;
 }
+/* The client key is locked in Keys: what that means and the way to fix it. */
+.settings-google__locked {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warning) 8%, transparent);
+}
+.settings-github__panel .settings-google__locked { margin-bottom: 12px; }
 .settings-github__panel a.settings__btn { gap: 6px; text-decoration: none; }
 
 /* ── Status badge ─────────────────────────────────────────────────────── */

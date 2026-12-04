@@ -128,16 +128,21 @@ class OwnerBusy(Exception):
   message = "The owner is already answering another request in this chat. Try this again after it."
 
 
-def running_turn(chat_id: str | None) -> object | None:
-  """The chat's live turn (its event sink), or None when no turn is running."""
+def running_turn(chat_id: str | None) -> tuple | None:
+  """The chat's live turn: its event sink and run generation, or None when no
+  turn is running. Stop advances the generation at once, before the runner
+  finishes tearing down and drops the sink."""
+  from app.chat import current_run_generation
   from app.chat_event_sink import get_active_sink
-  return get_active_sink(chat_id) if chat_id else None
+  sink = get_active_sink(chat_id) if chat_id else None
+  return (sink, current_run_generation(chat_id)) if sink is not None else None
 
 
-def turn_still_running(chat_id: str | None, turn: object | None) -> bool:
+def turn_still_running(chat_id: str | None, turn: tuple | None) -> bool:
   """Whether ``turn`` is still the chat's live turn: Stop, or the turn ending,
   ends every call that waited on the owner within it."""
-  return turn is not None and running_turn(chat_id) is turn
+  now = running_turn(chat_id)
+  return turn is not None and now is not None and now[0] is turn[0] and now[1] == turn[1]
 
 
 def owner_only_card(card: dict | None) -> bool:

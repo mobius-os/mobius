@@ -33,6 +33,9 @@ function statusFrom(body) {
     clientKey: body.client_key || '',
     // The name the client is saved under in Settings › Keys.
     vaultKey: body.vault_key || 'Google',
+    // Locked with the vault password: usable only while unlocked (clientOpen).
+    clientLocked: !!body.client_locked,
+    clientOpen: body.client_open !== false,
     account: body.account || '',
     services,
   }
