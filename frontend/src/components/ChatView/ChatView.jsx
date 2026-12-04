@@ -1964,6 +1964,7 @@ export default function ChatView({
     latestItemsRef,
     streamAssistantMessageId,
     latestAssistantMessageIdRef,
+    streamTurnOwnerRef,
     isStreaming,
     isStreamingRef,
     connectionError,
@@ -1973,10 +1974,14 @@ export default function ChatView({
     retry,
     disconnect,
     clearStreamItems,
+    retireStoppedStreamSnapshot,
+    retireStaleStreamFrame,
     patchQuestionAnswers,
     attachStartedTurn,
     lastReadAtRef: streamLastReadAtRef,
   } = useStreamConnection(chatId, {
+    // A hidden retained owner keeps its stream state but no transport.
+    transportActive: !hidden,
     onOwnerSendAccepted: () => { void modelQueries.prefs.invalidate(queryClient) },
     onCatchUpSettled: acceptInitialStreamCatchUp,
     onConnectionLost: () => {
@@ -4818,6 +4823,7 @@ export default function ChatView({
     // time; the guard clears in the finally.
     if (handlingStopRef.current) return
     handlingStopRef.current = true
+    const stoppedTurnOwner = streamTurnOwnerRef.current
     try {
       // Discard any refetch begun before Stop: it could land after the
       // partial is promoted below and overwrite it with older server state.
@@ -4909,6 +4915,7 @@ export default function ChatView({
       promoteStreamToMessages()
       setSending(false)
       setServerRunningLocalState(false)
+      retireStoppedStreamSnapshot(stoppedTurnOwner)
       // Stop has now been confirmed idle by server truth. Retire the durable
       // question barrier in both mounted state and the warm activation cache;
       // failed/timed-out Stop paths return above and intentionally retain it.
@@ -5673,7 +5680,9 @@ export default function ChatView({
   // prefix lacks the durable question, retire that regenerable prefix before
   // Stop or promotion can mutate history from data we already proved stale.
   // Live sockets keep their buffer because same-turn answer continuation
-  // still promotes from it.
+  // still promotes from it. The proof covers only this owner's frame, so a
+  // newly painted twin retires it locally and keeps the newer shared frame
+  // its predecessor handed off.
   const retireRestoredQuestionSnapshot = shouldRetireRestoredQuestionSnapshot({
     isStreaming,
     messages,
@@ -5681,8 +5690,8 @@ export default function ChatView({
     pendingQuestionId: liveQuestionId,
   })
   useLayoutEffect(() => {
-    if (retireRestoredQuestionSnapshot) clearStreamItems()
-  }, [clearStreamItems, retireRestoredQuestionSnapshot])
+    if (retireRestoredQuestionSnapshot) retireStaleStreamFrame()
+  }, [retireRestoredQuestionSnapshot, retireStaleStreamFrame])
 
   // ── Sticky "needs your answer" affordance ──────────────────────────
   // A pending AskUserQuestion freezes the turn until the user answers,
