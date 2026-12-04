@@ -23,7 +23,7 @@ from app.deps import get_owner_or_app_with_channels_manage, reject_cross_site
 from app.push import tap_url
 
 router = APIRouter(prefix="/api/channels", tags=["channels"])
-_MAX_CHANNELS = 10
+_MAX_CHANNELS = notification_channels.MAX_CHANNELS
 _LINK_MAX = 2000
 
 

@@ -19,14 +19,18 @@ import base64
 import hashlib
 import logging
 import re
+import threading
+import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
+from sqlalchemy import insert, literal, select
 from sqlalchemy.orm import Session
 
 from app import models
@@ -51,7 +55,11 @@ POST_TEXT_MAX = 3000
 _DISCORD_CONTENT_MAX = 2000
 # Recent sends kept per channel for its activity list.
 ACTIVITY_KEPT = 20
-_SENDS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="notify-channel")
+# Settings refuses more channels than this; the send pool has a worker for each.
+MAX_CHANNELS = 10
+# Notification copies a channel keeps waiting; later ones are only counted.
+_WAITING_PER_CHANNEL = 10
+_SENDS = ThreadPoolExecutor(max_workers=MAX_CHANNELS, thread_name_prefix="notify-channel")
 
 
 @dataclass(frozen=True)
@@ -314,19 +322,37 @@ def record_outcome(target: Target, message: Message, error: str | None) -> None:
       "last_error": error,
     }, synchronize_session=False)
     if current:
-      db.add(models.ChannelDelivery(
-        channel_id=target.id, source=message.kind,
-        title=_clip(message.title, 200) or "(untitled)", error=error,
-      ))
-      db.flush()
-      stale = [row_id for (row_id,) in db.query(models.ChannelDelivery.id).filter(
-        models.ChannelDelivery.channel_id == target.id,
-      ).order_by(models.ChannelDelivery.id.desc()).offset(ACTIVITY_KEPT)]
-      if stale:
-        db.query(models.ChannelDelivery).filter(
-          models.ChannelDelivery.id.in_(stale),
-        ).delete(synchronize_session=False)
+      _add_activity(db, target, message.kind, message.title, error)
     db.commit()
+
+
+def _add_activity(db: Session, target: Target, source: str, title: str, error: str | None) -> bool:
+  """Add one activity entry if the channel still has this link; keep the latest ``ACTIVITY_KEPT``.
+
+  The link check is part of the INSERT itself, so a replacement committed
+  after the caller read the channel can never get the old link's entry. When
+  nothing is added, nothing is pruned: the replacement's history stays whole.
+  """
+  Delivery, Channel = models.ChannelDelivery, models.NotificationChannel
+  added = db.execute(insert(Delivery).from_select(
+    ["channel_id", "sent_at", "source", "title", "error"],
+    select(
+      Channel.id, literal(now_naive_utc(), Delivery.sent_at.type),
+      literal(source, Delivery.source.type),
+      literal(_clip(title, 200) or "(untitled)", Delivery.title.type),
+      literal(error, Delivery.error.type),
+    ).where(Channel.id == target.id, Channel.url_encrypted == target.url_encrypted),
+  )).rowcount
+  if not added:
+    return False
+  stale = [row_id for (row_id,) in db.query(Delivery.id).filter(
+    Delivery.channel_id == target.id,
+  ).order_by(Delivery.id.desc()).offset(ACTIVITY_KEPT)]
+  if stale:
+    db.query(models.ChannelDelivery).filter(
+      Delivery.id.in_(stale),
+    ).delete(synchronize_session=False)
+  return True
 
 
 def send_now(target: Target, message: Message) -> str | None:
@@ -336,37 +362,230 @@ def send_now(target: Target, message: Message) -> str | None:
   return error
 
 
-def _current_target(channel_id: str, message: Message) -> Target | None:
-  """The channel as it is now, if it still wants this message."""
+# ── notification copies, one queue per channel ─────────────────────────────
+#
+# Each channel with copies to send has a small queue: up to
+# ``_WAITING_PER_CHANNEL`` copies, then only a count. A count goes out as one
+# "N more notifications are in Möbius" message; the bell holds every
+# notification, so nothing is lost from Möbius itself.
+#
+# A queue is in ``_QUEUES`` exactly while one pool job for it is waiting or
+# running, and each job makes one send, then puts the channel back at the end
+# of the pool's line if it has more. So a channel has at most one send in
+# flight, channels take turns, and the pool never holds more than one job per
+# channel. A slow service delays only its own channel's copies.
+#
+# Copies are best-effort and in memory, like phone push: no retry, and a
+# stopped process loses what was still waiting.
+
+# A channel's app choice: None for every notification, else its app ids.
+AppFilter = tuple[str, ...] | None
+
+
+@dataclass(frozen=True)
+class Selected:
+  """A channel chosen for one notification, under the app choice it had then."""
+  channel_id: str
+  apps: AppFilter
+
+
+@dataclass(eq=False)
+class _ChannelQueue:
+  waiting: deque[Message] = field(default_factory=deque)
+  # Copies that did not fit, all chosen under one app choice (``count_apps``).
+  count: int = 0
+  count_apps: AppFilter = None
+  # Counted copies whose app choice has since changed: no number is sent.
+  unattributable: int = 0
+  # The last send was a count, so the next one is a waiting copy.
+  counted_last: bool = False
+
+  def has_work(self) -> bool:
+    return bool(self.waiting or self.count or self.unattributable)
+
+
+_QUEUES: dict[str, _ChannelQueue] = {}
+_LOCK = threading.Lock()
+# The database limits *current* channels to MAX_CHANNELS, but deleted channels
+# can still have jobs in flight and old push selections can arrive later. Bound
+# admitted identities here too. At capacity, prefer already-admitted channels
+# (and their ordered waiting copies); a new identity's copy is best-effort
+# dropped without a secondary counter or work item. Capacity returns when its
+# old queue drains. An old selection may briefly take a free slot, but the
+# send-time database check prevents delivery to a deleted destination.
+_MAX_QUEUED_CHANNELS = MAX_CHANNELS
+
+
+def _filter_of(row: models.NotificationChannel) -> AppFilter:
+  return None if row.app_ids is None else tuple(sorted({str(app_id) for app_id in row.app_ids}))
+
+
+def _deliver_copy(channel_id: str, message: Message) -> bool:
+  """Send one waiting copy; False once the channel is gone.
+
+  Copies can wait behind a slow service. Use the channel's settings at send
+  time, so a removed, replaced, or narrowed channel gets nothing it no longer
+  wants.
+  """
   with SessionLocal() as db:
     row = db.get(models.NotificationChannel, channel_id)
-    if row is None or not _follows(row, message.source_type, message.source_id):
-      return None
-    return Target.of(row)
+    if row is None:
+      return False
+    if not _follows(row, message.source_type, message.source_id):
+      return True
+    target = Target.of(row)
+  _record(target, message, deliver(target, message))
+  return True
 
 
-def _deliver_all(channel_ids: tuple[str, ...], message: Message) -> None:
-  for channel_id in channel_ids:
-    # Sends can wait behind a slow service. Use the channel's settings at send
-    # time, so a removed, replaced, or narrowed channel gets nothing it no
-    # longer wants.
-    target = _current_target(channel_id, message)
-    if target is None:
-      continue
-    error = deliver(target, message)
+def _record(target: Target, message: Message, error: str | None) -> None:
+  if error:
+    # Channel ids only: links and message text stay out of logs.
+    logger.warning("notification channel %s: %s", target.id[:8], error)
+  try:
+    record_outcome(target, message, error)
+  except Exception as exc:
+    # No traceback: its frames and SQL parameters hold the message text.
+    logger.warning("notification channel %s: outcome not recorded (%s)", target.id[:8], type(exc).__name__)
+
+
+def _uncopied(count: int) -> str:
+  return "1 notification wasn't" if count == 1 else f"{count} notifications weren't"
+
+
+def _deliver_count(channel_id: str, count: int, apps: AppFilter, unattributable: int) -> bool:
+  """Send one "N more" message; False once the channel is gone.
+
+  A count is true only for the app choice its notifications were chosen
+  under. If that choice has changed, no number is sent; the channel's activity
+  says how many weren't copied instead.
+  """
+  with SessionLocal() as db:
+    row = db.get(models.NotificationChannel, channel_id)
+    if row is None:
+      return False
+    target, current_apps = Target.of(row), _filter_of(row)
+    wants_copies = bool(row.copy_notifications)
+  if count and (current_apps != apps or not wants_copies):
+    unattributable += count
+    count = 0
+  if count:
+    # Send straight after reading the channel, before any other write, so
+    # the count goes to the link and app choice it was just checked against.
+    noun = "notification is" if count == 1 else "notifications are"
+    summary = Message(
+      title=f"{count} more {noun} in Möbius",
+      body="They arrived while this channel was busy, so they weren't copied one by one.",
+      url=get_settings().frontend_origin.rstrip("/") + "/shell/",
+      notification_id=f"summary-{uuid.uuid4()}", source_type="system", source_id=None,
+    )
+    error = deliver(target, summary)
     if error:
-      # Channel ids only: links and message text stay out of logs.
-      logger.warning("notification channel %s: %s", target.id[:8], error)
-    try:
-      record_outcome(target, message, error)
-    except Exception:
-      logger.exception("notification channel %s: outcome not recorded", target.id[:8])
+      error = _clip(f"{_uncopied(count)} copied here. {error}", 300)
+    _record(target, summary, error)
+  if unattributable:
+    # Copies left out are an activity note, separate from whether a send worked.
+    _record_omission(target, unattributable, (
+      f"{_uncopied(unattributable)} copied here because the channel's settings "
+      "changed while they waited; they are in Möbius."
+    ))
+  return True
 
 
-def send_later(channel_ids: tuple[str, ...], message: Message) -> None:
-  """Deliver off the caller's thread, like phone push; no retry."""
-  if channel_ids:
-    _SENDS.submit(_deliver_all, channel_ids, message)
+def _record_omission(target: Target, count: int, note: str | None) -> None:
+  """Note copies that were not sent in the channel's activity, unless its link changed.
+
+  Nothing went to the service, so ``last_sent_at`` and ``last_error`` stay
+  as they were, and the next successful copy does not erase the note.
+  """
+  if not note:
+    return
+  try:
+    noun = "notification" if count == 1 else "notifications"
+    with SessionLocal() as db:
+      _add_activity(db, target, "notification", f"{count} {noun} not copied", _clip(note, 300))
+      db.commit()
+  except Exception as exc:
+    # No traceback: its frames and SQL parameters hold the note text.
+    logger.warning("notification channel %s: omission not recorded (%s)", target.id[:8], type(exc).__name__)
+
+
+def _count_overflow(queue: _ChannelQueue, apps: AppFilter) -> None:
+  if queue.count and queue.count_apps != apps:
+    # One count describes one app choice. Never merge two into a number that
+    # is true for neither.
+    queue.unattributable += queue.count
+    queue.count = 0
+  queue.count_apps = apps
+  queue.count += 1
+
+
+def _take_step(queue: _ChannelQueue):
+  # Counts and waiting copies take turns, so a channel that never catches up
+  # still hears how many it missed and still gets its older copies.
+  if (queue.count or queue.unattributable) and not (queue.counted_last and queue.waiting):
+    step = ("count", queue.count, queue.count_apps, queue.unattributable)
+    queue.count = queue.unattributable = 0
+    queue.counted_last = True
+    return step
+  queue.counted_last = False
+  return ("copy", queue.waiting.popleft())
+
+
+def _schedule(channel_id: str) -> None:
+  try:
+    _SENDS.submit(_send_step, channel_id)
+  except RuntimeError:
+    # The pool refuses work only once the interpreter is shutting down.
+    with _LOCK:
+      queue = _QUEUES.pop(channel_id, None)
+    unsent = (len(queue.waiting) + queue.count + queue.unattributable) if queue else 0
+    logger.warning("notification channel %s: %d copies not sent at shutdown", channel_id[:8], unsent)
+
+
+def _send_step(channel_id: str) -> None:
+  """One pool job: one send for this channel, then back in line if it has more."""
+  with _LOCK:
+    step = _take_step(_QUEUES[channel_id])
+  alive = True
+  try:
+    if step[0] == "copy":
+      alive = _deliver_copy(channel_id, step[1])
+    else:
+      alive = _deliver_count(channel_id, *step[1:])
+  except Exception:
+    logger.exception("notification channel %s: send failed", channel_id[:8])
+  with _LOCK:
+    queue = _QUEUES[channel_id]
+    if alive and queue.has_work():
+      again = True
+    else:
+      # Done, or the channel was removed: its waiting copies go with it.
+      del _QUEUES[channel_id]
+      again = False
+  if again:
+    _schedule(channel_id)
+
+
+def send_later(selected: tuple[Selected, ...], message: Message) -> None:
+  """Queue a copy for each channel; never waits on a service and never retries."""
+  # Clip the title and text exactly as every send and activity entry does, so
+  # a waiting copy's text is bounded. The link and ids are kept whole.
+  message = replace(message, title=_clip(message.title, 200), body=_clip(message.body, _BODY_MAX) or None)
+  for item in selected:
+    with _LOCK:
+      queue = _QUEUES.get(item.channel_id)
+      start = queue is None
+      if start:
+        if len(_QUEUES) >= _MAX_QUEUED_CHANNELS:
+          continue
+        queue = _QUEUES[item.channel_id] = _ChannelQueue()
+      if len(queue.waiting) < _WAITING_PER_CHANNEL:
+        queue.waiting.append(message)
+      else:
+        _count_overflow(queue, item.apps)
+    if start:
+      _schedule(item.channel_id)
 
 
 def _follows(row: models.NotificationChannel, source_type: str, source_id: str | None) -> bool:
@@ -378,9 +597,11 @@ def _follows(row: models.NotificationChannel, source_type: str, source_id: str |
   return source_type == "app" and source_id in {str(app_id) for app_id in row.app_ids}
 
 
-def channels_for(db: Session, owner_id: int, source_type: str, source_id: str | None) -> tuple[str, ...]:
-  """Ids of the owner's channels that want a notification from this source."""
+def channels_for(db: Session, owner_id: int, source_type: str, source_id: str | None) -> tuple[Selected, ...]:
+  """The owner's channels that want a notification from this source."""
   rows = db.query(models.NotificationChannel).filter(
     models.NotificationChannel.owner_id == owner_id,
   ).all()
-  return tuple(row.id for row in rows if _follows(row, source_type, source_id))
+  return tuple(
+    Selected(row.id, _filter_of(row)) for row in rows if _follows(row, source_type, source_id)
+  )
