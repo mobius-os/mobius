@@ -3125,7 +3125,9 @@ def get_project_theme_source(
   source = Path(get_settings().data_dir) / "shared" / "theme.css"
   files = []
   try:
-    content = source.read_bytes().decode("utf-8")
+    # A raw-bytes write can store theme.css that is not UTF-8; its undecodable
+    # bytes show as U+FFFD rather than failing the request.
+    content = source.read_bytes().decode("utf-8", errors="replace")
   except FileNotFoundError:
     pass
   else:
