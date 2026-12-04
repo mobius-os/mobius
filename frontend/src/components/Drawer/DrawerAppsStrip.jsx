@@ -51,7 +51,7 @@ function DrawerAppTile({
   showTip,
   hideTip,
 }) {
-  const name = app.name || 'App'
+  const name = app.name?.trim() || 'Unnamed app'
   const buttonRef = useRef(null)
   function openMenuAt(point, trigger = buttonRef.current, { focusFirstAction = false } = {}) {
     actions?.openMenu({
@@ -410,9 +410,11 @@ export default function DrawerAppsStrip({
             type="button"
             className="drawer__apps-card-toggle"
             aria-expanded={expanded}
+            aria-controls="drawer-installed-apps"
+            aria-label={expanded ? 'Show fewer installed apps' : 'Show all installed apps'}
             onClick={() => setExpanded(value => !value)}
           >
-            {expanded ? 'Show less' : 'Show all'}
+            {expanded ? 'Show fewer' : 'Show all'}
             <ChevronDown
               className={`drawer__apps-card-chevron${expanded ? ' drawer__apps-card-chevron--open' : ''}`}
               width={14}
@@ -436,6 +438,7 @@ export default function DrawerAppsStrip({
         </div>
       )}
       {apps.length > 0 && <ul
+        id="drawer-installed-apps"
         ref={rowRef}
         className={[
           'drawer__apps-card-grid',
