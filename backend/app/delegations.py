@@ -127,6 +127,14 @@ class DelegationIntent:
   title: str | None = None
 
 
+def _parent_agent_access(db, intent: DelegationIntent):
+  """The parent app chat's narrower access, which its helpers inherit."""
+  if intent.app_id is None:
+    return None
+  parent = db.get(models.Chat, intent.parent_chat_id)
+  return getattr(parent, "agent_access", None)
+
+
 # Helper chats created before helpers had titles carry this generated name.
 _UNTITLED_HELPER_CHAT_PREFIX = "Delegation · "
 
@@ -396,6 +404,8 @@ def create_or_attach_delegation(
     auto_resume_on_restart=True,
     auto_resume_on_limit=False,
     created_by_app_id=intent.app_id,
+    # A helper never reaches more than the chat that started it.
+    agent_access=_parent_agent_access(db, intent),
   )
   db.add_all((child, row))
   try:

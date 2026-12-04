@@ -127,6 +127,7 @@ def test_scoped_app_chat_start_reuses_one_exact_first_turn(
     "chat_id": first.json()["chat_id"],
     "outcome": "reused",
     "response": None,
+    "agent_access": None,
   }
   rows = db.query(models.Chat).filter(
     models.Chat.created_by_app_id == app_id,

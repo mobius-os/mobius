@@ -9,6 +9,7 @@ shared start protocol after eligibility is established.
 
 import asyncio
 from contextlib import nullcontext
+import logging
 import time
 
 from app import transcript_rows
@@ -33,6 +34,8 @@ from app.chat_writer import (
 )
 from app.chat_visibility import coerce_agent_settings
 from app.database import SessionLocal
+
+log = logging.getLogger(__name__)
 
 
 class ProgrammaticChatModelRequired(RuntimeError):
@@ -316,7 +319,12 @@ async def start_programmatic_chat_continuation(
               activation_wait_id=activation_wait_id,
               activation_attach_run_token=active_sink.run_token,
             )))
-            return isinstance(attached, StartContinuationAttached)
+            if not isinstance(attached, StartContinuationAttached):
+              return False
+            return await _hand_activation_to_running_turn(
+              chat_id, content=content, cid=continuation_id,
+              message_kind=message_kind, source_work_id=source_work_id,
+            )
           if not mark_starting(chat_id):
             return False
           claimed = True
@@ -535,3 +543,48 @@ async def start_programmatic_activity_continuation(
     if claimed:
       discard_starting(chat_id)
     raise
+
+
+async def _hand_activation_to_running_turn(
+  chat_id: str, *, content: str, cid: str, message_kind: str,
+  source_work_id: str | None,
+) -> bool:
+  """Give the running recovery of a restarted chat its activation result.
+
+  The recovery that resumed the interrupted work after the restart started
+  without it, so it would never learn whether the changes the restart was
+  for loaded. The result travels as a helper's does: a hidden carrier is
+  queued first, then steered into the live turn naming that queued row. A
+  turn that ends before the steer lands runs the carrier as its own turn.
+  The caller holds the chat's queue lock; the queued carrier's cid makes a
+  retry a no-op. False when the carrier was not queued, so the wait stays
+  owed and a later sweep attaches (a no-op) and queues it again.
+  """
+  from app.chat import is_draining
+  from app.chat_steering import has_live_steerable_turn, steer_into_active_turn
+  from app.chat_writer import AppendPending
+
+  carrier = {
+    "role": "user", "content": content, "cid": cid, "hidden": True,
+    "kind": message_kind, "ts": int(time.time() * 1000),
+    **({"source_work_id": source_work_id} if source_work_id is not None else {}),
+  }
+  try:
+    stored = await await_ack(get_writer().submit(AppendPending(
+      chat_id=chat_id, run_token="", user_msg=carrier, initiated_by_app_id=None,
+      # Ahead of later queued input, as the work it continues is.
+      front=True,
+    )))
+  except Exception:
+    log.warning("activation result carrier was not queued chat=%s", chat_id, exc_info=True)
+    return False
+  carrier = stored.get("stored") or carrier
+  with SessionLocal() as db:
+    provider = db.query(models.Chat.provider).filter(models.Chat.id == chat_id).scalar() or "claude"
+  if is_draining() or not has_live_steerable_turn(chat_id, provider):
+    return True
+  try:
+    await steer_into_active_turn(provider, chat_id, content, [carrier], [cid])
+  except Exception:
+    log.warning("activation result steer failed chat=%s", chat_id, exc_info=True)
+  return True

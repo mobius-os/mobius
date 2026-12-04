@@ -9,7 +9,7 @@
   width: 100%;
   min-width: 0;
   max-height: inherit;
-  color: var(--text);
+  color: inherit;
   background: transparent;
   font: inherit;
 }
@@ -18,7 +18,7 @@
   overflow: auto;
   overscroll-behavior: contain;
   font: inherit;
-  line-height: 1.45;
+  line-height: var(--reading-leading, 1.45);
 }
 .chat__markdown-input .cm-content {
   padding: 4px 0;

@@ -134,3 +134,65 @@ def test_access_only_gate_preserves_app_chat_ownership(db):
       db, "app-chat", Principal(owner=owner, app_id=8, scope="app"),
     )
   assert exc.value.status_code == 403
+
+
+def _member_chat(db):
+  """A project member's own chat (``project_guest_chats``): a project, a
+  member, a chat of the project, and the row that marks it theirs."""
+  from app.agent_roles import AgentKey
+
+  project = models.Project(
+    id="proj-guest", name="Shared", root_path="/tmp/mobius-tests/proj-guest",
+  )
+  member = models.ProjectMember(
+    id="mem-sam", project_id="proj-guest", display_name="Sam", role="editor",
+  )
+  db.add_all([
+    project,
+    member,
+    create_chat(id="member-chat", title="Sam's chat", messages=[], project_id="proj-guest"),
+    models.ProjectGuestChat(chat_id="member-chat", member_id="mem-sam"),
+  ])
+  db.commit()
+  db.expunge_all()
+  return AgentKey
+
+
+def test_a_members_own_agent_run_reaches_their_chat(db):
+  """The member chat's own confined project agent run drives the chat, so it
+  can save the member's question and approval cards and settle its deletions
+  there — the bug was that this run saw its own chat as not found."""
+  from app.resource_access import get_active_chat_for_principal
+
+  AgentKey = _member_chat(db)
+  owner = models.Owner(username="owner")
+  run_key = AgentKey(0, "edit", frozenset({"ask", "web"}), "claude", "member-chat", "run-1", "proj-guest")
+  principal = Principal(
+    owner=owner, app_id=None, scope="owner",
+    chat_id="member-chat", run_id="run-1", app_agent=run_key,
+  )
+  chat = get_active_chat_for_principal(db, "member-chat", principal)
+  assert chat.id == "member-chat"
+
+
+def test_the_owner_and_foreign_agents_never_reach_a_member_chat(db):
+  """To the owner and to any agent bound to another chat, a member's chat is
+  not there — the boundary the ``member_session`` gate exists to hold."""
+  from app.resource_access import get_active_chat_for_principal
+
+  AgentKey = _member_chat(db)
+  owner = models.Owner(username="owner")
+
+  # The owner's own token: a member's chat does not exist for her.
+  with pytest.raises(HTTPException) as owner_exc:
+    get_active_chat_for_principal(db, "member-chat", Principal(owner=owner, app_id=None))
+  assert owner_exc.value.status_code == 404
+
+  # A project agent run bound to a DIFFERENT chat cannot reach this one.
+  foreign = AgentKey(0, "edit", frozenset({"ask"}), "claude", "other-chat", "run-2", "proj-guest")
+  with pytest.raises(HTTPException) as foreign_exc:
+    get_active_chat_for_principal(
+      db, "member-chat",
+      Principal(owner=owner, app_id=None, chat_id="other-chat", run_id="run-2", app_agent=foreign),
+    )
+  assert foreign_exc.value.status_code == 404
