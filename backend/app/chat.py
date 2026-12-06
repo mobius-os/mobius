@@ -1291,14 +1291,12 @@ def reconcile_startup_chats(
     log.exception("reconcile_startup_chats: orphan run sweep failed")
 
   # Boot never starts idle queued work; the age-gated runtime sweep claims it.
+  # Only non-empty queues are read, through their partial index: reading
+  # pending_messages for every chat walked every inline transcript, about 30 s
+  # on a cold page cache, which is the normal state of a boot after idle.
   try:
-    candidates = (
-      db.query(models.Chat.id, models.Chat.pending_messages)
-      .filter(models.Chat.deleted_at.is_(None))
-      .all()
-    )
     from app.run_state import has_nonterminal_run
-    for chat_id, pending_messages in candidates:
+    for chat_id, pending_messages, _question_id in _nonempty_pending_queues(db):
       if has_runnable_pending(pending_messages) and not has_nonterminal_run(db, chat_id):
         log.warning(
           "reconcile_startup_chats: idle pending queue chat_id=%s "
