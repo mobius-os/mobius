@@ -44,8 +44,11 @@ export function revealComposerCaret(view) {
       if (!measured) return
       const scroller = editor.scrollDOM
       const { atEnd, caret, box, top, pad } = measured
+      // The final line may still have estimated coordinates while CodeMirror
+      // measures a newly mounted or replaced long document. The scroller's
+      // actual extent is authoritative for a caret at the end.
+      if (atEnd) { scroller.scrollTop = scroller.scrollHeight; return }
       if (!caret) {
-        if (atEnd) scroller.scrollTop = scroller.scrollHeight
         return
       }
       if (caret.bottom + pad > box.bottom) scroller.scrollTop = top + caret.bottom + pad - box.bottom
@@ -128,25 +131,41 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
     // the box under the caret. Keep the caret in view when the owner was at
     // it; a scroll they made away from it to read earlier text is respected.
     let boxHeight = view.scrollDOM.clientHeight
+    let lastScrollTop = view.scrollDOM.scrollTop
+    const caretIsVisible = () => {
+      const caret = view.coordsAtPos(view.state.selection.main.head)
+      if (!caret) return false
+      const box = view.scrollDOM.getBoundingClientRect()
+      return caret.bottom <= box.bottom + 1 && caret.top >= box.top - 1
+    }
     const onScroll = () => {
       const scroller = view.scrollDOM
-      // A scroll caused by the box itself resizing is not a reading choice.
-      if (scroller.clientHeight !== boxHeight) return
-      const caret = view.coordsAtPos(view.state.selection.main.head)
-      if (!caret) { followCaretRef.current = false; return }
-      const box = scroller.getBoundingClientRect()
-      followCaretRef.current = caret.bottom <= box.bottom + 1 && caret.top >= box.top - 1
+      // Resize can move the viewport without reader input. But an upward
+      // scroll and a resize can arrive in the same frame; do not discard that
+      // scroll merely because the box height changed too.
+      if (scroller.clientHeight === boxHeight || scroller.scrollTop < lastScrollTop - 1) {
+        followCaretRef.current = caretIsVisible()
+      }
+      lastScrollTop = scroller.scrollTop
     }
     view.scrollDOM.addEventListener('scroll', onScroll, { passive: true })
     const observer = typeof ResizeObserver === 'undefined' ? null
       : new ResizeObserver(() => {
         syncComposerTallState(view.contentDOM, view.dom.offsetHeight)
         const height = view.scrollDOM.clientHeight
-        if (height === boxHeight) return
+        // ResizeObserver may run before the queued scroll event. Check the
+        // position here as well so a deliberate same-frame scroll wins.
+        if (view.scrollDOM.scrollTop < lastScrollTop - 1 && !caretIsVisible()) {
+          followCaretRef.current = false
+        }
+        if (height === boxHeight && !followCaretRef.current) return
         boxHeight = height
         if (followCaretRef.current) revealComposerCaret(view)
       })
     observer?.observe(view.dom)
+    // CodeMirror can refine a long document's estimated height after the
+    // initial reveal. Follow its measured content size, not a retry timer.
+    observer?.observe(view.contentDOM)
     return () => {
       view.scrollDOM.removeEventListener('scroll', onScroll)
       observer?.disconnect()

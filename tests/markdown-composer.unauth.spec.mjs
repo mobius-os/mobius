@@ -370,9 +370,12 @@ test('the caret at the end stays in view when the box shrinks or a draft is rest
 
   // A scroll the owner made to reread earlier text is not undone by a resize.
   const scroller = page.locator('.chat__markdown-input .cm-scroller')
-  await scroller.evaluate(element => { element.scrollTop = 0 })
   const height = await scroller.evaluate(element => element.clientHeight)
-  await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '400px'))
+  // Both changes happen before the browser delivers scroll/resize callbacks.
+  await page.evaluate(() => {
+    document.querySelector('.cm-scroller').scrollTop = 0
+    document.querySelector('.chat').style.setProperty('--composer-room', '400px')
+  })
   await expect.poll(() => scroller.evaluate(element => element.clientHeight)).not.toBe(height)
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
@@ -384,6 +387,10 @@ test('a caret placed far from the lines in view is scrolled into view', async ({
   const lines = Array.from({ length: 400 }, (_, index) => `Line ${index + 1} of a very long draft.`)
   await page.evaluate(value => window.composerFixture.replace(value), lines.join('\n'))
   await expect.poll(() => caretInView(page)).toBe(true)
+  // Initial CodeMirror coordinates can precede its long-document geometry.
+  // The caret must remain at the bottom after that measurement settles.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await caretInView(page)).toBe(true)
   // A caret placed from outside, far above the lines in view.
   await page.locator('.chat__markdown-input .cm-content').evaluate(element => element.blur())
   const offset = lines.slice(0, 199).join('\n').length + 1
