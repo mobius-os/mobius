@@ -3232,10 +3232,18 @@ async def _prepare_app_row(
                   else None
               )
       if converged:
+        # Stage the identity migration, do not flush. Like the name/description
+        # above, the slug/source_dir/manifest_url change must not issue a write
+        # statement here — that takes SQLite's database-wide write lock and
+        # holds it across the git merge, file writes and compile that still
+        # follow, timing out every concurrent writer (chat saves included).
+        # Source-dir uniqueness was already proven under the source-dir lock
+        # above, so the deferred constraint only surfaces at the short final
+        # commit; a conflict there rolls the whole transaction and the journaled
+        # filesystem rename back exactly as an early flush would have.
         app.slug = target_slug
         app.source_dir = target_source_dir
         app.manifest_url = canonical_manifest_url
-        db.flush()
       elif old_source_dir and Path(old_source_dir).is_dir():
         warnings.append(
           f"could not rename slug {old_slug}->{manifest_id}: target in use"

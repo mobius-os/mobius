@@ -173,8 +173,10 @@ def test_promotion_retries_a_lock_hit_while_inserting_rows(db, monkeypatch):
   def flaky(*args, **kwargs):
     if not locked:
       locked.append(True)
+      lock_error = sqlite3.OperationalError("database is locked")
+      lock_error.sqlite_errorcode = sqlite3.SQLITE_BUSY
       raise OperationalError(
-        "INSERT", {}, sqlite3.OperationalError("database is locked"),
+        "INSERT", {}, lock_error,
       )
     return real(*args, **kwargs)
 
@@ -208,6 +210,136 @@ def test_promotion_gives_up_after_bounded_retries(db, monkeypatch):
   db.expire_all()
   assert db.get(models.Chat, "cq-retry-exhausted").pending_messages != []
   assert db.get(models.ChatRun, "rt-retry-exhausted") is None
+
+
+def test_is_sqlite_lock_error_classifies_from_the_driver_error():
+  """Driver codes, not SQL/parameter text or even driver message strings."""
+  import sqlite3
+
+  from sqlalchemy.exc import OperationalError
+
+  from app import chat_writer
+
+  secret = "USER-MESSAGE-TEXT-should-never-reach-a-log"
+  lock_error = sqlite3.OperationalError("unrelated driver message")
+  lock_error.sqlite_errorcode = sqlite3.SQLITE_LOCKED_SHAREDCACHE
+  locked = OperationalError(
+    "INSERT INTO messages (body) VALUES (?)", (secret,),
+    lock_error,
+  )
+  assert chat_writer._is_sqlite_lock_error(locked) is True
+  assert "sqlite error" in chat_writer._dbapi_error_text(locked)
+  assert secret not in chat_writer._dbapi_error_text(locked)
+
+  busy_error = sqlite3.OperationalError("unrelated driver message")
+  busy_error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+  busy = OperationalError(
+    "UPDATE chats SET x = ?", (secret,),
+    busy_error,
+  )
+  assert chat_writer._is_sqlite_lock_error(busy) is True
+
+  # A different code is not reclassified even when its text says "locked".
+  disk_error = sqlite3.OperationalError("database is locked")
+  disk_error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+  disk = OperationalError(
+    "SELECT 1", (), disk_error,
+  )
+  assert chat_writer._is_sqlite_lock_error(disk) is False
+  assert "locked" not in chat_writer._dbapi_error_text(disk)
+
+
+def test_promotion_lock_log_omits_transcript_parameters(monkeypatch, caplog):
+  import sqlite3
+  from unittest.mock import Mock
+
+  from sqlalchemy.exc import OperationalError
+  from app import chat_writer
+
+  secret = "private transcript parameter 3d9e"
+  lock_error = sqlite3.OperationalError("database is locked")
+  lock_error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+  wrapped = OperationalError("INSERT INTO transcript VALUES (?)", (secret,), lock_error)
+  writer = chat_writer.get_writer()
+
+  def fail(_db, _cmd):
+    raise wrapped
+
+  monkeypatch.setattr(writer, "_promote_pending_once", fail)
+  db = Mock()
+  with pytest.raises(chat_writer.CommitDropped):
+    writer._promote_pending(db, Mock())
+  db.rollback.assert_called_once()
+  assert secret not in caplog.text
+
+
+def test_committed_promotion_survives_a_post_commit_notification_lock(
+  db, monkeypatch,
+):
+  """A lock on the post-commit Goal-runtime publish must NOT unwind or
+  resubmit a promotion that already committed. Before the fix the outer
+  handler mapped that post-commit OperationalError to a CommitDropped and the
+  queue re-ran the promotion, overwriting the live run it had handed off."""
+  import sqlite3
+
+  from sqlalchemy.exc import OperationalError
+
+  from app import chat_writer
+
+  db.add(create_chat(
+    id="cq-postcommit", title="t", messages=[],
+    pending_messages=[{"role": "user", "content": "/goal ship it", "ts": 1}],
+    session_id="sess-postcommit",
+  ))
+  db.commit()
+
+  calls = []
+
+  def flaky_publish(_db, chat_id):
+    calls.append(chat_id)
+    if len(calls) == 1:
+      lock_error = sqlite3.OperationalError("database is locked")
+      lock_error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+      raise OperationalError(
+        "UPDATE chats SET goal_runtime = ? WHERE id = ?",
+        ("ship it", "cq-postcommit"),
+        lock_error,
+      )
+
+  monkeypatch.setattr(chat_writer, "_publish_goal_runtime_changed", flaky_publish)
+
+  _msgs, promoted, sid = asyncio.run(
+    chat_queue.promote_pending_messages_locked(
+      db, "cq-postcommit", "rt-postcommit",
+    ),
+  )
+
+  # The publish ran once, raised a lock, and was swallowed — not resubmitted.
+  assert calls == ["cq-postcommit"]
+  assert promoted is not None and promoted["content"] == "/goal ship it"
+  assert sid == "sess-postcommit"
+  db.expire_all()
+  run = db.get(models.ChatRun, "rt-postcommit")
+  assert run is not None and run.status == "running"
+  assert run.goal_id is not None
+  chat = db.get(models.Chat, "cq-postcommit")
+  assert chat.active_assistant_message_id == "rt-postcommit"
+  assert chat.pending_messages == []
+
+
+def test_post_commit_publish_propagates_a_non_lock_error(db, monkeypatch):
+  """Only a transient lock is swallowed after the commit; a real publish bug
+  still surfaces rather than being hidden by the lock-tolerant guard."""
+  from app import chat_writer
+
+  writer = chat_writer.get_writer()
+
+  def boom(_db, _chat_id):
+    raise RuntimeError("publish is broken")
+
+  monkeypatch.setattr(chat_writer, "_publish_goal_runtime_changed", boom)
+  with pytest.raises(RuntimeError, match="publish is broken"):
+    writer._publish_goal_runtime_after_commit(db, "any-chat")
 
 
 def test_promote_pending_messages_locked_returns_none_on_empty_queue(db):
