@@ -34,13 +34,14 @@ afterEach(() => {
 
 const QUESTIONS = [{ header: 'Pick', question: 'Which one?', options: [{ label: 'A', description: 'First' }] }]
 
-function worlds({ standardHidden }) {
+function worlds({ standardHidden, answeredMap = null }) {
   const card = hidden => h(ChatSurfaceHiddenContext.Provider, { value: hidden },
     h('section', { 'data-world': hidden ? 'hidden' : 'shown' },
       h(QuestionCard, {
         chatId: 'chat-1',
         questionId: 'q-1',
         questions: QUESTIONS,
+        answeredMap,
         onAnswer: () => {},
       })))
   return h('div', null, card(standardHidden), card(!standardHidden))
@@ -65,6 +66,29 @@ test('text typed in one world shows in the other after a flip', () => {
   view.rerender(worlds({ standardHidden: false }))
   assert.equal(answerField(view, 0).value, 'edited in Builder',
     'returning shows the edit made in the other world')
+})
+
+test('a discarded in-flight card does not resurrect its draft after unmount', async t => {
+  const posts = []
+  const deletes = []
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1 << 20 }) })
+    if (options.method === 'POST') return new Promise(resolve => posts.push(resolve))
+    if (options.method === 'DELETE') deletes.push(url)
+    return Promise.resolve({ ok: true })
+  })
+  const view = mount(worlds({ standardHidden: false }))
+  type(answerField(view, 0), 'retired answer')
+  selectFiles(view.container.querySelectorAll('input')[0], [textFile('retired.txt')])
+  await flush()
+  view.rerender(worlds({ standardHidden: false, answeredMap: { 'Which one?': 'A' } }))
+  view.rerender(null)
+  await act(async () => {
+    posts[0]({ ok: true, json: async () => [{ name: 'retired-server.txt', size: 3, mime_type: 'text/plain' }] })
+    await new Promise(resolve => setImmediate(resolve))
+  })
+  assert.equal(globalThis.localStorage.getItem('qa-draft:chat-1:q-1'), null)
+  assert.equal(deletes.length, 1, 'the retired late upload is discarded')
 })
 
 test('StrictMode double-invoke keeps both worlds on one shared draft', () => {
@@ -112,6 +136,38 @@ test('an upload in flight when its copy is hidden stays with that copy', async t
   view.rerender(worlds({ standardHidden: false }))
   const shown = view.container.querySelectorAll('section')[0]
   assert.match(shown.textContent, /notes/, 'back in its own world, the attachment is still there')
+})
+
+test('a late upload survives both copies unmounting and reopens in its original draft', async t => {
+  const posts = []
+  const deletes = []
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1 << 20 }) })
+    if (options.method === 'POST') return new Promise(resolve => posts.push(resolve))
+    if (options.method === 'DELETE') deletes.push(url)
+    return Promise.resolve({ ok: true })
+  })
+  const view = mount(worlds({ standardHidden: false }))
+  type(answerField(view, 0), 'my unfinished answer')
+  selectFiles(view.container.querySelectorAll('input')[0], [textFile('late.txt')])
+  await flush()
+  assert.equal(posts.length, 1)
+
+  // Both retained worlds leave, then the server completes the original upload.
+  view.rerender(null)
+  await act(async () => {
+    posts[0]({ ok: true, json: async () => [{ name: 'late-server.txt', size: 3, mime_type: 'text/plain' }] })
+    await new Promise(resolve => setImmediate(resolve))
+  })
+  assert.deepEqual(deletes, [], 'navigation does not discard an unfinished answer attachment')
+  const saved = JSON.parse(globalThis.localStorage.getItem('qa-draft:chat-1:q-1'))
+  assert.equal(saved.otherTexts['Which one?'], 'my unfinished answer')
+  assert.deepEqual(saved.files.map(file => file.name), ['late-server.txt'])
+
+  view.rerender(worlds({ standardHidden: false }))
+  const reopened = answerField(view, 0)
+  assert.equal(reopened[Object.keys(reopened).find(key => key.startsWith('__reactProps$'))].value, 'my unfinished answer')
+  assert.match(view.container.textContent, /late-server/)
 })
 
 const flush = () => act(async () => { await new Promise(resolve => setImmediate(resolve)) })
@@ -252,6 +308,34 @@ test('re-rendering a card as a different question switches its whole draft ident
     'no transient write of the previous file under the new key')
   assert.ok(!writes.some(([key, value]) => key.endsWith(':q-1') && value.includes('beta-only')),
     'no transient write of the new file under the previous key')
+})
+
+test('a late upload after question identity switch saves only its origin draft', async t => {
+  const posts = []
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1 << 20 }) })
+    if (options.method === 'POST') return new Promise(resolve => posts.push(resolve))
+    return Promise.resolve({ ok: true })
+  })
+  const card = (questionId, label) => h(QuestionCard, {
+    chatId: 'chat-1', questionId, onAnswer: () => {},
+    questions: [{ header: label, question: `${label}?`, options: [{ label }] }],
+  })
+  const view = mount(card('q-1', 'One'))
+  type(answerField(view, 0), 'first answer')
+  selectFiles(view.container.querySelector('input'), [textFile('first.txt')])
+  await flush()
+  view.rerender(card('q-2', 'Two'))
+  type(answerField(view, 0), 'second answer')
+  await act(async () => {
+    posts[0]({ ok: true, json: async () => [{ name: 'first-server.txt', size: 3, mime_type: 'text/plain' }] })
+    await new Promise(resolve => setImmediate(resolve))
+  })
+  const first = JSON.parse(globalThis.localStorage.getItem('qa-draft:chat-1:q-1'))
+  const second = JSON.parse(globalThis.localStorage.getItem('qa-draft:chat-1:q-2'))
+  assert.deepEqual(first.files.map(file => file.name), ['first-server.txt'])
+  assert.deepEqual(second.files, [], 'the new question does not receive the old upload')
+  assert.equal(second.otherTexts['Two?'], 'second answer')
 })
 
 test('a delayed submit after the card became another question leaves the new one untouched', async t => {

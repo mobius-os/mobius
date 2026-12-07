@@ -329,6 +329,14 @@ export default function QuestionCard({
     shareKey: draftKey,
     maxFiles: MAX_ANSWER_FILES,
     onCapExceeded: () => setSubmitError(`Attach at most ${MAX_ANSWER_FILES} files to one card.`),
+    onUploadSettled: settledFiles => {
+      // The upload may finish after both worlds leave. Re-read the current
+      // durable answers rather than saving this copy's stale render snapshot.
+      // A discarded upload never reaches this callback.
+      if (!draftKey) return
+      const current = readQuestionDraft(draftKey)
+      writeQuestionDraft(draftKey, { ...current, files: settledFiles })
+    },
   })
 
   // The owner always sees the same answers in both worlds, so only the copy on

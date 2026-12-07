@@ -39,24 +39,32 @@ const sharedStores = new Map()
 function makeStore(initialFiles) {
   return {
     files: initialFiles.map(restoredFile),
-    // In-flight uploads a subscriber gave up on (removed, discarded or last
-    // unmounted): their late success is discarded instead of shown.
+    // In-flight uploads explicitly removed or discarded are deleted on late
+    // success. Shared question uploads survive the last unmount instead.
     discardedIds: new Set(),
     uploadLimit: null,
     // One setter per mounted copy; also the live count of copies, so the final
-    // unmount (an empty set) is the only one that revokes shared object URLs.
+    // unmount can retire an idle list and revoke its object URLs.
     subscribers: new Set(),
   }
 }
 
-export default function useFileUpload({ chatId, initialFiles = [], onFilesChange, shareKey = null, maxFiles = null, onCapExceeded }) {
+function releaseIdleStore(store, shareKey) {
+  if (store.subscribers.size || store.files.some(file => file.status === 'uploading')) return
+  for (const file of store.files) {
+    if (file.objectUrl) URL.revokeObjectURL(file.objectUrl)
+  }
+  if (shareKey != null && sharedStores.get(shareKey) === store) sharedStores.delete(shareKey)
+}
+
+export default function useFileUpload({ chatId, initialFiles = [], onFilesChange, onUploadSettled, shareKey = null, maxFiles = null, onCapExceeded }) {
   // The latest durable seed, used only when a store is (re)created.
   const initialRef = useRef(initialFiles)
   initialRef.current = initialFiles
   const privateRef = useRef(null)
   // Always resolve the backing store from its key, never a once-captured
   // object: a shared key maps to the one registry store (created on first use,
-  // dropped by its last unmount), so a StrictMode remount or a changed key
+  // dropped when unmounted and idle), so a StrictMode remount or a changed key
   // converges every copy on the same store rather than splitting or crossing.
   const resolveStore = useCallback(() => {
     if (shareKey == null) {
@@ -85,13 +93,15 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   }
   const onFilesChangeRef = useRef(onFilesChange)
   onFilesChangeRef.current = onFilesChange
+  const onUploadSettledRef = useRef(onUploadSettled)
+  onUploadSettledRef.current = onUploadSettled
   const onCapExceededRef = useRef(onCapExceeded)
   onCapExceededRef.current = onCapExceeded
 
   // Subscribe this copy to the live store for its key and keep it alive while
-  // mounted. The final unmount (no subscribers left) revokes surviving object
-  // URLs and drops a shared store so a later mount restores from the durable
-  // draft. Resolving inside the effect keeps a StrictMode mount→cleanup→mount
+  // mounted. The final unmount keeps an in-flight shared upload until it
+  // settles, then drops the idle store; a later mount restores from the
+  // durable draft. Resolving inside the effect keeps a StrictMode mount→cleanup→mount
   // cycle on the same store as a sibling copy.
   useEffect(() => {
     const live = resolveStore()
@@ -99,14 +109,16 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     setFiles(live.files)
     return () => {
       live.subscribers.delete(setFiles)
-      if (live.subscribers.size > 0) return
-      for (const f of live.files) {
-        if (f.objectUrl) URL.revokeObjectURL(f.objectUrl)
-        // Completed uploads are durable drafts. In-flight uploads have no saved
-        // server name yet, and cannot be restored after the last copy unmounts.
-        if (f.status === 'uploading') live.discardedIds.add(f.id)
+      // Private lists have no durable question-draft owner to receive a late
+      // result, so keep their original orphan-discard behavior.
+      if (!live.subscribers.size && shareKey == null) {
+        for (const file of live.files) {
+          if (file.status === 'uploading') live.discardedIds.add(file.id)
+        }
       }
-      if (shareKey != null) sharedStores.delete(shareKey)
+      // An in-flight upload still belongs to this draft after navigation.
+      // Keep its store until settlement so a reopening copy can rejoin it.
+      releaseIdleStore(live, shareKey)
     }
   }, [resolveStore, shareKey])
 
@@ -139,6 +151,9 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   // can serve several targets (a Question Box keeps each answer's files).
   const addFiles = useCallback(async (fileList, group) => {
     if (!fileList.length) return
+    // The card may be reused for another question before this request lands.
+    // Bind persistence to the draft that admitted the file, not its later ref.
+    const persistSettled = onUploadSettledRef.current
 
     // Admit against the live shared list, synchronously and before any chip or
     // network work, so two callbacks from one render cannot both take the last
@@ -189,6 +204,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
       for (const chip of newChips) store.discardedIds.delete(chip.id)
       commitFiles(prev => prev.map(c => newChips.some(chip => chip.id === c.id)
         ? { ...c, status: 'error', error: error.message } : c))
+      releaseIdleStore(store, shareKey)
       return
     }
 
@@ -234,6 +250,9 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
               ? { ...c, name: uploaded.name, size: uploaded.size, mime_type: uploaded.mime_type, status: 'done' }
               : c
           ))
+          // A hidden or unmounted card has no visible-copy draft effect. Let
+          // its owner persist this settled file against the original key.
+          persistSettled?.(store.files)
         }
       } catch (err) {
         commitFiles(prev => prev.map(c =>
@@ -241,9 +260,10 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
         ))
       } finally {
         store.discardedIds.delete(chip.id)
+        releaseIdleStore(store, shareKey)
       }
     }
-  }, [chatId, commitFiles, discardUpload, store, maxFiles])
+  }, [chatId, commitFiles, discardUpload, store, maxFiles, shareKey])
 
   const removeFile = useCallback((id) => {
     // Extract the side effects (URL revoke + network DELETE) from the
@@ -265,6 +285,9 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
 
   const clearFiles = useCallback(({ revoke = true } = {}) => {
     const current = store.files
+    for (const file of current) {
+      if (file.status === 'uploading') store.discardedIds.add(file.id)
+    }
     if (revoke) releaseFiles(current)
     commitFiles([])
   }, [releaseFiles, commitFiles, store])
