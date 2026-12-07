@@ -19,8 +19,13 @@ function harness(t, props = {}) {
   }
   define('window', { ...listen(winListeners), matchMedia: () => ({ matches: false }) })
   define('document', { ...listen(docListeners), visibilityState: 'visible' })
-  define('requestAnimationFrame', () => 1)
-  define('cancelAnimationFrame', () => {})
+  // Collect rAF callbacks rather than invoking them (the hold tick reschedules
+  // itself, so a synchronous stub would recurse). frame() flushes exactly the
+  // batch pending at the call, so a test can advance one browser frame — e.g. to
+  // let a scheduled suppression expiry run — without driving the perpetual tick.
+  const rafCbs = []
+  define('requestAnimationFrame', (cb) => { rafCbs.push(cb); return rafCbs.length })
+  define('cancelAnimationFrame', (id) => { if (id >= 1 && id <= rafCbs.length) rafCbs[id - 1] = null })
   const vibrations = []
   define('navigator', { vibrate: (ms) => { vibrations.push(ms); return true } })
   const captures = []
@@ -41,15 +46,23 @@ function harness(t, props = {}) {
     ...p,
   }), args)
   const ev = (fields) => ({ button: 0, isPrimary: true, clientX: 10, clientY: 10, pointerType: 'touch', pointerId: 1, timeStamp: 0, preventDefault() {}, ...fields })
+  const fireDoc = (type, f) => { for (const cb of (docListeners.get(type) || [])) cb(ev(f)) }
   return {
     g: () => hook.result.current,
-    taps, modes, vibrations, elListeners, winListeners, captures, releases,
+    taps, modes, vibrations, elListeners, winListeners, docListeners, captures, releases,
     rerender: (p) => hook.rerender({ ...args, ...p }),
+    // Advance one frame: run the callbacks scheduled so far, leaving any they
+    // schedule for a later frame() call.
+    frame: () => { const batch = rafCbs.splice(0); for (const cb of batch) cb?.() },
     down: (f) => hook.result.current.onPointerDown(ev(f)),
     move: (f) => hook.result.current.onPointerMove(ev(f)),
     up: (f) => hook.result.current.onPointerUp(ev(f)),
     cancel: (f) => hook.result.current.onPointerCancel(ev(f)),
     lost: (f) => hook.result.current.onLostPointerCapture(ev(f)),
+    // A real pointer terminal delivered to the DOCUMENT (not the brand button):
+    // after a lost capture the up/cancel can land off-brand.
+    docUp: (f) => fireDoc('pointerup', f),
+    docCancel: (f) => fireDoc('pointercancel', f),
     unmount: hook.unmount,
   }
 }
@@ -74,6 +87,190 @@ test('a touch tap, including a drifting thumb, activates exactly once and guards
   assert.equal(h.taps.length, 2, 'a 14px drift past the hold slop is still a tap')
   h.down({ timeStamp: 2000 }); h.move({ clientY: 50, timeStamp: 2050 }); h.up({ clientY: 50, timeStamp: 2100 })
   assert.equal(h.taps.length, 2, 'a 40px drag is not a tap')
+})
+
+test('core #2305: touch-tap click suppression expires with its release turn so a later click-only activation survives', (t) => {
+  // The failing field sequence: a touch TAP opens the drawer (its cancelled
+  // touchstart means the browser never delivers the guarded compat click), the
+  // user swipe-closes the drawer (no brand pointer events), then a later click
+  // arrives with NO preceding pointerdown — WebKit's post-swipe "click without
+  // pointerdown". The suppression armed by the tap must not still be live, or it
+  // swallows that activation and the drawer never reopens.
+  const h = harness(t)
+  h.down({ timeStamp: 0 }); h.up({ timeStamp: 120 })
+  assert.equal(h.taps.length, 1, 'the touch tap activated once')
+  // The pointer has released; the expiry frame after its release turn runs with no
+  // compat click delivered (Chrome/WebKit cancelled-touchstart tap).
+  h.frame()
+  assert.equal(h.g().consumeSuppressedClick(1), false,
+    'a click in a later turn is NOT swallowed by the stale suppression')
+})
+
+test('core #2305: the immediate same-turn compat click is still suppressed (no premature expiry)', (t) => {
+  const h = harness(t)
+  // Hold completes (mode flip) — a pointer gesture that must eat its trailing click.
+  h.down({ timeStamp: 0 }); h.up({ timeStamp: 600 })
+  assert.deepEqual(h.modes, ['hold'])
+  // The native click lands in the SAME release turn, before the expiry frame runs.
+  assert.equal(h.g().consumeSuppressedClick(1), true, 'the hold\'s trailing click is swallowed')
+  // And consuming it cancels the pending expiry; a stray later frame is harmless.
+  h.frame()
+  assert.equal(h.g().consumeSuppressedClick(1), false, 'nothing left to suppress')
+})
+
+test('core #2305: a rejected pen drag across MANY frames still owns its trailing click at release', (t) => {
+  // The regression the first cut introduced: a 34px vertical pen drag is rejected
+  // in onPointerMove (endPress runs while the pointer is STILL DOWN). Expiry must
+  // NOT be a frame-count proxy for completion — the pen's compat click only arrives
+  // at the eventual lift, which can be many frames later. Click ownership is tied to
+  // the real pointer release, so it survives any number of intervening frames.
+  const h = harness(t)
+  h.down({ pointerType: 'pen', timeStamp: 0 })
+  h.move({ pointerType: 'pen', clientY: 44, timeStamp: 40 }) // 34px: rejected, press ended
+  h.frame(); h.frame(); h.frame() // slow drag: frames pass while the finger stays down
+  assert.equal(h.g().consumeSuppressedClick(1), true,
+    'the guard is still live mid-drag — a frame is not the gesture\'s end')
+  // Restart the gesture to prove the real release path still arms + settles it.
+  h.down({ pointerType: 'pen', timeStamp: 1000 })
+  h.move({ pointerType: 'pen', clientY: 44, timeStamp: 1040 })
+  h.frame(); h.frame()
+  h.up({ pointerType: 'pen', clientY: 44, timeStamp: 1120 })
+  assert.equal(h.taps.length, 0, 'the drag is not a tap')
+  assert.deepEqual(h.modes, [], 'and not a mode flip')
+  assert.equal(h.g().consumeSuppressedClick(1), true,
+    'the compat click at lift is swallowed, however many frames the drag spanned')
+  // Once that gesture fully settles (release turn passed), a later unrelated
+  // click-only navigation is NOT swallowed.
+  h.frame()
+  assert.equal(h.g().consumeSuppressedClick(1), false,
+    'a later click-only activation survives after the drag settles')
+})
+
+test('core #2305: a mid-gesture swipe that ends before lift still owns its trailing click across frames', (t) => {
+  const h = harness(t)
+  h.down({ timeStamp: 0 })
+  h.move({ clientX: 60, timeStamp: 40 }) // swipe-right flips the mode, ends the press
+  assert.deepEqual(h.modes, ['swipe'])
+  h.frame(); h.frame() // the finger stays down after the flip
+  assert.equal(h.g().consumeSuppressedClick(1), true,
+    'the swipe still owns its trailing click while the finger is down')
+  h.up({ clientX: 60, timeStamp: 120 })
+  assert.equal(h.taps.length, 0, 'the swipe never also taps')
+})
+
+test('core #2305: a lost capture is NOT terminal — the guard survives until the real release on the brand', (t) => {
+  // Independent Chromium: a hold with a slight move loses capture with buttons=1
+  // ~10 frames BEFORE the real pointerup. Retiring the guard at lost capture expires
+  // it early and the eventual native click navigates. The guard must persist through
+  // the lost capture and the intervening frames, to the pointer's actual release.
+  const h = harness(t)
+  h.down({ pointerType: 'pen', timeStamp: 0 })
+  h.move({ pointerType: 'pen', clientX: 12, timeStamp: 40 }) // 2px: hold stays live
+  h.lost({ pointerType: 'pen', timeStamp: 80 }) // capture revoked, finger still down
+  h.frame(); h.frame(); h.frame() // ~frames pass before the real up
+  // The real release finally arrives on the brand.
+  h.up({ pointerType: 'pen', clientX: 12, timeStamp: 600 })
+  assert.equal(h.g().consumeSuppressedClick(1), true,
+    'the native click at the real release is still suppressed after a lost capture')
+  // And then it expires, so a later unrelated click-only navigation survives.
+  h.frame()
+  assert.equal(h.g().consumeSuppressedClick(1), false,
+    'a later click-only activation survives once the real release settles')
+})
+
+test('core #2305: after a lost capture the real release can land OFF the brand and still retire the guard', (t) => {
+  // Capture is gone, so the actual up/cancel is delivered to the document, never the
+  // button handler. A document-level observer keyed to the pressed pointer catches
+  // it. A rejected slow pen drag (x 110 -> 75 -> 72) matches the reported trace.
+  const h = harness(t)
+  h.down({ pointerType: 'pen', clientX: 110, timeStamp: 0 })
+  h.move({ pointerType: 'pen', clientX: 75, timeStamp: 40 }) // 35px: rejected, press ended
+  h.move({ pointerType: 'pen', clientX: 72, timeStamp: 60 })
+  h.lost({ pointerType: 'pen', timeStamp: 80 }) // capture revoked, finger still down
+  h.frame(); h.frame(); h.frame()
+  // The real release lands off-brand — only the document observer sees it.
+  h.docUp({ pointerType: 'pen', pointerId: 1, timeStamp: 600 })
+  assert.equal(h.taps.length, 0, 'the rejected drag never taps')
+  assert.equal(h.g().consumeSuppressedClick(1), true,
+    'the off-brand native click is still suppressed')
+  h.frame()
+  assert.equal(h.g().consumeSuppressedClick(1), false,
+    'and the guard expires after that real release turn')
+})
+
+test('core #2305: an off-brand pointercancel after a lost capture also retires the guard', (t) => {
+  const h = harness(t)
+  h.down({ pointerType: 'touch', timeStamp: 0 })
+  h.move({ pointerType: 'touch', clientX: 60, timeStamp: 40 }) // swipe flips the mode, ends the press
+  assert.deepEqual(h.modes, ['swipe'])
+  h.lost({ pointerType: 'touch', timeStamp: 70 })
+  h.frame(); h.frame()
+  h.docCancel({ pointerType: 'touch', pointerId: 1, timeStamp: 500 })
+  assert.equal(h.g().consumeSuppressedClick(1), true,
+    'the swipe still owns its trailing click through lost capture to the real cancel')
+  h.frame()
+  assert.equal(h.g().consumeSuppressedClick(1), false, 'then it expires')
+})
+
+test('core #2305: an unrelated pointer lifting on the brand does not retire the off-brand owner\'s guard', (t) => {
+  // Independent Chromium: while the owner is off-brand after a lost capture, a
+  // DIFFERENT pointer releasing on the brand must not tear down the owner's document
+  // observer — otherwise the owner's real off-brand release is never seen, the guard
+  // never expires, and a later click-only navigation stays swallowed.
+  const h = harness(t)
+  h.down({ pointerType: 'pen', pointerId: 1, clientX: 110, timeStamp: 0 })
+  h.move({ pointerType: 'pen', pointerId: 1, clientX: 75, timeStamp: 40 }) // reject, arm owner 1
+  h.lost({ pointerType: 'pen', pointerId: 1, timeStamp: 80 }) // capture lost, owner now off-brand
+  // An unrelated finger taps on the brand and lifts while the owner is still out.
+  h.up({ pointerType: 'touch', pointerId: 2, timeStamp: 120 })
+  // The owner's real release lands off-brand; its observer must still be alive to see it.
+  h.docUp({ pointerType: 'pen', pointerId: 1, timeStamp: 600 })
+  h.frame() // the owner's release turn has passed
+  assert.equal(h.g().consumeSuppressedClick(1), false,
+    'the owner guard expired after its real off-brand release, despite the intervening lift')
+})
+
+test('core #2305: an unrelated pointer CANCEL on the brand also leaves the off-brand owner\'s observer intact', (t) => {
+  const h = harness(t)
+  h.down({ pointerType: 'pen', pointerId: 1, clientX: 110, timeStamp: 0 })
+  h.move({ pointerType: 'pen', pointerId: 1, clientX: 75, timeStamp: 40 }) // reject, arm owner 1
+  h.lost({ pointerType: 'pen', pointerId: 1, timeStamp: 80 })
+  h.cancel({ pointerType: 'touch', pointerId: 2, timeStamp: 120 }) // unrelated cancel on brand
+  h.docUp({ pointerType: 'pen', pointerId: 1, timeStamp: 600 })
+  h.frame()
+  assert.equal(h.g().consumeSuppressedClick(1), false,
+    'the owner guard still expires on its own real release after an unrelated cancel')
+})
+
+test('core #2305: the document observer is removed on unmount', (t) => {
+  const h = harness(t)
+  h.down({ pointerType: 'pen', timeStamp: 0 })
+  assert.equal((h.docListeners.get('pointerup') || new Set()).size, 1, 'an observer is installed while pressed')
+  h.unmount()
+  assert.equal((h.docListeners.get('pointerup') || new Set()).size, 0, 'and torn down on unmount')
+})
+
+test('core #2305: a keyboard click (detail 0) is never suppressed, even right after a touch tap', (t) => {
+  const h = harness(t)
+  h.down({ timeStamp: 0 }); h.up({ timeStamp: 120 }) // arms the pointer-click guard
+  assert.equal(h.g().consumeSuppressedClick(0), false,
+    'a keyboard-generated click is never the compat click and always activates')
+  // And the pointer guard itself is untouched by that read.
+  assert.equal(h.g().consumeSuppressedClick(1), true, 'the pointer compat click is still guarded')
+})
+
+test('core #2305: a fresh press immediately drops a prior tap\'s armed suppression and re-arms its own', (t) => {
+  const h = harness(t)
+  h.down({ timeStamp: 0 }); h.up({ timeStamp: 120 }) // tap arms suppression + schedules its expiry
+  // A rapid retap begins before the first expiry frame runs: the new press owns the
+  // next click, so the prior suppression (and its pending expiry) is dropped at once.
+  h.down({ timeStamp: 140 })
+  assert.equal(h.g().consumeSuppressedClick(1), false,
+    'the prior tap\'s suppression is cleared the instant a new press starts')
+  // The live gesture then arms and suppresses only its OWN trailing compat click.
+  h.up({ timeStamp: 220 })
+  assert.equal(h.g().consumeSuppressedClick(1), true,
+    'the live tap suppresses its own compat click')
 })
 
 test('touch tap disqualification persists when a drag returns to its origin', (t) => {

@@ -96,7 +96,30 @@ export function useLogoModeGesture({
   // drawer. Only ever read for a pointer click (detail >= 1) — a keyboard click
   // (detail 0) is never the compat click, so a stale flag can't eat the next Enter
   // (review §13).
+  //
+  // Its lifetime is the OWNING GESTURE, not a frame or a timeout. The flag can be
+  // armed while the pointer is still DOWN (a rejected multi-frame drag, or a
+  // hold/swipe that completes mid-gesture), so it stays live until that pointer is
+  // actually RELEASED — a real pointerup or pointercancel, NOT a lostpointercapture
+  // (Chromium revokes capture mid-gesture while buttons=1, frames before release).
+  // A document observer catches that terminal even when a lost capture sends it
+  // off-brand. The browser emits the guarded compat click in the SAME turn as the
+  // release, so only THEN do we start a single-frame expiry (suppressClearRef): the
+  // release-turn compat click is consumed, and a click in any later turn — e.g. an
+  // unrelated WebKit post-swipe "click without pointerdown" after a touch-open →
+  // swipe-close — arrives after the flag has cleared and still activates navigation.
   const suppressClickRef = useRef(false)
+  // The pointerId whose gesture armed the live suppression, or null. Expiry is only
+  // started by THAT pointer's release, so a second finger lifting can't retire the
+  // primary's guard, and a release recorded before pressRef was nulled (a drag the
+  // move handler already ended) is still matched at pointerup.
+  const suppressPointerRef = useRef(null)
+  // The rAF handle for the one-frame expiry that runs AFTER the owning pointer's
+  // release turn, or 0. Touch's cancelled touchstart (and a WebKit long-press) mean
+  // the guarded compat click is frequently never delivered, so without this bound
+  // the flag would linger and swallow a later unrelated click. Scheduled only at the
+  // real release — never as a proxy for gesture completion while the pointer is down.
+  const suppressClearRef = useRef(0)
   // The touch/pen press that may still resolve as a tap on release, kept apart
   // from pressRef so a thumb that drifts past the hold slop (abandoning the
   // HOLD) can still open the drawer, as the browser's own tap slop used to allow.
@@ -109,6 +132,13 @@ export function useLogoModeGesture({
   // capture is therefore released only once the pointer is fully done — no live
   // press AND no tap pending — so the whole excursion is still delivered here.
   const capturedPointerRef = useRef(null)
+  // Click ownership is retired by the owning pointer's ACTUAL up/cancel, which —
+  // after a lost capture (Chromium revokes it mid-gesture while buttons=1, many
+  // frames before release) — can land OUTSIDE the brand and never reach the button
+  // handler. A document-level observer keyed to the pressed pointerId catches that
+  // terminal wherever it is delivered. ownerReleaseCleanupRef removes it.
+  const observedPointerRef = useRef(null)
+  const ownerReleaseCleanupRef = useRef(null)
 
   const writeProgress = useCallback((p) => {
     const el = brandRef?.current
@@ -118,6 +148,73 @@ export function useLogoModeGesture({
   const stopRaf = useCallback(() => {
     if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0 }
   }, [])
+
+  // Cancel a pending suppression-expiry frame. Called when the flag is re-armed by
+  // a fresh press, consumed by its click, or cleared, so at most one expiry is ever
+  // pending.
+  const cancelSuppressClear = useCallback(() => {
+    if (suppressClearRef.current) { cancelAnimationFrame(suppressClearRef.current); suppressClearRef.current = 0 }
+  }, [])
+
+  // Drop the suppression entirely: no flag, no owner, no pending expiry.
+  const clearClickSuppression = useCallback(() => {
+    cancelSuppressClear()
+    suppressClickRef.current = false
+    suppressPointerRef.current = null
+  }, [cancelSuppressClear])
+
+  // Arm the trailing-click suppression for the gesture on `pointerId`. Does NOT
+  // schedule expiry: the pointer may still be down (a rejected drag, or a hold/swipe
+  // that completed mid-gesture), and its compat click only arrives at the eventual
+  // release. endClickOwnership starts the expiry then.
+  const armClickSuppression = useCallback((pointerId) => {
+    suppressClickRef.current = true
+    if (pointerId != null) suppressPointerRef.current = pointerId
+  }, [])
+
+  // Remove the document-level owner-release observer, if any.
+  const stopOwnerReleaseObserver = useCallback(() => {
+    observedPointerRef.current = null
+    if (ownerReleaseCleanupRef.current) { ownerReleaseCleanupRef.current(); ownerReleaseCleanupRef.current = null }
+  }, [])
+
+  // The owning pointer has ACTUALLY released (a real pointerup / pointercancel —
+  // NOT a lostpointercapture, which fires while the finger is still down). If it
+  // armed the suppression, keep the flag through THIS release turn so the browser's
+  // trailing compat click is still swallowed, then expire it on the next frame so no
+  // later, unrelated click inherits it. A different pointer's release is ignored, and
+  // an expiry already in flight is left alone so repeat terminals don't reschedule.
+  const endClickOwnership = useCallback((pointerId) => {
+    if (!suppressClickRef.current || suppressClearRef.current) return
+    if (suppressPointerRef.current != null && suppressPointerRef.current !== pointerId) return
+    suppressPointerRef.current = null
+    suppressClearRef.current = requestAnimationFrame(() => {
+      suppressClearRef.current = 0
+      suppressClickRef.current = false
+    })
+  }, [])
+
+  // Observe the owning pointer's real terminal at the document, so a release that
+  // lands outside the brand after a lost capture still retires click ownership. The
+  // handler runs AFTER the brand's own pointerup (React roots its listeners below
+  // document), so by then a release-path gesture has already armed; a gesture that
+  // armed earlier (a rejected drag, a hold ended by lost capture) is armed already.
+  const observeOwnerRelease = useCallback((pointerId) => {
+    stopOwnerReleaseObserver()
+    if (typeof document === 'undefined') return
+    observedPointerRef.current = pointerId
+    const onDocRelease = (e) => {
+      if (e && e.pointerId !== observedPointerRef.current) return
+      endClickOwnership(e ? e.pointerId : observedPointerRef.current)
+      stopOwnerReleaseObserver()
+    }
+    document.addEventListener('pointerup', onDocRelease)
+    document.addEventListener('pointercancel', onDocRelease)
+    ownerReleaseCleanupRef.current = () => {
+      document.removeEventListener('pointerup', onDocRelease)
+      document.removeEventListener('pointercancel', onDocRelease)
+    }
+  }, [stopOwnerReleaseObserver, endClickOwnership])
 
   // Release the pointer capture taken at press start, keyed by the id we actually
   // captured (the press may already be cleared when a kept-alive tap finally
@@ -167,8 +264,11 @@ export function useLogoModeGesture({
     setHolding(false)
     const ownsClick = !!press && (press.pointerType === 'touch' || press.pointerType === 'pen')
     maybeReleaseCapture()
-    if (suppressClick || ownsClick) suppressClickRef.current = true
-  }, [stopRaf, writeProgress, maybeReleaseCapture])
+    // Arm for THIS press's pointer. If it ended during a move (pointer still down)
+    // the expiry waits for its real release; endPress from a release path arms it
+    // and the terminating handler starts the expiry right after.
+    if (suppressClick || ownsClick) armClickSuppression(press?.pointerId)
+  }, [stopRaf, writeProgress, maybeReleaseCapture, armClickSuppression])
 
   // Stable feature-detected haptic — a graceful no-op where the Vibration API is
   // absent (iOS Safari). Stable identity so it doesn't churn the rAF callbacks.
@@ -245,7 +345,9 @@ export function useLogoModeGesture({
     // tap or hold (touch always reports button 0).
     if (e.button !== 0 || e.isPrimary === false) return
     if (pressRef.current) return // a press is already live — ignore a second pointer
-    suppressClickRef.current = false
+    // A fresh press owns the next click; drop any suppression (flag, owner and
+    // pending expiry) left by the previous gesture.
+    clearClickSuppression()
     const pressedAt = performance.now()
     pressRef.current = { pressStamp: e.timeStamp, frameAt: pressedAt, charged: 0, x: e.clientX, y: e.clientY, pointerId: e.pointerId, pointerType: e.pointerType }
     tapCandidateRef.current = e.pointerType === 'mouse'
@@ -257,8 +359,12 @@ export function useLogoModeGesture({
     // Capture so a press that leaves the brand still delivers move/up here and the
     // machine ends deterministically (review §5).
     try { brandRef?.current?.setPointerCapture?.(e.pointerId); capturedPointerRef.current = e.pointerId } catch { /* capture optional */ }
+    // Watch this pointer's real terminal at the document too: if the browser revokes
+    // capture mid-gesture, the actual up/cancel can arrive off-brand, and that — not
+    // the lost capture — is when click ownership ends.
+    observeOwnerRelease(e.pointerId)
     rafRef.current = requestAnimationFrame(tick)
-  }, [enabled, tick, stopRaf, writeProgress, brandRef])
+  }, [enabled, tick, stopRaf, writeProgress, brandRef, clearClickSuppression, observeOwnerRelease])
 
   const onPointerMove = useCallback((e) => {
     // Keep tracking the touch tap even after the narrower hold slop ended the
@@ -300,9 +406,9 @@ export function useLogoModeGesture({
     const dy = e.clientY - candidate.y
     if (Math.hypot(dx, dy) > TAP_SLOP_PX) return
     if (e.timeStamp - candidate.stamp >= TAP_MAX_MS) return
-    suppressClickRef.current = true
+    armClickSuppression(candidate.pointerId)
     onTap?.()
-  }, [onTap])
+  }, [onTap, armClickSuppression])
 
   const onPointerUp = useCallback((e) => {
     // Only this pointer's own release may consume its tap candidate; a second
@@ -312,49 +418,67 @@ export function useLogoModeGesture({
       : null
     if (candidate) tapCandidateRef.current = null
     const press = pressRef.current
-    // No live press (a drift already abandoned the hold, capture kept for the tap)
-    // or a different pointer's release: resolve this pointer's tap, then let go of
-    // the capture once nothing is pending.
-    if (!press || e.pointerId !== press.pointerId) { releaseAsTap(e, candidate); maybeReleaseCapture(); return }
-    // Classify the release by ELAPSED TIME + DISPLACEMENT, never by liveness
-    // (review §4): a delayed final rAF must not let a ≥450ms release fall through
-    // as a tap, and a fast flick whose only movement lands on this event is still
-    // a swipe. Elapsed comes from the input timestamps, which record when the
-    // finger really pressed and lifted: a busy device can deliver a quick tap's
-    // release most of a second late, and that delay is not a hold.
-    const dx = e.clientX - press.x
-    const dy = e.clientY - press.y
-    const elapsed = e.timeStamp - press.pressStamp
-    // Swipe-right flips ONLY for touch/pen (finding F12); a mouse drag past the slop
-    // hits the movedBeyondSlop cancel just below, so a mouse never toggles the mode.
-    if (swipeAllowed(press.pointerType) && isSwipeRight(dx, dy)) { onToggleMode?.('swipe'); endPress({ suppressClick: true }); return }
-    // Displacement past the hold slop only rules out the mode FLIP; a mouse's
-    // native click and a touch tap's wider slop (releaseAsTap) still decide
-    // tap-vs-drag.
-    if (movedBeyondSlop(dx, dy)) { endPress({ suppressClick: false }); releaseAsTap(e, candidate); return }
-    if (holdComplete(elapsed)) { completeHold(); return } // held long enough → flip
-    // A genuine short tap: a mouse keeps its native click; touch/pen taps are
-    // activated here because their touchstart was cancelled (see onTap).
-    endPress({ suppressClick: false })
-    releaseAsTap(e, candidate)
-  }, [onToggleMode, endPress, completeHold, releaseAsTap, maybeReleaseCapture])
+    if (!press || e.pointerId !== press.pointerId) {
+      // No live press (a drift already abandoned the hold — or a move-handler
+      // reject already ended it — with capture kept) or a different pointer's
+      // release: resolve this pointer's tap, then let go of the capture once
+      // nothing is pending.
+      releaseAsTap(e, candidate); maybeReleaseCapture()
+    } else {
+      // Classify the release by ELAPSED TIME + DISPLACEMENT, never by liveness
+      // (review §4): a delayed final rAF must not let a ≥450ms release fall through
+      // as a tap, and a fast flick whose only movement lands on this event is still
+      // a swipe. Elapsed comes from the input timestamps, which record when the
+      // finger really pressed and lifted: a busy device can deliver a quick tap's
+      // release most of a second late, and that delay is not a hold.
+      const dx = e.clientX - press.x
+      const dy = e.clientY - press.y
+      const elapsed = e.timeStamp - press.pressStamp
+      // Swipe-right flips ONLY for touch/pen (finding F12); a mouse drag past the slop
+      // hits the movedBeyondSlop cancel just below, so a mouse never toggles the mode.
+      if (swipeAllowed(press.pointerType) && isSwipeRight(dx, dy)) { onToggleMode?.('swipe'); endPress({ suppressClick: true }) }
+      // Displacement past the hold slop only rules out the mode FLIP; a mouse's
+      // native click and a touch tap's wider slop (releaseAsTap) still decide
+      // tap-vs-drag.
+      else if (movedBeyondSlop(dx, dy)) { endPress({ suppressClick: false }); releaseAsTap(e, candidate) }
+      else if (holdComplete(elapsed)) { completeHold() } // held long enough → flip
+      // A genuine short tap: a mouse keeps its native click; touch/pen taps are
+      // activated here because their touchstart was cancelled (see onTap).
+      else { endPress({ suppressClick: false }); releaseAsTap(e, candidate) }
+    }
+    // The owning pointer has now ACTUALLY released. If this gesture armed click
+    // suppression — even a reject the move handler ended several frames ago — hold
+    // it through this release turn (its compat click) and expire it next frame.
+    endClickOwnership(e.pointerId)
+    // Tear the observer down ONLY for its own pointer: an UNRELATED pointer lifting
+    // on the brand while the owner is still off-brand (capture lost) must not remove
+    // the owner's observer, or the owner's real off-brand release is never seen and
+    // the guard never expires — a later click-only navigation would stay swallowed.
+    if (e.pointerId === observedPointerRef.current) stopOwnerReleaseObserver()
+  }, [onToggleMode, endPress, completeHold, releaseAsTap, maybeReleaseCapture, endClickOwnership, stopOwnerReleaseObserver])
 
   // The browser took the gesture (rare once touchstart is cancelled; a mouse or
-  // pen can still be taken). Abandon the hold and any pending touch tap.
+  // pen can still be taken). A pointercancel IS terminal. Abandon the hold and any
+  // pending touch tap, then close out click ownership.
   const onPointerCancel = useCallback((e) => {
     const press = pressRef.current
     if (e && tapCandidateRef.current?.pointerId === e.pointerId) tapCandidateRef.current = null
-    if (!press || (e && e.pointerId !== press.pointerId)) { maybeReleaseCapture(); return }
-    endPress({ suppressClick: false })
-  }, [endPress, maybeReleaseCapture])
+    if (!press || (e && e.pointerId !== press.pointerId)) { maybeReleaseCapture() }
+    else endPress({ suppressClick: false })
+    endClickOwnership(e?.pointerId)
+    // Only the observed owner's own cancel retires its observer (see onPointerUp).
+    if (e && e.pointerId === observedPointerRef.current) stopOwnerReleaseObserver()
+  }, [endPress, maybeReleaseCapture, endClickOwnership, stopOwnerReleaseObserver])
 
-  // A LOST pointer capture ends the gesture's validity — cancel the live hold so a
-  // dangling rAF can't complete a press the browser already took away (finding 11).
+  // A LOST pointer capture cancels the live HOLD so a dangling rAF can't complete a
+  // press the browser already took away (finding 11) — but it is NOT terminal for
+  // click ownership. Chromium revokes capture mid-gesture with buttons=1, many
+  // frames before the real up; retiring the suppression here expires it early and
+  // the eventual native click navigates. So end the press (stopping the rAF) WITHOUT
+  // scheduling the expiry, and leave the document observer in place: this pointer's
+  // actual up/cancel — even off-brand, since capture is gone — retires ownership.
   const onLostPointerCapture = useCallback((e) => {
-    // Capture is gone — including the capture we deliberately kept alive past an
-    // abandoned hold to watch for an excursion. Once it is lost, off-brand moves
-    // stop arriving, so a pending tap can no longer be disqualified: abandon it,
-    // forget the capture, and end any live hold.
+    // Only the capture we actually hold being lost matters.
     if (e && capturedPointerRef.current != null && e.pointerId !== capturedPointerRef.current) return
     const press = pressRef.current
     tapCandidateRef.current = null
@@ -403,9 +527,9 @@ export function useLogoModeGesture({
   const consumeSuppressedClick = useCallback((detail) => {
     if (detail === 0) return false
     if (!suppressClickRef.current) return false
-    suppressClickRef.current = false
+    clearClickSuppression()
     return true
-  }, [])
+  }, [clearClickSuppression])
 
   // Clears the one-shot spring/snap class when its animation ends.
   const onAnimationEnd = useCallback(() => { setFlourish('') }, [])
@@ -455,8 +579,12 @@ export function useLogoModeGesture({
     return () => el.removeEventListener('touchstart', onTouchStart, { passive: false })
   }, [brandRef, enabled])
 
-  // Cancel a live rAF on unmount so a hold in flight can't tick a dead component.
-  useEffect(() => () => { stopRaf() }, [stopRaf])
+  // Cancel any live rAF on unmount — the hold tick AND a pending suppression
+  // expiry — and remove the document observer, so nothing runs against a dead
+  // component.
+  useEffect(() => () => {
+    stopRaf(); clearClickSuppression(); stopOwnerReleaseObserver()
+  }, [stopRaf, clearClickSuppression, stopOwnerReleaseObserver])
 
   // Clear the hold-owns-beat latch the moment no animated enter/exit descriptor
   // remains — the beat completed, was cancelled, or degraded to a drag preview. Keyed
