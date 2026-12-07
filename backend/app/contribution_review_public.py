@@ -16,7 +16,11 @@ EVIDENCE_FIELDS = ("state", "summary", "scope", "tests", "tests_passed", "review
 
 
 def evidence(outcome):
-  return {field: outcome.get(field) for field in EVIDENCE_FIELDS}
+  frozen = {field: outcome.get(field) for field in EVIDENCE_FIELDS}
+  # Kept only when set, so evidence frozen before non-blocking findings existed still compares equal.
+  if outcome.get("blocking") is False:
+    frozen["blocking"] = False
+  return frozen
 
 
 def require_same_evidence(previous, proposed):
@@ -56,8 +60,14 @@ def _clip_evidence(text: str, limit: int) -> str:
 
 VERDICT_HEADERS = {"COMMENT": None, "APPROVE": "Approved", "REQUEST_CHANGES": "Changes requested"}
 
+# Every posted copy carries a per-dispatch marker of this fixed shape. The
+# marker-free preview the owner confirms reserves exactly its room, so the
+# preview and the posted body clip the evidence at the same point and the owner
+# reads the words that are posted.
+MARKER_RESERVE_UNITS = _body_units(f"\n\n<!-- mobius-review:{'0' * 32} -->")
 
-def review_comment_body(outcome: dict, *, marker: str = "", event: str = "COMMENT") -> str:
+
+def review_comment_body(outcome: dict, *, marker: str = "", event: str = "COMMENT", moved_to: str = "") -> str:
   """The public text of an owner-requested review: verdict, findings, checks.
 
   Stored evidence is never cut. Only the posted copy is bounded to GitHub's
@@ -68,7 +78,8 @@ def review_comment_body(outcome: dict, *, marker: str = "", event: str = "COMMEN
   header = f"**Möbius review: {verdict}**"
   summary = (outcome.get("summary") or "").strip()
   tests = (outcome.get("tests") or "").strip()
-  footer = f"_Reviewed at {str(outcome.get('head_sha') or '')[:12]}._"
+  reviewed_at = str(outcome.get("head_sha") or "")[:12]
+  footer = f"_Reviewed at {reviewed_at}; the pull request has since moved to {moved_to[:12]}._" if moved_to else f"_Reviewed at {reviewed_at}._"
   if marker:
     footer += f"\n\n{marker}"
   def render(summary_text, tests_text):
@@ -76,10 +87,14 @@ def review_comment_body(outcome: dict, *, marker: str = "", event: str = "COMMEN
     if tests_text:
       parts += ["", f"**Verification:** {tests_text}"]
     return "\n".join(parts + ["", footer])
+  # When this render omits the marker (the preview), still reserve its room so a
+  # later marker-bearing post clips at the same point; a render that already
+  # carries the marker counts it in full and reserves nothing more.
+  reserve = 0 if marker else MARKER_RESERVE_UNITS
   body = render(summary, tests)
-  if _body_units(body) <= GITHUB_REVIEW_BODY_MAX:
+  if _body_units(body) + reserve <= GITHUB_REVIEW_BODY_MAX:
     return body
-  available = GITHUB_REVIEW_BODY_MAX - _body_units(render("", ""))
+  available = GITHUB_REVIEW_BODY_MAX - reserve - _body_units(render("", ""))
   if tests:
     available -= _body_units("\n\n**Verification:** ")
   # Checks keep at least a quarter of the room, the summary takes the rest.

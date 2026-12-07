@@ -8,7 +8,12 @@ import { providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.
 import ModelSheet from '../ui/ModelSheet.jsx'
 import { modelEfforts, validEffort } from '../ui/modelEfforts.js'
 
-export function UpdateAgentPicker({ onChoice }) {
+const START_AGENT = {
+  confirmLabel: 'Start update agent',
+  notice: 'Uses your latest chat agent. Completed jobs are kept in Archived.',
+}
+
+export function UpdateAgentPicker({ onChoice, confirmLabel = START_AGENT.confirmLabel, readyNotice = START_AGENT.notice }) {
   const registryQuery = modelQueries.registry.useQuery()
   const prefsQuery = modelQueries.prefs.useQuery()
   const statusQuery = authQueries.provider.statuses.useQuery()
@@ -46,7 +51,7 @@ export function UpdateAgentPicker({ onChoice }) {
   const loading = registryQuery.isPending || prefsQuery.isPending || prefsQuery.isFetching || statusQuery.isPending
   const notice = failed ? 'Could not load your agents. Close this picker and try again.'
     : loading ? 'Loading your agents…'
-      : 'Uses your latest chat agent. Completed jobs are kept in Archived.'
+      : readyNotice
   return <ModelSheet open collapsible showGroupHeadings={false} title="Update agent" groups={groups}
     provider={selected.provider} model={effectiveModel}
     configuredProviders={availability.configuredProviders}
@@ -58,31 +63,37 @@ export function UpdateAgentPicker({ onChoice }) {
       setDraft({ provider, model, effort: validEffort(nextEfforts,
         provider === selected.provider ? selected.effort : undefined) })
     }}
-    confirmLabel="Start update agent" confirmDisabled={!entry || failed || loading}
+    confirmLabel={confirmLabel} confirmDisabled={!entry || failed || loading}
     onConfirm={() => onChoice({ provider: selected.provider, model: effectiveModel,
       ...(efforts.length ? { effort: validEffort(efforts, selected.effort) } : {}) })} />
 }
 
 export default function useUpdateAgentChoice() {
-  const [open, setOpen] = useState(false)
+  // The open picker's wording: starting a job now, or saving one for later.
+  const [wording, setWording] = useState(null)
   const pending = useRef(null)
-  const chooseAgent = useCallback(() => {
+  const chooseAgent = useCallback((options = START_AGENT) => {
     if (pending.current) return pending.current.promise
     let resolve
     const promise = new Promise(done => { resolve = done })
     pending.current = { promise, resolve }
-    setOpen(true)
+    setWording(options)
     return promise
   }, [])
   const settle = useCallback(choice => {
     const request = pending.current
     pending.current = null
-    setOpen(false)
+    setWording(null)
     request?.resolve(choice)
   }, [])
   useEffect(() => () => {
     pending.current?.resolve(null)
     pending.current = null
   }, [])
-  return { chooseAgent, agentPicker: open ? <UpdateAgentPicker onChoice={settle} /> : null }
+  return {
+    chooseAgent,
+    agentPicker: wording
+      ? <UpdateAgentPicker onChoice={settle} confirmLabel={wording.confirmLabel} readyNotice={wording.notice} />
+      : null,
+  }
 }

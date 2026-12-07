@@ -896,6 +896,15 @@ export async function probeDeletion(path) {
   }
 }
 
+/** The API path of one chat, with its id kept to a single path segment.
+ * Chat ids reach the shell from links, app frames and restored storage; a raw
+ * `../` id would otherwise climb to another authenticated /api route. Build
+ * every `/chats/<id>` request with this (or `encodeURIComponent`); the
+ * chat-path guard in internalNavigation.test.js refuses raw interpolation. */
+export function chatPath(chatId, suffix = '') {
+  return `/chats/${encodeURIComponent(chatId)}${suffix}`
+}
+
 export const api = {
   // Public build identity. Used by Settings to show the served platform build
   // and frontend bundle identity.
@@ -1027,6 +1036,17 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/runtime`,
       options,
     ),
+    // Answer some of the chat's open owner requests:
+    // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
+    ownerAnswers: (chatId, body) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/answers`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+    // Restart now on one restart request, at the revision shown.
+    ownerRestart: (chatId, requestId, revision) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,
+      { method: 'POST', body: JSON.stringify({ revision }) },
+    ),
     activity: (chatId, { before, limit = 50, ...options } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/activity?${new URLSearchParams({ limit, ...(before ? { before } : {}) })}`,
       options,
@@ -1072,7 +1092,7 @@ export const api = {
       if (anchor) params.set('anchor', String(anchor))
       const query = params.toString()
       return apiFetch(
-        `/chats/${chatId}${query ? `?${query}` : ''}`,
+        chatPath(chatId, query ? `?${query}` : ''),
         { signal, timeoutMs },
       )
     },
@@ -1086,12 +1106,12 @@ export const api = {
         { signal },
       )
     },
-    update: (chatId, payload) => listAffectingMutation('chats', `/chats/${chatId}`, {
+    update: (chatId, payload) => listAffectingMutation('chats', chatPath(chatId), {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
     setPinned: (chatId, pinned, options) => pinnedResourceMutation(
-      'chats', `/chats/${chatId}`, pinned, options,
+      'chats', chatPath(chatId), pinned, options,
     ),
     markFailureSeen: (chatId, activityVersion) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/failure-activity/seen`,
@@ -1113,10 +1133,10 @@ export const api = {
       'chats', `/chats/${encodeURIComponent(chatId)}/unarchive`, { method: 'POST' },
     ),
     remove: (chatId) => listAffectingMutation(
-      'chats', `/chats/${chatId}`, { method: 'DELETE' },
+      'chats', chatPath(chatId), { method: 'DELETE' },
     ),
     recover: (chatId, payload) => listAffectingMutation(
-      'chats', `/chats/${chatId}/recover`, {
+      'chats', chatPath(chatId, '/recover'), {
         method: 'POST',
         body: payload ? JSON.stringify(payload) : undefined,
       },
@@ -1142,9 +1162,46 @@ export const api = {
       `/secure-inputs/${encodeURIComponent(chatId)}/${encodeURIComponent(requestId)}/submit`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
-    cancel: (chatId, requestId) => apiFetch(
+    // A request names the revision the owner was shown (`{ request_revision }`),
+    // so a stale tab cancels nothing.
+    cancel: (chatId, requestId, shown = {}) => apiFetch(
       `/secure-inputs/${encodeURIComponent(chatId)}/${encodeURIComponent(requestId)}/cancel`,
-      { method: 'POST', body: JSON.stringify({}) },
+      { method: 'POST', body: JSON.stringify(shown) },
+    ),
+  },
+  // Settings › Keys. Only reveal (the owner's Show) ever returns a value.
+  keys: {
+    list: (options = {}) => apiFetch('/keys', options),
+    put: (name, body) => apiFetch(`/keys/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+    revoke: (name) => apiFetch(`/keys/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+    reveal: (name, part) => apiFetch(`/keys/${encodeURIComponent(name)}/value${part && part !== 'value' ? `?part=${encodeURIComponent(part)}` : ''}`),
+    // Sends one request with the key added by the vault (`host/path?query`).
+    use: (name, destination, init = {}) => apiFetch(`/keys/use/${encodeURIComponent(name)}/${destination}`, init),
+    approve: (requestId, body = {}) => apiFetch(`/keys/requests/${encodeURIComponent(requestId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+    // The ticket names the exact request the owner saw, so a card left open
+    // never answers a newer request that reuses the same id.
+    deny: (requestId, ticket) => apiFetch(`/keys/requests/${encodeURIComponent(requestId)}/deny`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(ticket ? { ticket } : {}),
+    }),
+    forgetRequest: (requestId) => apiFetch(`/keys/requests/${encodeURIComponent(requestId)}`, { method: 'DELETE' }),
+    // The vault password: typed only here, in the owner's own session.
+    setPassword: (body) => apiFetch('/keys/lock/password', { method: 'PUT', body: JSON.stringify(body) }),
+    checkPassword: (password) => apiFetch('/keys/lock/check', { method: 'POST', body: JSON.stringify({ password }) }),
+    unlock: (name, password, forGood = false) => apiFetch(`/keys/${encodeURIComponent(name)}/unlock`, {
+      method: 'POST',
+      body: JSON.stringify({ password, ...(forGood ? { for_good: true } : {}) }),
+    }),
+    relock: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/relock`, { method: 'POST' }),
+    usage: (name, limit = 8) => apiFetch(
+      `/keys/usage?${new URLSearchParams({ key: name, limit: String(limit) })}`,
     ),
   },
   apps: {
@@ -1331,6 +1388,22 @@ export const api = {
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),
+    // A member's own assistant chats (routes/project_guest_chats).
+    guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
+    startGuestChat: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+      method: 'POST',
+    }),
+    updateGuestChat: (projectId, chatId, patch) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    ),
+    deleteGuestChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
+      { method: 'DELETE' },
+    ),
+    trust: (projectId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/trust`, { method: 'POST' },
+    ),
     heartbeat: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/presence`, { method: 'POST' },
     ),
@@ -1342,6 +1415,37 @@ export const api = {
     revokeInvite: (projectId, inviteId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/invites/${encodeURIComponent(inviteId)}`,
       { method: 'DELETE' },
+    ),
+    // Invitations by Möbius @handle: sent to, and received from, other Möbius.
+    sendHandleInvite: (payload) => apiFetch('/project-invites/send', {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+    receivedInvites: () => apiFetch('/project-invites'),
+    acceptReceivedInvite: (inviteId) => apiFetch(
+      `/project-invites/${encodeURIComponent(inviteId)}/accept`, { method: 'POST' },
+    ),
+    openReceivedProject: (inviteId) => apiFetch(
+      `/project-invites/${encodeURIComponent(inviteId)}/open`, { method: 'POST' },
+    ),
+    // A live copy of a project shared with this Möbius by @handle.
+    liveCopy: (projectId) => apiFetch(`/live-copies/${encodeURIComponent(projectId)}`),
+    syncLiveCopy: (projectId) => apiFetch(
+      `/live-copies/${encodeURIComponent(projectId)}/sync`, { method: 'POST' },
+    ),
+    // Notes about this person's edits that a newer clashing edit replaced.
+    clashes: (projectId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/clashes`, { signal },
+    ),
+    answerClash: (projectId, clashId, action) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/clashes/${encodeURIComponent(clashId)}`, {
+        method: 'POST', body: JSON.stringify({ action }),
+      },
+    ),
+    declineReceivedInvite: (inviteId) => apiFetch(
+      `/project-invites/${encodeURIComponent(inviteId)}/decline`, { method: 'POST' },
+    ),
+    removeReceivedInvite: (inviteId) => apiFetch(
+      `/project-invites/${encodeURIComponent(inviteId)}`, { method: 'DELETE' },
     ),
     updateMember: (projectId, memberId, payload) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}`,
@@ -1415,10 +1519,15 @@ export const api = {
         method: 'POST', body: JSON.stringify({ expected_head: expectedHead || null }),
       },
     ),
-    pushRemote: (projectId, expectedHead) => apiFetch(
+    pushRemote: (projectId, expectedHead, expectedPushBranch, expectedRepository) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/push`, {
         method: 'POST',
-        body: JSON.stringify({ expected_head: expectedHead || null, confirmed: true }),
+        body: JSON.stringify({
+          expected_head: expectedHead || null,
+          expected_push_branch: expectedPushBranch || null,
+          expected_repository: expectedRepository || null,
+          confirmed: true,
+        }),
       },
     ),
     readFile: (projectId, path, { download = false, signal } = {}) => apiFetch(
@@ -1582,6 +1691,24 @@ export const api = {
       ...options, method: 'POST', body: JSON.stringify({ attempt_id: attemptId }),
     }),
     disconnect: (options = {}) => apiFetch('/github/connect', { ...options, method: 'DELETE' }),
+  },
+  // The sign-in behind a connection's permission card (Allow opens it).
+  connectorConfirmations: {
+    signIn: (id, options = {}) => apiFetch(`/connector-confirmations/sign-in/${encodeURIComponent(id)}`, {
+      ...options, method: 'POST',
+    }),
+    // The sign-in window closed: the waiting call stops waiting for it.
+    signInClosed: (id, options = {}) => apiFetch(`/connector-confirmations/sign-in/${encodeURIComponent(id)}/closed`, {
+      ...options, method: 'POST',
+    }),
+  },
+  // Settings › Google: Gmail, Calendar and Drive through the owner's personal-mode client.
+  googleConnection: {
+    status: (options = {}) => apiFetch('/google-connection', options),
+    connect: (choice, options = {}) => apiFetch('/google-connection', {
+      ...options, method: 'POST', body: JSON.stringify(choice),
+    }),
+    disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
   },
   settings: {
     get: () => apiFetch('/settings'),
@@ -1820,6 +1947,17 @@ export const api = {
       ...(body ? { body: JSON.stringify(body) } : {}),
     }),
     restart: () => apiFetch('/platform/restart', { method: 'POST' }),
+    // The owner's automatic update schedule, its next and last run.
+    autoUpdate: () => apiFetch('/platform/auto-update'),
+    saveAutoUpdate: (schedule) => apiFetch('/platform/auto-update', {
+      method: 'PUT',
+      body: JSON.stringify(schedule),
+    }),
+    launcherSide: () => apiFetch('/platform/launcher-side'),
+    chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
+      method: 'POST',
+      body: JSON.stringify({ side }),
+    }),
   },
   push: {
     vapidKey: () => apiFetch('/push/vapid-key'),
@@ -1843,21 +1981,6 @@ export const api = {
         // Sign-out reloads the page right after; let the request finish.
         keepalive: true,
       }),
-    },
-    // Outside channels (Slack, Discord, ntfy, webhooks) that get a copy of
-    // notifications. The link goes in once and is never read back.
-    channels: {
-      list: () => apiFetch('/push/channels'),
-      add: (payload) => apiFetch('/push/channels', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }),
-      update: (id, payload) => apiFetch(`/push/channels/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      }),
-      remove: (id) => apiFetch(`/push/channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-      test: (id) => apiFetch(`/push/channels/${encodeURIComponent(id)}/test`, { method: 'POST' }),
     },
   },
 }

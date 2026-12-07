@@ -1,18 +1,12 @@
 /**
  * Mobile submit keyboard policy.
  *
- * A normal send starts a turn, so dismissing the keyboard gives the reply the
- * viewport. A queue-only send is different: the owner is still composing
- * follow-ups, so keep the textarea focused. An explicit direct-steer submit
- * carries the same dismiss intent as tapping either fast-forward control.
+ * Sending or queueing a normal message keeps the editor ready for follow-ups.
+ * A direct steer carries the same dismiss intent as the fast-forward controls.
  */
 export function shouldDismissComposerKeyboardOnSubmit({
   isTouchPrimary = false,
-  queuesBehindActiveTurn = false,
   directSteer = false,
 } = {}) {
-  return !!(
-    isTouchPrimary
-    && (!queuesBehindActiveTurn || directSteer)
-  )
+  return isTouchPrimary && directSteer
 }

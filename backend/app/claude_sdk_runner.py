@@ -6,11 +6,12 @@ same event shapes the rest of the backend already understands.
 
 Design choices:
 
-- Owner questions use the provider-neutral Möbius `request_question` control:
-  it saves a durable terminal card and starts exactly one continuation when
-  answered. Claude's native `AskUserQuestion` / `request_user_input` tools are
-  excluded on new and resumed turns so a visually identical, process-bound
-  wait cannot bypass that lifecycle.
+- Owner questions use the provider-neutral Möbius `owner_input` control: the
+  request is recorded without ending the turn, shown on a durable card when
+  the turn ends, and its answer starts exactly one continuation. Claude's
+  native `AskUserQuestion` / `request_user_input` tools are excluded on new and
+  resumed turns so a visually identical, process-bound wait cannot bypass that
+  lifecycle.
 - `ClaudeSDKClient` is used instead of one-shot `query()` because
   Möbius needs the bidirectional control surface: explicit `connect()`,
   `query()`, streaming `receive_response()`, and external
@@ -82,23 +83,22 @@ from claude_agent_sdk.types import (
   UserMessage,
 )
 
-from app import activity, generated_files, settled, tracing
+from app import activity, answer_check, generated_files, settled, tracing
 from app.memory_observability import cgroup_oom_kill_count, process_was_oom_killed
 from app.claude_events import (
   NativeContinuationTracker,
   _clip_task_text,
   dispatch_sdk_message,
+  is_provider_response,
   is_root_conversation_message,
 )
 from app.claude_sdk_contract import transport_process_pid
 from app.owner_card_receipts import turn_end_receipt_id
 from app.platform_tools import (
-  APPROVAL_TOOL_NAME,
   ASK_PARENT_TOOL_NAME,
   CONTROL_SERVER_NAME,
-  QUESTION_TOOL_NAME,
-  RESTART_TOOL_NAME,
-  SECRET_TOOL_NAME,
+  DELETION_CONFIRMATION_TOOL_NAME,
+  KEY_TOOL_NAME,
 )
 from app.process_groups import (
   isolated_process_group_id,
@@ -108,6 +108,7 @@ from app.process_groups import (
 )
 from app.runner_registry import RunnerKind, registry
 from app.runtime_types import RunnerResult, prompt_not_sent_result
+from app.viewed_images import chat_media_dir
 
 log = logging.getLogger(__name__)
 
@@ -226,8 +227,8 @@ _CLAUDE_NATIVE_SCHEDULING_TOOLS = (
   "CronCreate",
 )
 # Owner input also has one platform-owned lifecycle. These native tools wait
-# inside a provider process, while Möbius's request_question card is durable
-# across turn settlement and restart.
+# inside a provider process, while Möbius's owner_input requests and their
+# cards are durable across turn settlement and restart.
 _CLAUDE_NATIVE_OWNER_INPUT_TOOLS = (
   "AskUserQuestion",
   "request_user_input",
@@ -253,19 +254,28 @@ _CLAUDE_BUILTIN_HELPER_TOOLS = (
   "Agent",
   "Task",
 )
-# The tools through which a turn can save an owner-input card: the platform's
-# card tools, plus Bash for the `mobius_control_mcp.py call` / `secure-input`
-# command-line fallbacks, which print the same receipt. Naming them keeps the card-end
-# hook from cutting on an unrelated tool that merely echoes receipt-shaped JSON
-# — notably a Task result quoting a child agent's card.
+# The tools whose result can end a turn: a helper's recorded question
+# (`ask_parent`) and the key vault's saved `request_key` card, plus Bash for
+# the `mobius_control_mcp.py call ask_parent` and `call request_key`
+# command-line fallbacks, which print the same receipts. Owner-input requests
+# never end a turn (they are shown when it ends by itself); the key card is
+# the one owner card that does. Naming the tools
+# keeps the hook from cutting on an unrelated tool that merely echoes
+# receipt-shaped JSON — notably a Task result quoting a child agent's receipt.
 _CLAUDE_TURN_END_TOOLS = (
-  f"mcp__{CONTROL_SERVER_NAME}__{APPROVAL_TOOL_NAME}",
   f"mcp__{CONTROL_SERVER_NAME}__{ASK_PARENT_TOOL_NAME}",
-  f"mcp__{CONTROL_SERVER_NAME}__{QUESTION_TOOL_NAME}",
-  f"mcp__{CONTROL_SERVER_NAME}__{RESTART_TOOL_NAME}",
-  f"mcp__{CONTROL_SERVER_NAME}__{SECRET_TOOL_NAME}",
+  f"mcp__{CONTROL_SERVER_NAME}__{KEY_TOOL_NAME}",
   "Bash",
 )
+# The one owner card saved mid-turn, so the visible-answer check runs just
+# before it is saved (see `answer_check.reason`); owner-input requests are
+# shown after the end-of-turn check. Not every key request ends the turn: it
+# often answers at once without a card, and the turn goes on, so a hold before
+# it is forgotten once the request returns and the end-of-turn check still
+# sees what the hold covered. It is also kept out of the after-step note.
+# The CLI reads a hook matcher of only letters, digits, `_` and `|` as a list
+# of exact tool names, so only this call pays the PreToolUse round trip.
+_ANSWER_CHECK_KEY_TOOL = f"mcp__{CONTROL_SERVER_NAME}__{KEY_TOOL_NAME}"
 
 
 def _system_prompt_with_register(skill_text: str) -> str:
@@ -532,9 +542,10 @@ class ActiveClaudeClient:
 
   def __init__(
     self, client: ClaudeSDKClient, chat_id: str, run_marker: str | None = None,
-    *, sink=None, run_generation: int | None = None,
+    *, sink=None, run_generation: int | None = None, model: str | None = None,
   ):
     self.chat_id = chat_id
+    self.model = model
     self.kind = RunnerKind.CLAUDE_SDK
     self._client = client
     self._sink = sink
@@ -755,18 +766,21 @@ class ActiveClaudeClient:
     return True
 
   def claim_owner_card_end(self) -> bool:
-    """Own this turn's end at the saved owner card, cutting no generation yet.
+    """Own this turn's end at a turn-ending result, cutting no generation yet.
 
-    A saved question / approval / secure-input card is the terminal action of
-    the turn: the owner's answer resumes the chat in a LATER turn, so nothing
-    said after the card could be delivered. The PostToolUse card-end hook calls
-    this while the card's tool result is still inside the CLI, then refuses to
-    continue the agent loop — so the next model request is never made and there
-    is no post-card generation to interrupt.
+    A helper's recorded question to its parent (`ask_parent`) or a saved key
+    card (`request_key`) is the terminal action of the turn: the answer
+    resumes the chat in a LATER turn, so nothing said after it could be
+    delivered. (Owner-input requests never end a turn; their cards are shown
+    after the turn ends by itself.) The
+    PostToolUse turn-end hook calls this while the receipt is still inside the
+    CLI, then refuses to continue the agent loop — so the next model request
+    is never made and there is no post-receipt generation to interrupt.
 
     Tagged `card` so the terminal branch classifies the result as a clean
-    completion, not a resumable "Paused" note; the chat's durable pending-question marker already owns
-    resumption. Returns False when Stop or another card already owns the cut.
+    completion, not a resumable "Paused" note; the recorded helper question
+    or the key card already owns resumption. Returns False when Stop or
+    another receipt already owns the cut.
     """
     if self._finished.done():
       return False
@@ -829,9 +843,10 @@ class ActiveClaudeClient:
   def turn_cut_owned(self) -> bool:
     """Whether Möbius — not the provider — ended this turn deliberately.
 
-    True for a Stop and a saved owner card, so the terminal branch
-    can tell our own ending apart from a provider abort. A card end normally
-    cuts through the PostToolUse hook rather than `client.interrupt()`.
+    True for a Stop and a turn-ending receipt (a recorded helper question or
+    a saved key card), so the terminal branch can tell our own ending apart
+    from a provider abort. A receipt end cuts through the PostToolUse hook
+    rather than `client.interrupt()`.
     """
     return self._interrupt_owner is not None
 
@@ -844,7 +859,7 @@ class ActiveClaudeClient:
 
   @property
   def owner_card_end(self) -> bool:
-    """Whether a continuation owner-input card ended this turn."""
+    """Whether a turn-ending receipt (a helper question or key card) ended this turn."""
     return self._interrupt_owner == "card"
 
   async def stop(self, timeout: float = 2.0) -> bool:
@@ -1137,60 +1152,6 @@ def _precompact_log_trigger(hook_input: object) -> str | None:
   return None
 
 
-# The owner reads only a turn's text blocks; thinking is folded away. A turn
-# that ends with a short visible reply after long reasoning is the shape in
-# which the agent composed its answer in thinking and closed with a line such
-# as "Nothing has been changed." — the owner then sees no answer at all. The
-# shape is rare (under 1% of stored replies on one instance), so the check
-# below rarely costs an extra model call, and the agent itself judges whether
-# its reply is complete.
-_ANSWER_CHECK_VISIBLE_MAX_CHARS = 400
-_ANSWER_CHECK_THINKING_MIN_CHARS = 600
-_ANSWER_CHECK_REASON = (
-  "Möbius end-of-turn check. The owner sees only your visible reply; your "
-  "thinking is hidden from them. This turn's reasoning is long but its "
-  "visible reply is short, so your answer may exist only in your thinking. "
-  "Re-read the owner's latest message. If your visible reply does not "
-  "already answer it or report the result, write that answer now as visible "
-  "text, without mentioning this check. If it already does, end your turn "
-  "without writing anything more."
-)
-
-
-def _answer_may_be_only_in_thinking(
-  blocks: object, last_assistant_message: object = None,
-) -> bool:
-  """Whether this reply's reasoning dwarfs what the owner can actually read.
-
-  ``blocks`` is the sink's current assistant segment. The Stop hook can run
-  before the stream reader has dispatched the final text, so the CLI's own
-  ``last_assistant_message`` is counted when the blocks do not contain it yet.
-  """
-  if not isinstance(blocks, list):
-    return False
-  visible = "".join(
-    block["content"] for block in blocks
-    if isinstance(block, dict) and block.get("type") == "text"
-    and isinstance(block.get("content"), str)
-  )
-  visible_chars = len(visible.strip())
-  if isinstance(last_assistant_message, str):
-    tail = last_assistant_message.strip()
-    if tail and tail not in visible:
-      visible_chars += len(tail)
-  if visible_chars >= _ANSWER_CHECK_VISIBLE_MAX_CHARS:
-    return False
-  longest_thinking = max(
-    (
-      len(block["content"].strip()) for block in blocks
-      if isinstance(block, dict) and block.get("type") == "thinking"
-      and isinstance(block.get("content"), str)
-    ),
-    default=0,
-  )
-  return longest_thinking >= _ANSWER_CHECK_THINKING_MIN_CHARS
-
-
 async def run_claude_sdk_turn(
   *,
   user_message: str,
@@ -1206,9 +1167,10 @@ async def run_claude_sdk_turn(
   connector_plan=None,
   coordination_enabled: bool = True,
   provider_id: str = "claude",
-  goal_brief_refresh=None,
+  compaction_refresh=None,
   fork_from: dict | None = None,
   run_generation: int | None = None,
+  app_room=None,
 ) -> RunnerResult:
   """Runs one Claude SDK turn and translates SDK messages to Möbius events.
 
@@ -1235,12 +1197,15 @@ async def run_claude_sdk_turn(
       load, regardless of this flag.
     connector_plan: Detached owner-managed MCP configuration built before the
       request session was released. It is plain data and never queries SQLite.
+    app_room: The ``agent_roles.Room`` a confined app agent runs in, or None.
 
   Returns:
     A dict containing the resulting session ID, final cost, and error.
   """
   current_session_id = session_id
   cost_usd: float | None = None
+  # Whether any frame of this attempt was remote model output (RunnerResult).
+  provider_responded = False
   # The handle for the client currently streaming this turn. Declared in the
   # turn scope because the hooks below are built before `_run_once` constructs
   # it, and the card-end hook must reach the live handle to own the turn's end.
@@ -1276,7 +1241,7 @@ async def run_claude_sdk_turn(
       )
     if tool_name in _CLAUDE_NATIVE_OWNER_INPUT_TOOLS:
       return PermissionResultDeny(
-        message="Use a Möbius saved owner-input card instead."
+        message="Use the Möbius owner_input tool instead."
       )
     if run_policy is not None:
       top_level_controls = {
@@ -1312,8 +1277,8 @@ async def run_claude_sdk_turn(
   ) -> dict[str, Any]:
     del tool_use_id, context
     trigger = _precompact_log_trigger(hook_input)
-    if goal_brief_refresh is not None:
-      goal_brief_refresh.mark_compacted()
+    if compaction_refresh is not None:
+      compaction_refresh.mark_compacted()
     log.info(
       "Claude context compacted for chat %s (trigger=%s)",
       chat_id, trigger,
@@ -1356,32 +1321,96 @@ async def run_claude_sdk_turn(
       },
     }
 
-  async def goal_brief_after_compaction_hook(
+  # In a shared project's agent workspace, publishes what the tool changed
+  # and tells the agent which files others changed since its last tool call,
+  # so its next step reads them again instead of working from what it read
+  # before (agent_workspaces.step_note).
+  async def project_changes_hook(
     hook_input: dict[str, Any],
     tool_use_id: str | None,
     context: dict[str, Any],
   ) -> dict[str, Any]:
     del tool_use_id, context
-    if goal_brief_refresh is None or hook_input.get("agent_id"):
+    if hook_input.get("agent_id"):
       return {"continue_": True}
-    brief = await goal_brief_refresh.take()
-    if not brief:
+    from app import agent_workspaces
+    if agent_workspaces.active(chat_id) is None:
+      return {"continue_": True}
+    try:
+      # Reading a file, or editing it in place, works on what it holds now:
+      # the next write of it is not from an older version it remembered.
+      tool, given = hook_input.get("tool_name"), hook_input.get("tool_input") or {}
+      if tool in ("Read", "Edit", "MultiEdit", "NotebookEdit") and isinstance(given, dict):
+        path = given.get("file_path") or given.get("notebook_path")
+        if isinstance(path, str):
+          await asyncio.to_thread(agent_workspaces.note_read, chat_id, path)
+      note = await agent_workspaces.step_note(chat_id)
+    except Exception:
+      log.warning("project changes note failed for chat %s", chat_id, exc_info=True)
+      note = None
+    if not note:
       return {"continue_": True}
     return {"continue_": True, "hookSpecificOutput": {
-      "hookEventName": "PostToolUse", "additionalContext": brief,
+      "hookEventName": "PostToolUse", "additionalContext": note,
+    }}
+
+  async def context_after_compaction_hook(
+    hook_input: dict[str, Any],
+    tool_use_id: str | None,
+    context: dict[str, Any],
+  ) -> dict[str, Any]:
+    del tool_use_id, context
+    if compaction_refresh is None or hook_input.get("agent_id"):
+      return {"continue_": True}
+    restored = await compaction_refresh.take()
+    if not restored:
+      return {"continue_": True}
+    return {"continue_": True, "hookSpecificOutput": {
+      "hookEventName": "PostToolUse", "additionalContext": restored,
+    }}
+
+  # The bundled CLI runs SessionStart hooks with source "compact" inside its
+  # compaction, for automatic, reactive and manual compaction of the root
+  # agent (never a subagent's), and adds their additionalContext to the
+  # messages the compacted turn continues from, so the very next model
+  # request carries it. The Python SDK's HookEvent type does not list
+  # SessionStart, but the CLI accepts the callback (verified against SDK
+  # 0.2.181 / CLI 2.1.323 with a mock API: PreCompact, then this callback,
+  # then the continuation request carrying its text). PostToolUse above stays
+  # as the fallback; the refresher delivers once either way. The CLI spills
+  # additionalContext over about 10,000 characters to a file and shows a 2 KB
+  # preview, which is why the restored text leads with where each part is
+  # read whole.
+  async def context_after_compaction_session_start_hook(
+    hook_input: dict[str, Any],
+    tool_use_id: str | None,
+    context: dict[str, Any],
+  ) -> dict[str, Any]:
+    del tool_use_id, context
+    if (compaction_refresh is None or hook_input.get("source") != "compact"
+        or hook_input.get("agent_id")):
+      return {"continue_": True}
+    # Its arrival is itself the compaction signal, as with Codex's hook.
+    compaction_refresh.mark_compacted()
+    restored = await compaction_refresh.take()
+    if not restored:
+      return {"continue_": True}
+    return {"continue_": True, "hookSpecificOutput": {
+      "hookEventName": "SessionStart", "additionalContext": restored,
     }}
 
   # Fires after every root-agent tool result and ENDS THE TURN when that result
-  # is this turn's saved owner card. `continue_: False` refuses the next model
-  # request while the receipt is still inside the CLI, so the response is cut at
-  # the card and no post-card text can be generated — instead of racing an
-  # interrupt against generation the receipt already started. Möbius never
+  # is this turn's turn-ending receipt (a helper's ask_parent or a key card).
+  # `continue_: False` refuses the next model request while the receipt is
+  # still inside the CLI, so the response is cut at the receipt and no text
+  # after it can be generated — instead of racing an interrupt against
+  # generation the receipt already started. Möbius never
   # filters what a provider does emit; this removes the cause, not the evidence.
   #
   # Observed terminal for the cut (SDK 0.2.153): subtype "success",
   # is_error False, stop_reason "tool_use", terminal_reason "hook_stopped",
   # result "". The `stopReason` string is not rendered anywhere and the session
-  # stays resumable, which is how the owner's answer continues the chat.
+  # stays resumable, which is how the answer continues the chat.
   async def turn_end_hook(
     hook_input: dict[str, Any],
     tool_use_id: str | None,
@@ -1398,8 +1427,8 @@ async def run_claude_sdk_turn(
     receipt_id = turn_end_receipt_id(hook_input.get("tool_response"))
     if receipt_id is None:
       return {"continue_": True}
-    # Only the card this turn actually saved ends this turn: a tool that merely
-    # printed an old receipt has no matching continuation block here.
+    # Only a receipt this turn actually recorded ends this turn: a tool that
+    # merely printed an old one is unknown to the sink.
     ends_turn = getattr(bc, "ends_turn", None)
     if not callable(ends_turn) or not ends_turn(receipt_id):
       return {"continue_": True}
@@ -1412,7 +1441,7 @@ async def run_claude_sdk_turn(
     )
     return {
       "continue_": False,
-      "stopReason": "Saved owner card ends the turn.",
+      "stopReason": "Recorded question or key card ends the turn.",
     }
 
   # Per-chat model/effort overrides flow in via `agent_settings`
@@ -1446,45 +1475,167 @@ async def run_claude_sdk_turn(
     raise ValueError(
       f"Selected model {_model!r} does not belong to provider {provider_id!r}."
     )
-  # Fires when the root agent is about to end its turn. At most once per turn,
-  # when the visible reply is short beside long reasoning, it returns the turn
-  # to the agent with `_ANSWER_CHECK_REASON` so an answer composed only in
-  # thinking gets written where the owner can read it. A Stop or a saved owner
-  # card owns the turn's end, so neither is ever reopened here.
-  answer_check_sent = False
+  # The visible-answer check (see `answer_check.reason`) runs at each
+  # hand-back: just before the root agent saves a key card (`request_key`,
+  # the one owner card saved mid-turn), and when it ends its turn (owner-input
+  # requests are shown only after this end-of-turn check). Before a card it
+  # declines that one tool call, so the agent can add what is missing and
+  # call the card again; at the end it returns the turn. After it speaks, it considers only blocks that arrived since (plus
+  # all visible text), so an unchanged retry or continuation passes and a
+  # second miss is caught, before a card or at the end, up to
+  # answer_check.MAX_REMINDERS per turn. That cap, not the CLI's
+  # `stop_hook_active`, bounds how often a Stop is returned. A steer starts a
+  # fresh block list, which the identity check below treats as new. A Stop or
+  # a saved key card owns the turn's end, so neither is reopened.
+  answer_check_reminders = 0
+  # (block list, blocks covered by the last reminder, thinking covered by any
+  # check that spoke). The after-step note shares the thinking pointer, so one
+  # swallowed draft is pointed out once, after a step or at the end.
+  answer_check_reviewed: tuple[object, int, int] = (None, 0, 0)
+  # What a hold before a key request replaced (its block list, the blocks
+  # reviewed in it before, and the reminder count), restored when it returns.
+  answer_check_before_key_hold: tuple[object, int, int] | None = None
+  answer_check_media_dir = os.path.normpath(
+    str(chat_media_dir(get_settings().data_dir, chat_id))
+  )
+
+  def _answer_check_pointers(blocks: object) -> tuple[int, int]:
+    reviewed_list, reviewed_through, thinking_through = answer_check_reviewed
+    return (reviewed_through, thinking_through) if blocks is reviewed_list else (0, 0)
+
+  def _answer_check_evidence() -> object:
+    """This segment's blocks as a check should see them after earlier ones spoke."""
+    blocks = getattr(bc, "assistant_blocks", None)
+    return answer_check.unreviewed_evidence(blocks, *_answer_check_pointers(blocks))
+
+  def _answer_check_spoke(*, reminder: bool) -> None:
+    nonlocal answer_check_reviewed
+    blocks = getattr(bc, "assistant_blocks", None)
+    end = len(blocks) if isinstance(blocks, list) else 0
+    reviewed_through = end if reminder else _answer_check_pointers(blocks)[0]
+    answer_check_reviewed = (blocks, reviewed_through, end)
+
+  def _answer_check_forget_key_hold() -> None:
+    """Undo a key request's hold so later checks see what it covered."""
+    nonlocal answer_check_reviewed, answer_check_reminders, answer_check_before_key_hold
+    if answer_check_before_key_hold is None:
+      return
+    held_blocks, held_through, held_reminders = answer_check_before_key_hold
+    answer_check_before_key_hold = None
+    blocks, _, thinking_through = answer_check_reviewed
+    if blocks is held_blocks:
+      # The thinking pointer stays: a draft already pointed out is not raised again.
+      answer_check_reviewed = (blocks, held_through, thinking_through)
+    answer_check_reminders = held_reminders
+
+  def _answer_check_since_last_reminder(
+    *, key_request: bool = False, last_assistant_message: object = None,
+  ) -> str | None:
+    nonlocal answer_check_reminders, answer_check_before_key_hold
+    if (
+      answer_check_reminders >= answer_check.MAX_REMINDERS
+      or active_client is None
+      or not active_client.accepts_native_prompt
+    ):
+      return None
+    reason = answer_check.reason(
+      _answer_check_evidence(),
+      chat_id=chat_id,
+      media_dir=answer_check_media_dir,
+      key_request=key_request,
+      reminded=answer_check_reminders > 0,
+      last_assistant_message=last_assistant_message,
+    )
+    if reason is None:
+      return None
+    if key_request and answer_check_before_key_hold is None:
+      blocks = getattr(bc, "assistant_blocks", None)
+      answer_check_before_key_hold = (
+        blocks, _answer_check_pointers(blocks)[0], answer_check_reminders,
+      )
+    answer_check_reminders += 1
+    _answer_check_spoke(reminder=True)
+    log.info(
+      "Claude visible-answer check spoke chat_id=%s key_request=%s reminder=%d",
+      chat_id, key_request, answer_check_reminders,
+    )
+    return reason
 
   async def visible_answer_hook(
     hook_input: dict[str, Any],
     tool_use_id: str | None,
     context: dict[str, Any],
   ) -> dict[str, Any]:
-    nonlocal answer_check_sent
     del tool_use_id, context
+    reason = _answer_check_since_last_reminder(
+      last_assistant_message=hook_input.get("last_assistant_message"),
+    )
+    if reason is None:
+      return {"continue_": True}
+    return {"decision": "block", "reason": reason}
+
+  async def visible_answer_before_key_request_hook(
+    hook_input: dict[str, Any],
+    tool_use_id: str | None,
+    context: dict[str, Any],
+  ) -> dict[str, Any]:
+    del tool_use_id, context
+    # Registered for _ANSWER_CHECK_KEY_TOOL only. A delegated child's card
+    # goes to its parent agent, not the owner.
+    if hook_input.get("agent_id"):
+      return {"continue_": True}
+    # A successful save publishes this closing message with its card. Count
+    # it as pending visible text, without publishing it before the save.
+    tool_input = hook_input.get("tool_input")
+    message = tool_input.get("message") if isinstance(tool_input, dict) else None
+    reason = _answer_check_since_last_reminder(
+      key_request=True, last_assistant_message=message,
+    )
+    if reason is None:
+      return {"continue_": True}
+    return {"continue_": True, "hookSpecificOutput": {
+      "hookEventName": "PreToolUse",
+      "permissionDecision": "deny",
+      "permissionDecisionReason": reason,
+    }}
+
+  # After each work step, words the model wrote as thinking just before it
+  # get a note that rides on the step's result instead of blocking it.
+  async def visible_answer_after_step_hook(
+    hook_input: dict[str, Any],
+    tool_use_id: str | None,
+    context: dict[str, Any],
+  ) -> dict[str, Any]:
+    del tool_use_id, context
+    if hook_input.get("tool_name") == _ANSWER_CHECK_KEY_TOOL and not hook_input.get("agent_id"):
+      # The request returned. A saved card has ended the turn, so nothing
+      # reads this; an answer given at once lets the turn go on.
+      _answer_check_forget_key_hold()
     if (
-      answer_check_sent
-      or hook_input.get("stop_hook_active")
+      hook_input.get("agent_id")
+      or hook_input.get("tool_name") == _ANSWER_CHECK_KEY_TOOL
       or active_client is None
       or not active_client.accepts_native_prompt
     ):
       return {"continue_": True}
-    if not _answer_may_be_only_in_thinking(
-      getattr(bc, "assistant_blocks", None),
-      hook_input.get("last_assistant_message"),
-    ):
+    note = answer_check.after_step_reason(_answer_check_evidence())
+    if note is None:
       return {"continue_": True}
-    answer_check_sent = True
-    log.info("Claude visible-answer check returned the turn chat_id=%s", chat_id)
-    return {"decision": "block", "reason": _ANSWER_CHECK_REASON}
+    _answer_check_spoke(reminder=False)
+    log.info("Claude visible-answer check spoke after a step chat_id=%s", chat_id)
+    return {"continue_": True, "hookSpecificOutput": {
+      "hookEventName": "PostToolUse", "additionalContext": note,
+    }}
 
   async def queued_prompt_hook(hook_input, tool_use_id, context):
-    """A queued prompt cannot start new work after Stop or a saved card."""
+    """A queued prompt cannot start new work after Stop or a turn-ending receipt."""
     del hook_input, tool_use_id, context
     if active_client is not None and not active_client.accepts_native_prompt:
       return {"continue_": False, "stopReason": "This Möbius turn has ended."}
     return {"continue_": True}
 
   async def _run_once() -> RunnerResult:
-    nonlocal current_session_id, cost_usd, active_client
+    nonlocal current_session_id, cost_usd, active_client, provider_responded
     # Most recent provider rate-limit reset time seen this attempt (from any
     # RateLimitEvent). Threaded into the terminal result so a 429/limit kill
     # can park until the STRUCTURED reset time rather than parsing the error
@@ -1515,6 +1666,7 @@ async def run_claude_sdk_turn(
         stderr_tail.append(line.rstrip("\n")[:500])
 
     options_kwargs = {
+      # A room reaches the chat's deliverables inbox too (Room.outbox).
       "system_prompt": (
         _system_prompt_with_register(skill_text).rstrip()
         + "\n\n" + generated_files.delivery_instruction(generated_dir) + "\n"
@@ -1552,23 +1704,35 @@ async def run_claude_sdk_turn(
       "cli_path": _claude_cli_path(),
       "stderr": _capture_stderr,
       "hooks": {
-        # The queued-prompt gate keeps Stop and a saved owner card final, so a
+        # The queued-prompt gate keeps Stop and a turn-ending receipt final, so a
         # hook that raises or returns no valid decision refuses the prompt
         # rather than letting it start new work.
-        # The PostToolUse, PreCompact and Stop hooks stay permissive: failing
-        # one closed would turn a completed tool (even the saved card itself)
-        # into an error result, inviting a duplicate.
+        # The PostToolUse, PreCompact, SessionStart and Stop hooks stay
+        # permissive: failing one closed would turn a completed tool (even
+        # the turn-ending receipt itself) into an error result, inviting a
+        # duplicate.
         "UserPromptSubmit": [HookMatcher(
           matcher=None, hooks=[queued_prompt_hook], on_failure="block",
         )],
+        "PreToolUse": [
+          HookMatcher(
+            matcher=_ANSWER_CHECK_KEY_TOOL,
+            hooks=[visible_answer_before_key_request_hook],
+          ),
+        ],
         "PostToolUse": [
           HookMatcher(matcher="WebSearch", hooks=[websearch_sources_hook]),
-          HookMatcher(matcher=None, hooks=[goal_brief_after_compaction_hook]),
+          HookMatcher(matcher=None, hooks=[context_after_compaction_hook]),
+          HookMatcher(matcher=None, hooks=[project_changes_hook]),
           HookMatcher(matcher=None, hooks=[turn_end_hook]),
+          HookMatcher(matcher=None, hooks=[visible_answer_after_step_hook]),
         ],
         "PreCompact": [
           HookMatcher(matcher=None, hooks=[precompact_hook]),
         ],
+        "SessionStart": [HookMatcher(
+          matcher=None, hooks=[context_after_compaction_session_start_hook],
+        )],
         "Stop": [HookMatcher(matcher=None, hooks=[visible_answer_hook])],
       },
     }
@@ -1582,7 +1746,15 @@ async def run_claude_sdk_turn(
         "permission_mode": "acceptEdits",
         })
       options_kwargs.update(restricted_options)
-    if skills_enabled:
+    if app_room is not None:
+      # The room limits a confined agent, and Möbius serves its web: Claude's
+      # own page fetch runs inside the room, which has no internet.
+      options_kwargs["setting_sources"] = None
+      options_kwargs["cli_path"] = app_room.claude_launcher(_CLAUDE_CLI)
+      options_kwargs["disallowed_tools"] += [
+        "WebFetch", *(() if app_room.web else ("WebSearch",)),
+      ]
+    elif skills_enabled:
       options_kwargs["skills"] = "all"
     if _model:
       options_kwargs["model"] = _model
@@ -1625,16 +1797,24 @@ async def run_claude_sdk_turn(
         claude_control_servers,
         expected_control_tool_names,
       )
-      connector_config_handle = startup_file_stack.enter_context(
-        claude_mcp_config_handle(
-          connector_plan,
-          extra_servers=claude_control_servers(
-            enabled=control_server_enabled,
-          ),
+      if app_room is not None:
+        # A room cannot open this server's file descriptors, and its control
+        # tools carry no credential, so their configuration travels inline.
+        control_server_enabled = app_room.offers_tools
+        options_kwargs["mcp_servers"] = claude_control_servers(
+          enabled=control_server_enabled,
         )
-      )
-      if connector_config_handle:
-        options_kwargs["mcp_servers"] = connector_config_handle.path
+      else:
+        connector_config_handle = startup_file_stack.enter_context(
+          claude_mcp_config_handle(
+            connector_plan,
+            extra_servers=claude_control_servers(
+              enabled=control_server_enabled,
+            ),
+          )
+        )
+        if connector_config_handle:
+          options_kwargs["mcp_servers"] = connector_config_handle.path
     except Exception:
       startup_file_stack.close()
       startup_file_stack = ExitStack()
@@ -1644,12 +1824,15 @@ async def run_claude_sdk_turn(
         exc_info=True,
       )
     try:
-      options_kwargs["system_prompt"] = {
-        "type": "file",
-        "path": startup_file_stack.enter_context(
-          _system_prompt_file(options_kwargs["system_prompt"])
-        ),
-      }
+      if app_room is None:
+        # A room agent gets its prompt as text: the room cannot open this
+        # server's file descriptors, and it carries no credential.
+        options_kwargs["system_prompt"] = {
+          "type": "file",
+          "path": startup_file_stack.enter_context(
+            _system_prompt_file(options_kwargs["system_prompt"])
+          ),
+        }
       options = ClaudeAgentOptions(**options_kwargs)
       client = ClaudeSDKClient(options)
     except Exception:
@@ -1659,6 +1842,7 @@ async def run_claude_sdk_turn(
     active_client = ActiveClaudeClient(
       client, chat_id=chat_id, run_marker=base_env.get(RUN_MARKER_ENV), sink=bc,
       run_generation=run_generation,
+      model=_model,
     )
     if not registry.register(active_client, run_generation=run_generation):
       startup_file_stack.close()
@@ -1678,18 +1862,22 @@ async def run_claude_sdk_turn(
             await asyncio.wait_for(client.connect(), timeout=30.0)
           active_client.mark_connected()
           with tracing.span("claude.control_mcp_ready"):
+            # A room waits only for its control tools; other apps' tools
+            # come and go with those apps.
+            control_configured = control_server_enabled and (
+              connector_config_handle is not None
+              if app_room is None else bool(app_room.control_tools)
+            )
             control_ready_error = await _await_control_mcp_ready(
               client,
-              enabled=(
-                control_server_enabled and connector_config_handle is not None
-              ),
+              enabled=control_configured,
               expected_tool_names=(
-                expected_control_tool_names(
+                None if not control_configured
+                else app_room.control_tools if app_room is not None
+                else expected_control_tool_names(
                   top_level=run_policy is None,
                   coordination_enabled=coordination_enabled,
                 )
-                if control_server_enabled and connector_config_handle is not None
-                else None
               ),
             )
           if control_ready_error:
@@ -1753,6 +1941,8 @@ async def run_claude_sdk_turn(
           if first_output_span is not None and isinstance(sdk_msg, (StreamEvent, AssistantMessage)):
             tracing.end_span(first_output_span)
             first_output_span = None
+          if is_provider_response(sdk_msg):
+            provider_responded = True
           # Persist the session id ONLY from ROOT conversation messages.
           # SystemMessage and its subclasses — notably HookEventMessage,
           # which the codex plugin's SessionStart hook emits on every
@@ -1826,8 +2016,8 @@ async def run_claude_sdk_turn(
             # Stop writes its own pause note through the stop flow.
             terminal["error"] = None
             if active_client.owner_card_end:
-              # A continuation owner-input card is the turn's NATURAL terminal:
-              # the owner's saved answer resumes the chat, so this is a clean
+              # A turn-ending receipt is the turn's NATURAL terminal: the
+              # answer resumes the chat, so this is a clean
               # completion — never a resumable "Paused" (which would auto-offer
               # Resume and race the pending-question wait).
               terminal["terminal_status"] = "completed"
@@ -1979,6 +2169,8 @@ async def run_claude_sdk_turn(
               teardown.finish()
 
   result = await _run_once()
+  if provider_responded:
+    result["provider_responded"] = True
   # CLI 2.1.277+ restores the earlier session's cost on resume, and the source
   # session's on a fork. The durable metrics owner has the prior snapshot and
   # derives the additive turn cost from how this session started.

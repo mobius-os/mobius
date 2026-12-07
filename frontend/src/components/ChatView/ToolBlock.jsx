@@ -6,11 +6,13 @@ import {
   toolResultCopyText,
 } from './toolResultFormat.js'
 import { copyPlainText } from './messageCopy.js'
+import { chatPath } from '../../api/client.js'
 import { fetchLazyText } from './lazySidecar.js'
 import {
   toolActivityIcon,
   toolCallLabel,
   effectiveToolName,
+  ownerInputAsked,
 } from './toolActivityLabel.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { elapsedLabel, runningBackgroundTask } from './toolTasks.js'
@@ -32,6 +34,7 @@ import {
 } from '../../lib/selectableTextControl.js'
 import { useStableImageReference, useToolImagePreview } from './useToolImagePreview.js'
 import ToolEditPreview from './ToolEditPreview.jsx'
+import OwnerInputActivity from './OwnerInputActivity.jsx'
 import { toolEditPreview } from './toolEditPreview.js'
 
 const EMPTY_GENERATED_FILES = []
@@ -211,7 +214,7 @@ function GenericToolBlock({
     // (card-221 migrated all history), so a block without an id has no fetchable
     // full text — leave the inline excerpt.
     if (!t.tool_use_id) return
-    const url = `/chats/${chatId}/tool-output/${encodeURIComponent(t.tool_use_id)}`
+    const url = `${chatPath(chatId)}/tool-output/${encodeURIComponent(t.tool_use_id)}`
       + (isImageTool ? '' : '?preview=1')
     const controller = new AbortController()
     let cancelled = false
@@ -384,7 +387,7 @@ function GenericToolBlock({
       copyControllerRef.current?.abort()
       copyControllerRef.current = controller
       try {
-        const url = `/chats/${chatId}/tool-output/${encodeURIComponent(t.tool_use_id)}`
+        const url = `${chatPath(chatId)}/tool-output/${encodeURIComponent(t.tool_use_id)}`
         const result = await fetchLazyText(url, { signal: controller.signal })
         output = result.text
       } catch (error) {
@@ -675,6 +678,19 @@ export default function ToolBlock({
       <AppActivityCard
         t={t}
         chatId={chatId}
+        disclosureKey={disclosureKey}
+        onInternalNav={onInternalNav}
+      />
+    )
+  }
+  const ownerAsk = ownerInputAsked(t)
+  if (ownerAsk) {
+    return (
+      <OwnerInputActivity
+        t={t}
+        asked={ownerAsk}
+        chatId={chatId}
+        compact={compact}
         disclosureKey={disclosureKey}
         onInternalNav={onInternalNav}
       />

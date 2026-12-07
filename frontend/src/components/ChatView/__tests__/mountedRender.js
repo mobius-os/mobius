@@ -46,6 +46,7 @@ class FakeNode {
     for (let current = node; current; current = current.parentNode) if (current === this) return true
     return false
   }
+  get isConnected() { return this.getRootNode() === (this.ownerDocument || this) }
   getRootNode() {
     let current = this
     while (current.parentNode) current = current.parentNode
@@ -77,6 +78,8 @@ class FakeElement extends FakeNode {
   getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null }
   hasAttribute(name) { return this.attributes.has(name) }
   removeAttribute(name) { this.attributes.delete(name) }
+  get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null }
+  get children() { return this.childNodes.filter(child => child.nodeType === 1) }
   get id() { return this.getAttribute('id') || '' }
   set id(value) { this.setAttribute('id', value) }
   get className() { return this.getAttribute('class') || '' }
@@ -152,13 +155,17 @@ export function unmountAll() {
   for (const view of [...mounted]) view.unmount()
 }
 
-/** Run the element's React click handler, as a tap on it would. */
-export function click(element) {
+/** Run the element's React `handler` (onKeyDown, onFocus…) with `event`. */
+export function fire(element, handler, event) {
   const propsKey = Object.keys(element).find(key => key.startsWith('__reactProps$'))
-  const event = { currentTarget: element, target: element, button: 0, preventDefault() {}, stopPropagation() {} }
   // A handler may be async (a Stop request); its pending promise is the
   // component's business, so act flushes only the synchronous update.
-  act(() => { element[propsKey].onClick(event) })
+  act(() => { element[propsKey][handler]({ currentTarget: element, target: element, ...event }) })
+}
+
+/** Run the element's React click handler, as a tap on it would. */
+export function click(element) {
+  fire(element, 'onClick', { button: 0, preventDefault() {}, stopPropagation() {} })
 }
 
 export { createElement as h }

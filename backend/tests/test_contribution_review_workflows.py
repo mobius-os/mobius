@@ -24,8 +24,8 @@ CAPABILITIES = {"post_review": True, "post_review_merge": True, "propose_verdict
                 "push_approval": True, "comment_verdict": True, "agent_submits_verdict": True,
                 "mark_ready_now": True, "back_to_draft_now": True, "close_now": True,
                 "request_review_now": True, "request_rereview_now": True, "ask_approval_now": True,
-                "pr_machine": True, "owner_confirm": True,
-                "follow_after_send": True, "follow_ask_mode": True}
+                "pr_machine": True, "owner_confirm": True, "post_findings_now": True,
+                "follow_after_send": True, "follow_ask_mode": True, "autopilot_choices": True}
 
 def takeover(setup, monkeypatch):
   db, row, principal = setup
@@ -525,6 +525,29 @@ def test_guarded_push_receipt_is_durable_and_original_grant_immutable(setup, mon
   assert calls == [1]
   with pytest.raises(HTTPException):
     report(setup, head_sha=NEW, reviewed_base_sha=BASE, tests_passed=True, independent_receipt_id="old-review")
+
+
+@pytest.mark.parametrize("ref", ["topic", "Owner-patch-1", "Feature/Login", "fix-\u00fcn\u00efcode", "x" * 240])
+def test_owner_push_reserves_a_valid_key_for_any_branch_name(setup, monkeypatch, ref):
+  """GitHub branch names may carry case, non-ASCII or 255 bytes; the exact-action key may not."""
+  db, row, principal = takeover(setup, monkeypatch)
+  row.targets_json = [{**row.targets_json[0], "head_ref": ref}]
+  db.commit()
+  snapshot = {"checkout": "/fake/server-repair", "initial_head_sha": SHA, "allowed_files": ["owned.py"]}
+  monkeypatch.setattr(repairs, "prepare_checkout", lambda *a: snapshot)
+  monkeypatch.setattr(repairs, "validate_repair", lambda *a, **kw: {**snapshot, "head_sha": NEW, "files": ["owned.py"], "diff_sha256": "d" * 64})
+  asyncio.run(routes.repair_checkout(1, row.id, checkout_body(), db, principal))
+  pushes = []
+  monkeypatch.setattr(repairs, "push_repair", lambda *a, **kw: pushes.append(1) or DispatchResult.confirmed({}))
+  result = propose_and_push(db, row, principal, publish_body())
+  assert pushes == [1]
+  assert result["run"]["items"][0]["successor"]["head_sha"] == NEW
+  key = row.outcomes_json[domain.key(ITEM)]["repair_attempts"][0]["work_key"]
+  assert key == domain.repair_work_key(row.targets_json[0])
+  if ref == "topic":  # A key that was already valid is unchanged, so saved attempts still match.
+    assert key == f"github:example/project:branch:topic:{SHA}:repair"
+  # Branches differing only by case are distinct actions.
+  assert domain.repair_work_key({**row.targets_json[0], "head_ref": ref.swapcase()}) != key or ref == ref.swapcase()
 
 
 def test_push_confirmed_while_pull_head_projection_lags(setup, monkeypatch):
@@ -1082,7 +1105,7 @@ def test_repair_exact_destination_identity_and_rights_are_required(monkeypatch, 
     return SimpleNamespace(stdout=json.dumps(value))
   with pytest.raises(HTTPException):
     repo, live = repairs._live_head(gh, "/tmp", target)
-    repairs._head_destination(gh, "/tmp", live)
+    repairs._head_destination(gh, "/tmp", live, repo)
 
 
 def test_new_takeover_requires_preview_hash_not_merely_mode_scope(setup, monkeypatch):

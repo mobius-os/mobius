@@ -22,13 +22,22 @@ UPDATE_GOAL_TASKS_TOOL_NAME = "update_goal_tasks"
 WAIT_TOOL_NAME = "declare_wait"
 WAIT_FOR_DECISION_TOOL_NAME = "wait_for_decision"
 CANCEL_WAIT_TOOL_NAME = "cancel_wait"
-APPROVAL_TOOL_NAME = "request_approval"
-QUESTION_TOOL_NAME = "request_question"
-RESTART_TOOL_NAME = "request_restart"
+# An agent asks to use a key; saves a key card when the owner must answer.
+# A platform-authored owner ask outside `owner_input`: its card is saved
+# mid-turn and ends the turn (see routes/key_requests.py). Shared-project
+# deletion confirmation below uses the same retained saved-card mechanism.
+KEY_TOOL_NAME = "request_key"
+# A shared project's room asks the owner before its agent's copy removes many
+# files at once (deletion_cards); project_agent_access offers these two.
+DELETION_CONFIRMATION_TOOL_NAME = "request_deletion_confirmation"
+SETTLE_DELETIONS_TOOL_NAME = "settle_deletions"
+DELETION_TOOL_NAMES = (DELETION_CONFIRMATION_TOOL_NAME, SETTLE_DELETIONS_TOOL_NAME)
 CHECKPOINT_CHAT_TOOL_NAME = "checkpoint_chat"
 NOTIFY_OWNER_TOOL_NAME = "notify_owner"
 OPEN_ITEM_TOOL_NAME = "open_item"
-SECRET_TOOL_NAME = "request_secret"
+# Edits the chat's durable owner-input request list without ending the turn:
+# questions, approvals, restarts and secrets alike.
+OWNER_INPUT_TOOL_NAME = "owner_input"
 # App building is ordinary work a helper may do too; owner-facing interaction
 # (pushes, workspace placement, cards) stays with the top-level turn.
 APP_BUILD_TOOL_NAMES = ("list_apps", "apply_app", "screenshot")
@@ -71,14 +80,12 @@ OWNER_CONTROL_TOOL_NAMES = (
   WAIT_TOOL_NAME,
   WAIT_FOR_DECISION_TOOL_NAME,
   CANCEL_WAIT_TOOL_NAME,
-  APPROVAL_TOOL_NAME,
-  QUESTION_TOOL_NAME,
-  RESTART_TOOL_NAME,
+  OWNER_INPUT_TOOL_NAME,
+  KEY_TOOL_NAME,
   *WORK_OWNERSHIP_TOOL_NAMES,
   CHECKPOINT_CHAT_TOOL_NAME,
   NOTIFY_OWNER_TOOL_NAME,
   OPEN_ITEM_TOOL_NAME,
-  SECRET_TOOL_NAME,
   *APP_BUILD_TOOL_NAMES,
 )
 DELEGATED_CONTROL_TOOL_NAMES = (
@@ -88,6 +95,14 @@ DELEGATED_CONTROL_TOOL_NAMES = (
   *APP_BUILD_TOOL_NAMES,
 )
 CONTROL_TOOL_NAMES = (*OWNER_CONTROL_TOOL_NAMES, *PEER_TOOL_NAMES)
+# A confined app agent gets exactly the control tools its declared agent tools
+# name (agent_roles.TOOLS), through this setting; it is the menu, while the
+# agent key's allow-list is the enforcement.
+APP_AGENT_TOOLS_ENV = "MOBIUS_AGENT_TOOLS"
+# Other apps' tools it may call, by agent-facing name (app_tools).
+APP_AGENT_APP_TOOLS_ENV = "MOBIUS_AGENT_APP_TOOLS"
+OPEN_PAGE_TOOL_NAME = "open_page"
+APP_SCREENSHOT_TOOL_NAME = "app_screenshot"
 # Bookkeeping whose successful call has nothing for the owner to act on. The
 # chat folds it into the surrounding activity (agent_activity.is_routine_tool);
 # apps declare the same for their own tools with `tools[].routine`.
@@ -106,6 +121,8 @@ CONTROL_ENV_VARS = (
   "MOBIUS_AGENT_MODEL",
   "MOBIUS_AGENT_EFFORT",
   "MOBIUS_DELEGATION_ID",
+  APP_AGENT_TOOLS_ENV,
+  APP_AGENT_APP_TOOLS_ENV,
   # The screenshot tool captures at the owner's viewport in this chat's
   # browser session. agent-browser relaunches that session's browser on a
   # blank page when a command's launch identity differs, so the capture must
@@ -130,9 +147,12 @@ def _control_script() -> str:
 
 def expected_control_tool_names(
   *, top_level: bool, coordination_enabled: bool = True,
+  app_agent_tools: tuple[str, ...] | None = None,
 ) -> tuple[str, ...]:
   """Tools available at this authority level."""
-  if not top_level:
+  if app_agent_tools is not None:
+    names = app_agent_tools
+  elif not top_level:
     names = DELEGATED_CONTROL_TOOL_NAMES
   elif coordination_enabled:
     names = CONTROL_TOOL_NAMES
@@ -163,6 +183,7 @@ def codex_turn_mcp_config(
   top_level: bool = True,
   coordination_enabled: bool = True,
   app_tool_names: tuple[str, ...] = (),
+  app_agent_tools: tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
   """Merge local control tools with one detached Codex connector snapshot.
 
@@ -180,6 +201,7 @@ def codex_turn_mcp_config(
     tool_names = expected_control_tool_names(
       top_level=top_level,
       coordination_enabled=coordination_enabled,
+      app_agent_tools=app_agent_tools,
     )
     servers[CONTROL_SERVER_NAME] = {
       "command": sys.executable,

@@ -82,7 +82,8 @@ test('Chat Changes is a modeless panel whose outside press reaches its destinati
   assert.match(css, /\.chat-work__overlay\s*\{[\s\S]*?pointer-events:\s*none/)
   assert.match(css, /\.chat-work\s*\{[\s\S]*?pointer-events:\s*auto/)
   assert.match(outsideDismiss, /document\.addEventListener\('pointerdown', dismissFromOutsidePointer, true\)/)
-  assert.match(focus, /if \(modal\) \{[\s\S]*?holdInert\(element\)/)
+  assert.match(focus, /if \(modal\) return dialogSiblingElements\(container\)/)
+  assert.match(focus, /blocked\.elements\.forEach\(holdInert\)/)
   assert.match(focus, /event\.key !== 'Tab' \|\| !modal/)
   assert.doesNotMatch(changes, /elementFromPoint|dispatchEvent|\.click\(\)/,
     'outside activation must remain the browser’s real pointer sequence, not a replayed synthetic click')
@@ -212,6 +213,15 @@ test('incidental message focus has no box while search and controls retain keybo
   const css = read('../ChatView.css')
   assert.match(css, /\.chat__msg:focus\s*\{\s*outline:\s*none;\s*\}/)
   for (const selector of ['.chat__msg--search-reveal', '.chat__msg-copy', '.chat__tool-header']) {
+    const rule = css.slice(css.indexOf(`${selector}:focus-visible`)).split('}')[0]
+    assert.match(rule, /outline:\s*2px solid var\(--accent\)/)
+  }
+})
+
+test('a revealed question card has no focus box while its controls retain keyboard indicators', () => {
+  const css = read('../QuestionCard.css')
+  assert.match(css, /\.qcard:focus\s*\{\s*outline:\s*none;\s*\}/)
+  for (const selector of ['.qcard__opt', '.qcard__attach', '.qcard__submit']) {
     const rule = css.slice(css.indexOf(`${selector}:focus-visible`)).split('}')[0]
     assert.match(rule, /outline:\s*2px solid var\(--accent\)/)
   }

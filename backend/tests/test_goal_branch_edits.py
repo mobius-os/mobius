@@ -186,7 +186,8 @@ async def test_helper_write_waits_for_its_inflight_stop_before_rechecking_run(db
 
   _, row, _ = branch
   principal = SimpleNamespace(chat_id=row.child_chat_id, delegation_id=row.id,
-                              run_id="builder-run", scope="owner", app_id=None)
+                              run_id="builder-run", scope="owner", app_id=None,
+                              app_agent=None)
   child_lock = chat_queue.get_transition_lock(row.child_chat_id)
   async with child_lock:
     pending = asyncio.create_task(update_helper_goal_tasks(

@@ -69,6 +69,19 @@ test('only transient nudges float above the measured rail → connection → que
   )
 })
 
+test('desktop pointers keep the composer clear of the screen edge while the embed keeps its gutter', () => {
+  assert.match(
+    chatCss,
+    /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ padding-bottom: 20px; \}\s*\}/,
+    'an auto-hiding dock or taskbar must not be one overshoot away from the composer',
+  )
+  assert.match(
+    chatCss,
+    /\.chat-embed \.chat__foot\s*\{[^}]*padding-bottom:\s*8px;/,
+    'the more specific embedded-composer rule keeps its flat 8px gutter',
+  )
+})
+
 test('the shell is the one persistent connection owner while send failures stay contextual', () => {
   assert.match(shell, /connectionStatusState = restartPending \? 'restarting'/)
   assert.match(shell, /connectionStatusState === 'restarting' \? 'Restarting…'/)
@@ -80,7 +93,7 @@ test('the shell is the one persistent connection owner while send failures stay 
   assert.match(shell, /\{connectionStatusLabel && \([\s\S]*?className="shell__connection-status"[\s\S]*?data-state=\{connectionStatusState\}[\s\S]*?tabIndex=\{0\}[\s\S]*?shell__sr-only">\{connectionStatusLabel\}/)
   assert.match(
     shellCss,
-    /\.shell__connection-status\s*\{[\s\S]*?width:\s*28px;[\s\S]*?flex:\s*0 0 28px;[\s\S]*?\}[\s\S]*?\.shell__connection-status-icon\s*\{[\s\S]*?background:\s*var\(--accent,[\s\S]*?animation:\s*shell-connection-pulse 1\.4s ease-in-out infinite;/,
+    /\.shell__connection-status\s*\{[\s\S]*?width:\s*28px;[\s\S]*?flex:\s*0 0 28px;[\s\S]*?\}[\s\S]*?\.shell__connection-status-icon\s*\{[\s\S]*?background:\s*var\(--accent\)[\s\S]*?animation:\s*shell-connection-pulse 1\.4s ease-in-out infinite;/,
     'every connection interruption uses the same compact pulsing accent dot',
   )
   assert.match(

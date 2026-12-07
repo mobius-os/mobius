@@ -41,8 +41,11 @@ DEFAULT_THEME = """\
 
      Palette neutralized in 2026-05: dropped the slight blue tint
      (--bg #0d0f14 → #0d0d0d, surfaces same step) so the dark
-     mode reads as a true charcoal stack rather than blue-grey. */
-  --bg: #0d0d0d;
+     mode reads as a true charcoal stack rather than blue-grey.
+     2026-11: --bg #0d0d0d → #000000, a true black page; the
+     surfaces stay one step lighter, so depth still comes from
+     lighter panels rather than shadows. */
+  --bg: #000000;
   --surface: #171717;
   --surface-2: #212121;
   --border: #2a2a2a;
@@ -94,10 +97,16 @@ DEFAULT_THEME = """\
   --accent-fill-hover: #7053cf;
   --danger-fill: #dc2626;
   --green-fill: #047857;
+  /* A warning bar fill (no label on it). Intentionally independent of the
+     warning base colour: the same orange in both modes, so the light theme's
+     darker, text-safe warning never turns the bar brown. */
+  --warning-fill: #d8922f;
 
-  /* Typography. */
-  --font: 'Inter', 'Inter Fallback', system-ui, -apple-system, sans-serif;
-  --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', monospace;
+  /* Typography: each platform's own UI font (San Francisco on Apple, Segoe UI
+     on Windows, Roboto on Android), so one face covers every script; code keeps
+     JetBrains Mono with the platform monospace fonts behind it. */
+  --font: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', Menlo, Consolas, 'Roboto Mono', 'Liberation Mono', monospace;
 }
 """
 
@@ -312,6 +321,56 @@ def migrate_theme_surface2_token(data_dir: str) -> bool:
     return True
 
 
+# Shipped page palettes that later defaults replaced. A toggle or save writes
+# the actual colours into theme.css, so an install that ever switched mode
+# keeps these values instead of following the new defaults. Each entry is the
+# complete identifying set (an owner who changed any of them chose their own
+# palette) and the values it moves to.
+_RETIRED_PAGE_PALETTES = (
+  # 2026-11: a true black dark page.
+  ({"--bg": "#0d0d0d", "--surface": "#171717", "--surface-2": "#212121"},
+   {"--bg": "#000000"}),
+  # 2026-11: a white light page with faint warm-grey cards.
+  ({"--bg": "#f0eeeb", "--surface": "#ffffff", "--surface-2": "#e8e6e2"},
+   {"--bg": "#ffffff", "--surface": "#f6f5f3"}),
+)
+
+
+def _hex_declaration_re(name: str) -> re.Pattern:
+  return re.compile(rf"(?<![\w-]){re.escape(name)}(\s*:\s*)(#[0-9a-fA-F]{{3,8}})(?=\s*[;}}])")
+
+
+def migrate_retired_default_palette(data_dir: str) -> bool:
+  """Move a saved theme.css that still carries a retired default page palette
+  to the current one, once and in place.
+
+  Only a theme whose base colours exactly equal one retired default set, each
+  declared once anywhere in the file, is rewritten; any other value or a second
+  declaration means the owner chose the palette and the file is left alone. An
+  owner who deliberately re-enters a complete retired set would see it moved
+  again on the next boot, which is accepted as vanishingly rare. Like `migrate_theme_surface2_token`, it snapshots the
+  prior file before an atomic write, preserves every other byte, and returns
+  True only when it changed the file.
+  """
+  path = Path(data_dir) / "shared" / "theme.css"
+  with THEME_CSS_LOCK:
+    try:
+      content = path.read_text(encoding="utf-8")
+    except OSError:
+      return False
+    for retired, current in _RETIRED_PAGE_PALETTES:
+      found = {name: _hex_declaration_re(name).findall(content) for name in retired}
+      if not all(len(values) == 1 and values[0][1].lower() == retired[name]
+                 for name, values in found.items()):
+        continue
+      migrated = content
+      for name, value in current.items():
+        migrated = _hex_declaration_re(name).sub(lambda m: f"{name}{m.group(1)}{value}", migrated, count=1)
+      _write_theme_css(data_dir, migrated)
+      return True
+    return False
+
+
 def reset_theme_override(data_dir: str) -> dict:
   """Moves /data/shared/theme.css aside so DEFAULT_THEME paints again.
 
@@ -331,33 +390,6 @@ def reset_theme_override(data_dir: str) -> dict:
     dst = src.with_name(f"theme.css.reset-bak-{int(time.time())}")
     src.rename(dst)
   return {"reset": True, "backup": str(dst)}
-
-
-def _escape_for_style_tag(css: str) -> str:
-  """Escapes any closing </style> sequence inside CSS so it can't break
-  out of a <style> block. The HTML parser ends a <style> at the first
-  literal `</`, regardless of what follows; so any user-controlled CSS
-  injected verbatim is a stored-XSS vector. The CSS-spec-safe rewrite
-  is `<\\/` (backslash escape inside CSS strings/comments) but for
-  general CSS the simpler defense is to break the closing-tag pattern
-  with an HTML comment-friendly substitution that keeps the CSS
-  semantically identical: replace `</` with `<\\/` inside the embedded
-  block. Browsers parse `<\\/style>` as text inside the <style>, never
-  as a closing tag.
-
-  RETAINED after theme-as-data: the server no longer injects a <style>
-  block (the client paints theme.css into <style id="mobius-theme">), so
-  the stored-XSS surface moved to the client. This stays as the canonical
-  CSS `</`-escaper — the JSON-slot serializer in main.py applies an
-  equivalent `</` -> `<\\/` escape to keep embedded `</script>` from
-  breaking out of the slot's <script type="application/json"> wrapper.
-  """
-  return css.replace("</", "<\\/")
-
-
-def _is_safe_import_url(url: str) -> bool:
-  """Allow only http(s) URLs for @import — no javascript:, data:, etc."""
-  return url.startswith("https://") or url.startswith("http://")
 
 
 # =============================================================
@@ -382,8 +414,8 @@ def _is_safe_import_url(url: str) -> bool:
 # --accent-hover, the fills and --font/--mono are mode-agnostic, so they
 # stay sourced from DEFAULT_THEME for both modes.
 _LIGHT_DEFAULTS = {
-  "--bg": "#f0eeeb",
-  "--surface": "#ffffff",
+  "--bg": "#ffffff",
+  "--surface": "#f6f5f3",
   "--surface-2": "#e8e6e2",
   "--border": "#d4d1cc",
   "--border-light": "#e2dfdb",
@@ -479,7 +511,9 @@ def _contrasting_accent_fg(accent: str | None) -> str | None:
 # --accent, --danger and --green serve as dots, borders and washes, where
 # 3:1 is enough, but small text on a surface and labels on a button fill
 # need 4.5:1.  Each base therefore has a text role and (except --warning,
-# which is itself text-safe) a fill role.  The shipped values live in
+# which is itself text-safe) a derived fill role.  --warning-fill is a fixed
+# default instead, not derived from --warning (see DEFAULT_THEME).  The
+# shipped values live in
 # DEFAULT_THEME / _LIGHT_DEFAULTS; `theme_role_vars` fills in roles a theme
 # omitted, deriving them from the theme's own base when it is custom.
 # The case tables backend/tests/theme_role_cases.json (flat declarations) and
@@ -1000,7 +1034,7 @@ def _theme_bg(effective_css: str) -> str:
   if bg:
     return bg
   m = re.search(r"--bg:\s*(#[0-9a-fA-F]{3,8})", effective_css)
-  return m.group(1) if m else "#0d0d0d"
+  return m.group(1) if m else "#000000"
 
 
 # =============================================================
@@ -1288,8 +1322,7 @@ def theme_data(data_dir: str, bundle: "EffectiveTheme | None" = None) -> dict:
   old injection used and that `GET /api/theme` returns. It is passed
   through VERBATIM (no `</style>` escaping here): the client injects it
   via `<style>`.textContent, which the HTML parser never reparses, so the
-  `</style>`-breakout vector that `_escape_for_style_tag` guarded against
-  at server-render time no longer applies. The slot's own breakout vector
+  HTML-parser `</style>` breakout does not apply. The slot's own breakout vector
   (an embedded `</script>`) is closed by the JSON serializer's escape in
   `main.py`.
 

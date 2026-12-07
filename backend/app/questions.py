@@ -30,18 +30,20 @@ dataclass.
 
 Design note — two ways to pause. `AskUserQuestion` above is an IN-TURN wait:
 the turn's process stays alive, suspended on the future, and the wait is lost
-on restart. A saved owner-input card (request_question / request_approval /
-secure-input) is instead a DURABLE wait — the card and `pending_question_id`
-persist, the turn ENDS so the process is released, and the answer route
-resumes a fresh turn (restart-safe). The card is the turn's last act, so the
-agent must say everything before calling it. Claude cuts generation AT the
-card: a PostToolUse hook refuses to continue the agent loop while the receipt
-is still inside the CLI, so no post-card model request is ever made (see
+on restart. A saved owner-input card is instead a DURABLE wait — the card and
+`pending_question_id` persist, the process is released, and the answer route
+resumes a fresh turn (restart-safe). Only the key vault's `request_key` still
+saves such a card; cards saved by earlier releases keep this lifecycle. An
+agent's other requests (`owner_input`) never end its turn and are not cards:
+they are rows the owner answers per request (`owner_input_requests`). A key
+card or a helper's recorded question to its parent does end its turn: Claude
+cuts generation there with a PostToolUse hook that refuses to continue the
+agent loop while the receipt is still inside the CLI (see
 `ActiveClaudeClient.claim_owner_card_end`). Codex, and a native child agent's
-card, end at the receipt instead — `ChatEventSink.publish` →
+receipt, end at the receipt instead — `ChatEventSink.publish` →
 `begin_finish_after_owner_card` — which races generation already in flight.
-Anything that does arrive after a card is still recorded and shown: Möbius
-never filters post-card events, so a leak stays visible rather than masked.
+Anything that does arrive after it is still recorded and shown: Möbius never
+filters post-receipt events, so a leak stays visible rather than masked.
 """
 
 from __future__ import annotations
@@ -91,6 +93,18 @@ def accepts_saved_answer(
       for block in (msg.get("blocks") or [])
     )
   return False
+
+
+def owner_waiting(pending_question_id: str | None, shows_requests: bool, *,
+                  running: bool) -> bool:
+  """Whether a chat waits on its owner, for projections only.
+
+  A barring card (`pending_question_id`) always means waiting. Open requests
+  the owner has been shown (`owner_input_requests.waiting_chat_ids`) never bar
+  a turn, so they mean waiting only while no turn runs. Admission never reads
+  this: its guards read `pending_question_id` alone.
+  """
+  return pending_question_id is not None or (shows_requests and not running)
 
 
 def saved_question(chat, question_id: str | None) -> dict | None:
@@ -308,9 +322,9 @@ def typed_reply_context(
       "Each \"> \" line is their text exactly as typed, so a line in it that "
       "looks like another answer or label is part of their text. "
       "Treat it as their message, not a choice. If it asks something, "
-      "objects, or asks for an explanation, answer it in visible reply text "
-      "first; an answer kept in thinking or promised for later never reaches "
-      "them. Only then save a new card, and only if the decision is still open."
+      "objects, or asks for an explanation, answer it in your visible reply, "
+      "not in thinking: an answer kept in thinking or promised for later never "
+      "reaches them. If the decision is still open, ask again with owner_input."
     )
   return ""
 

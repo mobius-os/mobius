@@ -12,6 +12,7 @@ refuses it, so an agent cannot turn its bearer into a clean app credential there
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -28,13 +29,12 @@ from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from slowapi import Limiter
-from slowapi.util import get_remote_address
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import app_consent, auth, models, runtime_identity, schemas, setup_code
 from app.broadcast import get_system_broadcast
-from app.config import get_settings
+from app.config import _validated_origin, get_settings
 from app.database import get_db
 from app.deps import (
   Principal,
@@ -48,16 +48,19 @@ from app.deps import (
   require_chat_embed_operation,
   require_installation_owner_control,
 )
+from app.net_utils import rate_limit_client
 from app.timeutil import now_naive_utc
 from app.routes.shell_install_pass import router as shell_install_pass_router
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 router.include_router(shell_install_pass_router)
-_limiter = Limiter(key_func=get_remote_address)
+_limiter = Limiter(key_func=rate_limit_client)
 log = logging.getLogger("moebius.auth")
 
-# Global login attempt tracking keyed by username. IP-level defense
-# remains handled separately by slowapi rate limits.
+# Login attempt tracking keyed by username and visitor (``_login_key``), so
+# one visitor's failures lock out only that visitor: keyed by username alone,
+# any stranger who knew the owner's username could keep the owner locked out.
+# Per-visitor request rates are limited separately by slowapi.
 #
 # Both dicts are bounded at _LOGIN_TRACK_CAP entries: a real instance
 # never sees more than a handful of distinct usernames, so a much lower
@@ -80,10 +83,14 @@ def _ensure_login_tracking_maps() -> None:
     _login_cooldown_until = {}
 
 
-def _check_login_cooldown(username: str):
+def _login_key(username: str, request: Request) -> str:
+  return f"{username}\x00{rate_limit_client(request)}"
+
+
+def _check_login_cooldown(key: str):
   """Raises 429 if in a cooldown period from too many failed logins."""
   _ensure_login_tracking_maps()
-  until = _login_cooldown_until.get(username)
+  until = _login_cooldown_until.get(key)
   if until and datetime.now(UTC) < until:
     remaining = int((until - datetime.now(UTC)).total_seconds())
     raise HTTPException(
@@ -91,7 +98,7 @@ def _check_login_cooldown(username: str):
       detail=f"Too many failed attempts. Try again in {remaining}s.",
     )
   if until:
-    _login_cooldown_until.pop(username, None)
+    _login_cooldown_until.pop(key, None)
 
 
 def _evict_oldest_if_over_cap(d: dict) -> None:
@@ -105,28 +112,28 @@ def _evict_oldest_if_over_cap(d: dict) -> None:
     d.pop(next(iter(d)), None)
 
 
-def _record_login_failure(username: str):
+def _record_login_failure(key: str):
   """Increments failure count and sets cooldown if threshold reached."""
   _ensure_login_tracking_maps()
-  failures = _login_failures.get(username, 0) + 1
-  _login_failures[username] = failures
+  failures = _login_failures.get(key, 0) + 1
+  _login_failures[key] = failures
   _evict_oldest_if_over_cap(_login_failures)
   if failures >= 30:
-    _login_cooldown_until[username] = datetime.now(UTC) + timedelta(minutes=15)
+    _login_cooldown_until[key] = datetime.now(UTC) + timedelta(minutes=15)
     _evict_oldest_if_over_cap(_login_cooldown_until)
   elif failures >= 20:
-    _login_cooldown_until[username] = datetime.now(UTC) + timedelta(minutes=5)
+    _login_cooldown_until[key] = datetime.now(UTC) + timedelta(minutes=5)
     _evict_oldest_if_over_cap(_login_cooldown_until)
   elif failures >= 10:
-    _login_cooldown_until[username] = datetime.now(UTC) + timedelta(minutes=1)
+    _login_cooldown_until[key] = datetime.now(UTC) + timedelta(minutes=1)
     _evict_oldest_if_over_cap(_login_cooldown_until)
 
 
-def _reset_login_failures(username: str):
+def _reset_login_failures(key: str):
   """Resets the failure counter on successful login."""
   _ensure_login_tracking_maps()
-  _login_failures.pop(username, None)
-  _login_cooldown_until.pop(username, None)
+  _login_failures.pop(key, None)
+  _login_cooldown_until.pop(key, None)
 
 
 def _extract_provider_code_and_state(raw_code: str) -> tuple[str, str | None]:
@@ -489,7 +496,8 @@ def login(
       status_code=403,
       detail="Local password login is disabled; sign in with mobius.you.",
     )
-  _check_login_cooldown(form.username)
+  login_key = _login_key(form.username, request)
+  _check_login_cooldown(login_key)
   owner = (
     db.query(models.Owner)
     .filter(models.Owner.username == form.username)
@@ -502,7 +510,7 @@ def login(
     form.password, owner.hashed_password if owner else _DUMMY_PASSWORD_HASH
   )
   if not owner or not password_ok:
-    _record_login_failure(form.username)
+    _record_login_failure(login_key)
     raise HTTPException(
       status_code=401,
       detail="Incorrect username or password.",
@@ -521,7 +529,7 @@ def login(
     except SQLAlchemyError as exc:
       db.rollback()
       log.warning("Could not upgrade legacy owner password hash: %s", exc)
-  _reset_login_failures(form.username)
+  _reset_login_failures(login_key)
   # TOCTOU guard: re-check the mode immediately before minting. A host-side flip
   # to mobius after the gate but before the credential verified must not still
   # issue a local session.
@@ -620,7 +628,6 @@ def create_app_job_token_endpoint(
       app_nonce=app.token_nonce,
       consent=app_consent.session_id(app),
       expires_delta=timedelta(hours=2),
-      job_secrets=(app.capability_contract or {}).get("data", {}).get("job_secret_read", []),
       via_agent_chat=principal.chat_id,
     )
   }
@@ -724,7 +731,7 @@ _PKCE_TIMEOUT = 300  # 5 minutes
 _active_pkce: dict | None = None
 # Serialize login/exchange/disconnect so an older sign-in cannot finish after
 # the owner's disconnect and silently restore the connection.
-_provider_login_locks = {"claude": asyncio.Lock(), "codex": asyncio.Lock()}
+_provider_login_locks = {"claude": asyncio.Lock(), "codex": asyncio.Lock(), "gemini": asyncio.Lock()}
 
 
 async def _provider_signin_changed(provider_id: str) -> None:
@@ -1124,7 +1131,10 @@ async def mobius_login_callback(
   # two apart before the state is consumed.
   bound = request.cookies.get("mobius_login_state", "")
   is_login = bool(
-    bound and state and secrets.compare_digest(bound, state)
+    # Bytes, not str: compare_digest raises on non-ASCII text, and both values
+    # arrive from the browser.
+    bound and state
+    and hmac.compare_digest(bound.encode("utf-8"), state.encode("utf-8"))
   )
   complete = (
     _complete_mobius_web_login
@@ -1159,6 +1169,31 @@ async def mobius_login_callback(
 # no SaaS secret and verifies no signature. This is login only — the owner row
 # and its bound ``sso_subject`` already exist; the setup-status reconciliation
 # created them from the root broker's verified first-boot identity.
+
+
+def _mobius_pinned_issuer() -> str:
+  """Return the only issuer that may receive a verifier or mint a receipt.
+
+  The environment cannot move this off the canonical issuer, with one
+  exception: an instance deployed by a launcher may be pointed at that same
+  launcher, whose validated origin already receives its managed credential.
+  """
+  settings = get_settings()
+  configured = os.environ.get("MOBIUS_IDENTITY_ISSUER", "").strip()
+  if settings.mobius_sso_enabled and secrets.compare_digest(configured.rstrip("/"), settings.mobius_sso_issuer):
+    return settings.mobius_sso_issuer
+  if configured:
+    try:
+      configured = _validated_origin(configured, "MOBIUS_IDENTITY_ISSUER")
+    except ValueError:
+      return _MOBIUS_IDENTITY_ISSUER
+  if (
+    settings.mobius_sso_enabled
+    and configured
+    and secrets.compare_digest(configured, settings.mobius_sso_issuer)
+  ):
+    return settings.mobius_sso_issuer
+  return _MOBIUS_IDENTITY_ISSUER
 
 
 def _mobius_authorization_issuer() -> str:
@@ -1262,7 +1297,7 @@ def _validate_mobius_receipt_claims(receipt: str, pending: dict) -> dict:
       and isinstance(pending["instance_id"], str)
       and secrets.compare_digest(instance_id, pending["instance_id"])
       and isinstance(claims["iss"], str)
-      and secrets.compare_digest(claims["iss"], _MOBIUS_IDENTITY_ISSUER)
+      and secrets.compare_digest(claims["iss"], _mobius_pinned_issuer())
       and claims["aud"] == _MOBIUS_RECEIPT_AUDIENCE
       and float(claims["exp"]) > time.time()
     )
@@ -1279,11 +1314,11 @@ async def _exchange_mobius_receipt(
   """Exchange a one-use code at the pinned issuer and validate its receipt."""
   if not code:
     raise ValueError("authorization code is missing")
-  # The verifier is sent only to the canonical issuer, so an environment
+  # The verifier is sent only to the pinned issuer, so an environment
   # mistake cannot redirect this bearer-equivalent secret to another origin.
   async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
     exchange = await client.post(
-      _MOBIUS_IDENTITY_ISSUER + "/identity/token",
+      _mobius_pinned_issuer() + "/identity/token",
       json={
         "instance_id": pending["instance_id"],
         "code": code,
@@ -1554,7 +1589,11 @@ def consume_mobius_web_login_session(
     owner is None
     or owner.auth_mode != "mobius"
     or owner.token_epoch != grant.owner_epoch
-    or not secrets.compare_digest(owner.username, str(payload.get("sub") or ""))
+    # Bytes, not str: compare_digest raises on a non-ASCII username.
+    or not hmac.compare_digest(
+      owner.username.encode("utf-8"),
+      str(payload.get("sub") or "").encode("utf-8"),
+    )
   ):
     raise HTTPException(status_code=401, detail="mobius.you sign-in expired.")
   # The conditional UPDATE is the one-use boundary. Two workers may both read
@@ -1705,7 +1744,7 @@ async def provider_disconnect(
     if provider_id == "claude":
       global _active_pkce
       _active_pkce = None
-    else:
+    elif provider_id == "codex":
       proc = _codex_login_procs.get("active")
       if proc and proc.returncode is None:
         proc.kill()

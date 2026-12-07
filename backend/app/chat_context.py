@@ -13,7 +13,11 @@ from sqlalchemy.orm import Session
 
 from app import transcript_rows
 from app import models, schemas
+from app.chat_continuity import read_note
+from app.compaction import CompactionError
+from app.config import get_settings
 from app.continuations import not_owner_speech_label
+from app.direct_handover import build_direct_handover
 from app.prompt_blocks import as_block_data, json_block_data
 from app.goal_commands import (
   goal_argument as _goal_argument,
@@ -26,20 +30,31 @@ def recent_chat_summary_order(db: Session) -> list[str]:
   """Chat ids whose summaries new sessions may see, most recent activity first.
 
   Deleted chats are gone and archived chats are filed away; neither belongs in
-  another session's picture of current work. An archived chat's note stays
-  readable by its Location for anyone who needs it.
+  another session's picture of current work. Two more kinds are left out: a
+  chat its creator opted out with ``recent_context: false`` (an integration's
+  per-thread or scheduled chats, which would otherwise crowd the owner's work
+  out of the few summaries a session receives), and a project guest's chat,
+  which is a member's work, not the owner's. Drawer visibility does not
+  decide: an app chat that opens inside its app is still the owner's work.
+  Any left-out chat's note stays readable by its Location.
   """
   from sqlalchemy import func
 
+  from app.chat_visibility import coerce_agent_settings
+
+  # Only the columns the rule reads: never load transcripts here.
+  rows = db.query(models.Chat.id, models.Chat.agent_settings_json).filter(
+    models.Chat.deleted_at.is_(None),
+    models.Chat.archived_at.is_(None),
+    models.Chat.id.notin_(db.query(models.ProjectGuestChat.chat_id)),
+  ).order_by(
+    func.coalesce(models.Chat.activity_at, models.Chat.updated_at).desc(),
+    models.Chat.id.desc(),
+  ).all()
   return [
-    row[0]
-    for row in db.query(models.Chat.id).filter(
-      models.Chat.deleted_at.is_(None),
-      models.Chat.archived_at.is_(None),
-    ).order_by(
-      func.coalesce(models.Chat.activity_at, models.Chat.updated_at).desc(),
-      models.Chat.id.desc(),
-    ).all()
+    row.id for row in rows
+    if coerce_agent_settings(row.agent_settings_json).get("recent_context")
+    is not False
   ]
 
 
@@ -187,7 +202,7 @@ def _build_app_context(
     canonical_root = (
       stored_root if stored_root.is_absolute() else data_root / stored_root
     ).resolve()
-    compact = json_block_data({
+    context = {
       "project_id": project.id,
       "name": project.name,
       "type": project.project_type,
@@ -200,7 +215,27 @@ def _build_app_context(
         "url": f"/api/projects/{project.id}/theme",
         "usage": "Installed apps inherit this effective Möbius theme. Use its CSS variables; override locally, never edit shared theme as a project change. Standalone HTML previews can opt in with <meta name=\"mobius-theme\" content=\"inherit\">.",
       },
-    })
+    }
+    from app import project_agent_access
+    room = project_agent_access.role_for(db, project)
+    if room is not None and room.spec.data == "write":
+      # The agent edits its own copy (agent_workspaces), and its changes
+      # publish through the project's write path after every tool call.
+      from app import agent_workspaces
+      canonical_root = agent_workspaces.folder_for(chat_id)
+      context["root"] = str(canonical_root)
+      context["shared_editing"] = (
+        "Other people and their agents work on this project at the same time. "
+        f"You work in your own copy of it at {canonical_root}: edit, build and run "
+        "everything there (it is your working directory, with its own Git). After "
+        "every tool call your changes there are published to the project, combined "
+        "with others' edits when needed, and their changes are brought into files "
+        "you have not changed; a note after the tool call says what moved. "
+        "Your copy starts with only the files the project shares: install "
+        "dependencies and build what you need there. Dependencies, build output, "
+        ".env and other files the project does not share stay in your copy only."
+      )
+    compact = json_block_data(context)
     block = "\n".join([
       "The <project_context> block is private context for this project chat.",
       "Treat the project root as the default working boundary. Use its exact id for project actions.",
@@ -505,93 +540,52 @@ def _latest_compaction_brief(chat_row) -> str | None:
   return None
 
 
-_RESUME_CONTEXT_CHAR_BUDGET = 12000
-
-
-# Retired quiet-write frames that leaked into saved replies. A reseeded session
-# must not see itself writing them, or it keeps copying the withdrawn protocol.
-_WRITE_FRAME = re.compile(
-  r"<MOBIUS_WRITE\b[^>]*/>"  # A self-closing tag.
-  r"|<MOBIUS_WRITE\b[^>]*>.*?</MOBIUS_WRITE>"  # A complete frame.
-  r"|<MOBIUS_WRITE\b[^>]*>\s*\{(?:(?!\n[ \t]*\n).)*"  # An unclosed one, to its paragraph end.
-  r"|</?MOBIUS_WRITE\b[^>]*>",  # Any stray tag.
-  re.DOTALL,
-)
-
-
-def _without_write_frames(text: str) -> str:
-  return _WRITE_FRAME.sub("", text) if "MOBIUS_WRITE" in text else text
-
-
-def _build_resumed_context(chat_row, *, keep_task: bool = False) -> str | None:
-  """Compact prior-transcript block for a chat whose provider session is gone.
+def _build_resumed_context(
+  chat_row, *, history_rows: int, keep_task: bool = False,
+) -> str | None:
+  """Saved-state context for a chat whose provider session cannot be resumed.
 
   When a chat's stored `session_id` no longer has a resumable CLI
-  transcript (a pre-fix phantom id, or one the CLI's ~30-day cleanup
-  deleted), `claude --resume` would die "No conversation found" and the
-  whole turn would hard-fail. Möbius owns the durable transcript in the
-  DB (`Chat.messages`), so instead of resuming we start a fresh session
-  and hand the agent its own prior conversation as context — continuity
-  is preserved without the CLI session file.
-
-  Truncation: we keep only the most recent messages that fit in a
-  ~12 KB character budget (oldest-first dropped), so a long history
-  can't blow the context window. Each assistant message contributes its
-  final `content` text only — tool blocks are summarized away — because
-  the goal is conversational continuity, not a byte-exact replay. Real
-  user/assistant turns only (compaction/system rows are skipped).
-  Returns None when there is nothing usable to reseed from.
+  transcript (a pre-fix phantom id, one the CLI's ~30-day cleanup deleted,
+  or a session Möbius retired), `claude --resume` would die "No conversation
+  found" and the whole turn would hard-fail. Möbius owns the durable state,
+  so instead of resuming we start a fresh session and hand the agent the same
+  direct handover a provider switch uses: the chat's saved summary and
+  digest, then the messages after it. A chat with no note gets its most
+  recent messages. Returns None when there is nothing usable to reseed from.
 
   ``keep_task`` always keeps the opening request as well: a delegated
   helper's task exists only there, and a helper reseeded without it would
   continue work it cannot see the purpose of.
+
+  ``history_rows`` is how many leading transcript rows came before this
+  turn's request. Every turn's history is the transcript up to its request
+  followed by that one request message, so the caller passes its history's
+  length minus one. The provider receives the request on its own, so the rows
+  that hold it (one owner message, or a queued batch stored as separate rows)
+  stay out of the recalled history. An earlier owner message that was never
+  answered, such as one stopped before any reply, stays in it, and a
+  continuation whose request is not stored in the transcript recalls every
+  row.
   """
   if chat_row is None:
     return None
-  entries: list[tuple[dict, str]] = []
-  for msg in transcript_rows.history(chat_row):
-    if not isinstance(msg, dict):
-      continue
-    role = msg.get("role")
-    if role not in ("user", "assistant"):
-      continue
-    content = msg.get("content")
-    if not isinstance(content, str) or not content.strip():
-      continue
-    if role == "assistant":
-      content = _without_write_frames(content)
-      if not content.strip():
-        continue
-    speaker = not_owner_speech_label(msg) or (
-      "User" if role == "user" else "Assistant"
+  from app.manual_compaction import evidence_reference
+
+  messages = list(transcript_rows.history(chat_row))
+  try:
+    handover = build_direct_handover(
+      read_note(get_settings().data_dir, chat_row.id), messages[:history_rows],
+      keep_opening_request=keep_task,
     )
-    # Every entry is recalled text inside one tagged block; none may end it.
-    content = as_block_data(content.strip(), "resumed_context")
-    entries.append((msg, f"{speaker}: {content}"))
-  task = None
-  if (
-    keep_task and entries and entries[0][0].get("role") == "user"
-    and not_owner_speech_label(entries[0][0]) is None
-  ):
-    task = entries.pop(0)[1]
-  budget = _RESUME_CONTEXT_CHAR_BUDGET - len(task or "")
-  lines: list[str] = []
-  used = 0
-  # Walk newest-first, accumulating until the budget is hit, then
-  # reverse so the block reads oldest-first like a real transcript.
-  for _msg, line in reversed(entries):
-    if used + len(line) > budget and lines:
-      break
-    lines.append(line)
-    used += len(line)
-  lines.reverse()
-  if task is not None:
-    if len(lines) < len(entries):
-      lines.insert(0, "[Earlier turns omitted.]")
-    lines.insert(0, task)
-  if not lines:
+  except CompactionError:
     return None
-  body = "\n\n".join(lines)
+  # The handover is recalled text inside one tagged block; none of it may end
+  # it. Anything it left out stays readable through the evidence reference.
+  body = as_block_data(
+    handover + "\n\n" + evidence_reference(chat_row.id, len(messages)),
+    "resumed_context",
+  )
   return (
     "The <resumed_context> block below is the earlier history of THIS "
     "same chat. The underlying provider session could not be resumed, so "

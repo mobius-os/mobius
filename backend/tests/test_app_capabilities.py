@@ -631,6 +631,89 @@ def test_digest_mismatch_rejects_before_fetching_code_or_mutating(
 
 
 
+_TEMPLATES = [{"id": "notes", "name": "Notes"}]
+
+
+def _preview_digest(client, auth, url, manifest):
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_fake_async_client({url: (200, json.dumps(manifest).encode())}),
+  ):
+    response = client.post(
+      "/api/apps/preview", headers=auth, json={"manifest_url": url},
+    )
+  assert response.status_code == 200, response.text
+  return response.json()["capability_digest"]
+
+
+def test_review_digest_binds_project_builders_without_moving_other_digests():
+  from app.app_capabilities import capability_digest
+
+  contract, plain = contract_and_digest(_manifest())
+  templated_contract, templated = contract_and_digest(_manifest(project_templates=_TEMPLATES))
+  _again, more_templates = contract_and_digest(_manifest(
+    project_templates=[*_TEMPLATES, {"id": "slides", "name": "Slides"}],
+  ))
+
+  assert templated_contract == contract
+  assert plain == capability_digest(contract)
+  assert templated != plain
+  # Another template asks for the same access, so the review still holds.
+  assert more_templates == templated
+
+
+def test_project_templates_added_after_review_refuse_the_install(
+  client, auth, db, bypass_url_validation,
+):
+  base = "https://capability.test/memory/"
+  url = base + "mobius.json"
+  reviewed = _preview_digest(client, auth, url, _manifest())
+  changed = _manifest(project_templates=_TEMPLATES)
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_fake_async_client({url: (200, json.dumps(changed).encode())}),
+  ):
+    response = client.post(
+      "/api/apps/install",
+      headers=auth,
+      json={"manifest_url": url, "reviewed_capability_digest": reviewed},
+    )
+
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "capability_changed"
+  assert "project_builders" in {row["id"] for row in detail["access_rows"]}
+  assert db.query(models.App).count() == 0
+
+
+def test_an_unchanged_manifest_with_project_templates_installs_under_its_review(
+  client, auth, db, bypass_url_validation,
+):
+  base = "https://capability.test/memory/"
+  url = base + "mobius.json"
+  manifest = _manifest(project_templates=_TEMPLATES)
+  reviewed = _preview_digest(client, auth, url, manifest)
+  responses = {
+    url: (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, JSX.encode()),
+    base + "memory-core.md": (200, b"Retrieve memory only on demand."),
+    base + "memory-job.sh": (200, b"#!/bin/sh\nexit 0\n"),
+  }
+  with patch(
+    "app.install.httpx.AsyncClient",
+    side_effect=_fake_async_client(responses),
+  ), patch("app.app_jobs.launch_app_job"):
+    response = client.post(
+      "/api/apps/install",
+      headers=auth,
+      json={"manifest_url": url, "reviewed_capability_digest": reviewed},
+    )
+
+  assert response.status_code == 201, response.text
+  app = db.query(models.App).filter(models.App.slug == "memory").one()
+  assert app.project_templates_json == _TEMPLATES
+
+
 @pytest.mark.asyncio
 async def test_bootstrap_initialization_waits_for_backend_readiness(
   db, bypass_url_validation,
@@ -846,11 +929,9 @@ def test_unrecognized_access_values_and_paths_fail_closed(field, old, new):
   assert diff_contracts(before, after)["widens"] is True
 
 
-def test_revoking_chat_logs_and_job_secrets_does_not_widen_access():
-  before = _contract(permissions={"chat_log_access": "summary_with_deleted",
-                                  "job_secret_read": ["one", "two"]})
-  after = _contract(permissions={"chat_log_access": "none",
-                                 "job_secret_read": ["one"]})
+def test_revoking_chat_logs_does_not_widen_access():
+  before = _contract(permissions={"chat_log_access": "summary_with_deleted"})
+  after = _contract(permissions={"chat_log_access": "none"})
   report = diff_contracts(before, after)
   assert report["widens"] is False
   assert "data.chat_logs.redaction" not in report["changed"]
@@ -862,10 +943,11 @@ def test_provider_destination_change_requires_review():
   assert diff_contracts(before, after)["widens"] is True
 
 
-@pytest.mark.parametrize('names', [True, 'bot-token', ['../secret'], ['a', 'a'],
-                                  ['a'] * 17, [None], ['a b'], ['a' * 65]])
-def test_job_secret_permission_rejects_invalid_names(names):
-  with pytest.raises(ManifestContractError, match='job_secret_read'):
+@pytest.mark.parametrize('names', [[], ['tg-1']])
+def test_retired_job_secret_permission_points_apps_to_the_key_vault(names):
+  # Apps never read key values; a manifest still asking to is refused with
+  # the route that replaced it rather than silently granted nothing.
+  with pytest.raises(ManifestContractError, match='has been removed.*/api/keys/requests'):
     validate_manifest_contract(_manifest(permissions={'job_secret_read': names}))
 
 
@@ -922,26 +1004,6 @@ def test_identity_management_never_implies_managing_credits():
   assert identity['data']['credits_manage'] is False
   both = _contract(permissions={'identity_manage': True, 'credits_manage': True})
   assert diff_contracts(identity, both)['widens'] is True
-
-
-def test_job_secret_permission_is_reviewed_normalized_and_omission_revokes():
-  from types import SimpleNamespace
-  from app.app_capabilities import contract_from_app_state
-  base, base_hash = contract_and_digest(_manifest(permissions={}))
-  empty, empty_hash = contract_and_digest(_manifest(permissions={'job_secret_read': []}))
-  assert base == empty and base_hash == empty_hash
-  manifest = _manifest(permissions={'job_secret_read': ['tg-2', 'tg-1']})
-  validate_manifest_contract(manifest)
-  granted, digest = contract_and_digest(manifest)
-  assert digest != base_hash
-  assert granted['data']['job_secret_read'] == ['tg-1', 'tg-2']
-  assert 'data.job_secret_read' in diff_contracts(base, granted)['added']
-  app = SimpleNamespace(capability_contract=granted)
-  accepted = contract_from_app_state(app, contract_permissions=manifest['permissions'])
-  assert accepted['data']['job_secret_read'] == ['tg-1', 'tg-2']
-  assert contract_from_app_state(app)['data']['job_secret_read'] == ['tg-1', 'tg-2']
-  revoked = contract_from_app_state(app, contract_permissions={})
-  assert 'job_secret_read' not in revoked['data']
 
 
 MIB = 1024 * 1024
@@ -1483,7 +1545,6 @@ def test_complete_service_revocation_never_widens_from_transfer_limits_the_runti
     ("identity_manage", True),
     ("credits_manage", True),
     ("railway_manage", True),
-    ("job_secret_read", ["tg-1"]),
     ("spend_credits", ["ana/prompts"]),
     ("check_credits_charges", ["prompts"]),
   ],
@@ -1524,3 +1585,12 @@ def test_local_contract_only_grant_survives_unrelated_patch(
   assert reapplied.status_code == 200, reapplied.text
   data = reapplied.json()["app"]["capability_contract"]["data"]
   assert not data.get(grant)
+
+
+@pytest.mark.parametrize("prefix", ["public/./", "public/inbox/./", "public/./inbox/"])
+def test_public_write_prefix_rejects_dot_segments(prefix):
+  """A '.' segment would widen the anonymous write area to its parent."""
+  with pytest.raises(ManifestContractError):
+    validate_manifest_contract(_manifest(
+      public_access={"storage": {"read": True, "write_prefix": prefix}},
+    ))

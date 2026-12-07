@@ -16,11 +16,16 @@ The lifecycle, per (app_id, record_id):
   agent  ─▶  /update (validated push) / /reply ─▶ /complete ─▶ idle, round logged
   ask mode ─▶ no /update: the round restages a prepared update, the owner's
   Update PR press publishes it, and /complete settles the round as ``prepared``
-  crash   ─▶  lease expires ─▶ next retry marks it stale and reclaims it
+  crash   ─▶  lease expires ─▶ next retry marks it stale and reclaims it, and the
+  recovery pass mirrors the released round onto the ledger
   2 consecutive stale/failed rounds ─▶ escalate (there is no round budget:
   follow-up continues while rounds keep completing)
-  escalate ─▶ blocked + human_required warning, claim revoked but grant retained
+  escalate ─▶ blocked + human_required warning, claim revoked but grant retained;
+  it may carry choices for the owner, whose picks ride with Resume to the next
+  round's brief once (contribution_choices.py)
   fresh reviewed repair + cleared warning ─▶ recovery returns the grant to idle
+  the check that stopped the round passes again ─▶ the same recovery returns it to idle and
+  records a "released" round (Contribute's policy decides; Resume or Pause by the owner also ends it)
   merged / closed ─▶ close_out, autopilot ends
 
 Round identity is the ``run_id`` (a fresh uuid per claim): every agent-called
@@ -33,6 +38,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -40,6 +46,7 @@ from sqlalchemy import and_, update
 from sqlalchemy.orm import Session
 
 from app import chat_writer
+from app import contribution_attention
 from app import fs_locks, models, providers, settled
 from app.chat_start import start_programmatic_chat_turn
 from app.config import get_settings
@@ -281,10 +288,11 @@ def _reclaim_expired(
     "consecutive_failures": failures,
     "updated_at": now_naive_utc(),
   }
+  app_id, record_id = row.app_id, row.record_id
   result = db.execute(
     update(models.ContributionAutopilot)
     .where(
-      _claim_match(row.app_id, row.record_id, str(row.run_id or "")),
+      _claim_match(app_id, record_id, str(row.run_id or "")),
       models.ContributionAutopilot.lease_expires_at
       == row.lease_expires_at,
       models.ContributionAutopilot.lease_expires_at <= now_naive_utc(),
@@ -292,7 +300,35 @@ def _reclaim_expired(
     .values(**values)
   )
   db.commit()
+  if result.rowcount == 1:
+    _note_reclaimed(app_id, record_id)
   return result.rowcount == 1, failures
+
+
+# Reclaiming runs in a worker thread or inside a route, neither of which may take the
+# app-storage lock the ledger write needs. The record that still says "responding" is
+# remembered here, and the recovery pass (which runs in the event loop) mirrors it.
+_reclaimed_lock = threading.Lock()
+_reclaimed: set[tuple[int, str]] = set()
+
+
+def _note_reclaimed(app_id: int, record_id: str) -> None:
+  with _reclaimed_lock:
+    _reclaimed.add((app_id, record_id))
+
+
+async def mirror_reclaimed_leases() -> int:
+  """Write the released round onto every record whose lease expired since the last pass.
+
+  The row is released the moment its lease is reclaimed, but the record's mirror kept saying
+  "responding" until some later transition rewrote it. Returns the records mirrored.
+  """
+  with _reclaimed_lock:
+    pending = sorted(_reclaimed)
+    _reclaimed.clear()
+  for app_id, record_id in pending:
+    await mirror_to_ledger(app_id, record_id)
+  return len(pending)
 
 
 def sweep_expired_leases(db: Session) -> int:
@@ -644,15 +680,37 @@ def release_for_retry(
   return result.rowcount == 1
 
 
+def consume_owner_choices(
+  db: Session, app_id: int, record_id: str, *, run_id: str,
+) -> bool:
+  """Drop the owner's picks once the round holding ``run_id`` has been briefed.
+
+  They are used once. Not before the round started: a busy chat releases the
+  claim for a retry, and the retry must still carry them. A round the owner
+  revoked meanwhile (Pause, or Resume with new picks) leaves them alone.
+  """
+  result = db.execute(
+    update(models.ContributionAutopilot)
+    .where(_claim_match(app_id, record_id, run_id))
+    .values(owner_choices_json=None)
+  )
+  db.commit()
+  return result.rowcount == 1
+
+
 def set_enabled(
   db: Session, app_id: int, record_id: str, enabled: bool,
-  *, push_mode: str | None = None,
+  *, push_mode: str | None = None, owner_choices: list[dict] | None = None,
 ) -> models.ContributionAutopilot | None:
   """Owner Pause/Resume. Resume clears escalation state and the round count.
 
   ``push_mode`` changes how an existing grant pushes; the caller has spent the
   owner's confirmation for it. Either way the live claim is released, so a
   round started under the old mode cannot act under the new one.
+
+  ``owner_choices`` are the owner's resolved answers to a hand-back
+  (``contribution_choices.resolve_picks``), kept for the next round's brief.
+  Pause drops any still waiting; a Resume without them leaves them be.
   """
   if push_mode is not None and push_mode not in PUSH_MODES:
     raise ValueError("push_mode must be auto or ask")
@@ -666,11 +724,14 @@ def set_enabled(
     _release_claim(row)
     row.rounds_used = 0
     row.consecutive_failures = 0
+    if owner_choices is not None:
+      row.owner_choices_json = owner_choices
   else:
     # Pause revokes future calls under the live run_id. A public request already
     # executing may still finish, but resume always starts with fresh authority
     # and a zombie round can never become valid again.
     _release_claim(row)
+    row.owner_choices_json = None
   row.updated_at = now_naive_utc()
   # The owner has taken control (paused or resumed), so the chat no longer needs
   # their attention. Land the state and visibility together.
@@ -686,6 +747,7 @@ def close_out(db: Session, app_id: int, record_id: str) -> None:
     return
   _release_claim(row)
   row.enabled = False
+  row.owner_choices_json = None
   row.updated_at = now_naive_utc()
   # PR merged/closed: the round is over for good, so hide the chat again.
   stage_followup_drawer_hidden(db, row, True)
@@ -818,6 +880,33 @@ async def set_ledger_attention(
     except Exception:
       return None
     return record
+
+  async with fs_locks.app_storage_lock(app_id):
+    return await settled.run_settled(_write)
+
+
+async def clear_ledger_attention(
+  app_id: int, record_id: str, flags: list[str], *, untyped: bool = False, shown_only: bool = False,
+) -> bool:
+  """Clear only the named attention flags from the ledger record; every other flag stays.
+
+  The owner's Resume answers an escalation, a finished round answers GitHub's feedback: neither
+  may wipe what the other owns. Writes nothing when no named flag is there.
+  """
+  def _write() -> bool:
+    record_path, _ = record_paths(app_id, record_id)
+    try:
+      record = read_record(record_path)
+    except Exception:
+      return False
+    if not contribution_attention.clear_flags(record, flags, untyped=untyped, shown_only=shown_only):
+      return False
+    record["updated_at"] = now_iso()
+    try:
+      write_record(record_path, record)
+    except Exception:
+      return False
+    return True
 
   async with fs_locks.app_storage_lock(app_id):
     return await settled.run_settled(_write)

@@ -34,8 +34,8 @@ test('accepted deferred steers leave the queue and appear inline immediately', (
     /const reservedSteerMessage = combineOwnerMessagesForDisplay\([\s\S]*?pendingQueue\.steerReservedMessages/,
     'reserved steering rows need one immediate inline presentation',
   )
-  const activeSurfaceAt = source.indexOf('}).concat(activeMirrorMsgIdx < 0 && activeAssistantSurface')
-  const pendingSteerAt = source.indexOf('{reservedSteerMessage &&')
+  const activeSurfaceAt = source.indexOf('...(activeMirrorMsgIdx < 0 && activeAssistantSurface')
+  const pendingSteerAt = source.indexOf('  reservedSteerMessage && (() => {')
   const footerAt = source.indexOf('<div ref={footRef} className="chat__foot">')
   assert.ok(
     activeSurfaceAt >= 0 && pendingSteerAt > activeSurfaceAt && pendingSteerAt < footerAt,
@@ -131,4 +131,17 @@ test('ChatView routes queued edits, cancels, and Send now through one per-messag
     /async function handleSteerOne\(cid\) \{[\s\S]*?await queuedEditOrder\.run\(cid, async \(\) => \{[\s\S]*?const findRow/,
     'Send now runs on the per-message chain too',
   )
+})
+
+test('every queue write the server acknowledges hands its revision to the queue', () => {
+  for (const [pattern, message] of [
+    [/pendingQueue\.confirmQueued\(cid, \{[^}]*revision: result\.pending_revision,\s*\}\)/,
+      'a queued send confirms its row at the acknowledged revision'],
+    [/Queued-message cancellation failed'\)\s*pendingQueue\.cancelByCid\(cid, \{ revision: data\.pending_revision \}\)/,
+      'a confirmed cancel retires its row at the acknowledged revision'],
+    [/pendingQueue\.confirmQueued\(cid, \{ serverMsg, revision: data\.pending_revision \}\)/,
+      'a saved queued edit confirms its row at the acknowledged revision'],
+    [/pendingQueue\.hydrate\(serverPending, \{ revision: data\.pending_revision \}\)/,
+      'the runtime poll applies its list only at its own revision'],
+  ]) assert.match(source, pattern, message)
 })

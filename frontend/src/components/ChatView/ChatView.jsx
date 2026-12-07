@@ -1,5 +1,11 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
+import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
+import { ownerEnvelope, chooseOwnerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
+import {
+  askedItem, isAnswerRecord, isOwnerPendingMessage, ownerBlockAside, ownerRunStartedByOwner, recordedRestartIds, ownerBlockPlace, ownerRequestsOf, recordPlaces, replyHostAt,
+  restartPressOutcome, withOwnerBlock, withRecordsInPlace,
+} from './ownerRequests.js'
 import {
   chatCompactingKind,
   compactionNotice,
@@ -28,11 +34,12 @@ import { useQueryClient } from '@tanstack/react-query'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import { Chat, Flag, Play } from '@openai/apps-sdk-ui/components/Icon'
-import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, BASE } from '../../api/client.js'
+import { api, apiFetch, getAuthHeaders, getToken, isSharedBrowserAuth, jsonOrThrow, BASE, chatPath } from '../../api/client.js'
 import { invalidateSharedRuntimeRead, sharedRuntimeRead } from './runtimeReads.js'
 import {
   chatMessagesQueryKey,
   chatQueries,
+  modelQueries,
   settingsQueries,
 } from '../../hooks/queries.js'
 import useStreamConnection from './useStreamConnection.js'
@@ -42,7 +49,7 @@ import usePaginationLifecycle, {
   olderPageIsCurrent,
 } from './usePaginationLifecycle.js'
 import {
-  FOLLOW_STICK_BAND_PX,
+  followStickBand,
   isNearPhysicalBottom,
   olderHistoryRetryDelayMs,
   olderHistoryShouldLoad,
@@ -82,6 +89,8 @@ import {
 import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import usePendingQueue from './hooks/usePendingQueue.js'
 import useResume from './hooks/useResume.js'
+import { previousVisibleMessage } from './recoveryCard.js'
+import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
 import useComposerDraftState from './hooks/useComposerDraftState.js'
@@ -97,6 +106,7 @@ import { hasSendablePayload, queueAwaitsOwnerSend } from './composerSubmission.j
 import SideQuestionCard from './SideQuestionCard.jsx'
 import SharedFolderUploadPrompt from './SharedFolderUploadPrompt.jsx'
 import useSharedFolderUploadGate from './useSharedFolderUploadGate.js'
+import useOwnerAnswerFiles from './ownerAnswerFiles.jsx'
 import useSideQuestion from './hooks/useSideQuestion.js'
 import ComposerPopover from './ComposerPopover.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
@@ -107,6 +117,7 @@ import useFootReveal from './hooks/useFootReveal.js'
 import GoalPlanDetails from './GoalPlanDetails.jsx'
 import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
+import HelperPanelHost from './HelperPanelHost.jsx'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
 import AssistantReply from './AssistantReply.jsx'
 import ArchivedChatNotice from './ArchivedChatNotice.jsx'
@@ -153,6 +164,7 @@ import {
 import {
   chatCacheEntryState,
   chatDetailCacheValue,
+  acceptReturnToLatestDetail,
   hasUnloadedNewerMessages,
   chatSnapshotMatchesRuntime,
   shouldRefetchTranscriptForRuntime,
@@ -176,7 +188,6 @@ import {
 } from '../../lib/searchTermHighlight.js'
 import { composerHistoryFromMessages } from './composerHistory.js'
 import { createQueuedEditOrder } from './queuedEditOrder.js'
-import { steerPendingHint } from './queuedHint.js'
 import { createFileDragHandlers } from './dragUpload.js'
 import {
   isAmbiguousSendFailure,
@@ -202,7 +213,7 @@ import {
 } from './activeAssistantSelection.js'
 import { assistantReplyGroups } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
-import { agentStretches, footerCopyParts, replyFooter } from './replyFooter.js'
+import { footerCopyParts, footerHasCopy, replyFooters } from './replyFooter.js'
 import { useStretchPrefix } from './hooks/useStretchPrefix.js'
 import { olderHistoryBatches } from './olderHistoryBatches.js'
 import {
@@ -238,6 +249,7 @@ import {
   stopConfirmedIdle,
   stopRequestSucceeded,
   supersedeResumedPauseBlocks,
+  combineRecoveryHistory,
   serverSnapshotBehindLocal,
   shouldFreezeStreamingReturn,
   startedMessagesFromResponse,
@@ -286,7 +298,7 @@ import {
   normalizeGoalPresentation,
   progressRailViewModel,
 } from './goalProgress.js'
-import { AppBlockChatContext, createAppBlockChat } from './markdown/appBlockChat.js'
+import { AppBlockChatContext, createAppBlockChat, useWaitingBlock } from './markdown/appBlockChat.js'
 import './ChatView.css'
 
 // Inspectors and side panels that open only on request stay off the startup
@@ -419,6 +431,7 @@ export default function ChatView({
   builtAppsReady = false,
   onOpenApp,
   onInternalNav,
+  onOpenProviderSettings,
   onMessageStart,
   onOwnerActivity,
   // True while this chat is filed under Archived; the notice offers Restore.
@@ -427,6 +440,9 @@ export default function ChatView({
   onVoiceListeningChange,
   showPicker = true,
   embedded = false,
+  // An embedded chat whose session may not send (someone else's shared
+  // project chat): no composer.
+  readOnly = false,
   guidance = null,
   quickActions = null,
   getContext = null,
@@ -746,6 +762,10 @@ export default function ChatView({
   const uploadGate = useSharedFolderUploadGate({
     chatId, addFiles: handleComposerAddFiles, appendToComposer,
   })
+  // The question block's file chooser lives with the chat, not the block: a
+  // file chosen while the block moved or was drawn again still lands, on its
+  // entry or, when that entry can no longer take it, in the message box.
+  const ownerAnswerFiles = useOwnerAnswerFiles({ onUnplaced: files => { void uploadGate.addFiles(files) } })
   const composerDraftAside = useMemo(
     () => ({ set: setDraftAside, take: takeDraftBack }),
     [setDraftAside, takeDraftBack],
@@ -772,6 +792,63 @@ export default function ChatView({
   // restores it on reload and names the exact unanswered card that owns the
   // composer barrier.
   const [liveQuestionId, setLiveQuestionId] = useState(() => cached?.pending_question_id ?? null)
+  // The chat's open owner requests (`owner_requests`), drawn as one block in
+  // the conversation (see ownerBlockAfter). Detail, runtime, cache and the
+  // stream event all replace it whole; unlike pending_question_id it never
+  // bars the composer.
+  const [ownerRequests, setOwnerRequests] = useState(() => ownerRequestsOf(cached))
+  const [ownerBlockRunId, setOwnerBlockRunId] = useState(() => cached?.owner_block_run_id ?? null)
+  const [ownerRequestsVersion, setOwnerRequestsVersion] = useState(() => cached?.owner_requests_version ?? 0)
+  const [ownerClosureConfirm, setOwnerClosureConfirm] = useState(null)
+  const [ownerProjectionSerial, setOwnerProjectionSerial] = useState(0)
+  const ownerProjectionSerialRef = useRef(0)
+  const [ownerClosedSerial, setOwnerClosedSerial] = useState(0)
+  const ownerRequestsRef = useRef(ownerRequests)
+  const ownerProjectionRef = useRef({ chatId, envelope: ownerEnvelope(cached) })
+  const applyOwnerProjection = useCallback(data => {
+    const incoming = ownerEnvelope(data)
+    if (ownerProjectionRef.current.chatId !== chatId) {
+      ownerProjectionRef.current = { chatId, envelope: null }
+      ownerRequestsRef.current = []
+    }
+    const previous = ownerProjectionRef.current.envelope
+    const chosen = chooseOwnerEnvelope(previous, incoming)
+    if (incoming && chosen === previous && previous
+        && JSON.stringify(incoming) !== JSON.stringify(previous)) return false
+    if (incoming) ownerProjectionRef.current.envelope = chosen
+    if (incoming) {
+      ownerProjectionSerialRef.current += 1
+      setOwnerProjectionSerial(ownerProjectionSerialRef.current)
+    }
+    const requests = incoming?.requests ?? (Array.isArray(data?.owner_requests) ? data.owner_requests
+      : Array.isArray(data?.requests) ? data.requests : null)
+    if (requests) {
+      const hidden = incoming?.hidden ?? Boolean(data?.hidden ?? data?.pending_question_id)
+      if (!hidden && ownerRequestsRef.current.some(old => !requests.some(now => now.id === old.id))) {
+        setOwnerClosedSerial(value => value + 1)
+      }
+      ownerRequestsRef.current = requests
+      setOwnerRequests(requests)
+    }
+    if (incoming) {
+      setOwnerRequestsVersion(incoming.version)
+      setOwnerBlockRunId(incoming.block_run_id)
+      setOwnerRequestsHidden(incoming.hidden)
+    } else {
+      if ('owner_block_run_id' in (data || {})) setOwnerBlockRunId(data.owner_block_run_id ?? null)
+      if ('pending_question_id' in (data || {})) setOwnerRequestsHidden(Boolean(data.pending_question_id))
+    }
+    return true
+  }, [chatId])
+  // Whether the owner is in the block (focus or a press), so it is not moved
+  // under them; the submissions it still shows as sent in place; and the last
+  // row of the conversation while it was at rest, where it stays while a turn
+  // writes below it.
+  const [ownerBlockEngaged, setOwnerBlockEngaged] = useState(false)
+  const [ownerBlockHeldCids, setOwnerBlockHeldCids] = useState(() => [])
+  // True while the list is empty only because a barring card hides it.
+  const [ownerRequestsHidden, setOwnerRequestsHidden] = useState(() => Boolean(
+    cached?.owner_requests_hidden ?? cached?.pending_question_id))
   // Acceptance and response activity may commit in either order. One explicit
   // reducer owns that handshake so neither boundary can move the card alone.
   const [questionFollowHandoff, dispatchQuestionFollowHandoff] = useReducer(
@@ -891,6 +968,7 @@ export default function ChatView({
   // cid preservation).
   const pendingQueue = usePendingQueue(cached?.pending_messages || [], {
     chatId, principalKey: outboxPrincipalKey(getToken()),
+    initialRevision: cached?.pending_revision,
   })
   const { acknowledgeLocalAnswers, localAnswerIntents } = pendingQueue
   useEffect(() => {
@@ -1248,6 +1326,7 @@ export default function ChatView({
     pinning,
     following,
     followLatest,
+    resumeFollowAfterEntryAnswer,
   } = useScrollMode({
     chatId,
     scrollRef,
@@ -1434,7 +1513,7 @@ export default function ChatView({
     const gen = fetchGenRef.current
     try {
       const res = await apiFetch(
-        `/chats/${chatId}?limit=20&compact=1`,
+        `${chatPath(chatId)}?limit=20&compact=1`,
         { timeoutMs: CHAT_FETCH_TIMEOUT_MS },
       )
       if (!res.ok) throw new Error(`CHAT_FETCH_FAILED_${res.status}`)
@@ -1530,7 +1609,7 @@ export default function ChatView({
       if (adoptAssistantOwner) {
         setActiveAssistantMessageId(data.active_assistant_message_id || null)
       }
-      setLiveQuestionId(data.pending_question_id || null)
+      if (applyOwnerProjection(data)) setLiveQuestionId(data.pending_question_id || null)
       if (Array.isArray(data.waits)) setArmedWaits(data.waits)
       setServerHandoff(data.handoff || null)
       if (!staleSnapshot) setChatCompacting(chatId, data.compacting || null)
@@ -1545,7 +1624,12 @@ export default function ChatView({
         handoff: data.handoff || null,
         goal: runtimeGoal,
         pending_messages: data.pending_messages || [],
+        pending_revision: data.pending_revision,
         pending_question_id: data.pending_question_id || null,
+        owner_requests: ownerRequestsOf(data),
+        owner_block_run_id: data.owner_block_run_id ?? null,
+        owner_requests_version: data.owner_requests_version,
+        owner_requests_hidden: Boolean(data.pending_question_id),
         ...(adoptAssistantOwner ? {
           activeAssistantMessageId: data.active_assistant_message_id || null,
         } : {}),
@@ -1560,7 +1644,9 @@ export default function ChatView({
       // dropped even while the agent turn is still running; preserving them
       // creates ghost queue chips that cannot be fast-forwarded.
       if (!preserveLocalTurn) {
-        pendingQueue.hydrateFromTranscript(data.pending_messages || [], data.messages || [])
+        pendingQueue.hydrateFromTranscript(
+          data.pending_messages || [], data.messages || [], data.pending_revision,
+        )
       }
       const runtime = {
         running: !!data.running,
@@ -1589,6 +1675,7 @@ export default function ChatView({
     }
   }, [
     chatId,
+    applyOwnerProjection,
     commitMessages,
     pendingQueue.hydrateFromTranscript,
     embedded,
@@ -1600,6 +1687,13 @@ export default function ChatView({
     setActiveAssistantMessageId,
     setGoalPresentationLocalState,
   ])
+
+  // A non-owner closure writes a durable unanswered record. Reconcile the
+  // transcript when the server's request projection loses an id so that the
+  // trace appears in this pane now, not only after reload.
+  useEffect(() => {
+    if (ownerClosedSerial) void fetchMessages({ force: true })
+  }, [ownerClosedSerial, fetchMessages])
 
   const settleAmbiguousSendConfirmation = useCallback((failedAttempt) => (
     settleFailedSendConfirmation(
@@ -1634,7 +1728,7 @@ export default function ChatView({
     const gen = fetchGenRef.current
     try {
       const read = () => (
-        apiFetch(`/chats/${chatId}/runtime`, { timeoutMs: CHAT_FETCH_TIMEOUT_MS })
+        apiFetch(`${chatPath(chatId)}/runtime`, { timeoutMs: CHAT_FETCH_TIMEOUT_MS })
           .then(res => jsonOrThrow(res, 'Runtime refresh failed'))
       )
       const data = await (shared ? sharedRuntimeRead(chatId, read) : read())
@@ -1733,7 +1827,7 @@ export default function ChatView({
       const runtimeGoal = goalPresentationFromRuntime(data)
       setGoalPresentationLocalState(runtimeGoal)
       const pendingQuestionId = runtime.pendingQuestionId
-      setLiveQuestionId(pendingQuestionId)
+      if (applyOwnerProjection(data)) setLiveQuestionId(pendingQuestionId)
       if (Array.isArray(data.waits)) setArmedWaits(data.waits)
       setServerHandoff(data.handoff || null)
       setChatCompacting(chatId, data.compacting || null)
@@ -1748,7 +1842,12 @@ export default function ChatView({
         handoff: data.handoff || null,
         goal: runtimeGoal,
         pending_messages: serverPending,
+        pending_revision: data.pending_revision,
         pending_question_id: pendingQuestionId,
+        owner_requests: ownerRequestsOf(data),
+        owner_block_run_id: data.owner_block_run_id ?? null,
+        owner_requests_version: data.owner_requests_version,
+        owner_requests_hidden: Boolean(data.pending_question_id),
         ...(adoptAssistantOwner ? {
           activeAssistantMessageId: runtime.activeAssistantMessageId,
         } : {}),
@@ -1759,7 +1858,7 @@ export default function ChatView({
       // (localAuthoritative, above) — the optimistic queue + confirmQueued
       // own it during a turn; hydrate only when the stream is dead.
       if (!localAuthoritative) {
-        pendingQueue.hydrate(serverPending)
+        pendingQueue.hydrate(serverPending, { revision: data.pending_revision })
       }
       // A question closes SSE replay by design: nothing can arrive before the
       // owner answers. If this view missed that event, read the compact detail
@@ -1788,6 +1887,7 @@ export default function ChatView({
     return null
   }, [
     chatId,
+    applyOwnerProjection,
     commitRuntimeSnapshot,
     fetchMessages,
     inspectRuntimeSnapshot,
@@ -1874,8 +1974,10 @@ export default function ChatView({
     disconnect,
     clearStreamItems,
     patchQuestionAnswers,
+    attachStartedTurn,
     lastReadAtRef: streamLastReadAtRef,
   } = useStreamConnection(chatId, {
+    onOwnerSendAccepted: () => { void modelQueries.prefs.invalidate(queryClient) },
     onCatchUpSettled: acceptInitialStreamCatchUp,
     onConnectionLost: () => {
       // Browser transport ownership is uncertain here: the backend turn may
@@ -1975,6 +2077,10 @@ export default function ChatView({
     },
     onNeedsRefresh: fetchMessages,
     onQueuedTurnStarting: ({ ts, message } = {}) => {
+      // Queue promotion, not enqueue, is when an owner row's actual model is
+      // known and the backend updates recency. A non-owner head just causes a
+      // harmless fresh read.
+      void modelQueries.prefs.invalidate(queryClient)
       setActiveAssistantMessageId(null)
       // A queued message is being promoted into its OWN run — the rail's
       // run-start boundary for queue drains. useStreamConnection fires this
@@ -1987,9 +2093,10 @@ export default function ChatView({
       const serverRows = Array.isArray(message?._messages)
         ? message._messages.map(stripInternalUserMessageFields).filter(Boolean)
         : null
+      const promotedAt = { revision: message?._pending_revision }
       const localPromoted = Array.isArray(consumedCids)
-        ? pendingQueue.promoteManyByCid(consumedCids)
-        : pendingQueue.promoteAll()
+        ? pendingQueue.promoteManyByCid(consumedCids, promotedAt)
+        : pendingQueue.promoteAll(undefined, promotedAt)
       const continuationRows = serverRows?.length ? serverRows : localPromoted
       // The pin intent was stamped at submit under the queued row's cid; the
       // backend echoes those cids back as _consumed_cids (or the promoted row
@@ -2006,6 +2113,14 @@ export default function ChatView({
       forgetSendIntent({ cidList: consumedCids })
     },
     onLiveQuestion: setLiveQuestionId,
+    onOwnerRequests: (requests, hidden, blockRunId, version) => {
+      if (applyOwnerProjection({ requests, hidden, block_run_id: blockRunId, requests_version: version })) {
+        updateChatRuntimeCache(queryClient, chatMessagesQueryKey(chatId), {
+          owner_requests: requests, owner_block_run_id: blockRunId, owner_requests_version: version,
+          owner_requests_hidden: hidden,
+        })
+      }
+    },
     onQuestionResponseStart: handleQuestionResponseStart,
     onContextUsage: setLiveContext,
     onSteeredIntoTurn: ({
@@ -2015,6 +2130,7 @@ export default function ChatView({
       assistantMessageId,
       nextAssistantMessageId,
       sealedItems,
+      pendingRevision,
     }) => {
       // The steer's transcript split has COMMITTED (fired for both providers,
       // including when Stop is pressed with a queued message): the backend has
@@ -2096,10 +2212,7 @@ export default function ChatView({
       // The rows have now genuinely left `chat.pending_messages`, so retire the
       // tray entries the deferred-cut window kept durably queued but hidden.
       // The cut is the one place that owns the hand-off for both providers.
-      for (const msg of steeredMessages) {
-        const cid = cidOf(msg)
-        if (cid != null) pendingQueue.cancelByCid(cid)
-      }
+      pendingQueue.completeByCid(steeredMessages.map(cidOf), { revision: pendingRevision })
       forgetSendIntent({ cidList: steeredMessages.map(cidOf) })
       // This event is the backend's authoritative transcript commit. Refresh
       // the shell's chat list here so a deferred steer advances drawer recency
@@ -2157,13 +2270,16 @@ export default function ChatView({
   }, [chatId, committedSteerKeyboardDismiss, inputValueRef])
   // The composer clears before this boundary, so a slow picker save delays
   // transport without swallowing text entered after Send.
-  const sendAfterSettingsSaved = useCallback(async (text, attachments, options) => {
+  const settingsSaved = useCallback(async () => {
     await settingsSaveTailRef.current
     if (chatIdStaleRef.current) {
       throw new Error('This chat is no longer open.')
     }
+  }, [])
+  const sendAfterSettingsSaved = useCallback(async (text, attachments, options) => {
+    await settingsSaved()
     return streamSend(text, attachments, options)
-  }, [streamSend])
+  }, [settingsSaved, streamSend])
 
   useEffect(() => {
     if (retiredAssistantItemsRef.current !== streamItems) {
@@ -2645,7 +2761,7 @@ export default function ChatView({
       )
       setGoalPresentationLocalState(goalPresentationFromRuntime(runtime))
       hadMessagesRef.current = visibleMessages.length > 0
-      setLiveQuestionId(runtime.pending_question_id || null)
+      if (applyOwnerProjection(runtime)) setLiveQuestionId(runtime.pending_question_id || null)
       setArmedWaits(Array.isArray(runtime.waits) ? runtime.waits : [])
       setServerHandoff(runtime.handoff || null)
       setBackgroundHelpers(normalizeBackgroundHelpers(runtime.background_helpers))
@@ -2666,7 +2782,9 @@ export default function ChatView({
       // Activation can follow an offline/restart replay whose delivery receipt
       // was missed while this pane was hidden. The validated detail/cache
       // transcript, not just an empty runtime queue, owns that cid's handoff.
-      pendingQueue.hydrateFromTranscript(runtime.pending_messages || [], authoritativeMessages)
+      pendingQueue.hydrateFromTranscript(
+        runtime.pending_messages || [], authoritativeMessages, runtime.pending_revision,
+      )
       retireUnownedRuntimeStream({
         running,
         pendingQuestionId: runtime.pending_question_id,
@@ -2703,7 +2821,7 @@ export default function ChatView({
 
       if (activationCacheReusable && typeof activationCache?.updated_at === 'string') {
         runtime = await requestJson(
-          `/chats/${chatId}/runtime`,
+          `${chatPath(chatId)}/runtime`,
           'CHAT_RUNTIME_FAILED',
         )
         // A terminal background refresh can win while this tiny runtime read is
@@ -2732,7 +2850,7 @@ export default function ChatView({
           ? `&anchor=${encodeURIComponent(activationAnchorKey)}`
           : ''
         runtime = await requestJson(
-          `/chats/${chatId}?limit=20&compact=1${anchorParam}`,
+          `${chatPath(chatId)}?limit=20&compact=1${anchorParam}`,
           'CHAT_LOAD_FAILED',
         )
         const runtimeAnchorMatch = anchorMatchIn(runtime)
@@ -2798,7 +2916,12 @@ export default function ChatView({
             runtime.active_assistant_message_id || null,
           goal: runtimeGoal,
           pending_messages: runtime.pending_messages || [],
+          pending_revision: runtime.pending_revision,
           pending_question_id: runtime.pending_question_id || null,
+          owner_requests: ownerRequestsOf(runtime),
+          owner_block_run_id: runtime.owner_block_run_id ?? null,
+          owner_requests_version: runtime.owner_requests_version,
+          owner_requests_hidden: Boolean(runtime.pending_question_id),
           waits: runtime.waits || [],
           background_helpers: normalizeBackgroundHelpers(
             runtime.background_helpers,
@@ -2829,7 +2952,7 @@ export default function ChatView({
             messagesRef.current,
             offsetRef.current,
           )
-          return {
+          return retainNewerOwnerEnvelope(existing, {
             ...detailCache,
             // The local suffix is not proven by this server version. Preserve
             // the latest cache/mounted owner for the optimistic handoff but
@@ -2837,7 +2960,7 @@ export default function ChatView({
             updated_at: null,
             goal: runtimeGoal,
             ...handoffWindow,
-          }
+          })
         })
         settleRuntime(runtime, messagesRef.current, msgs)
         return
@@ -2858,12 +2981,12 @@ export default function ChatView({
             recentOffset: runtime.offset || 0,
           })
       const runtimeGoal = goalPresentationFromRuntime(runtime)
-      queryClient.setQueryData(queryKey, {
+      queryClient.setQueryData(queryKey, existing => retainNewerOwnerEnvelope(existing, {
         ...detailCache,
         goal: runtimeGoal,
         messages: refreshed.messages,
         offset: refreshed.offset,
-      })
+      }))
 
       // A freshly created chat has no transcript work to prepare. Settle this
       // tiny activation immediately so the canonical composer finishes its
@@ -3019,6 +3142,7 @@ export default function ChatView({
     }
   }, [
     chatId,
+    applyOwnerProjection,
     activationIdentity,
     hidden,
     loadNonce,
@@ -3104,7 +3228,7 @@ export default function ChatView({
       retry.attempts += 1
     }
     apiFetch(
-      `/chats/${chatId}?limit=20&before=${before}&compact=1`,
+      `${chatPath(chatId)}?limit=20&before=${before}&compact=1`,
       { timeoutMs: CHAT_FETCH_TIMEOUT_MS },
     )
       .then(r => jsonOrThrow(r, 'Earlier messages failed to load'))
@@ -3183,7 +3307,7 @@ export default function ChatView({
   const [awayFromLatest, setAwayFromLatest] = useState(false)
   const updateJumpToLatest = useCallback(() => {
     const el = scrollRef.current
-    const away = !!el && !isNearPhysicalBottom(el, FOLLOW_STICK_BAND_PX)
+    const away = !!el && !isNearPhysicalBottom(el, followStickBand())
     setAwayFromLatest(prev => (prev === away ? prev : away))
   }, [])
 
@@ -3226,7 +3350,9 @@ export default function ChatView({
   // turn from mount, so its first promote appends a fresh assistant.
   function adoptStartedQueueTurn(result, fallbackRow = null) {
     const consumed = result.message?._consumed_cids
-    if (Array.isArray(consumed)) pendingQueue.promoteManyByCid(consumed)
+    if (Array.isArray(consumed)) {
+      pendingQueue.promoteManyByCid(consumed, { revision: result.message._pending_revision })
+    }
     const rows = startedMessagesFromResponse(result) || (fallbackRow ? [fallbackRow] : null)
     if (rows) commitMessages(prev => appendMessageBatch(prev, rows))
     onMessageStartRef.current?.()
@@ -3311,12 +3437,10 @@ export default function ChatView({
       freezeQueuedSubmission()
     }
 
-    // Keep the mobile keyboard open for queue-only sends so another follow-up
-    // can be typed immediately. Fresh sends and explicit queue+steer submits
-    // dismiss it; desktop retains its existing cursor-ready behaviour.
+    // Ordinary Send leaves the composer focused for the next message.
+    // Only an explicit steer dismisses the touch keyboard.
     if (fromComposer && shouldDismissComposerKeyboardOnSubmit({
       isTouchPrimary: isTouchPrimary(),
-      queuesBehindActiveTurn,
       directSteer,
     })) {
       inputRef.current?.blur()
@@ -3357,8 +3481,8 @@ export default function ChatView({
     // elsewhere only re-reads the transcript, which shows it if it arrived.
     function keepFailedDraft(failedAttempt, error) {
       if (!fromComposer) return
-      // A helper's chat refuses every owner send, so nothing landed and there
-      // is no delivery to reconcile. Any attempt still remembered (an earlier
+      // A helper's chat refused this send (nothing is saved on a refusal), so
+      // there is no delivery to reconcile. Any attempt still remembered (an earlier
       // lost send of this draft) is settled too, or a later transcript read
       // would replace the refusal with "send it again".
       if (isHelperChatSendFailure(error)) clearFailedAttempt()
@@ -3489,6 +3613,7 @@ export default function ChatView({
             ts: ackTs ?? queuedMsg.ts,
             position: result.position,
             serverMsg: canonicalPending,
+            revision: result.pending_revision,
           })
           if (!canonicalPending) {
             // Older backends acknowledge only {ts, position}. Hydrate
@@ -3521,19 +3646,11 @@ export default function ChatView({
           } else if (result.cut_deferred) {
             // The transcript split waits for provider acknowledgement, so the
             // row is STILL queued server-side and its tray entry stays.
-            // Resolve THIS send's own row and nothing else: confirm it by cid
-            // against the server's echoed entry (which carries the durable ts
-            // fast-forward needs).
-            //
-            // Not `hydrate(result.pending_messages)`: that list is a snapshot
-            // taken at steer time, and a wholesale reconcile against it is
-            // wrong in both directions. It would DROP a row queued and
-            // confirmed while this 202 was in flight (absent from the snapshot,
-            // no longer in-flight), and it would RESURRECT this row if the
-            // runner's cut landed first (the cut retires the tray entry, then
-            // the snapshot puts it back while it is already inline). Confirming
-            // one cid is a no-op once the cut has retired it, so the two can
-            // land in either order.
+            // Resolve THIS send's own row: confirm it by cid against the
+            // server's echoed entry (which carries the durable ts fast-forward
+            // needs), at the echoed list's revision so an older list cannot
+            // drop it. Confirming one cid is a no-op once the cut has retired
+            // it, so the response and the cut can land in either order.
             const serverRow = Array.isArray(result.pending_messages)
               ? result.pending_messages.find(m => cidOf(m) === queuedMsg.cid)
               : null
@@ -3541,6 +3658,7 @@ export default function ChatView({
               ts: serverRow?.ts ?? queuedMsg.ts,
               position: serverRow?.position,
               serverMsg: serverRow,
+              revision: result.pending_revision,
             })
             // Its cid-keyed intent remains beside the durable queued row until
             // the cut consumes both, regardless of response/event order.
@@ -3772,7 +3890,9 @@ export default function ChatView({
         }
         if (result.started) {
           if (Array.isArray(result.message?._consumed_cids)) {
-            pendingQueue.promoteManyByCid(result.message._consumed_cids)
+            pendingQueue.promoteManyByCid(result.message._consumed_cids, {
+              revision: result.message._pending_revision,
+            })
           }
           // The pin already landed at submit for this same cid.
           const startedMessages = startedMessagesFromResponse(result)
@@ -4183,6 +4303,96 @@ export default function ChatView({
     patchQuestionAnswers,
   ])
 
+  // The chat's open requests as the server holds them now, read once.
+  const readOwnerRequests = useCallback(async () => {
+    const data = await jsonOrThrow(await api.chats.runtime(chatId, { timeoutMs: CHAT_FETCH_TIMEOUT_MS }), 'Runtime refresh failed')
+    const requests = ownerRequestsOf(data)
+    if (!chatIdStaleRef.current) {
+      applyOwnerProjection(data)
+    }
+    return requests
+  }, [chatId, applyOwnerProjection])
+
+  // Answers to some of the open requests, through their own endpoint. The
+  // hidden continuation they wrote joins the transcript (as the answered
+  // block's record), and a turn they started attaches like a recovered card
+  // answer. A refusal as changed keeps the drafts and re-reads the list.
+  const submitOwnerAnswers = useCallback(async (body) => {
+    let data
+    try {
+      data = await jsonOrThrow(await api.chats.ownerAnswers(chatId, body), 'Answers failed')
+    } catch (error) {
+      if (error?.code === 'request_changed') void readOwnerRequests().catch(() => {})
+      throw error
+    }
+    if (chatIdStaleRef.current) return data
+    applyOwnerProjection(data)
+    const rows = startedMessagesFromResponse(data) || []
+    if (rows.length) commitMessages(prev => appendMessageBatch(prev, rows))
+    if (data.status === 'started') {
+      bridgeHook.markBridged()
+      activeAssistantDataKeyRef.current = null
+      onMessageStartRef.current?.()
+      sendingRef.current = true
+      setSending(true)
+      setServerRunningState(true)
+      attachStartedTurn()
+    }
+    // Started or queued behind the running turn: followed as a picked answer is.
+    if (data.status === 'started' || data.status === 'queued') resumeFollowAfterEntryAnswer()
+    onOwnerActivityRef.current?.()
+    return data
+  }, [chatId, applyOwnerProjection, commitMessages, readOwnerRequests, attachStartedTurn, bridgeHook, setServerRunningState, resumeFollowAfterEntryAnswer])
+
+  // A request with the owner's typed text left the list: read the list once
+  // to confirm before that text moves (a late snapshot can lack it).
+  const confirmOwnerRequestsClosed = useCallback(() => {
+    void (async () => {
+        const data = await jsonOrThrow(await api.chats.runtime(chatId, { timeoutMs: CHAT_FETCH_TIMEOUT_MS }), 'Runtime refresh failed')
+        if (chatIdStaleRef.current) return
+        if (!applyOwnerProjection(data)) throw Error('Stale closure confirmation')
+        setOwnerClosureConfirm({ chatId, version: data.owner_requests_version,
+          ids: (data.owner_requests || []).map(request => request.id) })
+      })().catch(() => {
+        if (!chatIdStaleRef.current) setOwnerClosureConfirm({
+          chatId, failed: true, serial: ownerProjectionSerialRef.current,
+        })
+      })
+  }, [chatId, applyOwnerProjection])
+
+  // What the owner typed or attached for a request closed under them (by
+  // another tab or participant, or the agent) joins the message box, after
+  // what is already there; focus follows only from the entry they were in.
+  const pendingFilesRef = useRef(pendingFiles)
+  pendingFilesRef.current = pendingFiles
+  const rescueOwnerDraft = useCallback(({ text, files, focus }) => {
+    if (chatIdStaleRef.current) return
+    if (text) appendToComposer(text)
+    if (files?.length) {
+      // The block's upload chips become the composer's: same chat, same uploads.
+      restoreFiles([...pendingFilesRef.current, ...files.map(({ group: _group, ...file }) => ({ ...file, objectUrl: null }))])
+    }
+    if (focus) inputRef.current?.focus()
+  }, [appendToComposer, restoreFiles])
+
+  // Restart now on one restart request. Sent once: after a failure the chat
+  // is read once and the block says whether the press was recorded, is still
+  // offered, or is no longer offered; it is never resent by itself.
+  const pressOwnerRestart = useCallback(async ({ request }) => {
+    try {
+      const data = await jsonOrThrow(await api.chats.ownerRestart(chatId, request.id, request.revision), 'Restart failed')
+      if (!chatIdStaleRef.current) applyOwnerProjection(data)
+      onOwnerActivityRef.current?.()
+      return data
+    } catch (error) {
+      error.pressOutcome = await readOwnerRequests().then(
+        requests => restartPressOutcome(requests, request, error),
+        () => 'offered',
+      )
+      throw error
+    }
+  }, [chatId, applyOwnerProjection, readOwnerRequests])
+
   const {
     preparing: preparingCompaction, compactionProgress,
     runCompactCommand, continueCompaction, stopCompactCommand, stopComposerWork,
@@ -4369,7 +4579,7 @@ export default function ChatView({
     goalClearInFlightRef.current = true
     setGoalClearError('')
     try {
-      const res = await apiFetch(`/chats/${chatId}/goal`, {
+      const res = await apiFetch(`${chatPath(chatId)}/goal`, {
         method: 'DELETE',
         body: JSON.stringify({ goal_id: goalId }),
         timeoutMs: CHAT_FETCH_TIMEOUT_MS,
@@ -4412,15 +4622,19 @@ export default function ChatView({
     !activationSettledRef.current
     || isProviderSwitchBlocking(chatId) || sendingRef.current || serverRunningRef.current
   ), [chatId])
+  const helperDelegationId = chatInfo?.helper_delegation_id || null
+  const helperParentChatId = chatInfo?.helper_parent_chat_id || null
   const sendResume = useCallback(async (text, attachments, options) => {
     const request = { chatId: String(chatId) }
     resumeRequestRef.current = request
     try {
-      return await sendAfterSettingsSaved(text, attachments, options)
+      return await sendRecoveryResume({
+        helperDelegationId, settingsSaved, request: apiFetch, send: sendAfterSettingsSaved,
+      }, text, attachments, options)
     } finally {
       if (resumeRequestRef.current === request) resumeRequestRef.current = null
     }
-  }, [chatId, sendAfterSettingsSaved])
+  }, [chatId, helperDelegationId, sendAfterSettingsSaved, settingsSaved])
   const { resume: handleResume, state: resumeState } = useResume({
     chatId,
     runId: recoveryRunId,
@@ -4429,12 +4643,13 @@ export default function ChatView({
     onRefresh: refreshResume,
     blocked: resumeBlocked,
   })
-  // A provider refusal is answered by changing the request, not by retrying
-  // it: the card reuses the composer's model picker and the /compact handoff.
-  // Stable references keep MsgContent's memo intact.
+  // A provider refusal, usage limit or credits pause is answered by changing
+  // the request, not by retrying it: the card reuses the composer's model
+  // picker, and a refusal also the /compact handoff. Stable references keep
+  // MsgContent's memo intact.
   const runCompactCommandRef = useRef(null)
   runCompactCommandRef.current = runCompactCommand
-  const handleRefusalModelChoice = useCallback(() => {
+  const handleChooseModel = useCallback(() => {
     setModelSelectionRequest(request => request + 1)
   }, [])
   const handleRefusalFreshSession = useCallback(() => {
@@ -4504,18 +4719,19 @@ export default function ChatView({
     }
     forgetSendIntent({ cid })
     try {
-      const res = await apiFetch(`/chats/${chatId}/pending/${encodeURIComponent(cid)}`, {
+      const res = await apiFetch(`${chatPath(chatId)}/pending/${encodeURIComponent(cid)}`, {
         method: 'DELETE',
         timeoutMs: CHAT_FETCH_TIMEOUT_MS,
       })
-      await jsonOrThrow(res, 'Queued-message cancellation failed')
+      const data = await jsonOrThrow(res, 'Queued-message cancellation failed')
+      pendingQueue.cancelByCid(cid, { revision: data.pending_revision })
     } catch {
       // A failed response is ambiguous: the DELETE may still have committed.
       // Read server truth, but restore only this operation's row so an older
       // response cannot overwrite unrelated queue mutations.
       try {
         const res = await apiFetch(
-          `/chats/${chatId}/runtime`,
+          `${chatPath(chatId)}/runtime`,
           { timeoutMs: CHAT_FETCH_TIMEOUT_MS },
         )
         const data = await jsonOrThrow(res, 'Queue refresh failed')
@@ -4562,7 +4778,7 @@ export default function ChatView({
     if (!getDeliveryReadySnapshot()) return 'waiting'
     try {
       const res = await apiFetch(
-        `/chats/${chatId}/pending/${encodeURIComponent(cid)}`,
+        `${chatPath(chatId)}/pending/${encodeURIComponent(cid)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -4572,8 +4788,12 @@ export default function ChatView({
       )
       const data = await jsonOrThrow(res, 'Queued-message edit failed')
       if (data.updated && Array.isArray(data.pending_messages)) {
-        // Reconcile the edited text from server truth.
-        pendingQueue.hydrate(data.pending_messages)
+        // This edit confirms only its own row, not the pre-cut snapshot of
+        // siblings. A concurrent steer must not be undone by that old list.
+        const serverMsg = data.pending_messages.find(row => cidOf(row) === cid)
+        if (serverMsg) {
+          pendingQueue.confirmQueued(cid, { serverMsg, revision: data.pending_revision })
+        }
         return 'saved'
       }
       // updated:false — a racing promotion or cancel already pulled this row
@@ -4606,7 +4826,7 @@ export default function ChatView({
       forgetAllSendIntents()
 
       let stoppedCleanly = false
-      // The server's queue as of the latest runtime read after a Stop request.
+      // The latest runtime read after a Stop request that carried the queue.
       let serverQueue = null
       const requestStopOnce = async () => {
         const stopRes = await fetch(`${BASE}/api/chat/stop`, {
@@ -4630,10 +4850,13 @@ export default function ChatView({
       }
       const confirmStopIdle = async () => {
         try {
-          const res = await apiFetch(`/chats/${chatId}/runtime`, { timeoutMs: 5000 })
+          const res = await apiFetch(`${chatPath(chatId)}/runtime`, { timeoutMs: 5000 })
           if (!res.ok) return { failed: true, running: null }
           const data = await res.json()
-          return { failed: false, running: data?.running, pending: data?.pending_messages }
+          return {
+            failed: false, running: data?.running,
+            pending: data?.pending_messages, revision: data?.pending_revision,
+          }
         } catch {
           return { failed: true, running: null }
         }
@@ -4651,7 +4874,7 @@ export default function ChatView({
           break
         }
         const confirmation = await confirmStopIdle()
-        if (Array.isArray(confirmation.pending)) serverQueue = confirmation.pending
+        if (Array.isArray(confirmation.pending)) serverQueue = confirmation
         stoppedCleanly = stopConfirmedIdle({
           stopSucceeded: requestSucceeded,
           confirmRunning: confirmation.running,
@@ -4672,8 +4895,10 @@ export default function ChatView({
       // interrupt failed. Show its queue either way: an idle one lets the
       // composer offer to send the held rows, and a turn still running must
       // not keep promising rows that no longer send after it.
-      if (!serverQueue) serverQueue = (await confirmStopIdle()).pending
-      if (Array.isArray(serverQueue)) pendingQueue.hydrate(serverQueue)
+      if (!serverQueue) serverQueue = await confirmStopIdle()
+      if (Array.isArray(serverQueue.pending)) {
+        pendingQueue.hydrate(serverQueue.pending, { revision: serverQueue.revision })
+      }
       // The SDK interrupt timed out (handle.stop()'s 2s bound — see
       // claude_sdk_runner.stop): the runner is still alive and the backend
       // left the registry entry + broadcast intact for the runner's own
@@ -4847,7 +5072,7 @@ export default function ChatView({
           // them at the authoritative cut.
         } else if (Array.isArray(result.pending_messages)) {
           // Compatibility with an older immediate-cut backend.
-          pendingQueue.hydrate(result.pending_messages)
+          pendingQueue.hydrate(result.pending_messages, { revision: result.pending_revision })
         } else {
           // A backend that echoes no queue at all: remove exactly the steered
           // cids.
@@ -5647,6 +5872,23 @@ export default function ChatView({
     scrollRef, hasPendingResume, resumeCardEl,
   )
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
+  const [ownerRequestEl, ownerRequestRef] = useNudgeTargetRef()
+  const ownerRequestOffscreen = useOffscreenNudge(
+    scrollRef, ownerRequests.length > 0 && !ownerRequestsHidden, ownerRequestEl,
+  )
+  // Never introduce a new visual cue during the protected Submit→first-text
+  // interval; the existing floating lane remains geometry-neutral at rest.
+  const ownerRequestNudgeShown = ownerRequests.length > 0 && !ownerRequestsHidden
+    && !turnActive && ownerRequestOffscreen
+  // An app block the owner still has to act on (a prepared change waiting to
+  // be sent, say) gets the same cue once it has scrolled away. A running turn
+  // or an open question comes first: the block is not the next step then.
+  const waitingBlock = useWaitingBlock(appBlockChat)
+  const blockNudgeArmed = Boolean(waitingBlock) && !turnActive && !hasPendingQuestion
+  const waitingBlockOffscreen = useOffscreenNudge(
+    scrollRef, blockNudgeArmed, waitingBlock?.node ?? null,
+  )
+  const blockNudgeShown = blockNudgeArmed && waitingBlockOffscreen
   useChatQuestionReveal({
     activation: questionActivation, hidden, displayReady, rootRef: scrollRef,
     pendingElement: hasPendingQuestion ? pendingQuestionEl : null,
@@ -5660,7 +5902,7 @@ export default function ChatView({
     // navigation affordance until either the pin hands off or the reader
     // scrolls into an ordinary anchor.
     awayFromTail: awayFromLatest && !following && !pinning,
-    questionNudgeShown,
+    questionNudgeShown: questionNudgeShown || ownerRequestNudgeShown,
     resumeNudgeShown,
   })
   const followLatestIncludingUnloaded = useCallback(async () => {
@@ -5672,15 +5914,16 @@ export default function ChatView({
     loadingLatestRef.current = true
     const generation = fetchGenRef.current
     try {
-      const response = await apiFetch(`/chats/${chatId}?limit=20&compact=1`, {
+      const response = await apiFetch(`${chatPath(chatId)}?limit=20&compact=1`, {
         timeoutMs: CHAT_FETCH_TIMEOUT_MS,
       })
       if (!response.ok) return
       const latest = chatDetailCacheValue(await response.json())
       if (chatIdStaleRef.current || fetchGenRef.current !== generation
           || !latest.restorationWindowComplete) return
-      queryClient.setQueryData(chatMessagesQueryKey(chatId), latest)
+      const accepted = acceptReturnToLatestDetail(queryClient, chatMessagesQueryKey(chatId), latest)
       flushSync(() => {
+        if (applyOwnerProjection(accepted)) setLiveQuestionId(accepted.pending_question_id || null)
         applyMessagesToView(latest.messages, latest.offset)
         setHasUnloadedNewer(false)
       })
@@ -5690,8 +5933,10 @@ export default function ChatView({
     } finally {
       loadingLatestRef.current = false
     }
-  }, [hasUnloadedNewer, followLatest, chatId, queryClient, applyMessagesToView])
+  }, [hasUnloadedNewer, followLatest, chatId, queryClient, applyMessagesToView, applyOwnerProjection])
   const offscreenControlsVisible = questionNudgeShown
+    || ownerRequestNudgeShown
+    || blockNudgeShown
     || resumeNudgeShown
     || jumpToLatestVisible
 
@@ -5907,12 +6152,19 @@ export default function ChatView({
     () => projectActiveSteerPrefix(settledMessages, activeSteerPrefix),
     [settledMessages, activeSteerPrefix],
   )
-  const peerTimeline = usePeerTimeline(
+  const projectedTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
     !hidden && transcriptPaintable,
     streamItems,
   )
+  // Settled pause history joins its resume notice only where the projected
+  // timeline draws nothing between them.
+  const peerTimeline = useMemo(() => {
+    const combined = combineRecoveryHistory(projectedTimeline.messages, projectedTimeline)
+    return combined === projectedTimeline.messages
+      ? projectedTimeline : { ...projectedTimeline, messages: combined }
+  }, [projectedTimeline])
   const committedReplyGroupsRef = useRef(null)
   const replyGroups = useMemo(() => assistantReplyGroups(
     showActiveAssistantSurface && activeMirrorMsgIdx < 0
@@ -5944,59 +6196,100 @@ export default function ChatView({
     }
   }
 
-  const stretches = useMemo(
-    () => agentStretches(peerTimeline.messages, replyGroups),
-    [peerTimeline.messages, replyGroups],
-  )
-  // Each stretch's earlier replies' rows, for the References its last reply
-  // lists; replies inside a stretch list none.
-  const stretchSourceRows = useMemo(() => new Map([...stretches].map(([end, groups]) => [
-    end, groups.slice(0, -1).flatMap(group => group.rows.map(row => row.message)),
-  ])), [stretches])
   // Answering a card starts the turn the moment it is submitted, before the
-  // server acknowledges it; a failed answer clears this and the footer returns.
-  const turnStarting = turnActive || questionFollowHandoff != null
-  // The settled footer reply's end (see replyFooter). It is state set from a
+  // server acknowledges it; a failed answer ends it and the controls return
+  // in the line the answer kept.
+  const questionPending = questionFollowHandoff != null
+  const turnStarting = turnActive || questionPending
+  // The settled footer reply's end (see replyFooters). It is state set from a
   // committed render's layout effect, so a discarded render cannot name a
   // reply, and it updates before paint. Kept with its chat, so switching
   // chats never carries one chat's settled reply into another.
   const [settledFooter, setSettledFooter] = useState({ chatId: null, end: null })
   const settledEnd = settledFooter.chatId === chatId ? settledFooter.end : null
-  // One footer for the whole chat, on the reply at its very end. Once the
-  // owner speaks or answers a card there is none until the next reply starts,
-  // so that reply's Thinking takes the footer's place instead of appearing
-  // below it.
+  // One footer per complete answer. Only the current answer follows the live
+  // surface: it keeps its line, without controls, while the same answer
+  // continues (a question answered inside its row), and leaves it to the new
+  // reply when another turn starts. An answer a still-running run wrote
+  // (before a visible steer) stays working until that run settles.
   const footerLiveIndex = showActiveAssistantSurface
     ? (activeMirrorMsgIdx >= 0 ? activeMirrorMsgIdx : messages.length) : -1
-  const footer = useMemo(() => replyFooter({
-    messages: peerTimeline.messages, replyGroups, stretches, liveIndex: footerLiveIndex,
-    lastVisibleIndex: lastVisibleMessageIndex, offset, turnStarting, settledEnd,
-  }), [peerTimeline.messages, replyGroups, stretches, footerLiveIndex,
-    lastVisibleMessageIndex, offset, turnStarting, settledEnd])
-  const footerGroup = footer?.group ?? null
-  const footerEnd = footer?.end ?? null
+  const runningRoot = turnActive
+    ? assistantReplyRoot({ role: 'assistant', id: activeAssistantMessageId || streamAssistantMessageId })
+    : null
+  // Shown words and the one aggregate anchor belong to the server. Compact
+  // transcript tool rows and tab-arrival time have no placement authority.
+  const ownerRequestsNow = ownerRequests
+  const ownerBlockPlacing = {
+    messages: displayedMessages,
+    turnStarting,
+    runningRoot,
+    rootOf: assistantReplyRoot,
+    askingRun: ownerBlockRunId,
+  }
+  const ownerBlockNatural = ownerBlockPlace(ownerBlockPlacing)
+  // One presentation phase owns folding eligibility. Its current-run cause
+  // is bounded by that run, never an old owner row after the block's anchor.
+  const ownerBlockPhase = hasUnloadedNewer ? { kind: 'detached' }
+    : turnStarting ? { kind: 'running', runId: runningRoot,
+      startedByOwner: ownerRunStartedByOwner(displayedMessages, runningRoot, assistantReplyRoot, isOwnerUserMessage)
+        || (runningRoot && !displayedMessages.some(message => assistantReplyRoot(message) === runningRoot)
+          && isOwnerUserMessage(displayedMessages.at(-1))) }
+      : ownerBlockHeldCids.length ? { kind: 'submitting' } : { kind: 'idle' }
+  const ownerAside = ownerBlockPhase.kind !== 'detached' && ownerBlockAside({
+    ownerQueued: !queueHeld && pendingQueue.pendingMessages.some(isOwnerPendingMessage),
+    startedByOwner: ownerBlockPhase.kind === 'running' && ownerBlockPhase.startedByOwner,
+    engaged: ownerBlockEngaged || ownerAnswerFiles.picking,
+  })
+  const { after: ownerBlockAfter } = ownerBlockNatural
+  // Resolve each record once; the block follows records at its own anchor.
+  const ownerRecordPlaces = useMemo(() => recordPlaces(displayedMessages, { rootOf: assistantReplyRoot }), [displayedMessages])
+  const ownerBlockAt = ownerBlockAfter == null ? null : ownerRecordPlaces.get(ownerBlockAfter) ?? ownerBlockAfter
+  const ownerAsideAsked = ownerRequestsHidden ? [] : ownerRequestsNow.map(askedItem)
+  // The turn's Thinking row is drawn (the pending reply below).
+  const thinkingShown = turnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface
+  const footers = useMemo(() => replyFooters({
+    messages: peerTimeline.messages, replyGroups, liveIndex: footerLiveIndex,
+    lastVisibleIndex: lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot,
+    questionPending, thinkingShown,
+  }), [peerTimeline.messages, replyGroups, footerLiveIndex,
+    lastVisibleMessageIndex, offset, turnStarting, settledEnd, runningRoot, questionPending, thinkingShown])
+  const footerEnd = footers.current?.end ?? null
   useLayoutEffect(() => {
     if (!turnStarting) {
       setSettledFooter(prev => (prev.chatId === chatId && prev.end === footerEnd
         ? prev : { chatId, end: footerEnd }))
     }
   }, [chatId, turnStarting, footerEnd])
-  // A stretch that began before the loaded page reads its start only when
-  // the footer is about to be used.
+  // At most the first loaded answer can begin before the history page. Its
+  // start is read lazily (abortable, retryable), whether it is historical or
+  // the current answer.
+  const truncatedFooter = [...footers.byGroup.values()].some(item => item.truncated)
   const [stretchStartRows, requestStretchStart] = useStretchPrefix(
-    chatId, footer?.truncated ? offset : 0, { timeoutMs: CHAT_FETCH_TIMEOUT_MS },
+    chatId, truncatedFooter ? offset : 0, { timeoutMs: CHAT_FETCH_TIMEOUT_MS },
   )
-  const footerParts = useMemo(() => footerCopyParts(footer, {
-    startRows: stretchStartRows, messages: peerTimeline.messages, offset,
-    slots: peerTimeline.slots, positions: peerTimeline.positions, displayKeys: assistantDisplayKeys,
-    liveQuestionId: answerableQuestionId,
-  }), [footer, stretchStartRows, peerTimeline.messages, peerTimeline.slots,
-    peerTimeline.positions, offset, assistantDisplayKeys, answerableQuestionId])
-  // Copy shows exactly when the stretch's parts are known and say something;
-  // pressing it builds the clipboard from those same parts.
-  const footerCopy = useMemo(() => (footerParts?.length
-    ? button => stretchClipboard(footerParts, button.closest('.chat__list'))
-    : undefined), [footerParts])
+  // Copy shows when an answer settled with prose to copy (footerHasCopy) and
+  // builds its text only when pressed, from the transcript as it is then.
+  // The handler is stable and each answer's References rows keep their
+  // identity, so the footer gives an unchanged settled answer no new props on
+  // a streamed frame.
+  const copyReadRef = useRef(null)
+  useLayoutEffect(() => {
+    copyReadRef.current = {
+      footers,
+      context: {
+        startRows: stretchStartRows, messages: peerTimeline.messages, offset,
+        slots: peerTimeline.slots, positions: peerTimeline.positions,
+        displayKeys: assistantDisplayKeys, liveQuestionId: answerableQuestionId,
+      },
+    }
+  })
+  const copyAnswer = useCallback((button, answerKey) => {
+    const { footers: current, context } = copyReadRef.current
+    const footer = [...current.byGroup.values()].find(item => item.group.rows[0].key === answerKey)
+    const parts = footerCopyParts(footer, context)
+    return parts?.length ? stretchClipboard(parts, button.closest('.chat__list')) : null
+  }, [])
 
   const fileDragHandlers = createFileDragHandlers({
     getDepth: () => fileDragDepthRef.current,
@@ -6011,19 +6304,21 @@ export default function ChatView({
   // A DB refresh may commit the steer before its cut reaches this socket.
   // Keep the identity-owned active row in its transcript slot through that
   // handoff; moving it to the tail would paint the owner message above it.
-  const renderAssistantReply = group => {
+  const renderAssistantReply = (group, footerPart = ownerFooterApart.has(group) ? 'apart' : 'inside') => {
     if (!group) return null
     const activeIndex = showActiveAssistantSurface
       ? group.rows.findIndex(row => row.index === (activeMirrorMsgIdx >= 0 ? activeMirrorMsgIdx : messages.length))
       : -1
     const active = activeIndex >= 0
     const replyRoot = assistantReplyRoot(group.rows[0].message)
-    const continuingRun = !!(turnActive && replyRoot && replyRoot
-      === assistantReplyRoot({ role: 'assistant', id: activeAssistantMessageId || streamAssistantMessageId }))
+    // The running run is still writing this reply (see runningRoot).
+    const continuingRun = !!runningRoot && replyRoot === runningRoot
     const tail = group.rows.at(-1)
+    const groupFooter = footers.byGroup.get(group)
     const last = active || group.lastVisibleIndex === lastVisibleMessageIndex
     return <AssistantReply
-      key={group.rows[0].key}
+      key={footerPart === 'only' ? `${group.rows[0].key}:footer` : group.rows[0].key}
+      footerPart={footerPart}
       replyGroup={group}
       activeRowIndex={activeIndex}
       activeMirrorMsg={active ? projectedActiveMirrorMsg : tail.message}
@@ -6036,9 +6331,11 @@ export default function ChatView({
       onQuestionSubmitIntent={prepareQuestionSubmission}
       onQuestionSubmitCancel={cancelQuestionSubmission}
       onResume={activeAssistantIsStreaming && active ? undefined : handleResume}
-      onRefusalModelChoice={showPicker ? handleRefusalModelChoice : undefined}
+      onChooseModel={showPicker ? handleChooseModel : undefined}
       onRefusalFreshSession={canStartFreshSession ? handleRefusalFreshSession : undefined}
       canContinueAnyway={canStartFreshSession}
+      helperChat={!!helperDelegationId}
+      helperParentChatId={helperParentChatId}
       resumeState={resumeState}
       onInternalNav={internalNav}
       autoResumeEnabled={last && autoResumeEnabled}
@@ -6056,16 +6353,21 @@ export default function ChatView({
       resumeCardRef={resumeCardRef}
       isStreaming={continuingRun || (active && activeAssistantIsStreaming)}
       isLastMsg={last}
-      // The footer clears the moment a new turn starts (an answered card
-      // included) and fills again where the agent next stops.
-      footer={group === footerGroup ? footer.state : null}
-      copy={group === footerGroup ? footerCopy : undefined}
-      metaVisible={group === footerGroup && visibleMessageMetaKey === group.rows[0].key}
-      onRevealMeta={group === footerGroup ? showMessageMeta : undefined}
-      onFooterIntent={group === footerGroup && footer.truncated ? requestStretchStart : undefined}
-      // References of the latest stretch leave with its footer while the
-      // agent works, and return, whole, where it next stops.
-      stretchSourceRows={group === footerGroup && turnStarting ? null : stretchSourceRows.get(group) || null}
+      previousMsg={last ? previousVisibleMessage(peerTimeline.messages, tail.index) : null}
+      // Each complete answer keeps its own footer; only one the running turn
+      // is still writing, or briefly the one it is leaving, has no controls.
+      footer={groupFooter?.state ?? null}
+      copy={footerHasCopy(groupFooter, {
+        startRows: stretchStartRows, messages: peerTimeline.messages, liveQuestionId: answerableQuestionId,
+      })
+        ? copyAnswer : undefined}
+      metaVisible={!!groupFooter && visibleMessageMetaKey === group.rows[0].key}
+      onRevealMeta={groupFooter ? showMessageMeta : undefined}
+      onFooterIntent={groupFooter?.truncated ? requestStretchStart : undefined}
+      // References sit in the answer footer. While the answer continues they
+      // keep their place, held and unusable, so submitting an answer cannot
+      // move the transcript; they are usable again once it settles.
+      stretchSourceRows={groupFooter?.sourceRows ?? null}
       // A chat an app owns stays with that app: no Branch.
       onBranch={onBranchChat && chatInfo?.created_by_app_id == null ? branchFromReply : undefined}
       suppressedQuestionKeys={showActiveAssistantSurface ? streamItemQuestionKeys : null}
@@ -6082,12 +6384,69 @@ export default function ChatView({
     : null
   const branchOriginAtEnd = branchOriginIndex != null
     && branchOriginIndex === offset + displayedMessages.length
+  // Restart presses the answer records drawn here show; they leave the block.
+  const ownerRecordedRestarts = recordedRestartIds(displayedMessages.map((msg, i) => peerTimeline.messages[i] || msg)
+    .filter(msg => !ownerBlockHeldCids.includes(msg?.cid)))
+  // The chat's open requests: one block, never part of the saved transcript,
+  // after row `ownerBlockAfter` or at the end.
+  const ownerBlock = (
+    <OwnerRequestsPanel
+      key={`${OWNER_REQUESTS_ROW_KEY}:${chatId}`}
+      chatId={chatId}
+      requests={ownerRequestsNow}
+      requestsVersion={ownerRequestsVersion}
+      projectionSerial={ownerProjectionSerial}
+      confirmedClosed={ownerClosureConfirm?.chatId === chatId ? ownerClosureConfirm : null}
+      hidden={ownerRequestsHidden}
+      phase={ownerBlockPhase}
+      onSubmitAnswers={submitOwnerAnswers}
+      onPressRestart={pressOwnerRestart}
+      onInternalNav={internalNav}
+      onEngagedChange={setOwnerBlockEngaged}
+      onHeldAnswers={setOwnerBlockHeldCids}
+      onRescue={rescueOwnerDraft}
+      onConfirmClosed={confirmOwnerRequestsClosed}
+      attachControl={ownerAnswerFiles.attachControl}
+      attachRef={ownerAnswerFiles.attachRef}
+      attachClosedAtOnce={ownerAnswerFiles.closedAtOnce}
+      rowNodeRef={ownerRequestRef}
+      collapsed={ownerAside}
+      recordedRestarts={ownerRecordedRestarts}
+    />
+  )
+  // The current fold is display-only. Closed-unanswered history comes from
+  // server-saved record rows, not a tab-local trace archive.
+  const ownerAsideTrace = ownerAside && ownerAsideAsked.length > 0 && (
+    <AsideTrace key={`owner-aside:live:${chatId}`} rowKey={`owner-aside:live:${chatId}`}
+      asked={ownerAsideAsked} onInternalNav={internalNav} />
+  )
+  // What the chat places after a reply (the block, an answered block, the
+  // line one left) is part of that message, as the request card was: the
+  // reply's footer (time, Copy, Branch, References) follows them, drawn apart
+  // after the last of them (AssistantReply's footerPart).
+  // The block counts while it draws something: open requests, or answers
+  // this view still shows as sent.
+  const ownerBlockShows = (!ownerRequestsHidden && ownerRequestsNow.length > 0) || ownerBlockHeldCids.length > 0
+  const ownerPlacedAt = [
+    ownerBlockShows ? ownerBlockAt : null,
+    ownerAsideTrace ? ownerBlockAt : null,
+    ...displayedMessages.flatMap((msg, i) => {
+      const projected = peerTimeline.messages[i] || msg
+      return isAnswerRecord(projected) && !ownerBlockHeldCids.includes(projected.cid) ? [ownerRecordPlaces.get(i) ?? i] : []
+    }),
+  ]
+  const ownerFooterApart = new Map()
+  for (const at of ownerPlacedAt) {
+    const host = replyHostAt(displayedMessages, at, replyGroups)
+    if (host && footers.byGroup.get(host.group)?.state != null) ownerFooterApart.set(host.group, host.tail)
+  }
+  const ownerFooterRows = new Map([...ownerFooterApart].map(([group, tail]) => [tail, renderAssistantReply(group, 'only')]))
   const appendedReply = replyGroups.get(messages.length)
   const activeAssistantSurface = activeMirrorMsgIdx < 0 && appendedReply?.start === messages.length
     ? renderAssistantReply(appendedReply) : null
 
 
-  return (
+  const pane = (
     <div
       ref={chatRef}
       className={`chat${showEmpty || showLoadError ? ' chat--empty' : ''}`}
@@ -6096,6 +6455,7 @@ export default function ChatView({
       onDragLeave={fileDragHandlers.onDragLeave}
       onDrop={fileDragHandlers.onDrop}
     >
+      {ownerAnswerFiles.input}
       {fileDropActive && (
         <div className="chat__file-drop-target" aria-hidden="true">
           <div className="chat__file-drop-card">Drop files into the message composer</div>
@@ -6267,7 +6627,10 @@ export default function ChatView({
         <LocalAnswersContext.Provider value={localAnswerIntents}>
         <PeerTimelineContext.Provider value={peerTimeline}>
         <ul className="chat__list" style={{ minHeight: 0 }}>
-          {displayedMessages.flatMap((msg, i) => {
+          {/* One keyed list, so the block of open requests keeps its state
+              when it moves from its place in the conversation to the end. */}
+          {[
+          ...withOwnerBlock(withRecordsInPlace(displayedMessages.map((msg, i) => {
             // Every row's output starts with its peer slot, so the branch
             // divider rides there, before the first row after the copied history.
             const peerRows = [
@@ -6276,11 +6639,20 @@ export default function ChatView({
             ]
             const replyGroup = replyGroups.get(i)
             if (replyGroup) return i === replyGroup.start
-              ? [peerRows, renderAssistantReply(replyGroup)] : []
+              ? [...peerRows, renderAssistantReply(replyGroup)] : []
             const projectedMsg = peerTimeline.messages[i] || msg
-            if (projectedMsg.hidden) return [peerRows]
+            if (projectedMsg.hidden) {
+              // A hidden request continuation keeps its answer block or folded
+              // closure where it was asked, unless this tab still shows it live.
+              return isAnswerRecord(projectedMsg) && !ownerBlockHeldCids.includes(projectedMsg.cid) ? [...peerRows, (
+                <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className={`chat__msg chat__msg--assistant owner-requests-record${!projectedMsg.owner_answers?.length ? ' owner-requests-record--line' : ''}`} data-key={messageKey(msg, offset + i)}>
+                  <AnsweredBlock answers={projectedMsg.owner_answers} unanswered={projectedMsg.owner_unanswered}
+                    attachments={projectedMsg.attachments} chatId={chatId} onInternalNav={internalNav} />
+                </li>
+              )] : [...peerRows]
+            }
             const ownerBatch = ownerMessageBatch(displayedMessages, i)
-            if (ownerBatch && !ownerBatch.first) return [peerRows]
+            if (ownerBatch && !ownerBatch.first) return [...peerRows]
             const renderedMsg = ownerBatch
               ? combineOwnerMessagesForDisplay(
                   peerTimeline.messages.slice(ownerBatch.start, ownerBatch.end + 1),
@@ -6301,7 +6673,7 @@ export default function ChatView({
             const userCid = ownerUserMessage ? cidOf(renderedMsg) : null
             const copyText = ownerUserMessage ? messageCopyText(renderedMsg) : ''
             const hasMessageMeta = Boolean(copyText || (ownerUserMessage && renderedMsg.ts))
-            return [peerRows, (
+            return [...peerRows, (
             <li
               key={userCid || msg.id || msg.ts || `${msg.role}-${i}`}
               className={`chat__msg chat__msg--${markerRow ? 'marker' : msg.role}`}
@@ -6327,14 +6699,15 @@ export default function ChatView({
               />
             </li>
           )]
-          }).concat(activeMirrorMsgIdx < 0 && activeAssistantSurface
+          }), ownerRecordPlaces), ownerBlockAt, ownerAsideTrace ? [ownerAsideTrace, ownerBlock] : ownerBlock, ownerFooterRows),
+          ...(activeMirrorMsgIdx < 0 && activeAssistantSurface
             ? [activeAssistantSurface]
-            : [])}
-          {/* A fresh branch with nothing after its copied history yet. */}
-          {branchOriginAtEnd && branchOriginRow}
+            : []),
+          // A fresh branch with nothing after its copied history yet.
+          branchOriginAtEnd && branchOriginRow,
 
-          {turnActive && streamItems.length === 0 && !loading && !showActiveAssistantSurface && (
-            <li className="chat__msg chat__msg--assistant chat__msg--pending-reply">
+          thinkingShown && (
+            <li key="pending-reply" className="chat__msg chat__msg--assistant chat__msg--pending-reply">
               {/* The placeholder occupies the same wrapper and shared header as
                   the first real activity stretch, so event promotion cannot
                   change its alignment. The hook remains a presence probe only. */}
@@ -6350,17 +6723,17 @@ export default function ChatView({
                 </div>
               </div>
             </li>
-          )}
+          ),
 
-          <PeerTimelineRows notes={peerTimeline.slots.get(displayedMessages.length)} chatId={chatId} onInternalNav={internalNav} />
+          <PeerTimelineRows key="peer-slot-tail" notes={peerTimeline.slots.get(displayedMessages.length)} chatId={chatId} onInternalNav={internalNav} />,
 
-          {/* Steering is accepted locally before the provider control channel
-              acknowledges it. Keep the durable rows out of the actionable
-              queue, but render them in their eventual transcript position now:
-              after the active assistant segment. The authoritative cut seals
-              that segment and replaces these provisional rows with the same
-              cid-keyed messages, so provider latency never hides owner text. */}
-          {reservedSteerMessage && (() => {
+          /* Steering is accepted locally before the provider control channel
+             acknowledges it. Keep the durable rows out of the actionable
+             queue, but render them in their eventual transcript position now:
+             after the active assistant segment. The authoritative cut seals
+             that segment and replaces these provisional rows with the same
+             cid-keyed messages, so provider latency never hides owner text. */
+          reservedSteerMessage && (() => {
             const cid = cidOf(reservedSteerMessage)
             const dataKey = `steer-pending-${cid || 'batch'}`
             const copyText = messageCopyText(reservedSteerMessage)
@@ -6382,7 +6755,6 @@ export default function ChatView({
                   chatId={chatId}
                   messageKey={dataKey}
                 />
-                <span className="chat__steer-pending-note">{steerPendingHint()}</span>
                 <MessageMetaRow
                   timestamp={reservedSteerMessage.ts || null}
                   copy={copyText ? () => ({ plainText: copyText }) : null}
@@ -6390,7 +6762,10 @@ export default function ChatView({
                 />
               </li>
             )
-          })()}
+          })(),
+          ownerBlockAt == null && ownerAsideTrace,
+          ownerBlockAt == null && ownerBlock,
+          ]}
         </ul>
         </PeerTimelineContext.Provider>
         </LocalAnswersContext.Provider>
@@ -6431,6 +6806,30 @@ export default function ChatView({
                       )}
                     >
                       Möbius asked you something — tap to answer
+                    </button>
+                  )}
+                  {ownerRequestNudgeShown && (
+                    <button
+                      type="button"
+                      className="chat__question-nudge"
+                      {...composerAdjacentActionProps(
+                        () => revealPendingQuestion(ownerRequestEl),
+                        { activateOnTouchEnd: true },
+                      )}
+                    >
+                      Question waiting in chat — tap to view
+                    </button>
+                  )}
+                  {blockNudgeShown && (
+                    <button
+                      type="button"
+                      className="chat__question-nudge"
+                      {...composerAdjacentActionProps(
+                        () => revealPendingQuestion(waitingBlock.node),
+                        { activateOnTouchEnd: true },
+                      )}
+                    >
+                      {waitingBlock.appName} is waiting for you — tap to view
                     </button>
                   )}
                   {resumeNudgeShown && (
@@ -6500,7 +6899,6 @@ export default function ChatView({
             chatId={chatId}
             onCancel={handleCancelWait}
             onRevealRecovery={resumeCardEl ? () => revealPendingQuestion(resumeCardEl) : undefined}
-            onInternalNav={internalNav}
           />
         </div>
         {draftGoal !== null && <GoalDraftChip objective={draftGoal} />}
@@ -6553,7 +6951,14 @@ export default function ChatView({
           onCancel={uploadGate.cancel}
           onShared={uploadGate.folderShared}
         />
-        <ChatInputBar
+        {readOnly && (
+          <section className="chat__waits" aria-label="Read-only chat">
+            <div className="chat__wait-card chat__archived-card">
+              <p className="chat__archived-text">Read only: you can follow this chat but not write in it</p>
+            </div>
+          </section>
+        )}
+        {!readOnly && <ChatInputBar
           chatId={chatId}
           input={input}
           onInputChange={handleComposerInputChange}
@@ -6581,7 +6986,6 @@ export default function ChatView({
           sendFailure={sendFailure}
           notice={compactionNotice(
             serverCompactingKind || (preparingCompaction ? 'compact' : null),
-            { sendBlockedBySwitch: providerSwitching },
           )}
           submissionBlocked={
             (!activationSettled && !activationFailed)
@@ -6628,7 +7032,7 @@ export default function ChatView({
                    a message and getting a reply in the same session
                    would skip the cross-provider handoff confirmation:
                    the user could flip Claude ↔ Codex mid-chat without
-                   preparing the incoming provider's context. */
+                   confirming that the new provider starts a fresh session. */
                 hasAssistantTurns={
                   (chatInfo?.has_assistant_turns ?? false)
                   || messages.some(m => m.role === 'assistant')
@@ -6642,6 +7046,7 @@ export default function ChatView({
                   embedded ? undefined : handleAutoResumeSettingsChange
                 }
                 onChangeChatInfo={mergeChatInfo}
+                onOpenProviderSettings={onOpenProviderSettings}
                 providerSwitchState={providerSwitchState}
                 settingsSaveTailRef={settingsSaveTailRef}
                 composerInputRef={inputRef}
@@ -6662,8 +7067,12 @@ export default function ChatView({
               )}
             </BrainUsageButton>
           }
-        />
+        />}
       </div>
     </div>
   )
+  // One helper preview per chat pane, docked beside it or a sheet over it:
+  // opening another helper replaces the open one.
+  return <HelperPanelHost chatId={chatId} hostRef={chatRef} composerRef={inputRef} embedded={embedded}
+    onInternalNav={internalNav}>{pane}</HelperPanelHost>
 }

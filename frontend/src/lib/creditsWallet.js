@@ -6,6 +6,8 @@
  * takes, kept here so they are tested rather than eyeballed.
  */
 
+import { openerThemeToken } from '../utils/authWindow.js'
+
 /** Statuses after which a purchase will not change again on its own. */
 const SETTLED = new Set(['paid', 'rejected', 'expired', 'needs_review'])
 
@@ -65,8 +67,13 @@ export function openStripeWindow() {
   }
   try {
     popup.document.title = 'Opening Stripe…'
-    popup.document.body.innerHTML =
-      '<p style="font:16px system-ui,sans-serif;padding:28px;color:#555">Opening Stripe…</p>'
+    // A blank page outside Möbius: borrow the opener's live theme tokens.
+    popup.document.body.style.margin = '0'
+    popup.document.body.style.background = openerThemeToken('--bg')
+    popup.document.body.style.color = openerThemeToken('--muted')
+    popup.document.body.style.fontFamily = openerThemeToken('--font')
+    popup.document.body.style.fontSize = '16px'
+    popup.document.body.innerHTML = '<p style="padding:28px;margin:0">Opening Stripe…</p>'
   } catch {
     // A browser may forbid writing into it; the window still works.
   }
@@ -123,6 +130,67 @@ export function canReconnect(summary) {
   return summary?.mode === 'customer'
     && summary.can_pair_with_account === true
     && ['key_refused', 'invalid_api_key'].includes(summary.error?.code)
+}
+
+/**
+ * Whether the account page shows its Credits row. A Möbius without credits
+ * shows none, as Settings showed no wallet before; a wallet that could not be
+ * read keeps its row, so the Credits page can say so.
+ */
+export function showsCreditsRow(summary) {
+  return creditsSection(summary) !== null || summary?.mode === 'unknown'
+}
+
+/**
+ * What the account page's Credits row shows at a glance: the spendable
+ * balance, a debt, or that credits are not connected yet. Null when there is
+ * nothing trustworthy to show (still loading or unreadable).
+ */
+export function walletGlance(summary) {
+  if (creditsSection(summary) === 'connect') return { kind: 'unconnected' }
+  const balance = summary?.mode === 'customer' ? summary.balance : null
+  if (!balance) return null
+  if (typeof balance.balance === 'string' && balance.balance.startsWith('-')) {
+    return { kind: 'owed', figure: balance.balance.slice(1) }
+  }
+  return typeof balance.available === 'string' ? { kind: 'balance', figure: balance.available } : null
+}
+
+/** The time of day a line of activity happened, for rows under a day heading. */
+export function activityTime(at, locale = undefined) {
+  const date = new Date(at)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
+}
+
+/**
+ * Wallet history grouped under day headings, newest first: "Today",
+ * "Yesterday", then "9 November" (with the year once it is not this year).
+ * Entries keep their order; a day that continues across pages stays one group.
+ */
+export function activityDays(entries, now = new Date(), locale = undefined) {
+  const startOf = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const today = startOf(now)
+  const days = []
+  for (const entry of entries) {
+    const date = new Date(entry.at)
+    const key = Number.isNaN(date.getTime()) ? 'unknown' : String(startOf(date))
+    let day = days[days.length - 1]
+    if (!day || day.key !== key) {
+      const gap = key === 'unknown' ? null : Math.round((today - Number(key)) / 86_400_000)
+      const label = gap === null ? 'Earlier'
+        : gap === 0 ? 'Today'
+          : gap === 1 ? 'Yesterday'
+            : date.toLocaleDateString(locale, {
+              day: 'numeric', month: 'long',
+              ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
+            })
+      day = { key, label, entries: [] }
+      days.push(day)
+    }
+    day.entries.push(entry)
+  }
+  return days
 }
 
 /**

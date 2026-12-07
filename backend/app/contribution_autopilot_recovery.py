@@ -1,9 +1,11 @@
-"""Release reviewed Autopilot blockers under an unchanged owner grant.
+"""Release Autopilot blockers whose cause is gone, under an unchanged owner grant.
 
-The private review record supplies a repair signal, never consent: only an
-enabled, platform-blocked grant can recover. Explicit and legacy disabled
-grants remain disabled. Recovery does not push a private update, retarget a
-grant, or bypass the live PR checks on subsequent public actions.
+Contribute's policy decides whether a record shows the blocker is resolved (a
+reviewed repair, or the failed check that stopped the round now passing); that is
+a signal, never consent: only an enabled, platform-blocked grant can recover.
+Explicit and legacy disabled grants remain disabled. Recovery does not push a
+private update, retarget a grant, or bypass the live PR checks on subsequent
+public actions.
 """
 
 from __future__ import annotations
@@ -14,12 +16,18 @@ from datetime import UTC, datetime
 
 from sqlalchemy import exists, update
 
-from app import app_services, contribution_autopilot as autopilot, fs_locks, models
+from app import app_services, contribution_attention, contribution_autopilot as autopilot, fs_locks, models
 from app.contribution_records import read_record, record_paths, write_record
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 
 log = logging.getLogger(__name__)
+
+# What the follow line says when the platform released a hand-back on its own, by the
+# policy's resolution code. A resolution with no entry here releases silently.
+RELEASE_SUMMARIES = {
+  "checks_passing": "The failed check passes now, so autopilot carried on by itself.",
+}
 
 
 async def _recover_one(app_id: int, record_id: str) -> bool:
@@ -43,6 +51,7 @@ async def _recover_one(app_id: int, record_id: str) -> bool:
       "target_branch": row.target_branch,
       "target_repo_path": row.target_repo_path,
       "granted_head_sha": row.granted_head_sha,
+      "blocked_attention_key": row.attention_key,
       "blocked_at": row.blocked_at.replace(tzinfo=UTC).isoformat(),
     }
     db.expunge(app)
@@ -57,6 +66,8 @@ async def _recover_one(app_id: int, record_id: str) -> bool:
   )
   if verdict.get("eligible") is not True:
     return False
+  resolution = verdict.get("resolution")
+  summary = RELEASE_SUMMARIES.get(resolution) if isinstance(resolution, str) else None
 
   with SessionLocal() as db:
     row = autopilot.get_row(db, app_id, record_id)
@@ -76,6 +87,10 @@ async def _recover_one(app_id: int, record_id: str) -> bool:
     if row.claimed_event_at:
       values["last_handled_event_at"] = max(
         row.claimed_event_at, row.last_handled_event_at or "",
+      )
+    if summary:
+      values["rounds_json"] = autopilot._append_round_value(
+        row, autopilot._nonproductive_entry(row, outcome="released", summary=summary),
       )
     changed = db.execute(
       update(models.ContributionAutopilot)
@@ -105,13 +120,24 @@ async def _recover_one(app_id: int, record_id: str) -> bool:
     autopilot.stage_followup_drawer_hidden(db, row, True)
     db.commit()
     db.refresh(row)
+    # The caller holds the storage lock, so the flag is cleared on this copy, not through
+    # clear_ledger_attention (which takes that lock itself).
+    contribution_attention.clear_flags(
+      record, ["human_required"], untyped=True, shown_only=True,
+    )
     record["autopilot"] = autopilot.mirror_block(row)
     write_record(path, record)
     return True
 
 
 async def recover_resolved_blocks() -> int:
-  """Join the existing recovery pass; no new timer or background agent."""
+  """Join the existing recovery pass; no new timer or background agent.
+
+  The same pass mirrors rounds whose lease expired onto their ledger records, so a crashed
+  round stops reading as "responding" without waiting for another transition.
+  """
+  await autopilot.mirror_reclaimed_leases()
+
   def blocked_records():
     with SessionLocal() as db:
       return db.query(

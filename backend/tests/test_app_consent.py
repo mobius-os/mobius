@@ -65,6 +65,16 @@ def test_runtime_capability_wording_comes_from_the_contract():
   assert (row["title"], row["critical"]) == ("Record audio", False)
 
 
+def test_model_provider_consent_names_where_its_key_is_sent():
+  contract = _contract()
+  contract["model_provider"] = {"base_url": "https://api.example.com/v1", "secret_name": "key"}
+  (row,) = app_consent.rows_from_contract(contract)
+  assert "api.example.com" in row["text"]
+  contract["model_provider"] = {"base_url": "http://127.0.0.1:8765/v1", "transport": "identity_broker"}
+  (row,) = app_consent.rows_from_contract(contract)
+  assert "127.0.0.1" not in row["text"] and "key" not in row["text"]
+
+
 def test_unaccepted_store_app_is_dormant_until_accepted(client, owner_token, db):
   headers = _owner_headers(client, owner_token)
   app = _app(db, "newapp", contract=_contract(github_access=True))
@@ -188,7 +198,6 @@ def test_every_contract_permission_has_a_row():
       "connect_manage": True, "identity_manage": True, "credits_manage": True,
       "railway_manage": True, "location_history_read": True,
       "spend_credits": ["ana/prompts"], "check_credits_charges": ["prompts"],
-      "job_secret_read": ["TOKEN"],
     },
   }
   contract = contract_from_manifest(manifest)
@@ -199,8 +208,7 @@ def test_every_contract_permission_has_a_row():
           "filesystem_access", "manage_apps", "manage_skills", "github_access",
           "github_connect", "connections_manage", "connect_manage",
           "identity_manage", "credits_manage", "railway_manage",
-          "location_history_read", "spend_credits", "check_credits_charges",
-          "job_secret_read"} <= ids
+          "location_history_read", "spend_credits", "check_credits_charges"} <= ids
 
 
 def test_helper_activity_read_has_a_non_critical_row():
@@ -293,21 +301,6 @@ def _accepted(db, slug, contract):
   return app
 
 
-def test_named_secrets_are_part_of_the_accepted_answer(db):
-  app = _accepted(db, "secrets", _contract(job_secret_read=["A"]))
-  assert app.accepted_consent["rows"] == [
-    {"id": "job_secret_read", "rank": 1, "scope": ["A"]},
-  ]
-  assert app_consent.status(app) == "accepted"
-  # Fewer names is no new request; an added or swapped name asks again.
-  app.capability_contract = _contract()
-  assert app_consent.status(app) == "accepted"
-  app.capability_contract = _contract(job_secret_read=["A", "B"])
-  assert [r["id"] for r in app_consent.needed_rows(app)] == ["job_secret_read"]
-  app.capability_contract = _contract(job_secret_read=["B"])
-  assert app_consent.status(app) == "required"
-
-
 def test_checking_charges_is_its_own_read_only_row_naming_the_apps():
   rows = app_consent.rows_from_contract(_contract(check_credits_charges=["prompts"]))
   assert [(r["id"], r["title"], r["critical"], r["scope"]) for r in rows] == [
@@ -348,10 +341,10 @@ def test_an_identity_manager_asks_again_before_managing_credits(db):
   assert [r["id"] for r in app_consent.needed_rows(app)] == ["credits_manage"]
 
 
-def test_changed_secret_names_change_the_digest_so_a_stale_accept_fails(db):
-  app = _app(db, "stale", contract=_contract(job_secret_read=["A"]))
+def test_changed_payees_change_the_digest_so_a_stale_accept_fails(db):
+  app = _app(db, "stale", contract=_contract(spend_credits=["ana/prompts"]))
   shown = app_consent.request_digest(app_consent.current_rows(app))
-  app.capability_contract = _contract(job_secret_read=["B"])
+  app.capability_contract = _contract(spend_credits=["bob/notes"])
   assert not app_consent.accept(app, shown)
   assert app.accepted_consent is None
 
@@ -676,6 +669,31 @@ def test_installed_rows_use_the_installed_versions_templates():
   ).model_dump()
   assert "project_builders" in {r["id"] for r in preview["access_rows"]}
   assert "project_builders" not in {r["id"] for r in preview["installed_access_rows"]}
+
+
+def test_a_store_apps_project_types_wait_for_acceptance(client, owner_token, db):
+  headers = _owner_headers(client, owner_token)
+  app = _app(db, "builder", contract=_contract())
+  app.project_templates_json = [{"id": "notes", "name": "Notes"}]
+  db.commit()
+
+  def offered():
+    return {t["key"] for t in client.get("/api/projects/templates", headers=headers).json()}
+
+  assert "builder:notes" not in offered()
+  created = client.post(
+    "/api/projects", headers=headers,
+    json={"name": "Early", "template_id": "builder:notes"},
+  )
+  assert created.status_code == 422, created.text
+
+  view = client.get(f"/api/apps/{app.id}/consent", headers=headers).json()
+  assert [r["id"] for r in view["rows"]] == ["project_builders"]
+  accepted = client.post(
+    f"/api/apps/{app.id}/consent", json={"digest": view["digest"]}, headers=headers,
+  )
+  assert accepted.status_code == 200, accepted.text
+  assert "builder:notes" in offered()
 
 
 def _install_dormant_skilled(client, auth):

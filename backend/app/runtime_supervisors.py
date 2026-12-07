@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import Protocol
 
@@ -153,6 +154,8 @@ class RuntimeSupervisors:
     await self._start_frontend_watcher()
     from app.connect_outbound import supervise_outbound_connects
     self._spawn("connect-outbound", supervise_outbound_connects())
+    from app.key_vault import supervise_key_vault
+    self._spawn("key-vault", supervise_key_vault())
     self._spawn("oom-watchdog", self._oom_watchdog_loop())
     self._spawn("browser-reaper", self._browser_reaper_loop())
 
@@ -473,6 +476,13 @@ class RuntimeSupervisors:
         with SessionLocal() as db:
           return sweep_expired_leases(db)
 
+      def sweep_reviews_once() -> int:
+        # A review whose agent died never reports, so only a clock moves it:
+        # this tick runs with no screen open (the lazy tick covers a read).
+        from app.routes.contribution_reviews import sweep_review_lifecycles
+        with SessionLocal() as db:
+          return sweep_review_lifecycles(db)
+
       while True:
         await asyncio.sleep(AUTOPILOT_LEASE_RECOVERY_INTERVAL_SECS)
         try:
@@ -483,6 +493,14 @@ class RuntimeSupervisors:
         except Exception as exc:
           self.log.error(
             "autopilot lease sweep failed: %s", exc, exc_info=True,
+          )
+        try:
+          await asyncio.to_thread(sweep_reviews_once)
+        except asyncio.CancelledError:
+          raise
+        except Exception as exc:
+          self.log.error(
+            "review lifecycle sweep failed: %s", exc, exc_info=True,
           )
 
     async def browser_profile_loop():
@@ -700,8 +718,19 @@ class RuntimeSupervisors:
     self._spawn("capacity-monitor", capacity_monitor_loop())
     from app.storage_guard import start_guard
     self._spawn("storage-guard", start_guard(self.settings.data_dir).run())
+    # Kept project file versions outlive their last reference by a grace
+    # period.
+    from app.project_versions import supervise as supervise_project_versions
+    self._spawn("project-versions", supervise_project_versions())
+    # Live copies of projects shared with this owner sync from boot on. The
+    # test runtime drives passes directly instead of reaching peers.
+    if os.environ.get("MOBIUS_TEST_RUNTIME") != "1":
+      from app.live_copy_sync import supervise as supervise_live_copies
+      self._spawn("live-copy-sync", supervise_live_copies())
     self._spawn("repair-checkout-gc", self._repair_checkout_gc_loop())
     self._spawn("platform-update-watch", platform_update_watch_loop())
+    from app.platform_auto_runner import run_forever as run_automatic_updates
+    self._spawn("platform-auto-update", run_automatic_updates(SessionLocal))
 
   async def stop(self) -> None:
     """Cancel and observe every task, then stop external watcher resources."""

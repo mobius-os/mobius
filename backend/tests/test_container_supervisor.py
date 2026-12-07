@@ -57,6 +57,18 @@ def _log_lines(log: Path, kind: str) -> list[list[str]]:
   return [line.split()[1:] for line in log.read_text().splitlines() if line.startswith(kind + " ")]
 
 
+def _signals(mask: int) -> set[int]:
+  """Signal numbers in a /proc status signal mask (bit n-1 is signal n)."""
+  return {bit + 1 for bit in range(mask.bit_length()) if mask >> bit & 1}
+
+
+def _own_status_mask(key: str) -> int:
+  for line in Path("/proc/self/status").read_text().splitlines():
+    if line.startswith(key + ":"):
+      return int(line.split()[1], 16)
+  raise AssertionError(f"{key} missing from /proc/self/status")
+
+
 def _alive(pid: int) -> bool:
   try:
     state = Path(f"/proc/{pid}/stat").read_text()
@@ -155,14 +167,32 @@ def test_boot_starts_with_default_signal_handling_like_under_tini(tmp_path):
   # shell pipeline and the server react to a closed pipe.
   # The supervisor also blocks its handled signals while it starts a boot; the
   # boot must not inherit that mask either.
+  # Read the boot's own status with shell builtins only. A command
+  # substitution forks, and glibc's fork() blocks every signal (its internal
+  # ones included) in the shell until the fork returns; a child scheduled
+  # first then reads that temporary full mask, which no boot ever started
+  # with. Any shell built on glibc has the same race.
   proc, log = _start(
     tmp_path,
-    'echo "ignored $(awk \'/^SigIgn:/ {print $2}\' /proc/$$/status)" >> "$BOOT_LOG"; '
-    'echo "blocked $(awk \'/^SigBlk:/ {print $2}\' /proc/$$/status)" >> "$BOOT_LOG"; exit 0',
+    'while read -r key value; do case $key in '
+    'SigIgn:) echo "ignored $value" >> "$BOOT_LOG" ;; '
+    'SigBlk:) echo "blocked $value" >> "$BOOT_LOG" ;; '
+    'esac; done < /proc/$$/status; exit 0',
   )
   assert proc.wait(timeout=15) == 0
-  assert int(_log_lines(log, "ignored")[0][0], 16) == 0
-  assert int(_log_lines(log, "blocked")[0][0], 16) == 0
+  # The boot may ignore only what the container started with, and the
+  # supervisor must add nothing to that. Here the container start is this test
+  # process, minus the SIGPIPE and SIGXFSZ that Popen restores for the
+  # supervisor, and minus the stop and restart signals: the supervisor installs
+  # handlers for those, so exec always resets them to default. That covers
+  # glibc's internal signals 32 and 33 too, which posix_spawn leaves ignored
+  # where clone3 is unavailable (for example under a container seccomp profile).
+  inherited = _signals(_own_status_mask("SigIgn")) - {
+    signal.SIGPIPE, signal.SIGXFSZ, signal.SIGUSR1,
+    signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT,
+  }
+  assert _signals(int(_log_lines(log, "ignored")[0][0], 16)) == inherited
+  assert _signals(int(_log_lines(log, "blocked")[0][0], 16)) == set()
 
 
 def test_host_stop_is_forwarded_and_reported_as_the_boot_ended(tmp_path):
@@ -178,6 +208,18 @@ def test_crash_ends_the_container_instead_of_restarting_in_place(tmp_path):
   proc, log = _start(tmp_path, 'echo "boot $$" >> "$BOOT_LOG"; exit 3')
   assert proc.wait(timeout=15) == 3
   assert len(_log_lines(log, "boot")) == 1
+
+
+def test_boot_that_cannot_start_ends_the_container_like_a_shell_would():
+  proc = subprocess.Popen(
+    [sys.executable, "-I", str(SUPERVISOR), "/nonexistent/boot"],
+    env={"PATH": os.environ["PATH"]}, start_new_session=True,
+    stderr=subprocess.PIPE, text=True,
+  )
+  _launched.append(proc)
+  _, err = proc.communicate(timeout=15)
+  assert proc.returncode == 127
+  assert "cannot start /nonexistent/boot" in err
 
 
 def test_killed_boot_without_a_restart_request_reports_a_crash(tmp_path):

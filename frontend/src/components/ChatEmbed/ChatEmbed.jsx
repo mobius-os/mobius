@@ -32,6 +32,8 @@ export default function ChatEmbed() {
   const [picker, setPicker] = useState(true)
   const [quickActions, setQuickActions] = useState(null)
   const [guidance, setGuidance] = useState(null)
+  // A reader (someone else's shared project chat) may not send.
+  const [readOnly, setReadOnly] = useState(false)
   const authorizedRef = useRef(false)
   const parentRef = useRef(typeof window !== 'undefined' ? window.parent : null)
   const instanceIdRef = useRef(null)
@@ -142,7 +144,7 @@ export default function ChatEmbed() {
         if (
           session.chat_id !== msg.chatId
           || session.instance_id !== msg.instanceId
-          || session.role !== 'participant'
+          || !['participant', 'reader'].includes(session.role)
         ) throw new Error('authorization response mismatch')
         // A parent acknowledgement timeout may already have started a newer
         // one-use exchange. Never let a late response overwrite that newer
@@ -163,6 +165,7 @@ export default function ChatEmbed() {
         }
 
         setEphemeralAuthSession(session.token, msg.instanceId)
+        setReadOnly(!(session.operations || []).includes('chat:send'))
         chatIdRef.current = session.chat_id
         setChatId(session.chat_id)
         setPicker(typeof msg.picker === 'boolean' ? msg.picker : true)
@@ -276,6 +279,7 @@ export default function ChatEmbed() {
           key={chatId}
           chatId={chatId}
           embedded
+          readOnly={readOnly}
           showPicker={picker}
           guidance={guidance}
           quickActions={quickActions}

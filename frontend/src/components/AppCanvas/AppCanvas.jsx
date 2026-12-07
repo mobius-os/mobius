@@ -1,5 +1,5 @@
 import {
-  forwardRef, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo,
+  forwardRef, lazy, Suspense, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo,
   useReducer, useRef, useState,
 } from 'react'
 import { flushSync } from 'react-dom'
@@ -70,7 +70,10 @@ import {
   initSwapState, reduceSwap, compareVersions, INCOMING_SWAP_TIMEOUT_MS,
 } from '../../lib/previewSwapState.js'
 import { GlobeOffRealTimeSearch } from '@openai/apps-sdk-ui/components/Icon'
+import Spinner from '../ui/Spinner.jsx'
 import './AppCanvas.css'
+
+const AppKeyRequestCard = lazy(() => import('./AppKeyRequestCard.jsx'))
 
 function appFrameRequestUrl(appId, version, frameRev) {
   return `${api.apps.frameUrl(appId)}?v=${encodeURIComponent(version)}`
@@ -199,7 +202,7 @@ function AppFileExportDialog({ appName, themeColor, request, onCancel, onConfirm
 //      flight. Hidden/incoming frames receive false too.
 //
 //   3c. {type: 'moebius:frame-visibility', visible, covered, navigationReady,
-//        backgroundPlayback} parent → frame
+//        backgroundPlayback, edgeSwipeBack} parent → frame
 //      visible keeps painted frames foreground during shell handoffs;
 //      navigationReady requires a mounted, promoted, logically visible frame.
 //      app-frame.html turns visible:false into a hidden page and holds the
@@ -207,6 +210,10 @@ function AppFileExportDialog({ appName, themeColor, request, onCancel, onConfirm
 //      unless backgroundPlayback says the document owns an open media session
 //      (deliberate playback the drawer still controls). covered holds the same
 //      work while the modal drawer is over a frame that stays painted.
+//      edgeSwipeBack lets the visible frame's runtime turn a swipe from its
+//      left edge into Back for its top nav entry (hostEdgeSwipeBack decides;
+//      no host turns it on yet). app-frame.html does not forward it, so a
+//      nested iframe never gets the swipe.
 //
 //   3d. {type: 'moebius:app-activity'}                     parent → frame
 //      The shell saw new activity for this app, or its system stream reopened
@@ -357,7 +364,7 @@ function readDeviceInsets() {
 function CanvasLoadingBrand({ appName }) {
   return (
     <>
-      <div className="canvas-loading__spinner" />
+      <Spinner size={30} tone="accent" />
       {appName && <div className="canvas-loading__name">{appName}</div>}
       <div className="canvas-loading__skeleton" aria-hidden="true">
         <div className="canvas-loading__bar canvas-loading__bar--head" />
@@ -459,6 +466,13 @@ const AppCanvas = forwardRef(function AppCanvas({
   // honestly not hidden, but app-frame.html holds its sound and animation
   // frames, the same as leaving does.
   covered = false,
+  // The host has no system back gesture of its own and this frame's left edge
+  // is the screen's, so the runtime turns an edge swipe into Back
+  // (edgeSwipeBack.js). No host sets it yet: see hostEdgeSwipeBack.
+  edgeSwipeBack = false,
+  // Whether this canvas asks its app's key requests over it
+  // (AppKeyRequestCard): only the owner's own shell does.
+  keyRequests = false,
   // Whether this canvas's live frame is the app's shell navigation target:
   // `data-app-id` (below) and the app's saved shell location. An embedded
   // transcript view of the same app neither restores nor overwrites that place.
@@ -1769,6 +1783,7 @@ const AppCanvas = forwardRef(function AppCanvas({
         && v === liveVersionRef.current && swap.liveLoaded
         && frameNavRef.current.get(v)?.mounted === true,
       backgroundPlayback: frameMediaSessionRef.current.has(v),
+      edgeSwipeBack,
     })
   }
 
@@ -1812,7 +1827,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       sendVisibility(swap.liveVersion, frameVisible)
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [frameVisible, covered, visible, active, swap.liveVersion, swap.liveLoaded])
+  }, [frameVisible, covered, visible, active, swap.liveVersion, swap.liveLoaded, edgeSwipeBack])
 
   // Layout timing is deliberate. A drawer-open render removes the shell canvas
   // from hit-testing and sends this message before paint; app-frame.html then
@@ -1970,7 +1985,7 @@ const AppCanvas = forwardRef(function AppCanvas({
             src={serviceSurfaceFrameUrl(serviceSurface.url, serviceSurface.correlation)}
             title={appName || serviceSurface.slug}
             sandbox="allow-scripts allow-forms allow-pointer-lock allow-popups allow-downloads allow-same-origin allow-top-navigation-by-user-activation"
-            allow="clipboard-read; clipboard-write; fullscreen; gamepad"
+            allow="clipboard-read; clipboard-write; fullscreen; gamepad; web-share"
           />
         )}
         {!loaded && (
@@ -2129,10 +2144,12 @@ const AppCanvas = forwardRef(function AppCanvas({
             // host clipboard broker. The motion sensors (accelerometer,
             // gyroscope, magnetometer) let `devicemotion` and
             // `deviceorientation` events reach the app; unlike camera and
-            // location they carry no shell-owned permission grant. Pointer
+            // location they carry no shell-owned permission grant. `web-share *`
+            // lets an app open the device share sheet from a tap; the browser
+            // still requires that user gesture and shows its own sheet. Pointer
             // lock is a sandbox flag in the frame's response CSP (backend
             // `app_frame_csp`), not a feature.
-            allow="clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *"
+            allow="clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *"
             allowFullScreen
             onLoad={() => handleFrameLoad(v)}
           />
@@ -2154,6 +2171,12 @@ const AppCanvas = forwardRef(function AppCanvas({
           busy={paymentBusy} error={paymentError} refusal={paymentRefusal}
           onCancel={() => answerPayment(false)} onPay={() => answerPayment(true)}
           onClose={() => setPaymentRefusal(null)} />
+      )}
+      {keyRequests && visible && (
+        <Suspense fallback={null}>
+          <AppKeyRequestCard appId={appId} covered={Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
+            || covered || !swap.liveLoaded || intentHandoffPending)} />
+        </Suspense>
       )}
       {/* One-shot "updated" shimmer on a successful swap. Keyed on the SWAP
           COUNT — not the live version and not gated on liveLoaded — so it

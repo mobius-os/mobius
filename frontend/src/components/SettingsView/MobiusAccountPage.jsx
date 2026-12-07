@@ -3,10 +3,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import {
-  ArrowRotateCw,
   ArrowUpRight,
   Camera,
   ChevronDown,
+  Credits,
   ExternalLink,
   Lock,
   Pencil,
@@ -40,7 +40,10 @@ import {
   resourceSummary,
 } from '../../lib/mobiusAccount.js'
 import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
+import { showsCreditsRow, walletGlance } from '../../lib/creditsWallet.js'
 import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
+import LauncherSideSection from './LauncherSideSection.jsx'
+import Spinner from '../ui/Spinner.jsx'
 import './SettingsPage.css'
 import './MobiusAccountPage.css'
 
@@ -56,10 +59,6 @@ const json = body => ({
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body),
 })
-
-function Spinner({ size = 14 }) {
-  return <ArrowRotateCw className="mobius-account__spin" width={size} height={size} aria-hidden="true" />
-}
 
 /* A protected deployment action: always a link to the signed-in account
    dashboard, never a local mutation. Without a dashboard address the action
@@ -151,7 +150,7 @@ function SignInSection({ onSignedIn, reconnecting }) {
             <span className="settings-item__icon mobius-account__provider-mark"><Mark /></span>
             <span className="settings-item__body"><span className="settings-item__title">{label}</span></span>
             <span className="settings-item__trail">
-              {pending === id ? <Spinner /> : <ArrowUpRight width={16} height={16} aria-hidden="true" />}
+              {pending === id ? <Spinner size={14} /> : <ArrowUpRight width={16} height={16} aria-hidden="true" />}
             </span>
           </button>
         ))}
@@ -347,7 +346,7 @@ function ProfileSection({ identity }) {
             </span>
             <span className="settings-item__trail">
               <button type="button" className="settings__btn settings__btn--outline settings__btn--sm mobius-account__btn" disabled={uploading} onClick={() => fileRef.current?.click()}>
-                {uploading ? <><Spinner /> Uploading…</> : <><Camera width={14} height={14} aria-hidden="true" />{profile.avatar_url ? 'Change' : 'Upload'}</>}
+                {uploading ? <><Spinner size={14} /> Uploading…</> : <><Camera width={14} height={14} aria-hidden="true" />{profile.avatar_url ? 'Change' : 'Upload'}</>}
               </button>
               <input ref={fileRef} type="file" accept={AVATAR_TYPES.join(',')} hidden onChange={upload} />
             </span>
@@ -599,6 +598,39 @@ export function MobiusModelAccess({ onSignIn = null }) {
     ? identityQuery.isPending ? 'loading' : 'outage'
     : mode === 'signed_out' ? 'signed_out' : identity.account_unavailable ? 'outage' : 'ready'
   return <ModelAccessSection account={account} onSignIn={onSignIn} />
+}
+
+/* The account page points to its own Credits page, with the balance on the row. */
+function CreditsLink({ summary, onOpen }) {
+  if (!onOpen || !showsCreditsRow(summary)) return null
+  const glance = walletGlance(summary)
+  const label = glance?.kind === 'balance'
+    ? `, ${glance.figure} credits available`
+    : glance?.kind === 'owed' ? `, ${glance.figure} credits owed`
+      : glance?.kind === 'unconnected' ? ', not connected' : ''
+  return (
+    <section className="settings-group" aria-labelledby="mobius-account-credits-link">
+      <GroupHead id="mobius-account-credits-link" title="Credits" />
+      <div className="settings-list">
+        <button type="button" className="settings-item" onClick={onOpen} aria-label={`Credits wallet${label}`}>
+          <span className="settings-item__icon"><Credits width={18} height={18} aria-hidden="true" /></span>
+          <span className="settings-item__body">
+            <span className="settings-item__title">Credits wallet</span>
+            <span className="settings-item__sub">Buy credits and see your activity</span>
+          </span>
+          {(glance?.kind === 'balance' || glance?.kind === 'owed') && (
+            <span className={`mobius-account__balance${glance.kind === 'owed' ? ' mobius-account__balance--owed' : ''}`} aria-hidden="true">
+              <span className="mobius-account__balance-figure">{glance.figure}</span>
+              <span className="mobius-account__balance-unit">{glance.kind === 'owed' ? 'credits owed' : 'credits'}</span>
+            </span>
+          )}
+          {glance?.kind === 'unconnected' && (
+            <span className="settings-item__trail"><span className="settings-badge">Not connected</span></span>
+          )}
+        </button>
+      </div>
+    </section>
+  )
 }
 
 /* The account page points to model credit on the Möbius provider page rather than repeating it. */
@@ -957,7 +989,7 @@ function RailwayRows({ railway, connect, onReconnectAccount }) {
         </span>
         <span className="settings-item__trail">
           <button type="button" className="settings__btn settings__btn--sm mobius-account__btn" disabled={connect.connecting} onClick={() => connect.connect(false)}>
-            {connect.connecting ? <><Spinner /> Connecting…</> : railway.connection ? 'Reconnect' : 'Connect'}
+            {connect.connecting ? <><Spinner size={14} /> Connecting…</> : railway.connection ? 'Reconnect' : 'Connect'}
           </button>
         </span>
       </div>
@@ -978,7 +1010,7 @@ function RailwayRows({ railway, connect, onReconnectAccount }) {
           <p className="settings-item-panel__text">Disconnecting Railway needs your sign-in on the account dashboard.</p>
           <div className="settings-actions">
             <button type="button" className="settings__btn settings__btn--outline settings__btn--sm mobius-account__btn" disabled={connect.connecting} onClick={() => connect.connect(true, railway.connection.account)}>
-              {connect.connecting ? <><Spinner /> Connecting…</> : 'Change account'}
+              {connect.connecting ? <><Spinner size={14} /> Connecting…</> : 'Change account'}
             </button>
             <a className="settings__btn settings__btn--outline settings__btn--sm mobius-account__btn" href="https://railway.com/workspace/plans" target="_blank" rel="noopener noreferrer" aria-label="Manage your Railway plan (opens in a new tab)">
               Railway plan<ArrowUpRight width={13} height={13} aria-hidden="true" />
@@ -1144,8 +1176,11 @@ function AccountSection({ identity, intent, onIntent, onDisconnected, dashboard 
  * The Möbius account page inside Settings. `active` is true while the page is
  * visible; it refreshes the account on return and pauses live polling when
  * hidden. The parent owns the page header (see useMobiusAccountSummary).
+ * `onOpenCredits` opens the owner's Credits page; its row sits between Profile
+ * and Möbius models and does not depend on the account, so it shows in every state.
+ * `creditsSummary` is the wallet summary the Credits page shares (useWallet).
  */
-export default function MobiusAccountPage({ active = true, onOpenModels = null }) {
+export default function MobiusAccountPage({ active = true, creditsSummary = null, onOpenCredits = null, onOpenModels = null }) {
   const queryClient = useQueryClient()
   const identityQuery = mobiusAccountQueries.identity.useQuery()
   const identity = identityQuery.data
@@ -1181,6 +1216,7 @@ export default function MobiusAccountPage({ active = true, onOpenModels = null }
         <div className="mobius-account" aria-busy="true">
           <span className="mobius-account__sr-only" role="status">Loading your Möbius account…</span>
           <section className="settings-group"><SkeletonList rows={3} /></section>
+          <CreditsLink summary={creditsSummary} onOpen={onOpenCredits} />
         </div>
       )
     }
@@ -1190,6 +1226,7 @@ export default function MobiusAccountPage({ active = true, onOpenModels = null }
           <GroupHead id="mobius-account-error" title="We couldn’t check your account" desc="This Möbius is still working. Your account details will appear once it can reach the account service." />
           <ErrorMessage error={identityQuery.error} onRetry={() => identityQuery.refetch()} />
         </section>
+        <CreditsLink summary={creditsSummary} onOpen={onOpenCredits} />
         <ModelsLink onOpenModels={onOpenModels} />
       </div>
     )
@@ -1221,6 +1258,7 @@ export default function MobiusAccountPage({ active = true, onOpenModels = null }
 
       {mode === 'signed_out' && <SignInSection onSignedIn={signedIn} reconnecting={intent === 'signin-again'} />}
       {editable && <ProfileSection identity={identity} />}
+      <CreditsLink summary={creditsSummary} onOpen={onOpenCredits} />
       <ModelsLink onOpenModels={onOpenModels} />
       <DeploymentsSection
         identity={identity}
@@ -1238,6 +1276,7 @@ export default function MobiusAccountPage({ active = true, onOpenModels = null }
           dashboard={dashboard}
         />
       )}
+      <LauncherSideSection />
     </div>
   )
 }

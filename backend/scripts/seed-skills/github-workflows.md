@@ -50,6 +50,12 @@ preflight; do not demand a duplicate approval click. Changed head/base,
 model, prompt or scope needs a new preview and, when consent was pinned to the
 old version, a fresh decision.
 
+`--options` takes only the editable prompts (`review_prompt`, `merge_prompt`,
+plus `fix_prompt` and `max_rounds` in `review_fix_merge`) and the opt-ins
+`post_review` and `propose_verdict`. `presets` also
+returns `mandatory_instructions` for display; the platform sets those itself,
+so pass only the fields you change, never the whole presets object.
+
 `review_merge` needs `--options` with `{"post_review": true,
 "propose_verdict": true}`: it merges only after the owner submits the
 proposed approval. A takeover of someone else's PR needs `--takeover-reason`
@@ -81,7 +87,9 @@ Repeating the same saved request returns its existing run.
 
 ## Execute the returned run
 
-Follow the returned `brief` and exact selected heads. The parent reports
+Follow the returned `brief` and exact selected heads. The owner's review
+prompt decides whether independent review children are used; review alone
+when it says so. The parent reports
 `/outcomes` with full-diff evidence and all six scope values. `review` records
 historical evidence against its pinned head/base even when the target base
 later moves; only `review_merge` requires live base proof. The guarded merge
@@ -92,6 +100,21 @@ from anyone (even on an older commit), checks pass or none exist, there are
 no conflicts, and no other agent works on the PR. A pre-dispatch refusal is
 not a possible public attempt; transport uncertainty is. Never retry an
 uncertain merge/queue request. Use `/observe` read-only to reconcile it.
+
+The guarded merge uses the first method the repository allows, in the order
+squash, merge commit, rebase (a merge queue picks its own), and an agent
+cannot choose another. If the owner wants a specific method, for example a
+merge commit so commit ids survive, start a plain `review` instead and tell
+them to press Merge in Contribute, whose sheet offers each allowed method;
+never substitute a raw `gh` merge.
+
+The selection's `base_sha` is the target branch's tip when you previewed, not
+the PR's own base or merge base: the merge re-proves that tip is unchanged. A
+PR behind its target branch differs from that tip by everything that landed
+since it forked, so read the PR's own change with `gh pr diff` (or
+`git diff <base_sha>...<head_sha>`, three dots), and judge the combined result
+by merging onto `base_sha`; a two-dot diff against `base_sha` also shows the
+reverse of every newer commit.
 
 Stop revokes future actions. It cannot undo a merge already confirmed by
 GitHub. A queued item is not merged; use a durable Wait owned by the review
@@ -111,7 +134,7 @@ the server posts one COMMENT review on the exact head when the agent sends
 `propose_verdict:true` (requires `post_review`, and always on for
 `review_merge`) turns `publish:true` into a saved *proposal* instead of a
 post: APPROVE for `all_clear`, REQUEST_CHANGES for `needs_you`, worded from
-the summary, plus the same findings worded as a plain comment
+the summary and tests, plus the same findings worded as a plain comment
 (`comment_body`). Only the owner submits or discards it, through
 `POST <run>/verdict` from their own session; an agent bearer is refused. The
 owner may send it as the plain comment instead (`event: "COMMENT"`), so a
@@ -128,6 +151,32 @@ it, through the same guarded path. If GitHub refuses it, it waits for the
 owner. It is never available for `review_merge`, whose merge always follows
 the owner's own approval.
 
+Only the owner can turn it on, by choosing "Agent posts" in Contribute's
+review window. An agent's preview or start that asks for it is refused
+(403), whatever the owner said in chat and whatever an earlier run was
+granted: start the review with `propose_verdict` alone, so its verdict waits
+for the owner's Send in Contribute. When a review could not be sent because
+the PR moved, say so and let the owner start the next one there.
+
+In a run that has it, send the verdict: that choice is the owner's approval,
+so do not show the text or ask in chat first. In a run without it, the
+proposal waits in Contribute; do not ask in chat there either.
+
+A result is a finished review. While review work you can still do remains,
+keep working: do not report an outcome, end the turn or call the review
+incomplete, and never treat the size of the change, time or effort as a
+blocker. Only an obstacle outside your control (missing access, a tool that
+keeps failing, an unreadable PR, a question only the owner can answer) ends a
+review early: report `needs_you` with `"blocked": "<the exact obstacle>"` and
+without `publish`. A blocked result is never a verdict and cannot be posted;
+the owner sees that the review did not finish and why. In a review that
+publishes, a private `needs_you` without `blocked` is refused (422).
+
+Ask for changes only when a finding must be fixed before the PR merges. When
+every finding is a small note, add `"blocking": false` to the `needs_you`
+outcome: the proposal is then a plain COMMENT with the same findings, never a
+change request. `blocking` is frozen with the rest of the evidence.
+
 On the connected account's own PR nothing is proposed or posted, whatever
 the grant says: the result stays private for the owner to fix or set aside.
 Once posting is armed the recorded verdict and evidence are immutable;
@@ -142,7 +191,13 @@ Private evidence fields accept up to 200,000 characters each. The public copy
 is bounded conservatively to 65,536 UTF-16 units with explicit omission
 markers; the full accepted private evidence is retained.
 
-For an opted-in public-review grant, `/outcomes` publishes only when the agent explicitly sends `publish: true` with a deliberate public verdict. For a verdict-proposal grant, send `publish: true` whenever the result is a verdict, findings that need changes included: it saves a proposal that posts nothing until the owner submits it in Contribute (or, when the owner chose that up front, until the server submits it at once). Owner questions and blocked verification use `publish: false` (the default), remain private, and do not post. Once armed, verdict evidence is immutable. Another grant for the same PR/head cannot post while an earlier posting/unknown/posted receipt exists; open the named holding run and observe it read-only. Lists retain full findings and frozen prompts for the owning app or owner. Foreign rows remain privacy-minimized; any bounded navigation summary explicitly marks omitted text.
+A public review reads: the verdict header, your `summary`, then a
+`**Verification:** <tests>` line whenever `tests` is not empty (an `all_clear`
+always has it), then the reviewed-at footer. Put the checks you ran only in
+`tests`; a Verification heading of your own in `summary` appears twice, and
+posted evidence cannot be edited.
+
+For an opted-in public-review grant, `/outcomes` publishes only when the agent explicitly sends `publish: true` with a deliberate public verdict. For a verdict-proposal grant, send `publish: true` whenever the result is a verdict, findings that need changes included: it saves a proposal that posts nothing until the owner submits it in Contribute (or, when the owner chose that up front, until the server submits it at once). Owner questions and blocked verification use `publish: false` (the default) with `"blocked"` naming the obstacle, remain private, and do not post. Once armed, verdict evidence is immutable. Another grant for the same PR/head cannot post while an earlier posting/unknown/posted receipt exists; open the named holding run and observe it read-only. Lists retain full findings and frozen prompts for the owning app or owner. Foreign rows remain privacy-minimized; any bounded navigation summary explicitly marks omitted text.
 
 ## Scoped repair and independently reviewed successors
 
@@ -150,7 +205,9 @@ Use `preview --mode review_fix_merge` only when the owning chat explicitly
 authorizes repairing the named PR. The saved selection binds
 `named_pr_repairs_and_reviewed_successors` scope. On the owner's own PR it is
 "Finish it for me"; on someone else's it is "Take over", for maintainers
-(maintain or admin) only, with the owner's reason. Starting a takeover posts
+(maintain or admin) only, with the owner's reason. Repairs push to the PR's
+own branch, so a takeover also needs push rights there: on the head
+repository, or, for a fork, edits by maintainers allowed on the PR. Starting a takeover posts
 one comment on the PR from the owner's account, `Taking this PR over:
 <reason>`: if GitHub refuses it nothing starts, and an unconfirmed one is
 never sent again. The agent never posts it.
@@ -185,7 +242,10 @@ neither may the agent.
 
 Edit only the server-provided checkout and frozen file scope. Ordinary
 fast-forward commits and one merge of the fetched `refs/mobius/target-base`
-are supported; never rebase or force-push. A moved target base requires fresh
+are supported; never rebase or force-push. Every repair commit, the merge
+included, ends with the trailer
+`Co-authored-by: Möbius Agent <mobius-agent@users.noreply.github.com>`;
+`/repairs` refuses a commit without it. A moved target base requires fresh
 independent review of the new combined result, not reuse of old evidence.
 
 The dedicated checkout protects cooperative agents from accidental scope

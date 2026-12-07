@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { FileDocument } from '@openai/apps-sdk-ui/components/Icon'
-import { BASE } from '../../api/client.js'
+import { BASE, chatPath } from '../../api/client.js'
 import { mediaTokenParam } from '../../api/mediaToken.js'
 import ImagePreviewButton from './ImagePreviewButton.jsx'
 import DocumentAttachment from './DocumentAttachment.jsx'
@@ -58,6 +58,14 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
     return () => { cancelled = true }
   }, [chatId, hasAttachments])
 
+  // The cache hands out a new token once the old one nears expiry, so a
+  // thumbnail that first loads late re-asks instead of reusing a dead one.
+  function refreshTokenParam() {
+    return mediaTokenParam(chatId).then(p => {
+      if (p) setTokenParam(p)
+    })
+  }
+
   if (!hasAttachments) return null
   const images = attachments.filter(attachmentIsGalleryImage)
   const files = attachments.filter(a => !attachmentIsGalleryImage(a))
@@ -79,13 +87,14 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
             <AttachImage
               key={i}
               src={tokenParam
-                ? `${BASE}/api/chats/${chatId}/${
+                ? `${BASE}/api${chatPath(chatId)}/${
                   img.kind === 'generated' ? 'generated-files' : 'uploads'
                 }/${encodeURIComponent(img.name)}${tokenParam}${
                   img.kind === 'generated' ? '&preview=true' : ''
                 }`
                 : ''}
               alt={img.name}
+              onError={refreshTokenParam}
             />
           ))}
         </div>
@@ -141,7 +150,7 @@ export default function Attachments({ attachments, chatId, mediaDimensions }) {
   )
 }
 
-function AttachImage({ src, alt }) {
+function AttachImage({ src, alt, onError }) {
   return (
     // Authorization controls when the image bytes can render, not when the
     // message gets its layout. Keeping this frame mounted transfers the fixed
@@ -154,6 +163,7 @@ function AttachImage({ src, alt }) {
           buttonClassName="chat__attach-thumb-button"
           imageClassName="chat__attach-thumb"
           onLoad={markAttachmentThumbFit}
+          onError={onError}
         />
       )}
     </span>

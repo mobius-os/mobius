@@ -113,7 +113,7 @@ test('the helper list has each helper once: background helpers, then direct Goal
   // A Goal helper the background list already has is not repeated; a settled
   // Goal helper is history, and a nested helper belongs to its own parent.
   assert.deepEqual(rows.map(row => row.delegation_id), ['parent', 'goal-b-helper', 'asking'])
-  assert.deepEqual(rows[2], { delegation_id: 'asking', task_key: 'needs-parent', title: 'Checking the release notes', provider: 'codex', status: 'needs_input' })
+  assert.deepEqual(rows[2], { delegation_id: 'asking', task_key: 'needs-parent', title: 'Checking the release notes', provider: 'codex', status: 'needs_input', child_chat_id: null })
   assert.equal(unlistedHelpers, 0)
   assert.deepEqual(trayHelpers(null, null), { rows: [], unlistedHelpers: 0 })
   // Preserve the capped source total without claiming an unseen union count.

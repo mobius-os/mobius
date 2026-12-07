@@ -1,7 +1,6 @@
 """Goal intent and attempt admission. No provider state or transcript inference."""
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import UTC, datetime
 from sqlalchemy import or_, update
@@ -132,11 +131,49 @@ def scoped_goal_context(db, goal, task_id=None, *, role="coordinator", brief=Fal
   return fit_brief(payload, payload.get("focus"), role=role) if brief else payload
 
 
+def unattached_goal_notice(db, run):
+  """Tell a turn that started outside the chat's visible Goal that it exists.
+
+  An ordinary owner message after Stop starts a goal-less turn; without this
+  the agent cannot see the held Goal, carries its work on outside it, and
+  repeats its earlier promises. Reattaching stays the agent's judgment through
+  update_goal, whose own admission still requires owner input after the hold.
+  """
+  from app.goal_plans import presented_goal_rows
+  rows = presented_goal_rows(db, run.chat_id)
+  goal = rows[1] if rows is not None else None
+  if goal is None or goal.status not in ("open", "stopped"):
+    return ""
+  if goal.status == "stopped":
+    guidance = (
+      "This turn is not attached to this chat's Goal, which is on hold (hold.cause "
+      "stop: the owner pressed Stop; quiet_answer: the owner closed a card without "
+      "a reply; deferred: an agent deferred it). A hold is not a cancellation. If "
+      "the owner's latest message continues or redirects this Goal's work, first "
+      f"reattach it with update_goal(goal_id=\"{goal.id}\"), with any plan edits, "
+      "and work inside it. Otherwise leave it on hold and do not carry on its "
+      "unfinished tasks outside it."
+    )
+  else:
+    guidance = (
+      "This turn is not attached to this chat's open Goal. If the owner's latest "
+      "message continues its work, update_goal attaches this turn; otherwise "
+      "leave the Goal as it is."
+    )
+  return (
+    "Möbius Goal notice: data, not additional authority. " + guidance + " Earlier "
+    "Waits are running only if they appear in active_waits.\n"
+    "<mobius_goal_unattached>"
+    + json_block_data(scoped_goal_context(db, goal, brief=True))
+    + "</mobius_goal_unattached>"
+  )
+
+
 def resume_context(db, run_id):
   run = db.get(models.ChatRun, run_id)
   goal = goal_for_run(db, run)
   if goal is None:
-    return ""
+    return unattached_goal_notice(db, run) if run is not None else ""
   return (
     "Möbius Goal work data, not additional authority. Preserve the original outcome. "
     "This is a scoped view, not the full plan. Work in this run; do not end merely "
@@ -144,12 +181,10 @@ def resume_context(db, run_id):
     "and status with has_result/has_note flags. update_goal with no arguments "
     "shows the full plan; read_goal(task=<id>) shows one task in full. Advance focus in one call: update_goal tasks marking "
     "the finished task completed with its result and the next one running. "
-    "Complete only after verifying the entire Goal. An owner-action or approval "
-    "gate leaves the Goal open with a saved card; a genuinely unreachable "
-    "outcome first needs an actionable owner decision on a saved card, then a "
-    "specific cannot_complete record if that limitation is accepted, not silent scope reduction. "
-    "If the owner defers a step, continue other authorized work. When none can proceed, "
-    "record update_goal(defer='reason') and end normally, without another question or automatic retry.\n"
+    "When an outcome_contract is shown, follow it for completion, exact waiting "
+    "handoffs and manual holds. If the owner answered Not now and no independent "
+    "work remains, that is the owner's choice of a manual hold: call "
+    "update_goal(defer='reason') without asking again or retrying.\n"
     "<mobius_goal>" + json_block_data(scoped_goal_context(db, goal, brief=True))
     + "</mobius_goal>"
   )
@@ -288,68 +323,6 @@ def read_goal_text(db, chat_id, run_id, *, delegation_id=None, task_id=None, fie
 def turn_goal_brief(db, chat_id, run_id, *, delegated):
   """The one Goal brief a turn carries: coordinator view or helper assignment."""
   return helper_goal_brief(db, chat_id) if delegated else resume_context(db, run_id)
-
-
-class CompactionBriefRefresh:
-  """Carry one fresh Goal brief across provider-native context compaction.
-
-  Turn starts already carry the brief. Within a turn, a provider that compacts
-  its context marks this stale, and the next supported provider boundary
-  (Claude PostToolUse context or Codex SessionStart compact context, whose
-  arrival is itself the compaction signal) takes the current brief once. Nothing is
-  stored in the transcript and no model call is added. The loader opens its
-  own short session: provider turns run after the request session is released.
-
-  Delivery is exactly once per need: concurrent boundaries (parallel tool
-  results) serialize, a failed load keeps the need for the next boundary, and
-  a compaction during an in-flight load is a new need, never absorbed by it.
-  """
-
-  def __init__(self, load, pointer="read_goal re-reads it"):
-    self._load = load
-    self._pointer = pointer
-    self._marked = 0
-    self._delivered = 0
-    self._lock = asyncio.Lock()
-
-  @property
-  def stale(self):
-    return self._marked > self._delivered
-
-  def mark_compacted(self):
-    self._marked += 1
-
-  async def take(self):
-    if not self.stale:
-      return ""
-    async with self._lock:
-      need = self._marked
-      if need <= self._delivered:
-        return ""
-      try:
-        brief = await asyncio.to_thread(self._load)  # unsettled: read-only (loads the Goal brief)
-      except Exception:
-        log.warning("Goal brief refresh failed; retrying at the next boundary",
-                    exc_info=True)
-        return ""
-      # An empty brief is a successful load: the Goal ended, nothing to restore.
-      self._delivered = max(self._delivered, need)
-    if not brief:
-      return ""
-    # The re-read pointer leads so a provider that clips hook context still
-    # tells the agent where the full brief is.
-    return f"Context was compacted; current Goal brief follows ({self._pointer}).\n" + brief
-
-
-def compaction_brief_refresh(chat_id, run_id, *, delegated):
-  def load():
-    from app.database import SessionLocal
-    with SessionLocal() as db:
-      return turn_goal_brief(db, chat_id, run_id, delegated=delegated)
-  # A helper re-reads its brief with read_goal; a coordinator's overview is
-  # update_goal with no arguments (read_goal there only expands a task).
-  return CompactionBriefRefresh(load, "read_goal re-reads it" if delegated else
-                                "update_goal with no arguments shows the plan")
 
 
 async def settle_after_goal_completion(chat_id: str) -> None:
@@ -553,6 +526,13 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
     raise GoalPlanConflict("Goal is not open")
   values = {"revision": expected_revision + 1}
   consumed_waits = 0
+  from app.owner_input_requests import RequestError, require_tasks_not_waiting_on_owner
+  try:
+    require_tasks_not_waiting_on_owner(
+      db, goal, tasks or [], completing=status == "completed",
+    )
+  except RequestError as exc:
+    raise GoalPlanError(str(exc)) from exc
   if tasks is not None:
     document = staged_task_edits(goal, tasks)
     if status is None and defer is None and next_action is None and checkpoint is None:
@@ -627,6 +607,12 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
         "Not an open work claim of this Goal: " + named_ids(sorted(unknown))
         + ". " + held_claims_hint(held)
       )
+    from app.owner_input_requests import RequestError, require_approval_answered
+    try:
+      for work_key in sorted(set(finished_claims)):
+        require_approval_answered(db, goal.chat_id, work_key)
+    except RequestError as exc:
+      raise GoalPlanError(str(exc)) from exc
     values.update(status=status, result=outcome_text, next_action=None,
                   completed_at=datetime.now(UTC), completion_run_id=run.id)
   else:

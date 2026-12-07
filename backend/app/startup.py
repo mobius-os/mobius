@@ -272,18 +272,23 @@ def _remove_legacy_app_engine_homes(context: StartupContext) -> None:
     context.logger.info("removed legacy app engine homes: %s", ", ".join(removed))
 
 
-def _migrate_theme_surface_token(context: StartupContext) -> None:
-  """Rewrite a saved theme.css's legacy --surface2 token to --surface-2.
+def _migrate_saved_theme(context: StartupContext) -> None:
+  """Bring a saved theme.css forward before the theme is served.
 
-  Fix-forward for the secondary-surface token rename (no alias). This is the
-  only code that knows the legacy name, so it must run before the theme is
-  served or an owner's saved value is lost. Idempotent and missing-file-safe;
-  runs before the database phase because it only touches shared/theme.css.
+  Two fix-forward steps, each idempotent and missing-file-safe, and each the
+  only code that knows its old values: the legacy --surface2 token becomes
+  --surface-2 (no alias, so the owner's value would otherwise be lost), and a
+  retired default page palette saved by a light/dark switch moves to the
+  current one (owner-chosen colours are left alone). Runs before the database
+  phase because it only touches shared/theme.css.
   """
-  from app.theme import migrate_theme_surface2_token
+  from app.theme import migrate_retired_default_palette, migrate_theme_surface2_token
 
-  if migrate_theme_surface2_token(context.settings.data_dir):
+  data_dir = context.settings.data_dir
+  if migrate_theme_surface2_token(data_dir):
     context.logger.info("migrated saved theme.css --surface2 -> --surface-2")
+  if migrate_retired_default_palette(data_dir):
+    context.logger.info("moved saved theme.css from a retired default page palette")
 
 
 _SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
@@ -340,6 +345,14 @@ def _verify_app_identity_cutover(context: StartupContext) -> None:
 
   if not app_identity_cutover_is_current(engine, context.settings.data_dir):
     raise RuntimeError("app identity database/filesystem cutover is incomplete")
+
+
+def _settle_launcher_sessions(context: StartupContext) -> None:
+  from app import launcher_side
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    launcher_side.settle_sessions(db, Path(context.settings.data_dir))
 
 
 def _purge_expired_chats(context: StartupContext) -> None:
@@ -618,6 +631,37 @@ def _backfill_active_assistant_identities(context: StartupContext) -> None:
     )
 
 
+def _report_unshown_owner_requests(context: StartupContext) -> None:
+  """Finish shown revisions a crashed or interrupted run left pending.
+
+  Boot has no live writer/sink for these terminal runs. The latest durable run
+  supplies their reply root when available; otherwise the explicit end
+  fallback is safer than leaving an unanswerable old wording on screen.
+  """
+  from app import models
+  from app.owner_input_requests import (
+    chats_with_unshown_requests, restart_requirement_for_recovery, stage_shown,
+  )
+
+  recovered = 0
+  with SessionLocal() as db:
+    for chat_id in chats_with_unshown_requests(db):
+      chat = db.get(models.Chat, chat_id)
+      if chat is None or chat.pending_question_id is not None:
+        continue
+      run = (db.query(models.ChatRun).filter(models.ChatRun.chat_id == chat_id)
+             .order_by(models.ChatRun.started_at.desc()).first())
+      requirement = restart_requirement_for_recovery(db, chat.id, run)
+      shown = stage_shown(db, chat, run=run, restart_requirement=requirement, stopped=True)
+      if shown:
+        db.commit()
+        recovered += 1
+      else:
+        db.rollback()
+  if recovered:
+    context.logger.warning("recovered unshown owner requests in %d chat(s)", recovered)
+
+
 def _initialize_push(_context: StartupContext) -> None:
   from app.push import init_vapid
 
@@ -763,7 +807,7 @@ PROCESS_STARTUP_TASKS = (
     _configure_claude_settings_defaults,
   ),
   StartupTask("reconcile platform skills", _reconcile_platform_skills),
-  StartupTask("migrate theme surface token", _migrate_theme_surface_token),
+  StartupTask("migrate saved theme", _migrate_saved_theme),
   StartupTask(
     "initialize database",
     _initialize_database,
@@ -777,6 +821,9 @@ DATABASE_STARTUP_TASKS = (
     _verify_app_identity_cutover,
     database_failure_reason="app_identity_cutover_incomplete",
   ),
+  # Before anything mints a token: a boot on another launcher than the
+  # sessions came from signs everyone out first.
+  StartupTask("settle launcher sessions", _settle_launcher_sessions),
   # Transcript migrations below are writer domain commands. Start ownership as
   # soon as the schema and required identity cutover exist; later startup
   # failures still fail open exactly as they did when the writer started near
@@ -826,6 +873,7 @@ DATABASE_STARTUP_TASKS = (
   ),
   StartupTask("initialize push", _initialize_push),
   StartupTask("notify reconciled chats", _notify_reconciled_chats),
+  StartupTask("report unshown owner requests", _report_unshown_owner_requests),
   StartupTask(
     "wake completed delegation parents",
     _wake_completed_delegation_parents,

@@ -107,7 +107,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
             status: 'steered',
             chat_id: 'mock',
             cut_deferred: true,
-            pending_messages: live.pending,
+            pending_messages: live.pending, pending_revision: 0,
           }),
         })
       }
@@ -221,6 +221,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
     releaseSteer()
     await page.waitForFunction(
       () => document.querySelectorAll('[data-chat-surface="painted"] .queued__row').length === 0,
+      undefined,
       { timeout: 5000 },
     )
     expect(await page.locator('[data-chat-surface="painted"] .queued__row').count()).toBe(0)
@@ -252,7 +253,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
           body: JSON.stringify({
             status: 'steered',
             chat_id: 'mock',
-            pending_messages: [],
+            pending_messages: [], pending_revision: 0,
           }),
         })
       }
@@ -263,7 +264,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
           body: JSON.stringify({
             status: 'steered',
             chat_id: 'mock',
-            pending_messages: [],
+            pending_messages: [], pending_revision: 0,
           }),
         })
       }
@@ -371,7 +372,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
         return route.fulfill({
           status: 202,
           contentType: 'application/json',
-          body: JSON.stringify({ status: 'steered', chat_id: 'mock', pending_messages: [] }),
+          body: JSON.stringify({ status: 'steered', chat_id: 'mock', pending_messages: [], pending_revision: 0 }),
         })
       }
       if (body.content === 'first message') {
@@ -426,6 +427,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
     // Wait for both rows queued + both server-confirmed (steer button shows).
     await page.waitForFunction(
       () => document.querySelectorAll('[data-chat-surface="painted"] .queued__row').length === 2,
+      undefined,
       { timeout: 5000 },
     )
     const steerBtn = page.getByRole('button', { name: 'Send queued message now' })
@@ -477,7 +479,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
           body: JSON.stringify({
             status: 'steered',
             chat_id: 'mock',
-            pending_messages: live.pending,
+            pending_messages: live.pending, pending_revision: 0,
           }),
         })
       }
@@ -597,7 +599,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
           status: 202,
           contentType: 'application/json',
           body: JSON.stringify({
-            status: 'steered', chat_id: 'mock', cut_deferred: true, pending_messages: live.pending,
+            status: 'steered', chat_id: 'mock', cut_deferred: true, pending_messages: live.pending, pending_revision: 0,
           }),
         })
       }
@@ -806,7 +808,7 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
           status: 202,
           contentType: 'application/json',
           body: JSON.stringify({
-            status: 'steered', chat_id: 'mock', pending_messages: [],
+            status: 'steered', chat_id: 'mock', pending_messages: [], pending_revision: 0,
           }),
         })
       }
@@ -1063,4 +1065,31 @@ test.describe('Steer queued messages (fast-forward into the live turn)', () => {
     // No reconnect flash: the live stream was never torn down + reopened.
     expect(streamConnections).toBe(1)
   })
+})
+
+
+test('a late sibling edit cannot return a committed steer to the queue', async ({ page }) => {
+  const { installSteerQueueFixture } = await import('./_steerQueueFixture.mjs')
+  await setupChat(page)
+  const chat = await createTaggedChat(page, 'steer-snapshot-order')
+  await installSteerQueueFixture(page, {
+    ...chat, provider: 'claude', ...testChatAgentSettings(),
+  })
+  await page.goto(`${BASE}/shell/?chat=${chat.id}`, { waitUntil: 'domcontentloaded' })
+  const surface = page.locator('[data-chat-surface="painted"]')
+  await expect(surface.locator('.queued__row')).toHaveCount(2)
+  await surface.getByRole('button', { name: 'Edit queued message', exact: true }).nth(1).click()
+  const input = surface.getByRole('textbox', { name: 'Message Möbius…', exact: true })
+  await input.click()
+  await input.press('ControlOrMeta+A')
+  await input.pressSequentially('Keep this edited follow-up queued.')
+  await expectComposerValue(input, 'Keep this edited follow-up queued.')
+  await surface.getByRole('button', { name: 'Save queued message', exact: true }).click()
+  await page.waitForFunction(() => window.__steerFixture.patchRequested)
+  await surface.getByRole('button', { name: 'Send this queued message now', exact: true }).first().click()
+  await page.waitForFunction(() => window.__steerFixture.steerRequested)
+  await page.evaluate(() => window.__steerFixture.releasePatch())
+  await expect(surface.locator('.queued__row')).toHaveCount(1)
+  await expect(surface.locator('.queued__text')).toHaveText('Keep this edited follow-up queued.')
+  await expect(surface.locator('[data-cid="steer-repro-a"]')).toHaveCount(1)
 })

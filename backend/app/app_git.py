@@ -996,7 +996,9 @@ def _canonical_diff(
       [
         "git", "-c", "core.quotePath=false", "-C", str(repo),
         "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--full-index",
-        "--src-prefix=a/", "--dst-prefix=b/", f"{base_sha}..{head_sha}",
+        # A flag outranks checkout config such as diff.ignoreSubmodules,
+        # which would otherwise hide a gitlink that the push still carries.
+        "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/", f"{base_sha}..{head_sha}",
       ],
       capture_output=True, timeout=_GIT_TIMEOUT, check=False,
       env=env if env is not None else _git_env(repo, read_only=read_only),
@@ -1102,7 +1104,8 @@ def endpoint_diff_paths(
   """Complete endpoint path differences, or ``None`` when Git cannot answer."""
   repo = Path(source_dir)
   proc = _run(
-    repo, "diff", "--name-only", "--no-renames", "-z", f"{left}..{right}",
+    repo, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z",
+    f"{left}..{right}",
     check=False, read_only=read_only,
   )
   if proc.returncode != 0:
@@ -3306,8 +3309,11 @@ def commit_worktree_tree(
     )
   # The checked-out branch moved without checkout. Make the ordinary index
   # describe the accepted commit while preserving any later worktree edits as
-  # an unapplied draft.
+  # an unapplied draft. read-tree writes entries without stat data, which
+  # ``git apply --index`` reads as a local edit; the refresh re-hashes them, so
+  # unchanged files turn clean and only a real later edit stays dirty.
   _run(repo, "read-tree", sha)
+  _run(repo, "update-index", "-q", "--refresh")
   return sha
 
 

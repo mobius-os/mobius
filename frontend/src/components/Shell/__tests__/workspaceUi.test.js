@@ -414,11 +414,11 @@ test('pane chrome carries no always-on focus ring or underline', () => {
   assert.doesNotMatch(chrome, /data-focus-ring/)
   assert.doesNotMatch(chrome, /workspace__focus-ring/)
   assert.doesNotMatch(css, /\.workspace__focus-ring\s*\{/)
-  // Active tabs retain their pill tint and border treatment, but focused panes
-  // do not add a persistent accent mark.
-  assert.doesNotMatch(css, /\.workspace__strip--focused \.shell__tab--active\s*\{[^}]*box-shadow:/)
-  assert.match(css, /\.workspace__strip--focused \.shell__tab--active/)
-  assert.match(css, /\.workspace__strip:not\(\.workspace__strip--focused\) \.shell__tab--active/)
+  // The active tab is a fill only: no accent edge, ring or shadow in any pane,
+  // and an unfocused pane's active tab drops even the fill.
+  assert.doesNotMatch(css, /\.shell__tab--active\s*\{[^}]*(box-shadow|border-color: color-mix)/)
+  assert.doesNotMatch(shellCss, /\.shell__tab--active\s*\{[^}]*var\(--accent\)/)
+  assert.match(css, /\.workspace__strip:not\(\.workspace__strip--focused\) \.shell__tab--active\s*\{\s*background: transparent;/)
 })
 
 test('keyboard pane focus is visible but stays off for mouse and touch', () => {
@@ -534,6 +534,18 @@ test('completion feedback (SINGLE PULSE): one completion haptic, NO mid-hold ram
   assert.match(logoGestureSrc, /const onAnimationEnd = useCallback\(\(\) => \{ setFlourish\(''\) \}, \[\]\)/)
   // The rAF is cancelled on unmount so a hold in flight can't tick a dead component.
   assert.match(logoGestureSrc, /useEffect\(\(\) => \(\) => \{ stopRaf\(\) \}, \[stopRaf\]\)/)
+})
+
+test('ShellBrand shows the Staging badge only on the staging launcher side', () => {
+  assert.match(shellBrand, /api\.platform\.launcherSide\(\)[\s\S]*?setOnStaging\(value\?\.side === 'staging'\)/)
+  assert.match(shellBrand, /\{onStaging && \(\s*<span className="shell__launcher-badge"/)
+  // The bar is the size container; with no room for the label (the 58px rail, or a
+  // sidebar of 304px or less that would meet search and bell) the pill shrinks to a dot.
+  // The query measures the bar's content box (sidebar width minus 25px), so 279px is a 304px sidebar.
+  assert.match(shellCss, /\.shell__bar \{\s*container: shell-bar \/ inline-size;/)
+  assert.match(shellCss, /@container shell-bar \(max-width: 279px\) \{\s*\.shell__launcher-badge \{[^}]*font-size: 0;/)
+  // In the rail the dot sits on the logo's corner; in a narrow sidebar it keeps its own slot.
+  assert.match(shellCss, /\.shell:not\(\.shell--drawer-docked\) \.shell__launcher-badge \{[^}]*position: absolute;/)
 })
 
 test('ShellBrand isolates gesture state and wires the brand ref + Shift+Enter', () => {
@@ -849,6 +861,33 @@ test('an active overflowing chat title cycles once, then becomes idle', () => {
   assert.match(shellCss, /\.shell__tab-text-inner \{ animation: none !important; \}/)
 })
 
+test('tab hover and selection never change a tab\'s size or tint its text', () => {
+  const base = shellCss.match(/\n\.shell__tab \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(base, /border: 1px solid var\(--border-light\);/, 'unselected tabs keep visible bounds')
+  const active = shellCss.match(/\n\.shell__tab--active \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(active, /border-color: transparent;/)
+  assert.doesNotMatch(active, /width|padding|font-weight/)
+  assert.doesNotMatch(shellCss, /\.shell__tab(-open|-text)[^{,]*\{[^}]*color: var\(--accent/,
+    'tab text never turns purple (the project and artifact identity icons may)')
+  // The close X is always laid out; with a pointer it only fades in.
+  const close = shellCss.match(/\n\.shell__tab-close \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(close, /display: flex;/)
+  assert.doesNotMatch(shellCss, /\.shell__tab[^{]*:hover[^{]*\{[^}]*(padding|width|display)/)
+  assert.match(shellCss, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.shell__tab:not\(\.shell__tab--active\) \.shell__tab-close \{ opacity: 0; \}/)
+})
+
+test('tab hover is lighter than selection, pointer-only, and an unfocused pane keeps a selected cue', () => {
+  const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.shell__tab:not\(\.shell__tab--active\):hover \{([^}]*)\}/)
+  assert.ok(hover, 'the hover fill only applies with a pointer')
+  assert.match(hover[1], /color-mix\(in srgb, var\(--surface-2\) 50%, transparent\)/,
+    'hover is lighter than the selected --surface-2 fill')
+  assert.doesNotMatch(shellCss, /\n\.shell__tab:hover \{/, 'no unconditional hover fill')
+  assert.doesNotMatch(shellCss, /\.shell__tab:hover \{/,
+    'hover must exclude the selected tab (:not(.shell__tab--active)), or it would lighten it')
+  const quiet = css.match(/\.workspace__strip:not\(\.workspace__strip--focused\) \.shell__tab--active \{([^}]*)\}/)
+  assert.match(quiet[1], /border-color: var\(--border\);/)
+})
+
 test('the pane focus action uses one unambiguous accessible state contract', () => {
   assert.match(paneStrip, /const label = focused \? 'Show all panes' : 'Focus pane'/)
   assert.match(paneStrip, /aria-label=\{label\}/)
@@ -971,7 +1010,7 @@ test('chat drawer indicators distinguish owner input, active work, waiting, and 
     'chat rows carry no persistent not-upstream-yet marker',
   )
   assert.match(drawerCss, /\.drawer__attention-diamond\s*\{[\s\S]*?transform:\s*rotate\(45deg\)/)
-  assert.match(drawerCss, /\.drawer__owner-input-dot\s*\{[\s\S]*?var\(--owner-input, #f59e0b\)/)
+  assert.match(drawerCss, /\.drawer__owner-input-dot\s*\{[\s\S]*?var\(--warning\)/)
   assert.match(drawerCss, /\.drawer__streaming-dot\s*\{[\s\S]*?background:\s*var\(--accent\)/)
   assert.match(drawerCss, /\.drawer__waiting-icon\s*\{[\s\S]*?color:\s*var\(--accent\)/)
   assert.match(drawerCss, /\.drawer__attention-dot\s*\{[\s\S]*?border:\s*1\.5px solid var\(--green\)/)
@@ -1052,12 +1091,29 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   assert.match(drawer, /projectChip \? ' drawer__row--project-owned'/)
   assert.match(
     drawerCss,
-    /\.drawer__row--project-owned\.drawer__row--active\s*\{[\s\S]*?background:\s*var\(--accent-dim\)/,
+    /\.drawer__row--project-owned\.drawer__row--active\s*\{[\s\S]*?background:\s*var\(--surface-2\)/,
   )
   assert.match(
     drawerCss,
     /\.drawer__row--project-owned\.drawer__row--active \.drawer__item\s*\{[\s\S]*?background:\s*transparent/,
   )
+})
+
+test('a selected Recent is a bold title on the selected-tab fill, with no accent', () => {
+  const active = drawerCss.match(/\n\.drawer__item\.drawer__item--active \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(active, /color: var\(--text\);/)
+  assert.match(active, /font-weight: 600;/)
+  assert.match(active, /background: var\(--surface-2\);/, 'the selected row is visible at a glance')
+  // It is declared after the pointer hover rule with the same specificity, so
+  // hovering the selected row never swaps its fill for the lighter hover.
+  assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active {') > drawerCss.indexOf('.drawer__item:hover {'))
+  assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
+})
+
+test('the Pinned heading is styled by its own modifier, not by excluding the switch', () => {
+  assert.match(drawer, /className="drawer__label drawer__label--section"/)
+  assert.match(drawerCss, /\.drawer__label\.drawer__label--section \{[^}]*font-size: 13px;[^}]*color: var\(--muted\);/)
+  assert.doesNotMatch(drawerCss, /\.drawer__label:not\(\.drawer__tabs\)/)
 })
 
 test('mixed recents reserve artwork for apps without redundant chat icons', () => {
@@ -1318,9 +1374,6 @@ test('DRAG IS BUILDING: arming in single mode unfolds a builder preview; any dro
   assert.match(dragBinding, /const flipToPanes = before\.viewMode === 'single'/)
   assert.match(dragBinding, /flipViewMode: flipToPanes \? 'panes' : null/)
   assert.doesNotMatch(dragBinding, /dispatchWorkspace\(\{ type: 'SET_VIEW_MODE'/)
-  // v2 deleted the Settings mode-conversion: a builder Settings tab survives the
-  // flip, so a drop-into-builder no longer routes any overlay<->tab conversion.
-  assert.doesNotMatch(dragBinding, /convertSettingsForModeTransition/)
   // §8: "committed" is the ACTUAL workspace change, not a stale lit-zone flag.
   assert.match(dragBinding, /return workspaceStateRef\.current\.ws !== before/)
   assert.match(dragBinding, /if \(moveRAF\) \{[\s\S]*?cancelAnimationFrame\(moveRAF\)[\s\S]*?doMoveWork\(\)/)
@@ -1365,11 +1418,9 @@ test('the builder preview cannot outlive its drag session past one visibility bo
 })
 
 test('workspace focus, drag label, and cancel visuals remain coherent', () => {
-  // The focused pane keeps a quieter active-pill border without restoring the
-  // persistent underline that previously appeared beneath the tab.
-  const focused = css.match(/\.workspace__strip--focused \.shell__tab--active \{[\s\S]*?\n\}/)?.[0] || ''
-  assert.doesNotMatch(focused, /box-shadow:/)
-  assert.match(focused, /border-color: color-mix\(in srgb, var\(--accent\) 45%, var\(--border-light\)\)/)
+  // The focused pane's active tab is the base fill: no workspace override that
+  // could restore an accent border or the old persistent underline.
+  assert.doesNotMatch(css, /\.workspace__strip--focused \.shell__tab--active \{/)
   // Fixed drag chrome remains clamped inside the viewport edge.
   assert.match(dragBinding, /const viewportWidth = viewport\.width \|\| window\.innerWidth/)
   assert.match(dragBinding, /const maxLeft = Math\.max\(margin, viewportWidth - chipWidth - margin\)/)
@@ -1502,21 +1553,12 @@ test('round4-3: the null-slot landing is passive and interactive New Chat uses C
 // ── Retired live-layout mode plumbing is gone ───────────────────────────────
 test('mode transitions have one browser scene owner and no legacy CSS controller', () => {
   const controller = modeControllerSrc
-  // The ignored focusedPaneId drag-arm payload is gone (the reducer never read it).
-  assert.doesNotMatch(controller, /dragArm = useCallback\(\(focusedPaneId\)/)
-  assert.doesNotMatch(controller, /drag-arm', focusedPaneId/)
   assert.match(shell, /mode\.dragArm\(\)/)
   assert.doesNotMatch(controller, /getAnimations|animationName|setTimeout|presentation/)
   assert.doesNotMatch(css, /shell-mode-(?:slide|promote|strip)|data-mode-motion/)
   assert.doesNotMatch(workspaceViewSrc, /deriveExitPlan|deriveEnterPlan|transitionSignature/)
   assert.match(modeViewTransitionSrc, /transition\.finished\.then\([\s\S]*?settle\(id\)/)
-  // The unused excludeChatId param is gone; the helper is now the New Chat request
-  // (round 4 item 3 — the old freshest-chat write is fully retired).
-  assert.doesNotMatch(shell, /excludeChatId/)
-  assert.doesNotMatch(shell, /resolveEmptySingleHome/)
   assert.match(shell, /const requestEmptySingleNewChat = useCallback\(\(\) =>/)
-  // The stale "Settings conversion" comment near the toggle handler is corrected.
-  assert.doesNotMatch(shell, /Settings overlay<->tab conversion/)
 })
 
 test('authenticated launch cover waits for the shell first frame', () => {

@@ -1,8 +1,12 @@
-"""Recognize the bounded receipts whose tool results end a turn.
+"""Recognize the bounded receipts that tool results carry.
 
-A saved owner card and a helper's recorded question are the two turn-ending
-results. Each receipt only names an id; the run's sink decides whether this
-exact turn produced it.
+Turn-ending receipts include a helper's recorded question and platform-authored
+saved cards (vault key requests and shared-project deletion confirmations).
+Each receipt only names an id; the run's sink
+decides whether this exact turn produced it. Owner-input requests never end a
+turn (they are shown after it ends). History from earlier releases keeps the
+receipts of other saved cards, which transcript projection still recognizes
+(`owner_card_receipt_id`) to fold the card-saving tool.
 """
 
 import json

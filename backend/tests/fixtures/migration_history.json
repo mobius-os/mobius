@@ -116,6 +116,17 @@
     "0103_shared_peer_note_bodies": "f713001c5f0a692bb03b4846d3ad2dfae901f2664d28360cef7c8227521f410e",
     "0104_claude_session_costs": "f53ee15b9dea71ab2f84383e3c21ed04888dadf6d6b270a5cd0bf519f32f5481",
     "0105_autopilot_push_mode": "b1f4c31a706f15b2a66cc79101431f1fd24ae77abd92cbeea982ba1d4e2dbe7a",
-    "0106_browser_grant_full_access": "e0a56bf140c5e08bc1f977f471b087835ae377d4a7c35f59ac3cb3c805f03533"
+    "0106_browser_grant_full_access": "e0a56bf140c5e08bc1f977f471b087835ae377d4a7c35f59ac3cb3c805f03533",
+    "0107_app_install_id": "e8e734ce545aa3d36730c324ea656cb2ae2aea9b11eb25975fc9950d32c6b034",
+    "0108_chat_pending_revision": "3b00f74a78f05521779ac6585866ba8d8b357cf67f62b98065dc261ea93bc0b7",
+    "0109_channel_feeds": "303c5153a2b788c1533aee335ae8109826c395b0a5d4236bc8843aa8c6e9e83f",
+    "0110_schedule_state_out_of_app_data": "1943e2301ba344c5576dbd9bcf6d498c4daf63eee463b69ec8eb49f6f67302a1",
+    "0111_project_trust_and_repository": "91cdbf5621238fd4dda31c63762c6ec1617371952f5da21318637a92352ee1af",
+    "0112_project_change_base_revision": "58042dd622b0744a0b46e6ffc50dbdd574fc2a26b14079d154347e04df6c1b1c",
+    "0113_live_copy_columns": "38605a17daa14c8348e1dc217e5d49948f5a6ea295ae6c85c6e6653e79ecac0e",
+    "0114_autopilot_owner_choices": "ddec10a248141d3a1dc91b1cdf79ba59663933216dce2a13f2efdc23209dbae0",
+    "0115_owner_block_projection": "20bedb7e7bf1d73d3de4939defcd42dc1e2b71d08cf95686e0dd554116d49200",
+    "0116_chat_embed_member_grants": "b3d895d5a2abeb1baa890ab765121c3db4ab2f4a18b06f3fab220e6fcec5c070",
+    "0117_chat_agent_access": "e943768b9664ef3e2ab1ba5db8c5a46511a07e6d6b8e2d4e5beec383b4da6a6b"
   }
 }

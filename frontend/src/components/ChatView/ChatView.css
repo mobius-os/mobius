@@ -29,13 +29,20 @@
    ║      padding would drift the logo every keystroke.         ║
    ║                                                            ║
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
-   ║        - Same background: color-mix(srgb, --surface 60%,   ║
-   ║          transparent).                                     ║
-   ║        - Same backdrop-filter: blur(16px) saturate(140%).  ║
+   ║        - Same background: the page colour at 60%           ║
+   ║          (--composer-backdrop-color).                      ║
+   ║        - Same backdrop-filter: blur(16px), none from       ║
+   ║          1024px (desktop: tint only).                      ║
+   ║          Write only the standard property: the build       ║
+   ║          adds the -webkit- form, and a hand-written one    ║
+   ║          after it would replace the standard one (Chrome   ║
+   ║          ignores it).                                      ║
    ║        - Pill min-height 48px === + button 48×48.          ║
    ║        - Same hairline border-color.                       ║
    ║      Touching one without the other breaks the visual      ║
    ║      pairing — they read as one composer surface.          ║
+   ║      The material is the same for an empty field, a        ║
+   ║      draft and an expanded multi-line draft.               ║
    ║                                                            ║
    ║   5. Active `+` (popover open) is PURPLE FROSTED GLASS:    ║
    ║      `color-mix(srgb, --accent 75%, transparent)` — not    ║
@@ -273,7 +280,6 @@
   line-height: 1.2;
   cursor: pointer;
   backdrop-filter: blur(12px) saturate(135%);
-  -webkit-backdrop-filter: blur(12px) saturate(135%);
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
@@ -403,28 +409,18 @@
 .chat__msg:focus { outline: none; }
 
 .chat__msg--user { align-items: flex-end; }
-/* A mid-turn message waiting for the agent's next step boundary. The caption
-   holds at zero height and opacity briefly: a fast cut replaces this row with
-   an ordinary one, and must neither flash the caption nor grow and shrink the
-   row at the pinned bottom. The global reduced-motion rule shortens the fade
-   but keeps the delay. */
-.chat__steer-pending-note {
-  overflow: hidden;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--muted);
-  animation: chat-steer-note-in 0.2s ease-out 0.8s both;
-}
-@keyframes chat-steer-note-in {
-  from { max-height: 0; margin-top: 0; opacity: 0; }
-  to { max-height: 32px; margin-top: 4px; opacity: 1; }
-}
 .chat__msg--marker { align-items: stretch; }
 .chat__msg--assistant {
   --activity-block-gap: 8px;
   --activity-row-gap: 4px;
   align-items: flex-start;
 }
+
+/* The row of an owner-input card (question, secure input). Replies shrink
+   each piece to its content, and a card sized by its content is as narrow as
+   its shortest question and changes width once an answer is typed. The row
+   takes the reply column instead, as a reply with an app block does. */
+.chat__owner-card { align-self: stretch; min-width: 0; }
 
 /* Event-only owner for Markdown-aware native selection copy. `contents` keeps
    every prose/tool child in the message row's existing flex and gap geometry. */
@@ -479,9 +475,10 @@
   pointer-events: none;
   transition: opacity 0.15s ease, visibility 0s linear 0.15s;
 }
-/* The chat's one reply footer, on its last reply, is its own line under the
-   reply, not an overlay in the conversation gap: it keeps its space while
-   the agent works, so settling never moves the transcript, and it always
+/* Each complete answer's footer is its own line under its last reply, not
+   an overlay in the conversation gap: it keeps its space while the agent
+   works, so settling fills that line instead of adding one (collapsed
+   References fit it too; only a list left open adds its body), and it always
    sits the same distance below the reply's last line (its fixed height comes
    from .chat__msg-meta). Time and Copy stay together, inset to match the
    reply's prose. */
@@ -492,6 +489,50 @@
   margin: 6px 0 0;
   padding: 0 8px;
   gap: 0;
+}
+/* References share the action line; only their expanded body takes a new
+   line. Its open disclosure, not a second timer, owns the visibility hold. */
+.chat__msg-meta--start:has(> .chat__sources) {
+  display: grid;
+  box-sizing: border-box;
+  width: 100%;
+  grid-template-columns: minmax(0, max-content) repeat(2, max-content) minmax(max-content, 1fr);
+  /* The action line stays 28px whether References are open or not; an open
+     list only adds its own row below. */
+  grid-template-rows: 28px auto;
+  height: auto;
+  min-height: 28px;
+}
+.chat__msg-meta--start:has(> .chat__sources) > .chat__ts {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat__msg-meta--start > .chat__sources { display: contents; }
+/* In the footer the toggle fits the reserved 28px line like Copy and Branch
+   (24px, centred), so a settling answer that gains its References fills the
+   line instead of growing it. Touch keeps a 44px target
+   through ::after (below), not through the toggle's own height. */
+.chat__msg-meta--start .chat__sources-toggle {
+  position: relative;
+  min-height: 0;
+  height: 24px;
+  padding: 0 6px;
+  margin-left: 6px;
+  justify-self: start;
+}
+/* Expanded link titles must not contribute to the action row's track sizing;
+   the body's inline-size container (below) keeps them out of it. */
+.chat__msg-meta--start .chat__sources-body { grid-column: 1 / -1; }
+/* While its answer continues, References hold their place, inert: closed
+   they are unseen like the other controls; an open list stays visible, so it
+   neither leaves a list-sized gap nor collapses. */
+.chat__sources--held:not(.chat__sources--open) { visibility: hidden; }
+.chat__msg-meta--start:has(> .chat__sources--open) {
+  opacity: 1;
+  visibility: inherit;
+  pointer-events: auto;
+  transition-delay: 0s;
 }
 /* The footer's actions are equal 24px square buttons, icon centred, side by
    side; the time sits the same distance from Copy's icon as Copy's icon from
@@ -685,6 +726,20 @@
   word-break: break-word;
 }
 
+/* Keep desktop drafting and reading at one regular type size. The desktop
+   density transform renders 16px source text at 14px; phone and embeds keep
+   their existing metrics. */
+@media (min-width: 1024px) {
+  .chat:not(.chat-embed *) :is(.chat__text--assistant, .chat__text--user, .chat__input) {
+    --reading-leading: 1.625;
+    font-size: 16px;
+    line-height: var(--reading-leading);
+    font-weight: 400;
+  }
+  .chat:not(.chat-embed *) .chat__text--user { --reading-leading: calc(20 / 14); }
+  .chat:not(.chat-embed *) .chat__input { --reading-leading: calc(24 / 14); }
+}
+
 /* Bubble layout only — background/color/box-shadow live in index.css
    (gradient + accent-dim halo) so the visual treatment is owned in
    one place. Do NOT re-declare those here. */
@@ -728,9 +783,9 @@
   display: inline-block;
   margin-right: 9px;
   padding: 1px 7px;
-  border: 1px solid rgb(255 255 255 / 22%);
+  border: 1px solid color-mix(in srgb, var(--accent-fg) 22%, transparent);
   border-radius: 999px;
-  background: rgb(255 255 255 / 14%);
+  background: color-mix(in srgb, var(--accent-fg) 14%, transparent);
   font-size: 10px;
   font-weight: 750;
   line-height: 1.55;
@@ -763,13 +818,22 @@
   color: var(--text);
   font-size: 13px;
   line-height: 1.45;
-  margin: 6px 0;
+  /* The same 10px separation as a marker card that follows other content. */
+  margin: 10px 0;
   /* Cancel the assistant-bubble background that would otherwise be
      inherited from .chat__text--assistant — we want the error to
      read as standalone, not as something the agent typed. */
   max-width: none;
 }
 .chat__text--error > :not(.chat__lifecycle-icon) { grid-column: 2; }
+/* The icon keeps the marker's 28px column and 10px gap and stays on the
+   title line (18px) for every error card: plain errors and the rate-limit,
+   model-busy and refusal cards all carry an expandable "Technical details",
+   so a centred icon would move when it opens. */
+.chat__text--error > .chat__lifecycle-icon { height: 18px; }
+/* A plain error's head row is 24px tall when it carries the copy button,
+   so the icon box takes that height and sits on the title's centre. */
+.chat__text--error:has(.chat__error-head .chat__msg-copy) > .chat__lifecycle-icon { height: 24px; }
 .chat__error-status { min-width: 0; }
 
 .chat__error-head {
@@ -806,8 +870,10 @@
 .chat__recovery-copy {
   margin-top: 4px;
   color: var(--muted);
-  font-size: 13px;
-  line-height: 1.45;
+  /* Secondary text is one step below the title, the same size as a marker's
+     context line, so explanations do not compete with the headline. */
+  font-size: var(--chat-status-font-size);
+  line-height: 16px;
 }
 .chat__recovery-details {
   margin-top: 4px;
@@ -916,6 +982,64 @@
   max-width: 100%;
   margin-top: 8px;
 }
+/* The retry is the main action of a paused card: a solid fill, with the
+   outlined "Switch provider" beside it and the quiet auto-continue choice
+   under both. The container query lets the pair share a narrow card's width. */
+.chat__resume {
+  border-color: var(--accent-fill, var(--accent));
+  background: var(--accent-fill, var(--accent));
+  color: var(--accent-fg);
+}
+.chat__resume:hover:not(:disabled) {
+  border-color: var(--accent-fill-hover, var(--accent-hover, var(--accent)));
+  background: var(--accent-fill-hover, var(--accent-hover, var(--accent)));
+}
+.chat__recovery-actionbar {
+  container-type: inline-size;
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  margin-top: 4px;
+}
+.chat__recovery-actionbar > * { max-width: 100%; }
+.chat__recovery-actions--pair {
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: 6px 12px;
+  margin-top: 0;
+}
+.chat__recovery-actions .chat__resume { margin-top: 0; }
+@container (inline-size < 22rem) {
+  .chat__recovery-actions--pair {
+    width: 100%;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+}
+.chat__recovery-action--outline {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--text);
+}
+.chat__recovery-action--outline:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--text) 30%, var(--border));
+  background: var(--surface-2);
+}
+.chat__recovery-action--text {
+  padding-inline: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.chat__recovery-action--text:hover:not(:disabled) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text);
+}
+.chat__recovery-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 /* ── Reasoning lane (reused by the activity stretch) ── */
 
@@ -934,7 +1058,7 @@
   animation: cursorPulse 1.5s ease-in-out infinite;
 }
 
-.progressive-markdown[data-is-streaming="true"] {
+.md-blocks[data-is-streaming="true"] {
   position: relative;
 }
 
@@ -1049,7 +1173,8 @@
 }
 
 .chat__tool-detail.chat__memory-detail,
-.chat__tool-detail.chat__app-activity-detail {
+.chat__tool-detail.chat__app-activity-detail,
+.chat__tool-detail.chat__asked-detail {
   box-sizing: border-box;
   gap: 10px;
   max-height: min(320px, 50vh);
@@ -1432,7 +1557,13 @@
   height: 14px;
   color: var(--muted); /* CONTRACT: low-contrast structural glyphs */
 }
-.chat__tool-icon--running { color: var(--accent); /* CONTRACT: vivid accent marks the active child step */ }
+/* A running step keeps the muted glyph (no colour accent) and breathes, so
+   live work is visible without a purple mark in the transcript. */
+.chat__tool-icon--running { animation: chat-tool-running 1.6s ease-in-out infinite; }
+@keyframes chat-tool-running { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) {
+  .chat__tool-icon--running { animation: none; }
+}
 
 .chat__tool-detail {
   display: flex;
@@ -1466,6 +1597,24 @@
 
 .chat__skill-list li {
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* An owner_input row's detail: what the agent asked, read like the skill list above. */
+.chat__asked-prompt {
+  color: var(--text);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.chat__asked-prompt .md-paragraph { margin: 0; padding: 0; line-height: inherit; }
+.chat__asked-context {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: pre-line;
+}
+.chat__asked-options {
+  margin: 2px 0 0;
+  padding-left: 1.2em;
   overflow-wrap: anywhere;
 }
 
@@ -1810,6 +1959,8 @@
 .chat__sources-body {
   min-width: 0;
   padding-top: 4px;
+  /* The reference list sizes to the pane it is in, not the screen. */
+  container: chat-sources / inline-size;
 }
 
 .chat__sources-status {
@@ -1844,13 +1995,22 @@
   grid-column: 1 / -1;
 }
 
-@media (max-width: 340px) {
-  .chat__sources-list { grid-template-columns: minmax(0, 1fr); }
+/* In a narrow pane, reference links fit their labels instead of filling a
+   grid cell. 560px of list is what a 600px-wide phone pane leaves. */
+@container chat-sources (max-width: 560px) {
+  .chat__sources-list { display: flex; flex-wrap: wrap; }
+  .chat__source-item--web { width: auto; max-width: min(100%, 220px); }
+  .chat__source-item--web .chat__source-chip { width: auto; max-width: 100%; }
 }
 
 @media (pointer: coarse) {
   .chat__sources-toggle,
   .chat__source-chip { min-height: 44px; }
+  .chat__msg-meta--start .chat__sources-toggle::after {
+    content: '';
+    position: absolute;
+    inset: -10px 0;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1971,19 +2131,6 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
-
-.chat__tool-spin {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border: 1.5px solid var(--border); /* CONTRACT: 1.5px ring on opaque fill (used for spinner track) */
-  border-top-color: var(--accent); /* CONTRACT: vivid accent — spinning arc on top of the track */
-  border-radius: 50%;
-  animation: spin 0.75s linear infinite;
-  flex-shrink: 0;
-}
-
-@keyframes spin { to { transform: rotate(360deg); } }
 
 /* ── Activity stretch (thinking + tools, unified) ───── */
 
@@ -2276,6 +2423,22 @@
   padding: var(--activity-row-gap, 4px) 0;
 }
 
+@media (min-width: 1024px) {
+  /* The prose gutter, not a wider transcript, sets command-row alignment. */
+  .chat:not(.chat-embed *) .chat__tools { padding-left: 8px; }
+  .chat:not(.chat-embed *) :is(.chat__activity-header, .chat__tool--compact .chat__tool-header) {
+    min-height: 36px;
+    gap: 8px;
+  }
+  .chat:not(.chat-embed *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
+    position: relative;
+    top: 1px;
+  }
+  .chat:not(.chat-embed *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
+    font: 400 16px/1.5 var(--font);
+  }
+}
+
 /* Full-size touch targets belong to explicit actions. Full-width activity
    disclosures retain their compact base height. */
 @media (pointer: coarse) {
@@ -2303,14 +2466,34 @@
    from the old `.chat__compaction*` selectors (compaction is the first
    marker, so its look is the default). */
 .chat__marker {
+  width: 100%;
+  min-width: 0;
+  align-self: stretch;
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border-light)); /* CONTRACT: accent-tinted hairline framing the marker card */
   background: color-mix(in srgb, var(--accent) 4%, transparent); /* CONTRACT: faint accent tint — sits on the opaque message-list fill beneath, not a standalone surface */
   overflow: hidden;
 }
 
+/* A marker that follows earlier content in an answer takes the same separation
+   as Goal history. Markers opening an answer, standalone rows and compaction
+   cards (nested in .chat__tools) keep their existing spacing; the answer cause
+   already owns the gap below it. */
+.chat__markdown-copy-surface > :not(.chat__answer-cause) + .chat__marker { margin-top: 10px; }
+.chat__recovery-events { list-style: none; margin: 8px 0 0; padding: 0; }
+.chat__recovery-events li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 4px 0;
+}
+.chat__recovery-events time { color: var(--muted); font-size: 12px; }
+
 .chat__marker-header {
   display: flex;
+  /* Icon and chevron are centred on the whole title + context block, like
+     the icon of the error and limit cards. */
   align-items: center;
   gap: 10px;
   width: 100%;
@@ -2349,7 +2532,7 @@
 }
 
 .chat__marker-sub {
-  font-size: 11.5px;
+  font-size: var(--chat-status-font-size);
   color: var(--muted); /* CONTRACT: low-contrast context line on opaque fill */
   line-height: 1.3;
   overflow: hidden;
@@ -2399,6 +2582,21 @@
   z-index: 5;
 }
 
+/* Desktop pointers: keep the composer clear of the screen's bottom edge. In a
+   maximized or full-screen window, an auto-hiding OS dock or taskbar slides up
+   when the pointer touches that edge, and an 8px gutter is easy to overshoot
+   while aiming at the pill. Touch devices keep the tighter gutter and the iOS
+   tuck. The foot's measured height carries the extra room into transcript
+   clearance, so the list needs no matching change. */
+@media (hover: hover) and (pointer: fine) {
+  .chat__foot { padding-bottom: 20px; }
+}
+/* The fade below the field starts at the field's bottom edge, so it follows
+   that taller desktop gutter; touch keeps the shared block padding. */
+@media (hover: hover) and (pointer: fine) {
+  .chat__foot { --chat-foot-fade-room: 20px; }
+}
+
 /* Bottom fade + gesture-strip fill. A STATIC gradient scrim tuned to the owner's
    spec: text stays crisp around the composer, then dissolves toward the very
    bottom / gesture strip. The ramp starts at an explicit zero-alpha bg stop so
@@ -2410,12 +2608,15 @@
    in Drawer.css + the android-scroll-jank note). This paints on a cheap static
    layer. z-index -1 keeps it inside the foot's stacking context (z:5) so it sits
    ABOVE the scrolling message list (fading the text) but BEHIND the composer pill
-   (the pill's backdrop-blur stays crisp). `top` extends above the composer only so
-   the ramp's percentage stops map onto the pill; the ramp itself is bottom-weighted.
+   (the pill's backdrop-blur stays crisp). `top` extends above the composer so the
+   ramp has room above the field. The ramp is pinned to the field, not to a
+   percentage of the footer (which is taller on phones and covered the last content
+   with black): clear all the way down to the pill's bottom edge, so the last reply
+   line and its copy actions stay readable, 70% page colour where the safe area
+   starts, and solid only behind the gesture strip.
    `bottom` extends through the device safe area independently of the interactive
    foot, so keeping the controls safe cannot expose scrolling text beneath the
-   gesture bar. Percentage stops give the embedded (shorter) composer a proportional
-   fade. Follows var(--bg), so theme changes + deploy refreshes can't strand a wrong
+   gesture bar. Follows var(--bg), so theme changes + deploy refreshes can't strand a wrong
    colour. */
 .chat__foot::before {
   content: "";
@@ -2426,11 +2627,9 @@
   bottom: calc(0px - var(--chat-foot-safe-bottom));
   background: linear-gradient(
     to bottom,
-    transparent 0%,
-    color-mix(in srgb, var(--bg) 0%, transparent) 68%,
-    color-mix(in srgb, var(--bg) 12%, transparent) 76%,
-    color-mix(in srgb, var(--bg) 42%, transparent) 88%,
-    var(--bg) 98%
+    transparent calc(100% - var(--chat-foot-safe-bottom) - var(--chat-foot-fade-room, var(--chat-foot-pad-block))),
+    color-mix(in srgb, var(--bg) 70%, transparent) calc(100% - var(--chat-foot-safe-bottom)),
+    var(--bg) 100%
   );
   pointer-events: none;
   z-index: -1;
@@ -2454,12 +2653,12 @@
   }
 }
 
-/* In the embedded composer the app sheet owns the safe area, so there is no
-   device gesture strip to fill and the shorter, flat-bottomed foot doesn't want
-   the tall fade. Keep it subtle: just enough to soften content under the pill. */
+/* In the embedded composer the app sheet owns the safe area (see the
+   `.chat-embed .chat` rule), so there is no device gesture strip to fill and
+   the shorter, flat-bottomed foot doesn't want the tall fade. Keep it subtle:
+   just enough to soften content under the pill. */
 .chat-embed .chat__foot::before {
   top: -44px;
-  bottom: 0;
 }
 
 .chat__foot .queued,
@@ -2473,7 +2672,7 @@
 .chat__foot .chat__jump-latest,
 .chat__foot .chat__progress-step--toggle,
 .chat__foot .chat__progress-action,
-.chat__foot .chat__progress-clear,
+.chat__foot .chat__row-dismiss,
 .chat__foot .chat__goal-plan,
 .chat__foot .chat__waits,
 .chat__foot .chat__archived-restore,
@@ -2505,10 +2704,16 @@
    safe area, so any `env(safe-area-inset-bottom)` reservation here
    would double-gap the bottom inside the sheet. Pin BOTH the anchor
    and the bottom padding flat so the pill sits flush in the embed
-   (and the iOS tuck in the base rule can't shift it). */
+   (and the iOS tuck in the base rule can't shift it). The bottom gap is
+   zeroed at its one source, so the foot, its fade and blur, and the list's
+   clearance all agree on the flush edge. */
+.chat-embed .chat { --chat-foot-safe-bottom: 0px; }
 .chat-embed .chat__foot {
-  bottom: 0;
   padding-bottom: 8px;
+  /* The fade starts at the field's bottom edge, so its room is this same
+     gutter; without it the desktop 20px room would start the fade 12px inside
+     the embedded field. */
+  --chat-foot-fade-room: 8px;
 }
 
 /* The form is a transparent shell. File chips render above the
@@ -2534,13 +2739,12 @@
   font-size: 12px;
   line-height: 1.35;
   backdrop-filter: blur(12px) saturate(140%);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
 }
 
 .chat__offline-note--error {
-  border-color: color-mix(in srgb, var(--danger, #b42318) 28%, var(--border-light));
-  color: var(--danger, #b42318);
-  background: color-mix(in srgb, var(--danger, #b42318) 7%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 28%, var(--border-light));
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
   text-align: center;
 }
 
@@ -2575,7 +2779,7 @@
 }
 
 .chat__history-strip--warn {
-  border-color: color-mix(in srgb, var(--warning, #d8922f) 45%, var(--border-light));
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border-light));
 }
 
 .chat__history-strip-text {
@@ -2668,11 +2872,32 @@
   opacity: 0.5;
 }
 
-/* The pill: TRANSLUCENT surface with backdrop-blur — chat content
-   visibly softens through the pill background. Hairline border and
-   slight surface tint keep it readable as a card. ~48px tall to
-   match a WhatsApp-style composer; send/mic buttons live INSIDE
-   at 32×32. */
+/* The pill: a frosted surface over the chat. ~48px tall to match a
+   WhatsApp-style composer; send/mic buttons live INSIDE at 32×32. */
+/* One material for the field and Brain button: the page colour at 60% over a
+   16px blur, in both themes, the same when the field is empty and while typing.
+   The blur must be strong enough to dissolve the chat text behind into an even
+   wash: a light blur leaves that text as a smeared ghost that makes the Brain
+   glyph, the placeholder and typed words look blurred themselves. */
+.chat__input-row {
+  --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
+  --composer-backdrop-blur: 16px;
+}
+.chat__pill,
+.chat__plus {
+  background-color: var(--composer-backdrop-color);
+  backdrop-filter: blur(var(--composer-backdrop-blur));
+}
+/* Desktop (from 1024px): the see-through tint only, no backdrop blur. The
+   owner found the blur too opaque on desktop, and Chrome painted blurred
+   ghost squares around the Brain and send/stop glyphs whenever these carried
+   a backdrop filter (the glyphs' SVG filters, since removed, were the trigger).
+   Declared after the shared rule above so it wins. */
+@media (min-width: 1024px) {
+  .chat__pill,
+  .chat__plus { backdrop-filter: none; }
+}
+
 .chat__pill {
   /* Everything inside the pill that is NOT the text area: the pill's own
      vertical padding here, and the attach tray + its gap once files are
@@ -2694,18 +2919,16 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  background: color-mix(in srgb, var(--surface) 60%, transparent);
   border: var(--pill-border) solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
   border-radius: 24px;
   padding: var(--pill-pad);
   min-height: 48px;
-  backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   transition: border-color 0.2s, box-shadow 0.2s;
 }
 
 /* Multi-line: pill grows downward and the send/mic anchor to the
-   bottom-right so the action stays near the cursor. */
+   bottom-right so the action stays near the cursor. An expanded draft keeps
+   the shared see-through material. */
 [data-composer-tall] { align-items: flex-end; }
 [data-composer-tall] .chat__send,
 [data-composer-tall] .chat__stop,
@@ -2871,7 +3094,7 @@
 
 .chat__send {
   background: var(--accent); /* CONTRACT: vivid opaque accent fill */
-  color: #fff;
+  color: var(--accent-fg);
 }
 
 .chat__send:hover:not(:disabled) {
@@ -2923,7 +3146,7 @@
    pill geometry as Send/Stop so the slot doesn't reflow on swap. */
 .chat__steer {
   background: var(--accent); /* CONTRACT: vivid opaque accent fill */
-  color: #fff;
+  color: var(--accent-fg);
 }
 .chat__steer:hover { background: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */ }
 
@@ -2951,7 +3174,6 @@
   border: 1px solid var(--accent); /* CONTRACT: vivid accent line */
   background: color-mix(in srgb, var(--accent) 16%, color-mix(in srgb, var(--surface) 78%, transparent));
   backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   color: var(--accent-text, var(--accent)); /* CONTRACT: text-safe accent text */
   font-size: 12px;
   font-weight: 600;
@@ -2966,7 +3188,7 @@
 .chat__question-nudge:hover,
 .chat__resume-nudge:hover {
   background: var(--accent-fill, var(--accent)); /* CONTRACT: opaque accent action fill */
-  color: var(--accent-fg, #fff);
+  color: var(--accent-fg);
 }
 .chat__question-nudge:active,
 .chat__resume-nudge:active { transform: scale(0.96); }
@@ -2992,7 +3214,6 @@
   border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
   background: color-mix(in srgb, var(--surface) 45%, transparent);
   backdrop-filter: blur(12px) saturate(140%);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
   color: color-mix(in srgb, var(--text) 78%, transparent);
   cursor: pointer;
   /* Same entrance + press behavior as the nudges (no fill mode — a filled
@@ -3131,7 +3352,7 @@
 }
 
 /* Brain button: 48×48, matched 1:1 to the pill's min-height — same
-   frosted-glass surface tint (60%) and same hairline border so
+   surface, blur and hairline border so
    the two read as a unified pair. When the popover opens, the
    accent border marks the active state without obscuring the gauge. */
 .chat__plus {
@@ -3139,15 +3360,12 @@
   height: 48px;
   border-radius: 50%;
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
-  background: color-mix(in srgb, var(--surface) 60%, transparent);
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
   display: grid;
   place-items: center;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s, color 0.15s;
   flex-shrink: 0;
-  backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
 }
 
 .chat__plus:hover {
@@ -3174,24 +3392,30 @@
   background-color: color-mix(in srgb, var(--accent) 75%, transparent) !important;
   background-image: none;
   border-color: var(--accent);
-  color: #fff;
-  /* Keep the .chat__plus backdrop-filter blur — purple frosted
-     glass instead of a flat opaque purple disc. */
+  color: var(--accent-fg);
+  /* Keep the .chat__plus see-through background (frosted on phones)
+     instead of a flat opaque purple disc. */
   box-shadow: none;
 }
 
 /* Keep the solid gauge fills legible while the popover is open. A purple
    active disc would swallow the left half, so the brain uses a quieter
    selected surface and the existing accent border for open state. */
-.chat__brain-usage {
+:root {
+  --brain-provider: light-dark(var(--accent), color-mix(in srgb, var(--accent) 78%, white));
+  --brain-context: light-dark(#c65e43, #ff9879);
+}
+
+.chat__plus.chat__brain-usage {
   align-self: flex-end;
+  color: var(--shell-secondary-ink);
 }
 .chat__brain-usage:focus { outline: none; }
 .chat__brain-usage:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat__plus.chat__brain-usage.chat__plus--active {
   background-color: color-mix(in srgb, var(--surface-2) 82%, transparent) !important;
   border-color: var(--accent);
-  color: var(--text);
+  color: var(--shell-secondary-ink);
 }
 
 /* ── Composer popover (Attach + Model picker) ────────── */
@@ -3228,29 +3452,6 @@
      the keyboard or scroll the chat behind it. */
   touch-action: pan-y;
   overscroll-behavior: contain;
-}
-
-/* Opts into a scrollbar unconditionally, not behind .chat__tool-diff-scroll's
-   hover/pointer gate: the model list overflows on touch clients too.
-   Keep the gutter stable, but reveal its thumb only during scrolling.
-   Opening the Brain must not flash a scrollbar before any movement. */
-.composer-popover {
-  --shell-scrollbar-width: thin;
-  --shell-scrollbar-display: block;
-  --composer-scrollbar-thumb: transparent;
-  scrollbar-color: var(--composer-scrollbar-thumb) transparent;
-}
-
-.composer-popover[data-scrolling] {
-  --composer-scrollbar-thumb: color-mix(in srgb, var(--muted) 32%, transparent);
-}
-
-.composer-popover::-webkit-scrollbar { width: 10px; }
-.composer-popover::-webkit-scrollbar-thumb {
-  border: 3px solid transparent;
-  border-radius: 999px;
-  background: var(--composer-scrollbar-thumb);
-  background-clip: padding-box;
 }
 
 [data-theme="light"] .composer-popover {
@@ -3304,13 +3505,12 @@
   height: 30px;
   border-radius: 8px;
   background: var(--surface-2); /* CONTRACT: opaque hover/raised fill, slightly above --surface */
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
   display: grid;
   place-items: center;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
   flex-shrink: 0;
 }
-[data-theme="light"] .composer-popover__row-icon { border-color: rgba(15, 18, 25, 0.10); }
 
 .composer-popover__row-main {
   flex: 1;
@@ -3495,7 +3695,7 @@
 }
 
 .chat__attach-card--error {
-  border-color: rgba(248, 113, 113, 0.55);
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
 }
 
 .chat__attach-card-preview-error {
@@ -3556,7 +3756,7 @@
   place-items: center;
   font-size: 10px;
   font-weight: 700;
-  color: #fff;
+  color: var(--accent-fg);
   letter-spacing: 0.06em;
   position: relative;
 }
@@ -3640,12 +3840,6 @@
   position: absolute;
   bottom: 6px;
   left: 6px;
-  width: 12px;
-  height: 12px;
-  border: 1.5px solid var(--border); /* CONTRACT: 1.5px ring on opaque fill (used for spinner track) */
-  border-top-color: var(--accent); /* CONTRACT: vivid accent — spinning arc on top of the track */
-  border-radius: 50%;
-  animation: spin 0.75s linear infinite;
 }
 
 /* ── Message attachments ─────────────────────────────── */
@@ -4065,7 +4259,6 @@
   background: color-mix(in srgb, var(--surface) 78%, transparent); /* CONTRACT: frosted surface floor over the chat */
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on the frosted card */
   backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   font-size: var(--chat-status-font-size);
   line-height: 1.3;
   animation: progress-rail-in 0.22s ease both;
@@ -4159,8 +4352,8 @@
   color: var(--danger);
 }
 
-/* Goal step + its confirmed clear control. The wrapper stays a full-width row;
-   the toggle takes the remaining width so the icon sits flush at the right. */
+/* Goal step + its two-tap clear ×. The wrapper stays a full-width row;
+   the toggle takes the remaining width so the × sits flush at the right. */
 .chat__progress-step--clearable {
   flex: 1 0 100%;
   gap: 4px;
@@ -4177,22 +4370,47 @@
   margin-right: 0;
 }
 
-.chat__progress-clear {
+/* × that ends a foot row (Goal clear, Stop waiting): a 12px glyph in a 32px
+   hit area. Armed, the same footprint shows a ✓ on a light tint until the
+   second tap or the window ends; only "Stopping…" widens it. */
+.chat__row-dismiss {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  margin: -3px -4px -3px 0;
+  min-width: 32px;
+  height: 32px;
   padding: 0;
   border: 0;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: color 0.14s ease, background 0.14s ease;
+}
+
+/* In the rail the larger hit area reaches into the row's padding, so the
+   Goal line keeps its height. */
+.chat__progress-rail .chat__row-dismiss {
+  margin: -7px -8px -7px 0;
+}
+
+.chat__row-dismiss--armed {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.chat__row-dismiss:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.chat__row-dismiss-text {
+  padding: 0 4px;
 }
 
 .chat__progress-action {
@@ -4226,20 +4444,18 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .chat__progress-clear:hover {
+  .chat__row-dismiss:not(:disabled):hover {
     color: var(--text);
     background: color-mix(in srgb, var(--text) 10%, transparent);
   }
+  .chat__row-dismiss--armed:not(:disabled):hover {
+    background: color-mix(in srgb, var(--text) 16%, transparent);
+  }
 }
 
-.chat__progress-clear:focus-visible {
+.chat__row-dismiss:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.chat__progress-clear--confirm {
-  color: var(--text);
-  background: color-mix(in srgb, var(--text) 10%, transparent);
+  outline-offset: -2px;
 }
 
 .chat__progress-error {
@@ -4262,7 +4478,6 @@
   background: color-mix(in srgb, var(--surface) 78%, transparent);
   border: 1px solid var(--border-light);
   backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   font-size: 12px;
   line-height: 1.3;
   animation: progress-rail-in 0.22s ease both;
@@ -4309,7 +4524,6 @@
   border-radius: 12px;
   background: color-mix(in srgb, var(--surface) 78%, transparent);
   backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   transition: border-color 140ms ease, background 140ms ease;
 }
 
@@ -4379,6 +4593,22 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__wait-action { padding: 0 12px 10px; }
 .chat__wait-cancel:disabled { opacity: .55; cursor: default; }
 .chat__wait-error { color: var(--danger); font-size: 12px; margin: 8px 0 0; }
+.chat__wait-dismiss-error { margin: 0; padding: 0 12px 10px; }
+
+/* The summary and its optional × share one line. */
+.chat__wait-line {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.chat__wait-line > .chat__wait-summary {
+  flex: 1 1 auto;
+}
+
+.chat__wait-line > .chat__row-dismiss {
+  margin-inline-end: 6px;
+}
 
 .chat__wait-details {
   display: flex;
@@ -4444,7 +4674,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__handoffs .chat__wait-card {
   background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
   backdrop-filter: none;
-  -webkit-backdrop-filter: none;
 }
 
 /* A collapsed wait is one line: what it waits for, then its countdown. */
@@ -4464,12 +4693,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   flex: 0 0 auto;
   margin-left: auto;
   white-space: nowrap;
-}
-
-.chat__wait-detail-action {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
 }
 
 /* Many handoffs: one summary line that stays on top while its list scrolls
@@ -4724,7 +4947,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__goal-history--cancelled { --lifecycle-tone: var(--muted); }
 .chat__goal-history-reason { color: var(--text); font-size: 12px; line-height: 1.4; white-space: pre-wrap; }
 .chat__wait-history { --lifecycle-tone: var(--accent); }
-.chat__wait-history--attention { --lifecycle-tone: var(--warning, #d8922f); }
+.chat__wait-history--attention { --lifecycle-tone: var(--warning); }
 .chat__wait-history--stopped { --lifecycle-tone: var(--muted); }
 /* A wake cause opens the answer it started, so its gap sits below it. */
 .chat__wait-history--lead { margin-top: 0; margin-bottom: 10px; }
@@ -4748,9 +4971,13 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   flex: 0 0 28px;
   width: 28px;
   height: 28px;
-  border-radius: 8px;
   color: var(--lifecycle-tone, var(--accent));
-  background: color-mix(in srgb, var(--lifecycle-tone, var(--accent)) 12%, transparent);
+}
+/* A 16px glyph with no tile: the 28px slot keeps every row's rhythm, the
+   smaller glyph draws the thinner line the activity rows use. */
+.chat__lifecycle-icon svg {
+  width: 16px;
+  height: 16px;
 }
 .chat__lifecycle-icon svg,
 .chat__lifecycle-outcome {

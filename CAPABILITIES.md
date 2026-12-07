@@ -60,24 +60,15 @@ above. Origin-bound facilities such as cookies, service workers and durable
 origin storage still require a host provider or a separate service origin; a
 raw general shell-origin bridge would recreate the authority opacity removed.
 
-### Named secret reads for supervised jobs
+### Keys are borrowed, never read
 
-An app may declare `permissions.job_secret_read`, up to 16 unique names from
-its own encrypted secret store. The accepted capability contract includes the
-names in owner review. Omitted or empty means no job read access; ordinary app
-frames still cannot read secret values. Only the owner-authorized supervised-job
-mint includes a signed `job_secrets` claim, bounded by the accepted names at
-mint time. Every read also checks the current accepted names, app installation
-nonce, owner epoch and token expiry. Removing a grant denies future reads;
-adding names does not expand an already-running job's token. Applying a manifest
-without the grant revokes it. The existing owner/service behavior is unchanged.
-
-This is not a process sandbox: reviewed jobs already run as trusted local code.
-They must not log, persist unencrypted, or expose these values through browser
-responses. A compromised permitted job could leak its own keys; denial cannot
-retract a key already read. Keep provider transport and secret handling in the
-app, not in new platform proxy routes. No grant implies permission to activate
-bots, send messages or make paid calls.
+Apps never read key values: not the frame, the service or a supervised job.
+An app asks for a key by name (`POST /api/keys/requests`) and, once the owner
+approves it in Settings › Keys, borrows it through `/api/keys/use/…`, where
+the server attests the app from its own token and the key vault adds the key
+(see SECURITY.md and KEY_VAULT_DESIGN.md). The retired
+`permissions.job_secret_read` is refused with a pointer to that route. No grant
+implies permission to activate bots, send messages or make paid calls.
 
 ### Paying for priced calls with credits
 
@@ -152,10 +143,16 @@ public lane is where a visitor says they paid), and it sees only a charge that
 paid this owner for one of those apps: any other, including the owner's own
 purchases, answers 404 `charge_not_found`. A local app may use it too, since
 it reads only the owner's own sales. Unlock only the item that charge's
-`action` names, and record each charge id once so one payment never unlocks
-twice. Each check is a call to the credits service under this installation's
-key, so check a visitor's claim once and keep the answer rather than asking
-again on every visit.
+`action` names, only when its `status` is `"charged"`, and record each charge
+id once so one payment never unlocks twice. A refund or lost dispute of the
+card payment behind a charge, or the service operator's reversal, makes it
+`"partially_reversed"` or `"reversed"`, with `reversed_micro` of its
+`amount_micro` given back to the buyer, and a refund that later fails lowers
+`reversed_micro` again. Nothing tells your app when that happens: a reversal
+after you unlocked an item shows only if you read the receipt again. Each check
+is a call to the credits service under this installation's key, so check a
+visitor's claim once and keep the answer rather than asking again on every
+visit.
 
 Everything else under `/api/identity/credits` is the owner's own money: the
 balance, earnings and history, pairing, buying, model funding, publishing
@@ -460,20 +457,25 @@ where the key combines the interpreter/ABI and the lock's SHA-256. The build
 installs hash-checked wheels only, so no package build code runs. pip reads no
 configuration file and inherits only index, certificate, and proxy settings,
 and URL credentials are removed from any diagnostics returned. The build then
-runs `pip check` and a smoke run. The smoke run executes the service entry's
-module-level setup (everything but its `__main__` block), or else a Python
-job's top-level imports. It is the app's own code running as the backend user
-with no sandbox, like the service itself, given inert `APP_*` values and
-throwaway storage. Each build step runs in its own process group, killed when
-the step ends or after its time limit (60 s for the smoke run). That cleanup
-is best effort, since a process that calls `setsid` leaves the group, but a
-build never waits past its limits. A matching environment is reused. A build
-failure fails the Apply or install with pip's diagnostics, which name the
-package, and the previous revision stays live. A Store install or update
-builds from the fetched package before its database transaction, so it
-smoke-tests the fetched service. If the owner's local edits merge into that
-update, the merged service is not what was tested. A merge that changes the
-lock is refused rather than built inside the transaction.
+runs `pip check` and a smoke run. Both pip steps start the interpreter
+isolated (`-I`), so a `pip` package in the app's source cannot replace pip,
+and `pip check`, whose interpreter start runs any `.pth` lines the locked
+wheels installed, runs in an agent room where the host can build one. The
+smoke run executes the service entry's module-level setup (everything but its
+`__main__` block), or else a Python job's top-level imports. A Store install
+or update runs it before the owner has approved the app, so on a host that can
+build agent rooms it runs inside one: no network, the source and environment
+read-only, inert `APP_*` values and throwaway storage. A host that cannot
+build rooms runs it as the backend user. Each build step runs in its own
+process group, killed when the step ends or after its time limit (60 s for the
+smoke run). That cleanup is best effort, since a process that calls `setsid`
+leaves the group, but a build never waits past its limits. A matching
+environment is reused. A build failure fails the Apply or install with pip's
+diagnostics, which name the package, and the previous revision stays live. A
+Store install or update builds from the fetched package before its database
+transaction, so it smoke-tests the fetched service. If the owner's local edits
+merge into that update, the merged service is not what was tested. A merge
+that changes the lock is refused rather than built inside the transaction.
 
 The declaring revision's service, preload host, and every job run with the
 environment's `bin` first on `PATH`, so a spawned `python3` is the app's too.
@@ -508,11 +510,13 @@ by setting `access` to `apps`, or additionally expose anonymous calls at
 `/api/app-services/{service_id}/{path}` by setting it to `public`. Anonymous
 requests are counted per public service, 60 a minute by default across all its
 visitors, and one visitor may use at most a quarter of that allowance (never
-less than 60). A visitor is the network client address; Möbius does not trust
-forwarded client addresses, so behind a hosting proxy every visitor arrives as
-the same caller and shares one visitor share. A public service whose product
-needs a faster cadence may declare `service.public_requests_per_minute`, from
-60 to 600, which the owner accepts with the rest of its capability contract;
+less than 60). A visitor is the client address the deployment's proxy reports
+(the rightmost `X-Forwarded-For` entry, read only from a peer on an internal
+network); a client reaching Möbius directly is its own network address. Two
+proxies in a row count every visitor of one outer proxy address together. A
+public service whose product needs a faster cadence may declare
+`service.public_requests_per_minute`, from 60 to 600, which the owner accepts
+with the rest of its capability contract;
 that reviewed number is the service's ceiling. Request polling suits
 turn-based or slow-changing state; it is not a real-time transport. `service.id`
 is the stable public contract and does not change when the app's display name,
@@ -791,6 +795,91 @@ stages the app. Source: `backend/app/app_consent.py`.
   skills, the first-run job) still start at install; a Store update's new
   grants still apply before the owner answers; local and agent-built apps are
   not gated; there is no Settings screen for revoking.
+
+## App agent access
+
+An app's `agent` declaration (`scope`, `allow_tools`, `reason`) decides what
+every agent it starts can reach (manifest shape in the `building-apps` skill). Source: `backend/app/agent_roles.py`,
+`backend/app/agent_gateway.py` and `backend/scripts/mobius_fence.py`.
+
+- **Scopes.** `tools` starts in an empty folder and reaches only what its
+  tools give it, `read` reads the app's files and data, `edit` reads and
+  changes them, and `admin` has full access and omits `allow_tools`. An app
+  that declares no scope keeps full access. The older `agent_role` field, and
+  any scope name not in this list, is a manifest error rather than ignored,
+  and a stored declaration Möbius cannot read runs as `tools` with no tools.
+- **The room.** A Tools, Read or Edit agent runs whole in a room built
+  before it starts: Landlock walls (system folders read-only, the app's storage
+  directory read-only or writable by scope with ordinary files only, nothing
+  else), a seccomp connect guard that admits only the room's door (only TCP
+  sockets, plus route netlink to list interfaces; no TCP Fast Open), and
+  `no_new_privs`, with signals scoped to the room. Each grant (scope and tools)
+  has its own durable home in the chat's folder, holding its sessions, and
+  Möbius never writes into it: what it hands the runtime sits in a read-only
+  folder beside it. A host that cannot build rooms (Linux
+  6.12 or later with libseccomp) does not start the agent.
+- **The agent key.** The run's bearer is the app's own credential bound to the
+  live run (`auth.create_app_agent_token`), carrying its scope, tools and
+  provider. `AgentKeyScope` refuses it everywhere except the Agent Gateway, the
+  app's own storage by scope, and the routes of declared tools; route checks
+  still apply after it. The room's door is this server on its own loopback
+  address (`agent_roles.ROOM_HOST`, 127.0.0.2), and a request that arrives on
+  that address must carry only agent keys, so a credential a room finds
+  anywhere else (another process's command line, a file) is refused there.
+  The server tells a room's request by the address it arrived on, which no
+  header can change. The key stops working as soon as the app's scope
+  differs from its grant. Any change of scope, tools or consent (apply, Store
+  update, revoke) also ends the app's running agent turns through the
+  ordinary chat Stop; a Stop that fails is reported.
+- **The Agent Gateway.** `/api/agent-gateway/v1/...` serves only the run
+  provider's model endpoints (Claude, Codex, Möbius models), drops provider-run
+  tools the app did not declare (including any tool the provider would run in
+  its own container) and hosted MCP servers, refuses a request that forces a
+  removed tool or asks the provider to fetch content from a web address, and
+  adds the owner's login outside the room.
+- **Tools.** An agent's own tools (shell, file edits, planning) always work,
+  inside its room. `allow_tools` adds Möbius tools that reach beyond it. `web` is
+  provider-hosted search through the gateway plus `open_page` through the
+  guarded `/api/proxy`; each opened page is recorded as an `app_agent_web`
+  activity. `notify` is `notify_owner`. `ask` is `owner_input` question and
+  approval requests on the run's own chat (a confined key is an agent run of
+  that chat; an approval's work claim is namespaced to the app and chat;
+  secret and restart requests are refused). Asking never ends the turn: the
+  open requests are shown on one card when it ends by itself.
+  `screenshot` is `app_screenshot`: Möbius captures the app's own standalone
+  page outside the room, with a sign-in bound to the run. That capture browser
+  is signed in as the owner, so the app's page could navigate it; the popup's
+  consent covers this, and a capture sign-in limited to the app is a planned
+  narrowing. `helpers` is `spawn_agent` and its siblings for the run's own chat's
+  helpers. `keys` opens only the vault's borrow route (`/api/keys/use/...`):
+  the vault attests the app from the agent's key, so the agent uses exactly
+  the keys and sites the owner approved for that app, never reads a value and
+  never asks for a key; each use is recorded as an `app_agent_web` activity
+  (key and site). Routes that hand out keys or secrets (agent and app key
+  requests, sealed secret cards) also refuse a confined key themselves
+  (`deps.refuse_app_agent`). Every agent an app owns runs at the app's scope: a helper's chat
+  belongs to the app that owns the delegation, so its runs get a room and an
+  agent key with the same grant (never a delegation token).
+  `<app>.<tool>` (such as `memory.search`) offers that one installed-app tool
+  through `/api/agent/app-tools`, which serves a confined key only that exact
+  app and tool (agent-facing names can collide, so they are never the
+  authority). A new tool is one `agent_roles.TOOLS` entry naming its control
+  tools, key routes and gateway types.
+- **Consent.** One `agent_role` row whose scope names what the declaration
+  reaches (`data:read`, `data:write`, `tool:<name>`), so an update asks again
+  only when it adds reach, and shows only what it adds. The popup shows the
+  scope's label, the platform's description of what it grants, the app's
+  reason and the requested tools. Admin and undeclared agent apps use the
+  critical `agent_start` row ("Full access to your Möbius"), which covers every
+  confined scope; dropping an accepted scope asks for it.
+- **History.** A confined agent continues only its own grant's session. The
+  chat transcript is never reseeded into a room, because it may hold what a
+  wider grant (or the era before scopes) read.
+- **Not yet covered:** a room can read other processes' command lines, so
+  nothing secret may be passed as an argument (`mapi` and platform scripts send
+  bearers through a pipe); app jobs and services still run unconfined; searches
+  that run at Anthropic are not recorded one by one; the screenshot capture
+  browser holds the owner's sign-in rather than one limited to the app.
 
 ## Stable error codes
 

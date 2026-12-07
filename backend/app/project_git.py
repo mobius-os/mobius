@@ -3,15 +3,39 @@
 Reads may project a project nested inside the platform repository. Writes are
 stricter: Projects can initialize or commit only when their own root is the
 repository root, so an owner action can never stage unrelated Möbius files.
+
+In a confined project (``untrusted_settings``: shared now, or since the
+owner last trusted it) the repository's own settings are not the owner's: a
+project agent's room can write ``.git`` (``project_agent_access``), and Git
+starts programs its settings name (hooks, the file-system monitor, filters,
+drivers, a submodule's ssh command, a local push URL's receiving hooks). So no
+process outside a room reads those settings:
+
+- every local command runs inside an agent room (``scripts/mobius_fence.py``):
+  the repository writable only when the command writes, no network, and no
+  settings file but the repository's own, so a program Git starts there
+  reaches no more than the agent that could have named it;
+- GitHub fetch and push run in a scratch repository the server creates
+  (``github_contribution_git``, as contribution checkouts do): no system or
+  global settings, https only, and only the repository the owner connected or
+  imported (``Project.github_repository``), never one the room's origin names.
+  The project's objects are read through an alternates file. A local command
+  in the room then copies fetched refs into the project;
+- a host that cannot build rooms runs none of a confined project's Git: its
+  ``.git`` may have been written on a host that could, before its data moved.
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import functools
 import os
 import json
 import re
 import selectors
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -32,8 +56,127 @@ _GITHUB_REPOSITORY_RE = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class SourceVisibility:
+  """Which workspace paths Git review treats as non-source.
+
+  ``hidden_dirs`` hide a folder name at any depth; ``hidden_root_dirs`` hide it
+  only directly under the workspace root, matching ``workspace_files.list_entries``.
+  """
+
+  hidden_dirs: frozenset[str] = frozenset()
+  hidden_root_dirs: frozenset[str] = frozenset()
+
+  def hides(self, relative: PurePosixPath) -> bool:
+    parts = relative.parts
+    return bool(parts) and (
+      parts[0] in self.hidden_root_dirs
+      or any(part in self.hidden_dirs for part in parts)
+    )
+
+
+# The one project-root folder of managed build output. Review, commit staging,
+# the file tree and build fingerprints all reserve exactly this folder, so a
+# nested `src/artifacts/` is ordinary, reviewable source.
+PROJECT_VISIBILITY = SourceVisibility(hidden_root_dirs=frozenset({"artifacts"}))
+
+
 class GitProjectError(RuntimeError):
   """An owner-actionable repository error safe to surface at the route."""
+
+
+_untrusted = contextvars.ContextVar("project_git_untrusted", default=False)
+_pinned = contextvars.ContextVar("project_git_pinned_repository", default=None)
+# Switched off for every command in an untrusted repository; they would
+# otherwise run on a plain status read.
+_INERT_CONFIG = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+@contextlib.contextmanager
+def untrusted_settings(untrusted: bool, *, repository: str | None = None):
+  """Within this block, treat the repository's own settings as untrusted
+  when ``untrusted`` (a confined project): see the module docstring.
+  ``repository`` is the GitHub repository its owner connected or imported,
+  the only one an untrusted repository's fetch and push reach."""
+  token = _untrusted.set(untrusted)
+  pinned = _pinned.set(repository)
+  try:
+    yield
+  finally:
+    _pinned.reset(pinned)
+    _untrusted.reset(token)
+
+
+# Commands that talk to a remote; in a shared project only the scratch
+# repository runs them (``_fetch_origin``, ``_push_origin``).
+_NETWORK_COMMANDS = frozenset({"fetch", "push", "pull", "ls-remote"})
+
+
+def _confined() -> bool:
+  if not _untrusted.get():
+    return False
+  if not _rooms_available():
+    raise GitProjectError(
+      "This project has been shared, and this Möbius cannot confine Git, so its "
+      "Git stays off here until you trust the project again."
+    )
+  return True
+
+
+def _git(cwd: Path, *args: str, writes: bool = False, reads: tuple[Path, ...] = ()) -> list[str]:
+  """The command line for one Möbius Git command in ``cwd`` (``writes``:
+  it changes the repository; ``reads``: other folders it reads)."""
+  if not _confined():
+    return ["git", "-C", str(cwd), *args]
+  # The one fetch here is local: from the scratch repository it may read.
+  local_fetch = args[0] == "fetch" and any(str(path) in args for path in reads)
+  if args[0] in _NETWORK_COMMANDS and not local_fetch:
+    raise GitProjectError("A shared project's Git reaches GitHub only through Möbius's own copy.")
+  repo = str(cwd.resolve())
+  return [
+    sys.executable, "-I", str(_FENCE), "--home", _room_home(repo),
+    "--rw" if writes else "--ro", repo, "--cwd", repo,
+    *[arg for path in reads for arg in ("--ro", str(path))],
+    *[arg for name in _ROOM_ENV for arg in ("--keep-env", name)],
+    # No settings file in the room's home applies.
+    "--", "env", "GIT_CONFIG_GLOBAL=/dev/null",
+    "git", "-C", str(cwd), *_INERT_CONFIG, *args,
+  ]
+
+
+# The settings Möbius's Git commands set, kept inside the room.
+_ROOM_ENV = ("GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "LC_ALL")
+
+
+_FENCE = Path(__file__).resolve().parent.parent / "scripts" / "mobius_fence.py"
+
+
+@functools.cache
+def _rooms_available() -> bool:
+  """Only the host's own answer means "no rooms". A check that cannot run
+  refuses the command instead, and is not cached, so one transient failure
+  cannot take shared projects out of their rooms until the next restart."""
+  try:
+    answer = subprocess.run(
+      [sys.executable, "-I", str(_FENCE), "--check"],
+      stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=10,
+    )
+    available = json.loads(answer.stdout).get("available")
+  except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+    raise GitProjectError("Möbius could not check whether this host can confine Git.") from exc
+  if not isinstance(available, bool):
+    raise GitProjectError("Möbius could not check whether this host can confine Git.")
+  return available
+
+
+def _room_home(repo: str) -> str:
+  """A home of its own for Git in this repository's rooms."""
+  import hashlib
+  import tempfile
+  home = (
+    Path(tempfile.gettempdir()) / "mobius-project-git-room"
+    / hashlib.sha256(repo.encode()).hexdigest()[:16]
+  )
+  home.mkdir(mode=0o700, parents=True, exist_ok=True)
+  return str(home)
 
 
 def _safe_git_error(value: str) -> str:
@@ -41,7 +184,9 @@ def _safe_git_error(value: str) -> str:
   return value[:400]
 
 
-def _run_git_write(cwd: Path, *args: str, timeout: int = 15) -> str:
+def _run_git_write(
+  cwd: Path, *args: str, timeout: int = 15, reads: tuple[Path, ...] = (),
+) -> str:
   env = {
     **os.environ,
     "GIT_TERMINAL_PROMPT": "0",
@@ -49,7 +194,7 @@ def _run_git_write(cwd: Path, *args: str, timeout: int = 15) -> str:
   }
   try:
     result = subprocess.run(
-      ["git", "-C", str(cwd), *args],
+      _git(cwd, *args, writes=True, reads=reads),
       stdin=subprocess.DEVNULL,
       capture_output=True,
       env=env,
@@ -66,7 +211,8 @@ def _run_git_write(cwd: Path, *args: str, timeout: int = 15) -> str:
 
 
 def _stage_project(root: Path) -> None:
-  _run_git_write(root, "add", "-A", "--", ".", ":(exclude)artifacts")
+  excluded = (f":(exclude){name}" for name in sorted(PROJECT_VISIBILITY.hidden_root_dirs))
+  _run_git_write(root, "add", "-A", "--", ".", *excluded)
 
 
 def _ensure_commit_identity(root: Path) -> None:
@@ -91,7 +237,7 @@ def initialize_project(root: Path) -> dict:
   _ensure_commit_identity(root)
   _stage_project(root)
   staged = subprocess.run(
-    ["git", "-C", str(root), "diff", "--cached", "--quiet"],
+    _git(root, "diff", "--cached", "--quiet"),
     stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=10,
   )
   if staged.returncode == 1:
@@ -117,7 +263,7 @@ def commit_project(root: Path, message: str, expected_head: str | None = None) -
     raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
   _stage_project(root)
   staged = subprocess.run(
-    ["git", "-C", str(root), "diff", "--cached", "--quiet"],
+    _git(root, "diff", "--cached", "--quiet"),
     stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=10,
   )
   if staged.returncode == 0:
@@ -153,41 +299,87 @@ def _github_repository(remote_url: str) -> str | None:
   return repository if _GITHUB_REPOSITORY_RE.fullmatch(repository) else None
 
 
-def connect_github_remote(root: Path, repository: str) -> dict:
-  """Attach one validated GitHub origin without replacing an existing remote."""
+def connect_github_remote(root: Path, repository: str) -> str:
+  """Attach one validated GitHub origin and return its ``owner/name``. A
+  private project's existing remote is the owner's and is never replaced; a
+  confined project's origin is whatever its room wrote, so the owner's choice
+  replaces it."""
   context = _owned_context(root)
   repository = repository.strip().removesuffix(".git").strip("/")
   if not _GITHUB_REPOSITORY_RE.fullmatch(repository):
     raise GitProjectError("Use a GitHub repository in owner/name form.")
-  code, output, _truncated = _run_git(
-    context.repo, "config", "--get", "remote.origin.url", limit=4096,
-  )
-  if code == 0 and output.strip():
-    existing = _github_repository(output.decode("utf-8", "replace"))
-    if existing == repository:
-      return project_remote_status(root)
+  origin = _origin_url(context)
+  if origin and not _untrusted.get():
+    if _github_repository(origin) == repository:
+      return repository
     raise GitProjectError(
       "This project already has an origin. Remove or change it outside this flow first."
     )
   _run_git_write(
-    context.repo, "remote", "add", "origin",
+    context.repo, "remote", "set-url" if origin else "add", "origin",
     f"https://github.com/{repository}.git",
   )
-  return project_remote_status(root)
+  return repository
 
 
-def _remote_tracking_ref(context: _GitContext, branch: str) -> str | None:
+def _origin_url(context: "_GitContext") -> str | None:
   code, output, _truncated = _run_git(
-    context.repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name",
-    "@{upstream}", limit=1024,
+    context.repo, "config", "--get", "remote.origin.url", limit=4096,
   )
-  if code == 0 and output.strip():
-    return output.decode("utf-8", "replace").strip()
-  candidate = f"refs/remotes/origin/{branch}"
+  value = output.decode("utf-8", "replace").strip() if code == 0 else ""
+  return value or None
+
+
+def _connected_repository(context: "_GitContext") -> str | None:
+  """The GitHub repository fetch and push reach. In a private project, its
+  origin's. In a confined one, the repository the owner connected, and only
+  while origin still names it: the room can rewrite origin, so a different
+  one shows the project as not connected until the owner connects it again."""
+  origin = _origin_url(context)
+  repository = _github_repository(origin) if origin else None
+  if not _untrusted.get():
+    return repository
+  pinned = _pinned.get()
+  return pinned if pinned is not None and repository == pinned else None
+
+
+def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str | None]:
+  """Return ``(comparison ref, push branch)`` from the branch's upstream config.
+
+  The push branch is the branch on ``origin`` that Push updates. Git's own
+  upstream config names it (``branch.<b>.remote`` and ``branch.<b>.merge``);
+  never reverse-map it from a tracking-ref name, which a local branch or a
+  custom fetch refspec can imitate. An upstream on another remote, a local
+  branch, or a remote Git cannot resolve has no GitHub destination: its push
+  branch is ``None`` and Push refuses rather than guess one.
+  """
+  code, output, _truncated = _run_git(
+    context.repo, "for-each-ref",
+    "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)%00%(upstream:short)",
+    f"refs/heads/{branch}", limit=4096,
+  )
+  fields = output.decode("utf-8", "replace").rstrip("\n").split("\0") if code == 0 else []
+  remote, remote_ref, tracking_ref, tracking = (fields + ["", "", "", ""])[:4]
+  if not remote:
+    code, _output, _truncated = _run_git(
+      context.repo, "config", "--get", f"branch.{branch}.merge", limit=1024,
+    )
+    if code == 0:
+      return None, None
+    tracking_ref, tracking = f"refs/remotes/origin/{branch}", f"origin/{branch}"
+    push_branch: str | None = branch
+  elif remote == "origin" and remote_ref.startswith("refs/heads/"):
+    push_branch = remote_ref.removeprefix("refs/heads/")
+  else:
+    push_branch = None
+  # A configured upstream that has not been fetched yet still names the push
+  # branch; there is just nothing local to compare with until the next fetch.
+  if not tracking_ref or not tracking:
+    return None, push_branch
   code, _output, _truncated = _run_git(
-    context.repo, "show-ref", "--verify", "--quiet", candidate, limit=128,
+    context.repo, "show-ref", "--verify", "--quiet", tracking_ref, limit=128,
   )
-  return f"origin/{branch}" if code == 0 else None
+  return (tracking if code == 0 else None), push_branch
 
 
 def _revision_count(context: _GitContext, revision: str) -> int:
@@ -216,6 +408,7 @@ def project_remote_status(root: Path) -> dict:
       "branch": None,
       "head": None,
       "upstream": None,
+      "push_branch": None,
       "ahead": 0,
       "behind": 0,
       "diverged": False,
@@ -224,14 +417,8 @@ def project_remote_status(root: Path) -> dict:
     }
   branch, head = _branch_and_head(context)
   status = project_status(root)
-  code, output, _truncated = _run_git(
-    context.repo, "config", "--get", "remote.origin.url", limit=4096,
-  )
-  repository = (
-    _github_repository(output.decode("utf-8", "replace"))
-    if code == 0 else None
-  )
-  upstream = _remote_tracking_ref(context, branch) if branch else None
+  repository = _connected_repository(context)
+  upstream, push_branch = _branch_upstream(context, branch) if branch else (None, None)
   ahead = 0
   behind = 0
   commits: list[dict[str, str]] = []
@@ -268,6 +455,7 @@ def project_remote_status(root: Path) -> dict:
     "branch": branch,
     "head": head,
     "upstream": upstream,
+    "push_branch": push_branch,
     "ahead": ahead,
     "behind": behind,
     "diverged": ahead > 0 and behind > 0,
@@ -282,7 +470,7 @@ def fetch_project(root: Path) -> dict:
   status = project_remote_status(root)
   if not status["connected"]:
     raise GitProjectError("Connect a GitHub repository before fetching.")
-  _run_git_write(context.repo, "fetch", "--prune", "origin", timeout=60)
+  _fetch_origin(context)
   return project_remote_status(root)
 
 
@@ -296,7 +484,7 @@ def pull_project(root: Path, expected_head: str | None = None) -> dict:
     raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
   if not status["connected"]:
     raise GitProjectError("Connect a GitHub repository before pulling.")
-  _run_git_write(context.repo, "fetch", "--prune", "origin", timeout=60)
+  _fetch_origin(context)
   status = project_remote_status(root)
   if status["diverged"]:
     raise GitProjectError("Local and GitHub history diverged. Review them outside the fast-forward flow.")
@@ -308,8 +496,19 @@ def pull_project(root: Path, expected_head: str | None = None) -> dict:
   return project_remote_status(root)
 
 
-def push_project(root: Path, expected_head: str | None = None) -> dict:
-  """Publish committed work without force-push or implicit local mutation."""
+def push_project(
+  root: Path,
+  expected_head: str | None = None,
+  expected_push_branch: str | None = None,
+  expected_repository: str | None = None,
+) -> dict:
+  """Publish the reviewed commit to the reviewed origin branch.
+
+  ``expected_repository`` and ``expected_push_branch`` are the destination
+  the owner confirmed. Push never force-pushes, and it pushes the verified
+  commit rather than the moving branch name, so a commit made after the check
+  cannot ride along.
+  """
   context = _owned_context(root)
   status = project_remote_status(root)
   if status["dirty"]:
@@ -318,20 +517,121 @@ def push_project(root: Path, expected_head: str | None = None) -> dict:
     raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
   if not status["connected"]:
     raise GitProjectError("Connect a GitHub repository before pushing.")
-  if not status["branch"]:
+  branch = status["branch"]
+  if not branch:
     raise GitProjectError("Switch to a named branch before pushing.")
-  _run_git_write(context.repo, "fetch", "--prune", "origin", timeout=60)
-  status = project_remote_status(root)
-  if status["behind"]:
+  destination = status["push_branch"]
+  if not destination:
+    raise GitProjectError("Track a branch on the connected GitHub remote before pushing.")
+  if expected_push_branch is not None and expected_push_branch != destination:
+    raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
+  if expected_repository is not None and expected_repository != status["repository"]:
+    raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
+  code, output, _truncated = _run_git(
+    context.repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", limit=128,
+  )
+  commit = output.decode("ascii", "replace").strip() if code == 0 else ""
+  if not commit or not status["head"] or not commit.startswith(status["head"]):
+    raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
+  _fetch_origin(context)
+  refreshed = project_remote_status(root)
+  reviewed = (status["repository"], branch, status["head"], destination)
+  if (refreshed["repository"], refreshed["branch"], refreshed["head"], refreshed["push_branch"]) != reviewed:
+    raise GitProjectError("The project changed since this view was loaded. Refresh and try again.")
+  if refreshed["behind"]:
     raise GitProjectError("GitHub has newer commits. Pull and review them before pushing.")
-  if status["upstream"]:
-    _run_git_write(context.repo, "push", "origin", status["branch"], timeout=60)
-  else:
-    _run_git_write(
-      context.repo, "push", "--set-upstream", "origin", status["branch"],
-      timeout=60,
-    )
+  _push_origin(context, commit, destination)
+  # A commit refspec cannot carry --set-upstream; record the same destination
+  # so the next status compares with the branch that was just updated.
+  _run_git_write(context.repo, "config", f"branch.{branch}.remote", "origin")
+  _run_git_write(context.repo, "config", f"branch.{branch}.merge", f"refs/heads/{destination}")
   return project_remote_status(root)
+
+
+def _fetch_origin(context: "_GitContext") -> None:
+  """``git fetch --prune origin``; in a shared project, through a scratch
+  repository the server creates (see the module docstring)."""
+  if not _confined():
+    _run_git_write(context.repo, "fetch", "--prune", "origin", timeout=60)
+    return
+  with _github_scratch(context) as (scratch, url, run):
+    tracking = "refs/remotes/origin/"
+    before = {ref: sha for ref, sha in _room_refs(context.repo).items() if ref.startswith(tracking)}
+    run(["update-ref", "--stdin"], network=False,
+        input_text="".join(f"create {ref} {sha}\n" for ref, sha in before.items()))
+    run(["fetch", "--prune", "--no-tags", url, f"+refs/heads/*:{tracking}*"], network=True)
+    after = {
+      ref: sha for ref, sha in (
+        line.split(" ", 1)[::-1] for line in run(
+          ["for-each-ref", "--format=%(objectname) %(refname)", tracking], network=False,
+        ).splitlines() if line
+      )
+    }
+    fetched = [ref for ref, sha in after.items() if before.get(ref) != sha]
+    if fetched:
+      # Local and credential-free, inside the room: the project copies them.
+      _run_git_write(
+        context.repo, "fetch", "--quiet", "--no-tags", "--force", "--no-write-fetch-head",
+        "--no-recurse-submodules", str(scratch), *(f"+{ref}:{ref}" for ref in fetched),
+        timeout=60, reads=(scratch,),
+      )
+    for ref in sorted(set(before) - set(after)):
+      _run_git_write(context.repo, "update-ref", "-d", ref)
+
+
+def _push_origin(context: "_GitContext", commit: str, destination: str) -> None:
+  """Push ``commit`` to ``destination`` on origin; in a shared project from
+  a scratch repository the server creates, then record the pushed ref."""
+  if not _confined():
+    _run_git_write(context.repo, "push", "origin", f"{commit}:refs/heads/{destination}", timeout=60)
+    return
+  with _github_scratch(context) as (_scratch, url, run):
+    run(["push", url, f"{commit}:refs/heads/{destination}"], network=True)
+  _run_git_write(context.repo, "update-ref", f"refs/remotes/origin/{destination}", commit)
+
+
+def _room_refs(repo: Path) -> dict[str, str]:
+  code, output, _truncated = _run_git(repo, "for-each-ref", "--format=%(objectname) %(refname)")
+  if code != 0:
+    raise GitProjectError("Git could not list this project's branches.")
+  lines = output.decode("utf-8", "replace").splitlines()
+  return {ref: sha for sha, _, ref in (line.partition(" ") for line in lines if line)}
+
+
+@contextlib.contextmanager
+def _github_scratch(context: "_GitContext"):
+  """A scratch repository the server creates, reading the project's objects
+  through an alternates file, with the address of the repository the owner
+  connected and a runner for Git in it. No process that can reach GitHub
+  reads the project's settings, hooks or attributes, and the room's origin
+  never chooses where the owner's GitHub sign-in goes."""
+  from app.github_contribution_git import _git_env, _run_cmd, _server_scratch
+  repository = _connected_repository(context)
+  if repository is None:
+    raise GitProjectError(
+      "Connect this project's GitHub repository again to confirm where it syncs."
+    )
+  code, output, _truncated = _run_git(
+    context.repo, "rev-parse", "--path-format=absolute", "--git-path", "objects", limit=4096,
+  )
+  objects = output.decode("utf-8", "replace").strip()
+  if code != 0 or not objects:
+    raise GitProjectError("Git could not read this project's history.")
+  with _server_scratch() as scratch:
+    (scratch / "objects" / "info").mkdir(parents=True, exist_ok=True)
+    (scratch / "objects" / "info" / "alternates").write_text(objects + "\n")
+
+    def run(args: list[str], *, network: bool, input_text: str | None = None) -> str:
+      proc = _run_cmd(
+        ["git", "-C", str(scratch), *args], cwd=scratch, check=False, timeout=60,
+        env=_git_env(scratch, network=network), input_text=input_text,
+      )
+      if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise GitProjectError(_safe_git_error(detail[-1] if detail else "GitHub did not accept that."))
+      return proc.stdout
+
+    yield scratch, f"https://github.com/{repository}.git", run
 
 
 @dataclass(frozen=True)
@@ -353,7 +653,7 @@ def _run_git(
   }
   try:
     process = subprocess.Popen(
-      ["git", "-C", str(cwd), *args],
+      _git(cwd, *args),
       stdin=subprocess.DEVNULL,
       stdout=subprocess.PIPE,
       stderr=subprocess.DEVNULL,
@@ -440,7 +740,8 @@ def _context_path(context: _GitContext, path: Path) -> str:
 def _project_relative(
   context: _GitContext,
   repo_path: str,
-  hidden_dirs: frozenset[str],
+  *,
+  visibility: SourceVisibility,
 ) -> str | None:
   value = PurePosixPath(repo_path)
   if context.scope == ".":
@@ -451,7 +752,7 @@ def _project_relative(
     except ValueError:
       return None
   path = relative.as_posix()
-  if not path or path == "." or any(part in hidden_dirs for part in relative.parts):
+  if not path or path == "." or visibility.hides(relative):
     return None
   return path
 
@@ -483,7 +784,7 @@ def _branch_and_head(context: _GitContext) -> tuple[str | None, str | None]:
 def project_status(
   root: Path,
   *,
-  hidden_dirs: frozenset[str] = frozenset({"artifacts"}),
+  visibility: SourceVisibility = PROJECT_VISIBILITY,
 ) -> dict:
   """Return repository identity and working changes confined to ``root``."""
   context = _discover(root)
@@ -522,7 +823,7 @@ def project_status(
       continue
     record = raw.decode("utf-8", "replace")
     code_value = record[:2]
-    path = _project_relative(context, record[3:], hidden_dirs)
+    path = _project_relative(context, record[3:], visibility=visibility)
     if path is None:
       continue
     status = _status_name(code_value)
@@ -537,7 +838,7 @@ def project_status(
       truncated = True
   changes.sort(key=lambda row: row["path"].lower())
   branch, head = _branch_and_head(context)
-  line_stats = _status_line_stats(context, changes, hidden_dirs)
+  line_stats = _status_line_stats(context, changes, visibility=visibility)
   return {
     "line_stats": line_stats,
     "available": True,
@@ -597,7 +898,7 @@ def project_file_diff(
   root: Path,
   target: Path,
   *,
-  hidden_dirs: frozenset[str] = frozenset({"artifacts"}),
+  visibility: SourceVisibility = PROJECT_VISIBILITY,
 ) -> dict:
   """Return compact line annotations for one confined Project file."""
   context = _discover(root)
@@ -611,15 +912,24 @@ def project_file_diff(
       "binary": False,
       "truncated": False,
     }
-  relative = target.resolve().relative_to(context.root).as_posix()
-  status_row = next(
-    (
-      row for row in project_status(root, hidden_dirs=hidden_dirs)["changes"]
-      if row["path"] == relative
-    ),
-    None,
-  )
-  if status_row is None:
+  repo_path = _context_path(context, target)
+  relative = _project_relative(context, repo_path, visibility=visibility)
+  pathspec = f":(literal){repo_path}"
+  status = None
+  status_truncated = False
+  if relative is not None:
+    code, output, status_truncated = _run_git(
+      context.repo, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+      "--no-renames", "--", pathspec,
+    )
+    if code == 0:
+      for record in output.split(b"\0")[:-1]:
+        if record[3:] == os.fsencode(repo_path):
+          status = _status_name(record[:2].decode("ascii"))
+          break
+    else:
+      status_truncated = True
+  if status is None:
     return {
       "available": True,
       "status": "clean",
@@ -627,9 +937,8 @@ def project_file_diff(
       "deletions": 0,
       "changed_lines": [],
       "binary": False,
-      "truncated": False,
+      "truncated": status_truncated,
     }
-  status = status_row["status"]
   if status == "untracked":
     diff = _untracked_diff(target, status)
     lines = diff.pop("patch_lines", [])
@@ -641,7 +950,7 @@ def project_file_diff(
   code, output, truncated = _run_git(
     context.repo,
     "diff", "--no-ext-diff", "--no-color", "--unified=3", "HEAD",
-    "--", _context_path(context, target),
+    "--", pathspec,
     limit=_DIFF_OUTPUT_MAX,
   )
   if code != 0:
@@ -686,7 +995,13 @@ def project_file_diff(
   }
 
 
-def applied_source_status(root: Path, accepted_commit: str | None, status: dict) -> dict:
+def applied_source_status(
+  root: Path,
+  accepted_commit: str | None,
+  status: dict,
+  *,
+  visibility: SourceVisibility = PROJECT_VISIBILITY,
+) -> dict:
   """Compare saved source with the accepted build, not merely with local HEAD.
 
   A local commit is not a deployment. Unknown baselines and bounded read failures
@@ -705,7 +1020,7 @@ def applied_source_status(root: Path, accepted_commit: str | None, status: dict)
   )
   if code != 0 or truncated:
     return unknown
-  changed = any(_project_relative(context, path.decode("utf-8", "replace"), frozenset({"artifacts"}))
+  changed = any(_project_relative(context, path.decode("utf-8", "replace"), visibility=visibility)
                 for path in output.split(b"\0") if path)
   # Git diff omits new, untracked source files. The existing bounded status read
   # already includes them and applies the Project's source visibility boundary.
@@ -713,7 +1028,7 @@ def applied_source_status(root: Path, accepted_commit: str | None, status: dict)
   return {"state": "pending" if changed or added else "current"}
 
 
-def _status_line_stats(context, changes, hidden_dirs) -> dict:
+def _status_line_stats(context, changes, *, visibility: SourceVisibility) -> dict:
   """One bounded numstat read plus a shared read budget for untracked text."""
   code, output, truncated = _run_git(
     context.repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--", context.scope,
@@ -723,7 +1038,7 @@ def _status_line_stats(context, changes, hidden_dirs) -> dict:
     fields = record.split(b"\t", 2)
     if len(fields) != 3:
       continue
-    path = _project_relative(context, fields[2].decode("utf-8", "replace"), hidden_dirs)
+    path = _project_relative(context, fields[2].decode("utf-8", "replace"), visibility=visibility)
     if path is None:
       continue
     binary = fields[0] == b"-"

@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session, defer
 from app import chat_writer
 from app import (
   activity, app_activity, app_apply, app_badge, app_capability_acceptance,
-  app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
+  app_cron, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
   git_transfers, icon_cache, models, pending_update, project_git, providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
 )
@@ -82,6 +82,7 @@ from app.compiler import (
 )
 from app.chat_start import start_programmatic_chat_turn
 from app.config import get_settings
+from app.resource_access import get_active_chat_or_404
 from app.database import get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
@@ -110,6 +111,7 @@ log = logging.getLogger("mobius.apps")
 _APP_SOURCE_HIDDEN_DIRS = frozenset({
   ".git", ".build", "__pycache__", "dist", "node_modules",
 })
+_APP_SOURCE_VISIBILITY = project_git.SourceVisibility(hidden_dirs=_APP_SOURCE_HIDDEN_DIRS)
 
 
 def _require_nondelegated_control(
@@ -362,7 +364,7 @@ def get_app_source_git_status(
   db: Session = Depends(get_db),
 ):
   _app, root = _app_source_root(db, app_id)
-  return project_git.project_status(root, hidden_dirs=_APP_SOURCE_HIDDEN_DIRS)
+  return project_git.project_status(root, visibility=_APP_SOURCE_VISIBILITY)
 
 
 @router.get("/{app_id}/source/git/diff")
@@ -377,11 +379,13 @@ def get_app_source_git_diff(
   if not target.is_file():
     relative = target.relative_to(root).as_posix()
     deleted = any(row["path"] == relative and row["status"] == "deleted"
-                  for row in project_git.project_status(root)["changes"])
+                  for row in project_git.project_status(
+                    root, visibility=_APP_SOURCE_VISIBILITY,
+                  )["changes"])
     if not deleted:
       raise HTTPException(404, "File not found.")
   return project_git.project_file_diff(
-    root, target, hidden_dirs=_APP_SOURCE_HIDDEN_DIRS,
+    root, target, visibility=_APP_SOURCE_VISIBILITY,
   )
 
 
@@ -520,6 +524,7 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
     raise AppPurgeBlocked(
       "Agents are still working for this app. Try again when they finish."
     )
+  from app import key_vault
   # Project recovery includes linked source, not only legacy imports. Provider
   # metadata alone is not ownership: native projects can detach safely.
   from app.project_retention import projects_using_app_files
@@ -536,8 +541,8 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
 
   # Remove the ID-KEYED trees, and fail loudly if any survives, BEFORE the row
   # is deleted. App.id has no AUTOINCREMENT, so SQLite can hand a freed id to
-  # the next install; a silently-orphaned /data/apps/<id>/ tree (or its secrets)
-  # would then be readable by that unrelated replacement app under its own valid
+  # the next install; a silently-orphaned /data/apps/<id>/ tree would then be
+  # readable by that unrelated replacement app under its own valid
   # credentials. Keeping the row — hence the id — claimed until the storage is
   # gone closes that window: a persistent failure leaves the tombstone for the
   # next purge rather than exposing data. The compiled bundle is id-keyed too;
@@ -545,11 +550,16 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
   # compiled_path can never turn this into an arbitrary unlink.
   apps_root = (Path(settings.data_dir) / "apps").resolve()
   storage_dir = apps_root / str(deleted_app_id)
-  secrets_dir = Path(settings.data_dir) / "app-secrets" / str(deleted_app_id)
   from app.compiler import purge_app_bundles
+  # The app's own keys are its data, erased with it; its grants go too, though
+  # they name its installation, which an app reusing the id never is. The
+  # vault goes first: if it is unavailable, nothing is removed yet and the
+  # tombstone stays for the next attempt.
+  await key_vault.forget_app(deleted_app_id)
   purge_app_bundles(deleted_app_id)
   await asyncio.to_thread(_rmtree_strict, storage_dir)
-  await asyncio.to_thread(_rmtree_strict, secrets_dir)
+  # The owner's schedule for the app lives outside its storage tree.
+  await asyncio.to_thread(_rmtree_strict, app_cron.schedule_state_dir(deleted_app_id))
   # The app's model engine home (threads, transcripts) is id-keyed too.
   from app.providers import app_engine_home
   await asyncio.to_thread(_rmtree_strict, app_engine_home(settings.data_dir, deleted_app_id))
@@ -793,12 +803,8 @@ def list_chat_app_artifacts(
   _: models.Owner = Depends(get_current_owner),
 ):
   """Return the live apps this chat successfully created or updated."""
-  chat_exists = db.query(models.Chat.id).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat_exists is None:
-    raise HTTPException(status_code=404, detail="Chat not found")
+  # 404s a missing chat, and a project member's own chat, which is theirs.
+  get_active_chat_or_404(db, chat_id)
   return [
     schemas.ChatAppArtifactOut(
       app=app,
@@ -821,12 +827,8 @@ def mark_chat_app_artifacts_seen(
   _: models.Owner = Depends(get_current_owner),
 ):
   """Acknowledge the exact app updates visible when this Brain was opened."""
-  chat_exists = db.query(models.Chat.id).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat_exists is None:
-    raise HTTPException(status_code=404, detail="Chat not found")
+  # 404s a missing chat, and a project member's own chat, which is theirs.
+  get_active_chat_or_404(db, chat_id)
   chat_app_artifacts.mark_chat_touches_seen(
     db,
     chat_id=chat_id,
@@ -2291,11 +2293,13 @@ async def apply_app_source(
         result = await settled.settle(_apply(None), what="App apply")
 
   _publish_apply_events(result, body.chat_id)
-  return schemas.AppApplyOut(
-    mode=result.mode,
-    app=result.app,
-    warnings=list(result.warnings),
-  )
+  warnings = list(result.warnings)
+  from app.agent_roles import stop_runs_outside_grant
+  if not await stop_runs_outside_grant(db, result.app.id):
+    warnings.append(
+      "Some of this app's running agents did not stop after its agent access changed."
+    )
+  return schemas.AppApplyOut(mode=result.mode, app=result.app, warnings=warnings)
 
 
 @asynccontextmanager
@@ -2440,6 +2444,7 @@ async def save_store_listing(
   edit = store_listing_source.ListingEdit(
     tagline=body.tagline,
     description=body.description,
+    category=body.category,
     license=body.license,
     icon=_listing_image(body.icon, "app icon"),
     hero=_listing_image(body.hero, "banner image"),
@@ -3355,6 +3360,7 @@ async def delete_uninstalled_app_permanently(
   reinstall. Only the owner (never an app or a helper agent) can do it: the
   recovery window is the undo, and this gives it up.
   """
+  from app import key_vault
   async with (
     fs_locks.install_uninstall_lock(),
     fs_locks.app_storage_lock(app_id),
@@ -3373,6 +3379,16 @@ async def delete_uninstalled_app_permanently(
       )
     except AppPurgeBlocked as exc:
       raise HTTPException(status_code=409, detail=str(exc))
+    except key_vault.VaultUnavailable:
+      raise HTTPException(
+        status_code=503,
+        detail="The key vault isn't answering, so the app's keys can't be removed yet. Try again shortly.",
+      ) from None
+    except key_vault.VaultRefused as exc:
+      raise HTTPException(
+        status_code=502,
+        detail=f"The key vault refused to remove this app's keys: {exc.reason}",
+      ) from None
 
 
 @router.delete(
@@ -3547,6 +3563,16 @@ async def delete_app(
         app_id,
       )
 
+  # The tombstone withdraws the app's agent grant; end turns started under it.
+  # Like the cleanups above, a failure here must not undo the committed
+  # uninstall's 204: a retry would only find the app already gone.
+  from app.agent_roles import stop_runs_outside_grant
+  try:
+    if not await stop_runs_outside_grant(db, app_id):
+      log.warning("App %s was deleted but some of its running agents did not stop", app_id)
+  except Exception:
+    log.exception("App %s was deleted but its running agents could not be stopped", app_id)
+
   return Response(status_code=204, headers={
     "X-Recovery-Notification-Id": recovery_notification_id,
   })
@@ -3620,16 +3646,17 @@ async def delete_app_data(
       settings, app.id, app.token_nonce,
     )
     storage_dir = apps_root / str(app.id)
-    secrets_dir = Path(data_dir) / "app-secrets" / str(app.id)
     # Drop the id-keyed runtime tree and its mirrored content-type sidecars.
     # Leaving the dir absent is fine — routes/storage.py recreates it on the
     # next write (atomic_write mkdirs its parent). Wipe LOUDLY: a swallowed
     # failure would rotate the nonce and answer 204 while artifact values the
     # owner asked to erase are still on disk and readable by the still-live app.
+    from app import key_vault
     try:
       await settled.run_settled(_rmtree_strict, storage_dir)
-      await settled.run_settled(_rmtree_strict, secrets_dir)
-    except OSError as exc:
+      # The app's own secrets are its data too (keys it only borrows are not).
+      await settled.settle(key_vault.erase_app_keys(app.id), what="App key erase")
+    except (OSError, key_vault.VaultUnavailable, key_vault.VaultRefused) as exc:
       log.error("app %s data wipe failed: %s", app.id, exc)
       raise HTTPException(
         500,

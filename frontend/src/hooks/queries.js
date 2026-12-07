@@ -48,6 +48,7 @@ const modelPrefsKey = ['owner', 'model-prefs']
 const walkthroughKey = ['owner', 'walkthrough']
 const versionKey = ['version']
 const platformStatusKey = ['platform', 'status']
+const platformAutoUpdateKey = ['platform', 'auto-update']
 
 async function fetchTheme() {
   const res = await api.theme.get()
@@ -496,6 +497,7 @@ async function saveModelPrefsChanges(queryClient, changes) {
     }
     return { ...prev, hidden_ids: [...hidden] }
   })
+  const optimisticPrefs = queryClient.getQueryData(modelPrefsKey)
   const save = latestPrefsSave.then(() => sendModelPrefsChanges(changes))
   latestPrefsSave = save
   const saved = await save
@@ -503,9 +505,12 @@ async function saveModelPrefsChanges(queryClient, changes) {
     if (saved) queryClient.setQueryData(modelPrefsKey, previous => ({
       ...previous,
       hidden_ids: saved.hidden_ids,
-      // A model pick can commit while this visibility request is in flight.
-      // Its newer local recency must not be replaced by an older reply.
-      recent_ids: previous?.recent_ids ?? saved.recent_ids ?? [],
+      // The server response includes concurrent sends committed before this
+      // visibility save. Keep a newer cache refresh only when one actually
+      // landed after our optimistic write.
+      recent_ids: previous === optimisticPrefs
+        ? (saved.recent_ids ?? [])
+        : (previous?.recent_ids ?? saved.recent_ids ?? []),
     }))
     if (!saved || prefsSaveOutcomeUnknown) void queryClient.invalidateQueries({ queryKey: modelPrefsKey })
     prefsSaveOutcomeUnknown = false
@@ -611,6 +616,21 @@ export const versionQueries = {
   },
 }
 
+async function fetchPlatformAutoUpdate() {
+  const res = await api.platform.autoUpdate()
+  return jsonOrThrow(res, 'automatic update schedule fetch failed:')
+}
+
+function usePlatformAutoUpdateQuery({ enabled = true } = {}) {
+  // Persisted like the status above: the row paints its last-known schedule
+  // at once and refreshes on every Settings visit.
+  return useQuery({ queryKey: platformAutoUpdateKey, queryFn: fetchPlatformAutoUpdate, enabled, staleTime: 0 })
+}
+
+export const platformAutoUpdateQueries = {
+  current: { key: platformAutoUpdateKey, useQuery: usePlatformAutoUpdateQuery },
+}
+
 export const platformStatusQueries = {
   current: {
     key: platformStatusKey,
@@ -677,6 +697,12 @@ export const appQueries = {
     fetch: fetchAppConsent,
     useQuery: useAppConsentQuery,
     invalidate: (queryClient, appId) => queryClient.invalidateQueries({ queryKey: ['app-consent', appId] }),
+    // Accepting or revoking an app's access (or an update that asks again)
+    // also decides whether its project types are offered in New project.
+    changed: (queryClient, appId) => Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['app-consent', appId] }),
+      queryClient.invalidateQueries({ queryKey: projectTemplatesKey }),
+    ]),
   },
   creditsPayments: {
     useQuery: useAppWaitingPaymentsQuery,

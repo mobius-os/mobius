@@ -1,15 +1,13 @@
-/* One reply owns live/saved source rows and continuous prose. The reply that
-   ends an agent stretch also holds the stretch's References, and the one at
-   the very end of the chat holds the one footer: its time, Copy of everything
-   the agent said since the owner last spoke, and Branch (see replyFooter.js). */
-import { Fragment, memo, useContext, useMemo } from 'react'
+/* A reply owns continuous prose and saved/live sources. The reply ending a
+   complete answer stretch holds its time, Copy, Branch and References. */
+import { Fragment, memo, useCallback, useContext, useMemo } from 'react'
 import MsgContent from './MsgContent.jsx'
 import MessageSources from './MessageSources.jsx'
 import MessageMetaRow from './MessageMetaRow.jsx'
 import { carryDurableBlockState, streamItemsToAssistantPayload } from './streamPromotion.js'
 import { projectSteerContinuationMessage } from './steerContinuity.js'
 import { mergeProjectedActivity } from './peerTimeline.js'
-import { presentAssistantReply, presentAssistantActivity, replyQuestionSuppression } from './assistantReplies.js'
+import { presentAssistantReply, presentAssistantActivity, replyOpening, replyQuestionSuppression } from './assistantReplies.js'
 import { PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
 
@@ -36,6 +34,7 @@ function AssistantReply({
   onBranch,
   pendingQuestionRef,
   resumeCardRef,
+  footerPart = 'inside',
   ...messageProps
 }) {
   const timeline = useContext(PeerTimelineContext)
@@ -74,21 +73,67 @@ function AssistantReply({
     activeIndex: isStreaming ? activeRowIndex : -1, positions,
   }), [proseRows, activeRowIndex, isStreaming, positions])
   const rows = activity.rows
+  // Copy names this answer to ChatView's one handler, which builds the text
+  // only when pressed.
+  const answerKey = presentationRows[0].key
+  const readCopy = useCallback(button => copy(button, answerKey), [copy, answerKey])
   const displayTimeline = useMemo(() => ({ tools: timeline?.tools, positions: activity.positions }), [timeline?.tools, activity.positions])
   if (!msg) return null
 
   const lastVisibleRow = rows.findLastIndex(row => !row.message.hidden)
+  // A working answer that has shown only its opening rows (replyOpening):
+  // below the block it takes the slot its footer held, its own footer line
+  // folded until its first text.
+  const opening = footer === 'working' && replyOpening(rows.map(row => row.message))
   const branchThroughId = rows[rows.length - 1].message.id
-  const metaKey = presentationRows[0].key
   const settled = footer === 'settled' && !isStreaming
   const endedAt = presentationRows.at(-1).message.run_ended_ts
-  // A stretch lists its References once, after its last reply.
+  // A stretch lists its References once, in its last reply's footer, after
+  // time, Copy and Branch, so References never show without a footer. While
+  // the answer continues they keep their place but are held, like the other
+  // controls: the line does not change size when the answer settles.
   const referenceRows = stretchSourceRows
     && [...stretchSourceRows, ...sourceRows.map(row => row.message)]
+  const references = footer && referenceRows && <MessageSources
+    chatId={chatId}
+    groups={referenceRows.map(message => message.blocks)}
+    refs={referenceRows.flatMap(message => message.source_ref ? [message.source_ref] : [])}
+    disclosureKey={`${rows[lastVisibleRow].key}:references`}
+    held={!settled}
+  />
+  // One footer per complete answer stretch, never per internal run. A
+  // working stretch reserves its line so settling does not jump.
+  const metaRow = footer && <MessageMetaRow
+    // When the reply settled: when the run that wrote its last row ended.
+    // Until the server reports that, its start, and the row says so (a
+    // row's own time is when it began).
+    timestamp={settled ? (endedAt ?? presentationRows[0].message.ts) : null}
+    timeIsStart={endedAt == null}
+    copy={settled && copy ? readCopy : undefined}
+    // Branching continues from the whole settled reply: its last row, named
+    // by the id the server stored it under.
+    branch={settled && onBranch && branchThroughId != null
+      ? () => onBranch(String(branchThroughId)) : undefined}
+    side="start"
+    visible={metaVisible}
+  >
+    {references}
+  </MessageMetaRow>
+  // A tap on the reply reveals its footer for a moment, as on owner rows.
+  const reveal = settled && onRevealMeta ? event => onRevealMeta(event, answerKey) : undefined
+  // The footer apart (footerPart 'only'): the asking message's own footer,
+  // drawn by the chat after what it placed in that message (the block of
+  // open requests, an answered block, the line one left), so its time and
+  // References read below them, as part of that message.
+  if (footerPart === 'only') {
+    return metaRow ? <li className="chat__reply chat__reply--foot" onClick={reveal}
+      onPointerEnter={settled ? onFooterIntent : undefined} onFocus={settled ? onFooterIntent : undefined}>
+      {metaRow}
+    </li> : null
+  }
   return <PeerTimelineContext.Provider value={displayTimeline}><li
-    className="chat__reply"
-    // A tap on the reply reveals its footer for a moment, as on owner rows.
-    onClick={settled && onRevealMeta ? event => onRevealMeta(event, metaKey) : undefined}
+    className={`chat__reply${footerPart === 'apart' ? ' chat__reply--split' : ''}${opening ? ' chat__reply--opening' : ''}`}
+    onClick={reveal}
     // Pointing at or focusing the footer's reply readies what it copies.
     onPointerEnter={settled ? onFooterIntent : undefined}
     onFocus={settled ? onFooterIntent : undefined}
@@ -121,6 +166,7 @@ function AssistantReply({
               isStreaming={active && isStreaming}
               isActiveAnswer={active}
               isLastMsg={tail && isLastMsg}
+              previousMsg={tail ? messageProps.previousMsg : null}
               onResume={tail ? messageProps.onResume : undefined}
               autoResumeEnabled={tail && messageProps.autoResumeEnabled}
               autoResumeAvailable={tail && messageProps.autoResumeAvailable}
@@ -141,29 +187,7 @@ function AssistantReply({
         </Fragment>
       })}
     </ul>
-    {!isStreaming && referenceRows && <MessageSources
-      chatId={chatId}
-      groups={referenceRows.map(message => message.blocks)}
-      refs={referenceRows.flatMap(message => message.source_ref ? [message.source_ref] : [])}
-      disclosureKey={`${rows[lastVisibleRow].key}:references`}
-    />}
-    {/* Only the chat's last reply has a footer; replies above it leave no
-        gap. It is mounted while the agent works too, empty: settling fills
-        the reserved line instead of adding one under a followed transcript. */}
-    {footer && <MessageMetaRow
-      // When the reply settled: when the run that wrote its last row ended.
-      // Until the server reports that, its start, and the row says so (a
-      // row's own time is when it began).
-      timestamp={settled ? (endedAt ?? presentationRows[0].message.ts) : null}
-      timeIsStart={endedAt == null}
-      copy={settled ? copy : undefined}
-      // Branching continues from the whole settled reply: its last row, named
-      // by the id the server stored it under.
-      branch={settled && onBranch && branchThroughId != null
-        ? () => onBranch(String(branchThroughId)) : undefined}
-      side="start"
-      visible={metaVisible}
-    />}
+    {footerPart === 'inside' && metaRow}
   </li></PeerTimelineContext.Provider>
 }
 

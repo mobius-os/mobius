@@ -32,10 +32,7 @@ from app.delegations import (
   ensure_delegation_started,
   normalize_cwd,
   parent_root_run_id,
-  delegation_source_work_id,
   humanize_task_key,
-  _parent_wake_continuation_root,
-  parent_wake_blocker,
   publish_parent_waiting_changed,
   record_result_read_by_parent,
   retry_limit_park,
@@ -102,9 +99,37 @@ class DelegationSubmit(BaseModel):
     return value
 
 
+def _require_confined_submitter(
+  db: Session, principal: Principal, body: DelegationSubmit,
+) -> models.Delegation | None:
+  """A confined app agent starts helpers only from its own live run, under its
+  own app-owned chat. Returns the delegation that chat belongs to when the
+  agent is itself a helper, so nested helpers keep their lineage."""
+  if body.parent_chat_id != principal.chat_id or body.app_id != principal.app_id:
+    raise HTTPException(
+      status_code=403, detail="Helpers must stay under this agent's own chat.",
+    )
+  chat = db.get(models.Chat, principal.chat_id)
+  run = db.get(models.ChatRun, principal.run_id)
+  if (chat is None or chat.created_by_app_id != principal.app_id or run is None
+      or run.chat_id != chat.id or run.status not in models.NONTERMINAL_RUN_STATUSES):
+    raise HTTPException(status_code=403, detail="This agent's run has ended.")
+  parent = db.query(models.Delegation).filter(
+    models.Delegation.child_chat_id == chat.id,
+    models.Delegation.cancelled_at.is_(None),
+  ).first()
+  if parent is not None and parent.app_id != principal.app_id:
+    raise HTTPException(status_code=403, detail="Delegated work must keep its parent app owner.")
+  if parent is not None and (parent.scope != "write" or parent.interrupted_at is not None):
+    raise HTTPException(status_code=409, detail="Legacy helper cannot delegate new work.")
+  return parent
+
+
 def _require_submitter(
   db: Session, principal: Principal, body: DelegationSubmit,
 ) -> models.Delegation | None:
+  if principal.app_agent is not None:
+    return _require_confined_submitter(db, principal, body)
   if principal.delegation_id is None:
     if principal.scope == "owner" and principal.app_id is None:
       return None
@@ -161,6 +186,12 @@ def _row_for_principal(
   )
   if principal.delegation_id is not None:
     query = query.filter(models.Delegation.parent_chat_id == principal.chat_id)
+  elif principal.app_agent is not None:
+    # A confined app agent reaches only its own chat's helpers.
+    query = query.filter(
+      models.Delegation.parent_chat_id == principal.chat_id,
+      models.Delegation.app_id == principal.app_id,
+    )
   elif principal.app_id is not None and not (
     observe and _app_reads_all_helpers(db, principal)
   ):
@@ -192,6 +223,16 @@ async def submit_or_attach(
   db: Session = Depends(get_db),
 ):
   """Create once per (parent logical run, task key), otherwise attach."""
+  if principal.app_agent is not None:
+    # A confined app agent's helpers belong to its app and its own chat, and
+    # run in a room with the app's role (chat._run_chat_impl_with_db).
+    from app.agent_roles import ROOM_PROVIDERS
+    if body.provider not in ROOM_PROVIDERS:
+      raise HTTPException(
+        status_code=422,
+        detail="This app's helpers run confined, on Claude, Codex or Möbius models.",
+      )
+    body = body.model_copy(update={"app_id": principal.app_id})
   parent_delegation = _require_submitter(db, principal, body)
   owner_app_id = parent_delegation.app_id if parent_delegation else body.app_id
   parent = get_active_chat_or_404(db, body.parent_chat_id)
@@ -381,7 +422,9 @@ async def delegation_capabilities(
       ).first()
       if owner_app is None:
         raise HTTPException(status_code=403, detail="Delegation owner app is unavailable.")
-  elif principal.scope != "owner" or principal.app_id is not None:
+  elif principal.app_agent is None and (
+    principal.scope != "owner" or principal.app_id is not None
+  ):
     raise HTTPException(status_code=403, detail="Owner agent or delegated child required.")
   app = db.query(models.App).filter(
     models.App.slug == "subagents", models.App.deleted_at.is_(None),
@@ -452,6 +495,12 @@ def list_delegations(
   query = db.query(models.Delegation)
   if principal.delegation_id is not None:
     query = query.filter(models.Delegation.parent_chat_id == principal.chat_id)
+  elif principal.app_agent is not None:
+    # A confined app agent sees only its own chat's helpers.
+    query = query.filter(
+      models.Delegation.parent_chat_id == principal.chat_id,
+      models.Delegation.app_id == principal.app_id,
+    )
   elif principal.app_id is not None and not _app_reads_all_helpers(db, principal):
     query = query.filter(models.Delegation.app_id == principal.app_id)
   elif app_id is not None:
@@ -616,11 +665,12 @@ async def message_delegation(
     raise HTTPException(
       status_code=403, detail="Only the helper's parent chat may message it.",
     )
-  from app import chat_queue
   from app.chat_start import start_programmatic_chat_turn
   from app.delegations import (
     answer_may_queue,
     committed_answer_content,
+    followup_locks,
+    followup_refusal,
     helper_answer_content,
     open_questions,
     queue_helper_answer,
@@ -645,25 +695,17 @@ async def message_delegation(
         detail="The helper could not resume with this answer now; retry shortly.",
       )
 
-  goal_id = delegation_goal_id(db, row)
-  goal_owner = db.query(models.ChatGoal.chat_id).filter(
-    models.ChatGoal.id == goal_id,
-  ).scalar() if goal_id is not None else None
-  # Goal settlement and parent Stop must not overtake accepted child work.
-  # Nested helpers share the coordinator's Goal, so lock ancestors first.
-  async with AsyncExitStack() as admission:
-    for chat_id in dict.fromkeys((goal_owner, row.parent_chat_id, row.child_chat_id)):
-      if chat_id is not None:
-        await admission.enter_async_context(chat_queue.get_transition_lock(chat_id))
+  async with followup_locks(db, row):
     db.rollback()
     db.expire_all()
     row = _row_for_principal(db, delegation_id, principal)
     _require_guest_child_lineage(row, principal)
-    status, run, _ = derived_status(db, row, load_result=False)
-    if status == "cancelled":
+    refusal = followup_refusal(db, row, running_ok=False)
+    if refusal == "helper_stopped":
       raise HTTPException(status_code=409, detail="This helper was stopped.")
-    if status == "interrupted" or row.scope != "write":
+    if refusal == "helper_cannot_resume":
       raise HTTPException(status_code=409, detail="This helper cannot resume; start a new helper.")
+    status, run, _ = derived_status(db, row, load_result=False)
     awaited = open_questions(db, [(row, run)]).get(row.id)
     if body.question_id is None and awaited is not None:
       raise _question_refusal(
@@ -735,7 +777,7 @@ async def message_delegation(
             )
           await start_answer(row, question, content)
     else:
-      if status in ACTIVE_DELEGATION_STATUSES:
+      if refusal == "helper_running":
         raise HTTPException(
           status_code=409,
           detail=(
@@ -744,15 +786,10 @@ async def message_delegation(
             "with its peer chat id from list_agent_peers."
           ),
         )
-      source_work_id = delegation_source_work_id(row)
-      source_root = _parent_wake_continuation_root(db, row.parent_chat_id, source_work_id)
-      blocker, _ = parent_wake_blocker(
-        db, row.parent_chat_id, source_work_id, source_root,
-      )
-      if blocker is not None or source_root is None:
+      if refusal is not None:
         raise HTTPException(status_code=409, detail={
           "code": "followup_owner_unavailable",
-          "reason": blocker or "source_missing",
+          "reason": refusal,
           "message": (
             "This helper's original work can no longer own a follow-up result. "
             "Nothing was started. For new work, use spawn_agent to start a fresh "

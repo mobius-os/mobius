@@ -10,7 +10,7 @@ adding to `Chat.agent_settings_json` (a JSON column intentionally
 included as the no-migration escape hatch). For non-secret app-scoped data
 you'd otherwise add a column for, use per-app storage at
 `/data/apps/<app_id>/...` via the storage API. Credentials belong in the
-separate encrypted app-secrets API.
+key vault (app/key_vault.py), which apps use without reading.
 """
 
 import logging
@@ -175,6 +175,9 @@ class SavedSecureInput(Base):
   action = Column(String(32), nullable=False)
   status = Column(String(24), nullable=False, default="pending", index=True)
   outcome = Column(String(320), nullable=True)
+  # Safe shown-block snapshot captured with the irreversible claim or Cancel;
+  # submitted values have no durable column.
+  settlement_json = Column(JSON, nullable=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
@@ -241,6 +244,10 @@ class Chat(Base):
   has_messages = Column(
     Boolean, nullable=False, default=False, server_default=false()
   )
+  # One durable location for the chat's aggregate owner-request block.
+  owner_block_run_id = Column(String(64), nullable=True)
+  # Monotone owner-request projection identity for closure confirmation.
+  owner_requests_version = Column(Integer, nullable=False, default=0, server_default=text("0"))
   # A separate COLUMN still rewrites SQLite's entire overflow row on every
   # update. Keep streaming bytes in a separate ROW so saving a small snapshot
   # has constant cost as history grows. The writer still owns both atomically.
@@ -281,6 +288,15 @@ class Chat(Base):
   # are not runnable: test `continuations.has_runnable_pending` when the
   # question is "is work waiting to run", not whether this list is empty.
   pending_messages = Column(JSON, nullable=False, default=list)
+  # Advances in the same commit as every pending_messages write
+  # (chat_writer._replace_pending) and travels with every response that
+  # carries the queue, so a browser can ignore a list older than one it has
+  # already seen.
+  pending_revision = Column(Integer, nullable=False, default=0, server_default="0")
+  # An app chat started with less reach than its app's role
+  # ({"scope", "allow_tools"}; agent_roles.confined_role_for_chat). Set once
+  # at creation and never changed; None runs with the app's own access.
+  agent_access = Column(JSON, nullable=True, default=None)
   uploads = Column(JSON, nullable=False, default=list)
   deleted_at = Column(DateTime, nullable=True, default=None)
   session_id = Column(String(128), nullable=True, default=None)
@@ -999,8 +1015,8 @@ class ChatEmbedGrant(Base):
   so revocation/expiry and the live app/chat bindings are enforced on every
   request instead of trusting browser frame metadata.
 
-  This is a new table, so ``create_all`` creates it on existing installations
-  without an ALTER migration.
+  Migration ``0116`` rebuilt it when project members became embedders; its
+  rows only ever hold short-lived sessions.
   """
 
   __tablename__ = "chat_embed_grants"
@@ -1009,8 +1025,16 @@ class ChatEmbedGrant(Base):
   # older exchange must never supersede a newer successfully exchanged grant.
   id = Column(Integer, primary_key=True, autoincrement=True)
   token_hash = Column(String(64), nullable=False, unique=True, index=True)
-  app_id = Column(Integer, ForeignKey("apps.id"), nullable=False, index=True)
-  app_nonce = Column(String(64), nullable=False)
+  # Who embeds the chat: an app (``app_id`` with its install nonce), or a
+  # project member opening their own or a shared member chat
+  # (``project_member_id``; ``project_guest_chats``). Exactly one is set; a
+  # removed member's row is revoked, so it never needs an epoch of its own.
+  app_id = Column(Integer, ForeignKey("apps.id"), nullable=True, index=True)
+  app_nonce = Column(String(64), nullable=True)
+  project_member_id = Column(
+    String(64), ForeignKey("project_members.id", ondelete="CASCADE"),
+    nullable=True, index=True,
+  )
   chat_id = Column(
     String(64), ForeignKey("chats.id"), nullable=False, index=True
   )
@@ -1144,6 +1168,16 @@ class App(Base):
   # existed fall back to row-existence only.
   token_nonce = Column(
     String(32), nullable=True, default=lambda: secrets.token_hex(16)
+  )
+  # This installation's identity, set when the row is created and never
+  # changed: trash, recover, a data wipe and updates keep it, unlike
+  # ``token_nonce``. The key vault stores it in every app grant, and the server
+  # attests it with each app caller (``app:<id>:<install_id>``), so a grant can
+  # only ever be used by the installation it was given to, even after SQLite
+  # reuses the id. Nullable only so a release without the column can still
+  # insert rows; key_vault gives such a row one at the next start.
+  install_id = Column(
+    String(32), nullable=True, unique=True, index=True, default=lambda: secrets.token_hex(16)
   )
   # URL the app was installed from (manifest URL passed to
   # POST /api/apps/install). Null for user-built apps that didn't
@@ -1462,6 +1496,14 @@ class Project(Base):
   # malformed entries rather than trusting the shape (see project_builders and
   # routes/projects.py artifact listing).
   artifacts_json = Column(JSON, nullable=True, default=None)
+  # When the owner, with the project private again, last chose to trust its
+  # files and Git settings. Until then a project that has been shared stays
+  # confined (``project_agent_access.is_confined``): a member's agent could
+  # write ``.git`` while it was shared, and what it wrote stays.
+  trusted_at = Column(DateTime, nullable=True, default=None)
+  # The GitHub repository (``owner/name``) the owner connected or imported.
+  # A confined project's Git reaches only this one, whatever its origin says.
+  github_repository = Column(String(256), nullable=True, default=None)
   deleted_at = Column(DateTime, nullable=True, default=None)
   created_at = Column(DateTime, default=lambda: datetime.now(UTC))
   updated_at = Column(
@@ -1600,6 +1642,34 @@ class ProjectMember(Base):
   token_epoch = Column(Integer, nullable=False, default=0, server_default="0")
   joined_at = Column(DateTime, nullable=False, default=now_naive_utc)
   revoked_at = Column(DateTime, nullable=True, default=None, index=True)
+  # Set only when this person joined through an invitation delivered to their
+  # @handle (their own Möbius may then keep a live copy); a link invitee has
+  # none.
+  handle = Column(String(32), nullable=True, default=None)
+
+
+class ProjectGuestChat(Base):
+  """A project chat that belongs to a member, not to the owner.
+
+  The chat is an ordinary ``chats`` row of the project, reached only through
+  its member's embedded chat (``project_guest_chats``), and it runs in the
+  project's agent room like every chat of a shared project, so a member's
+  words never reach an agent holding the owner's whole Möbius. It is private
+  to them until they share it (``shared_at``); everyone else in the project
+  may then read it, and only its author writes in it. A new table, so
+  ``create_all`` adds it.
+  """
+
+  __tablename__ = "project_guest_chats"
+
+  chat_id = Column(
+    String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True,
+  )
+  member_id = Column(
+    String(64), ForeignKey("project_members.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  shared_at = Column(DateTime, nullable=True, default=None)
 
 
 class ProjectInvite(Base):
@@ -1623,6 +1693,66 @@ class ProjectInvite(Base):
     String(64), ForeignKey("project_members.id", ondelete="SET NULL"),
     nullable=True,
   )
+
+
+class ReceivedProjectInvite(Base):
+  """A project invitation another Möbius delivered to this owner by handle.
+
+  Its details were confirmed with the sender's own Möbius, which the account
+  directory names as that handle's deployment. The single-use invitation
+  secret, and after acceptance the project-only access token, are sealed.
+  """
+
+  __tablename__ = "received_project_invites"
+
+  id = Column(String(64), primary_key=True)
+  # sha256 of "<from_host>\n<invitation secret>": one row per delivered invite.
+  delivery_key = Column(String(64), nullable=False, unique=True, index=True)
+  from_handle = Column(String(32), nullable=False)
+  from_host = Column(String(253), nullable=False)
+  project_name = Column(String(256), nullable=False)
+  project_type = Column(String(128), nullable=True)
+  role = Column(String(16), nullable=False)
+  invite_secret_sealed = Column(Text, nullable=True)
+  # Saved before the first accept attempt and sent with every retry, so the
+  # sender can repeat its answer if the first one was lost in transit.
+  redeem_key_sealed = Column(Text, nullable=True)
+  received_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  expires_at = Column(DateTime, nullable=False)
+  # pending -> accepted | declined. Removal deletes the row.
+  status = Column(String(16), nullable=False, default="pending", index=True)
+  responded_at = Column(DateTime, nullable=True)
+  remote_project_id = Column(String(64), nullable=True)
+  access_token_sealed = Column(Text, nullable=True)
+  access_expires_at = Column(DateTime, nullable=True)
+  # The inviting Möbius said (in its ``/check`` answer) that accepting
+  # works in a live copy here.
+  live_copy = Column(Boolean, nullable=False, default=False, server_default=false())
+
+
+class ProjectInviteRedemption(Base):
+  """Who spent an invitation addressed to an @handle, so a lost answer can be repeated.
+
+  Written in the same transaction that consumes the invitation. Only the
+  invitee's Möbius knows the key, so a retry that presents it gets a fresh
+  pass for the membership it already created, while a leaked secret alone
+  still finds the invitation spent.
+  """
+
+  __tablename__ = "project_invite_redemptions"
+
+  invite_id = Column(
+    String(64), ForeignKey("project_invites.id", ondelete="CASCADE"),
+    primary_key=True,
+  )
+  key_hash = Column(String(64), nullable=False)
+  member_id = Column(
+    String(64), ForeignKey("project_members.id", ondelete="CASCADE"),
+    nullable=False,
+  )
+  # The owner's sign-in epoch at redemption: signing out everywhere ends replay.
+  owner_epoch = Column(Integer, nullable=False)
+  redeemed_at = Column(DateTime, nullable=False)
 
 
 class SharedAppInstance(Base):
@@ -1808,6 +1938,54 @@ class SavedDecisionCard(Base):
   resolved_at = Column(DateTime, nullable=True)
 
 
+class OwnerInputRequest(Base):
+  """One thing an agent needs from the owner, independent of any card.
+
+  The row is the authority for what is being asked and for what the owner is
+  shown (`shown_revision`); the owner's block is a projection of the open
+  rows. See OWNER_INPUT_REQUESTS_DESIGN.md. Never holds secret values.
+  """
+
+  __tablename__ = "owner_input_requests"
+  __table_args__ = (
+    # An agent-chosen key names one open request per chat, so a retried or
+    # re-derived ask updates it instead of duplicating it.
+    Index("uq_owner_input_requests_open_key", "chat_id", "key", unique=True,
+          sqlite_where=text("status = 'open'"),
+          postgresql_where=text("status = 'open'")),
+    Index("ix_owner_input_requests_chat_status", "chat_id", "status"),
+  )
+
+  id = Column(String(64), primary_key=True)
+  chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), nullable=False)
+  goal_id = Column(String(64), nullable=True)
+  created_by_run_id = Column(String(64), nullable=True)
+  key = Column(String(80), nullable=False)
+  # Bumps on every material edit; an answer names the revision it was given
+  # against so it can never apply to a changed request.
+  revision = Column(Integer, nullable=False, default=1)
+  spec_json = Column(JSON, nullable=False)
+  blocks_json = Column(JSON, nullable=False, default=dict)
+  # open | answered | withdrawn
+  status = Column(String(16), nullable=False, default="open")
+  answer_json = Column(JSON, nullable=True)
+  answered_revision = Column(Integer, nullable=True)
+  answered_by = Column(String(32), nullable=True)
+  answered_at = Column(DateTime, nullable=True)
+  # Why it closed: {"reason"} for an agent's resolve; for a withdrawal also
+  # "by", the agent or the platform.
+  outcome_json = Column(JSON, nullable=True)
+  # The revision a turn end last showed the owner (NULL: never shown). An
+  # open request is on the owner's block from then on; a push goes out only
+  # for a revision not yet shown.
+  shown_revision = Column(Integer, nullable=True)
+  # The last owner-visible spec. Edits made by a still-running turn do not
+  # replace the panel's wording until stage_shown commits at turn end.
+  shown_spec_json = Column(JSON, nullable=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
 class GoalDependency(Base):
   """One Goal's durable subscription to an exact external acquisition/card.
 
@@ -1917,9 +2095,104 @@ class ProjectChange(Base):
   path = Column(String(2048), nullable=True)
   prior_path = Column(String(2048), nullable=True)
   revision = Column(String(64), nullable=True)
+  # The revision a write replaced, when the writer knew it. Both are readable
+  # from ``project_versions``; NULL for older rows and new files.
+  base_revision = Column(String(64), nullable=True)
+  # What the edit was typed on, when the writer took in someone's newer save
+  # before saving (a live copy): the base it was combined from.
+  opened_revision = Column(String(64), nullable=True)
+  # The write-path transaction this change was part of (``project_mutations``):
+  # every file of one multi-file change shares it.
+  txn_id = Column(String(64), nullable=True, index=True)
   actor_key = Column(String(72), nullable=False)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
+
+
+class ProjectEditClash(Base):
+  """Two people changed the same lines of one file (``edit_clashes``).
+
+  The newer edit is in the project from the start, so nobody waits, and a
+  small note goes only to the person whose edit it replaced (``replaced``)
+  until they bring it back (``restored``), dismiss it (``dismissed``), or it
+  fades."""
+
+  __tablename__ = "project_edit_clashes"
+
+  id = Column(String(64), primary_key=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  path = Column(String(2048), nullable=False)
+  state = Column(String(16), nullable=False, default="replaced", index=True)
+  # Every version is a revision held by ``project_versions``: the one both
+  # edits started from (None when unknown), the newer edit the project kept,
+  # and the edit it replaced.
+  base_revision = Column(String(64), nullable=True)
+  kept_revision = Column(String(64), nullable=False)
+  replaced_revision = Column(String(64), nullable=False)
+  # Actor keys as in ProjectChange ("owner" for the owner and her agents,
+  # "member:<id>") with display names and when each edit was made.
+  kept_actor = Column(String(72), nullable=False)
+  kept_by = Column(String(256), nullable=False)
+  kept_at = Column(DateTime, nullable=False)
+  replaced_actor = Column(String(72), nullable=False, index=True)
+  replaced_by = Column(String(256), nullable=False)
+  replaced_at = Column(DateTime, nullable=False)
+  # The write-path transaction the clash came from: the person whose edits
+  # one multi-file change replaced is pushed once.
+  txn_id = Column(String(64), nullable=True, index=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  resolved_at = Column(DateTime, nullable=True, default=None)
+
+
+class ProjectLiveCopy(Base):
+  """This Möbius's live copy of a project someone shared by @handle.
+
+  The project row is an ordinary local project: the owner of this Möbius
+  works in it with their own agent and models. ``live_copy_sync`` keeps its
+  files and the shared project's in step through the shared project's
+  member API, authorised by the project-only token sealed on the accepted
+  invitation (``invite_id``). ``cursor`` is the shared project's change-log
+  position this copy has applied.
+  """
+
+  __tablename__ = "project_live_copies"
+
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True,
+  )
+  invite_id = Column(
+    String(64), ForeignKey("received_project_invites.id", ondelete="SET NULL"),
+    nullable=True, index=True,
+  )
+  from_handle = Column(String(32), nullable=False)
+  remote_host = Column(String(253), nullable=False)
+  remote_project_id = Column(String(64), nullable=False)
+  cursor = Column(Integer, nullable=True)
+  # syncing | connected | offline | paused | ended
+  state = Column(String(16), nullable=False, default="syncing")
+  detail = Column(String(300), nullable=True)
+  last_synced_at = Column(DateTime, nullable=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class ProjectLiveCopyFile(Base):
+  """One file as both sides of a live copy last agreed on it.
+
+  ``revision`` (held by ``project_versions``) is that common version: when
+  both sides changed the file since, it is the base of their three-way
+  merge."""
+
+  __tablename__ = "project_live_copy_files"
+
+  project_id = Column(
+    String(64), ForeignKey("project_live_copies.project_id", ondelete="CASCADE"),
+    primary_key=True,
+  )
+  path = Column(String(2048), primary_key=True)
+  revision = Column(String(64), nullable=False)
 
 
 class AppActivityState(Base):
@@ -2073,17 +2346,18 @@ class PushDevice(Base):
 
 
 class NotificationChannel(Base):
-  """An outside place owner notifications are copied to (Slack, Discord, …).
+  """An outside place Möbius posts to (Slack, Discord, ntfy, any webhook).
 
-  A channel receives a notification exactly when phones and browsers would
-  get a push: not while the owner is watching its source, never for quiet
-  maintenance notices. ``app_ids`` limits it to those apps' notifications;
-  null means every notification. The webhook URL is itself a credential, so it
-  is stored encrypted (``app.notification_channels``) and never returned;
-  ``url_hint`` names it in Settings. Delivery is best effort, like a push:
-  ``last_*`` records the latest outcome so Settings can show a broken link.
-
-  This is a new table, so ``create_all`` adds it to existing installations.
+  Two feeds can reach a channel. With ``copy_notifications`` it receives an
+  owner notification exactly when phones and browsers would get a push: not
+  while the owner is watching its source, never for quiet maintenance notices;
+  ``app_ids`` limits that to those apps' notifications (null means every one)
+  and ``include_body`` lets the text go along. With ``accept_posts`` the owner,
+  their agents, and the Channels app may also post to it on demand, such as a
+  release note. The webhook URL is itself a credential, so it is stored
+  encrypted (``app.notification_channels``) and never returned; ``url_hint``
+  names it. Delivery is best effort, like a push: ``last_*`` records the latest
+  outcome and ``ChannelDelivery`` the recent ones, so a broken link shows.
   """
 
   __tablename__ = "notification_channels"
@@ -2099,9 +2373,32 @@ class NotificationChannel(Base):
   url_hint = Column(String(200), nullable=False)
   app_ids = Column(JSON, nullable=True)
   include_body = Column(Boolean, nullable=False, default=False)
+  copy_notifications = Column(Boolean, nullable=False, default=True)
+  accept_posts = Column(Boolean, nullable=False, default=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   last_sent_at = Column(DateTime, nullable=True)
   last_error = Column(String(300), nullable=True)
+
+
+class ChannelDelivery(Base):
+  """One recent send to a ``NotificationChannel``, for its activity list.
+
+  Only the title is kept, never the text, and only the latest few per channel
+  (``notification_channels.ACTIVITY_KEPT``). ``source`` is ``notification``,
+  ``post`` or ``test``; ``error`` is null when the service accepted it.
+  """
+
+  __tablename__ = "channel_deliveries"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  channel_id = Column(
+    String(64), ForeignKey("notification_channels.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  sent_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  source = Column(String(16), nullable=False)
+  title = Column(String(200), nullable=False)
+  error = Column(String(300), nullable=True)
 
 
 class Notification(Base):
@@ -2268,7 +2565,10 @@ class OAuthClientRegistration(Base):
   The spec requires client credentials to be keyed by AS issuer and never
   reused across servers. ``mode`` records how the identity was obtained:
   ``cimd`` (the instance's client-metadata URL — no stored secret) or
-  ``dcr`` (RFC 7591 registration; secret encrypted when one was issued).
+  ``dcr`` (RFC 7591 registration; secret encrypted when one was issued),
+  ``byo`` (the owner's own client; secret encrypted here) or ``vault:<key>``
+  (the owner's own client, its secret part ``client_secret`` of that key in
+  the key vault; see ``connector_oauth.registration_identity``).
   """
 
   __tablename__ = "oauth_client_registrations"
@@ -2431,6 +2731,12 @@ class ContributionAutopilot(Base):
   # Capped audit log (newest last, trimmed to 30 entries): each entry is
   # {attention_key, run_id, started_at, finished_at, outcome, summary, head_sha}.
   rounds_json = Column(JSON, nullable=True, default=None)
+  # The owner's own answers to the choices an escalation handed back, resolved
+  # at Resume (contribution_choices.resolve_picks). The next round's brief
+  # carries them once, then they are cleared. Held here, not in the ledger,
+  # because the agent-writable ledger must not be able to put words in the
+  # owner's mouth.
+  owner_choices_json = Column(JSON, nullable=True, default=None)
   created_at = Column(DateTime, default=lambda: now_naive_utc())
   updated_at = Column(DateTime, default=lambda: now_naive_utc())
 

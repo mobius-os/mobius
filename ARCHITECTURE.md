@@ -262,6 +262,8 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `fs_locks.py` | In-process async locks serializing storage-tree / source-tree mutations against app uninstall |
 | `app_compile_contract.py` | Canonical self-contained mini-app compiler contract, dependency list, and runtime ABI |
 | `app_runtime_inject.js` | React + `mobius-runtime` bridge injected into every compiled app bundle |
+| `agent_roles.py` | App agent access (`agent` in the manifest: `scope`, `allow_tools`, `reason`): Tools, Read and Edit agents run whole in a kernel-locked room (`scripts/mobius_fence.py`: Landlock walls plus a seccomp connect guard) with a run-bound agent key whose default-deny allow-list (`AgentKeyScope`) admits only the gateway, the app's own storage by scope, and the routes of declared tools; Admin and undeclared apps keep full access |
+| `agent_gateway.py` | The Agent Gateway (`/api/agent-gateway`): a confined agent's only way to its model; serves only the run provider's model endpoints, drops provider-run tools the app did not declare, and adds the owner's login outside the room |
 | `app_services.py` | Bounded JSON request/response execution for reviewed app-owned server policy; binds every invocation to the accepted immutable runtime and a short-lived app token |
 | `commit_watch.py` | Calls back after a committed session write touches watched tables; drives `access_signal` and `public_service_index` without polling |
 | `public_service_index.py` | In-process snapshot of which ids name a public app service, with each one's rate bucket and allowance, so the anonymous door counts and refuses callers without a query per request; committed app or alias changes discard it |
@@ -463,27 +465,35 @@ React + Vite. Entry is `main.jsx` → `App.jsx`. `App.jsx` checks setup status a
 
 ### Desktop density and coordinate spaces
 
-Desktop web (the `min-width: 1024px` shell) intentionally uses document-level
-`zoom: 0.9`; narrower layouts stay at `1`. Scaling the whole interface is both
-more complete and easier to maintain than hundreds of component-specific font,
-spacing, hit-area, and pane overrides.
+Desktop web (the `min-width: 1024px` shell) is denser than phones: every
+length reads at 0.9 of its phone size. That density is generated at build time,
+not applied as a document zoom. `frontend/scripts/postcss-desktop-density.mjs`
+follows each CSS rule that sets px or rem lengths with a desktop copy: the
+rule's declarations from the first scaled one onwards, in order (so a later
+refinement such as `border-top: 0` after `border:` still wins), with px scaled
+by 0.9 and rounded to whole pixels (box sizes to even pixels so centred glyphs
+stay centred; hairlines never drop below 1px) and rem kept rem-relative through
+CSS `round()`, so the reader's browser font size still applies. Text and edges
+land on whole pixels and render as crisply as other desktop apps, where the old
+`zoom: 0.9` painted fractional sizes. Rules desktop never matches (max-width
+below 1024px) and keyframes are left alone; touch-only rules are scaled too, so
+a landscape iPad matches the old zoom. rem custom properties scale unrounded
+(Tailwind multiplies `--spacing` before use, and `round()` would break them in
+older browsers).
 
-Author zoom creates one boundary. Painted pointer/touch coordinates, DOMRects,
-and VisualViewport measurements are in **client space**; element client/offset/
-scroll dimensions and CSS lengths are in unscaled **layout space**. Custom JavaScript
-that crosses this boundary uses `frontend/src/lib/layoutSpace.js`: capture the
-owning space once, convert layout geometry once, then keep models and writes in
-layout space. Gesture slop, swipe, and dismiss thresholds intentionally remain
-physical client pixels so density does not change how far a finger must travel.
+The copies are gated on the `mobius-desktop-density` class on `<html>` through
+a zero-specificity `:where()`, and only the shell sets that class, so login,
+setup, embedded chats and standalone or shared pages keep native sizes, as
+they did when the zoom lived in `Shell.css`. The factor, breakpoint and class
+live in `frontend/src/lib/desktopDensity.js`; the few desktop sizes owned by
+JavaScript use it too (sidebar widths in `useDesktopSidebar.js`, pane tiers and
+minimum pane sizes in `paneModel.js`). Icon sizes given as JSX attributes are
+not scaled.
 
-Do not replace the root zoom with `transform: scale(...)`: transforms do not
-relayout the viewport and reintroduce gutters, clipping, and hit-test problems.
-Do not pass shell density into mini-app frames; the browser maps a scaled host
-frame into each app's native document. `currentCSSZoom` is preferred, with
-the document root's computed zoom as the older-browser fallback. The document
-root uses offset geometry because its client dimensions can remain painted-size
-under author zoom. Layout-space unit tests and the desktop-density browser test
-protect this policy.
+Mini-app frames are not scaled: apps render at their own native size.
+`frontend/src/lib/layoutSpace.js` still converts client and layout space when a
+document zoom is present (browser or embedder zoom), so custom geometry code
+keeps using it rather than assuming the two spaces match.
 
 ### Top-level components (`frontend/src/components/`)
 
@@ -623,7 +633,7 @@ App and Skills-owned basenames are excluded from platform reconciliation.
 ├── compiled/app-*-<sha256>.js  immutable Rolldown output selected by each App row
 ├── apps/<slug>/index.jsx   agent-editable JSX source (keyed by app slug)
 ├── apps/<slug>/...          per-app runtime data + per-app git repo
-├── app-secrets/<id>/       encrypted app-scoped credentials (outside app repos)
+├── .vault/                 key vault: encrypted keys, grants, app requests (socket-only)
 ├── shared/                 cross-app shared files (theme.css, skills/, memory/)
 ├── shell/                  agent's editable shell copy (src/ + dist/)
 ├── cli-auth/claude/        CLI credentials
@@ -646,7 +656,7 @@ rather than relying on those old conditional statements.
 **Layers + where they live:** core platform = `/data/platform`, a git repo whose
 backend is served from `backend/` and frontend from `frontend/dist`; mini-apps
 (`/data/apps/<slug>`, each a git repo); baked boot infrastructure in the image;
-Runtime trees are gitignored (db, compiled, app-secrets, cli-auth).
+Runtime trees are gitignored (db, compiled, .vault, cli-auth).
 
 **Updates** flow through git. `backend/app/platform_update.py` is clone-native:
 `/data/platform` is a real `git clone` of the canonical repo, so an update
@@ -1614,10 +1624,10 @@ owns explicit, bounded Claude/Codex delegation from a live chat, including
 provider enable switches, recursion limits and read/write task scope. Installing
 or pausing Subagents therefore does not enable, disable or reconfigure Memory.
 
-### Provider switch (compaction handoff)
+### Provider switch (direct handover)
 
 Sessions are not portable across providers, so switching provider mid-chat uses
-an **incoming-provider handoff**: the composer confirms and POSTs the target
+a **direct handover**: the composer confirms and POSTs the target
 provider, model, effort, and a stable switch id to
 `/chats/{id}/provider-switch`. A successful response is explicitly versioned as
 `provider-switch-v1` and echoes both the switch id and target provider; a generic
@@ -1625,19 +1635,29 @@ provider, model, effort, and a stable switch id to
 remains as a rolling-upgrade bridge for older clients that compact and then
 PATCH the provider.
 
-The incoming provider runs a disposable, tool-free synthesis turn over the complete
-cumulative `## Digest` plus the complete current transcript. Large sources are folded
-through bounded progressive synthesis turns so no middle interval is silently
-omitted. The writer actor then stores that portable brief, changes
+No provider is asked to prepare anything. `direct_handover.py` assembles the
+handover from state Möbius already owns: the chat note's `## Summary` and
+cumulative `## Digest`, then the messages after the digest's verified coverage,
+word for word. A switch therefore takes the same moment whatever the chat's size
+and works while either provider is out of allowance. The handover is bounded: a
+part that does not fit keeps its newest paragraphs and says older ones were left
+out, and the replayed block points at the original messages, so nothing is
+omitted silently. A note without verified coverage contributes its digest beside
+the most recent messages; a chat without a note hands over its most recent
+messages. The writer actor then stores that handover, changes
 provider/settings, clears the outgoing session, and supersedes outgoing
 `parked`/`resume_pending` runs in one conditional transaction; sends, settings
 PATCHes, app-chat PATCHes, and auto-resume share the same per-chat transition lock,
-while a Summary or transcript change invalidates the commit. Provider-switch UI
+while a Digest or transcript change invalidates the commit. Provider-switch UI
 state is keyed by chat outside the keyed `ChatView`, so navigation cannot unlock a
-handoff or lose its idempotent retry id. The brief is replayed into the incoming provider's first
+handoff or lose its idempotent retry id. The handover is replayed into the incoming provider's first
 real turn as a `<compacted_chat>` block, so the new agent continues rather than
 starting cold. Same-provider model swaps skip the handoff because their session
-context is preserved.
+context is preserved. A usage-limit or credits pause offers the switch on its
+card, and the switch row offers the paused turn's own Resume, so interrupted
+work continues on the provider the chat moved to. A session that is lost or
+retired restarts from the same handover (`_build_resumed_context`). `/compact`
+remains the owner's way to have a model condense the context.
 
 ### Staying aligned (enforcement)
 
@@ -1666,9 +1686,9 @@ A per-chat Stop also returns `stop_receipt: {chat_id, run_id}` when it ended run
 ## Owner questions
 
 Owner questions have one advertised lifecycle: the provider-neutral
-`mobius_control.request_question` tool saves a durable terminal card, ends the
-current provider turn, and starts exactly one continuation when the owner
-answers. Codex turns set `tools.experimental_request_user_input.enabled=false`
+`mobius_control.owner_input` tool records a durable request without ending the
+turn, the turn's end shows it to the owner, and the owner's answer starts
+exactly one continuation. Codex turns set `tools.experimental_request_user_input.enabled=false`
 to exclude the native tool in every collaboration mode; Claude turns disallow
 both `AskUserQuestion` and `request_user_input`. This is a
 capability invariant rather than a prompting preference: agents cannot choose a
@@ -1690,21 +1710,25 @@ Three frontend gates must stay aligned. `AssistantReply.jsx` renders live and sa
 
 ### Saved owner-input pauses
 
-Ordinary choices use `mobius_control.request_question` and
-`POST /api/chats/{id}/question`; approvals use `mobius_control.request_approval`
-and `POST /api/chats/{id}/approval`. Both tools share
-the control server's `owner_approval.py` library and `save_owner_question`
-(`mobius_control_mcp.py call <tool>` is the command-line fallback).
-This is an application decision, not the provider's sandbox-permission or
-clarifying-question protocol. The route uses the active `ChatEventSink` and
-`QuestionCommit` to save an ordinary question with
-`response_mode: "continuation"` before returning a receipt. No SDK future,
-held HTTP request, or new approval table is involved. A same-run, same-payload
-retry has the same question identity; a different open question conflicts.
-The receipt is neither an answer nor consent. Agent guidance makes publishing
-the card the final action: all explanation, preparation and closeout precede
-it; no text or tools follow. The saved marker blocks normal sends and queue
-promotion until owner response or Stop, with no human timeout or idle agent.
+Every agent-authored owner input, ordinary question, approval, restart and secret alike, is
+asked through `mobius_control.owner_input` (`POST /api/chats/{id}/input-requests`;
+`mobius_control_mcp.py call owner_input` is the command-line fallback), which
+records a durable request and never ends the turn (see the request list
+below). This is an application decision, not the provider's sandbox-permission
+or clarifying-question protocol. When the turn ends by itself, the platform
+shows the owner every open request; nothing is added to the transcript. No SDK
+future or held HTTP request is involved. Recording is neither an answer nor
+consent, and no request bars a turn. Platform-authored key-request and vault
+Unlock cards (`POST /api/chats/{id}/key-request`) and shared-project deletion
+confirmation cards retain the saved-card path: the server writes their exact
+scope, their own tap settles them, and saving ends the turn. Those cards, cards saved by an earlier release
+(a lone approval, restart or secure-input card, or an old question card) and a
+native provider question are **barring**: their
+marker blocks normal sends and queue promotion until owner response or Stop,
+with no human timeout or idle agent. A helper's `ask_parent` question and
+these saved cards are the results that still end a turn at a tool boundary
+(Claude's PostToolUse hook, Codex's `POST /api/chats/{id}/turn-end`, the
+sink's recorded receipt or saved key card).
 
 `Finalize` preserves the exact still-open continuation marker.
 `FinishRun` also preserves it except on explicit Stop; neither resurrects a
@@ -1718,7 +1742,43 @@ Both answer paths use `answers_applied` and identity-keyed answer carry.
 Native question futures retain their existing answer/cancel behavior and
 share the same open-card slot as a compatibility path for existing sessions.
 
-Saved options may explicitly set `on_answer: "close"` (default `"resume"`).
+**Owner-input request list** (`owner_input_requests.py`; the contract, the
+per-kind entries, answer paths, Stop behaviour, guarantees and known debt are
+in `OWNER_INPUT_REQUESTS_DESIGN.md`). An agent records what it needs as
+durable rows through the top-level `owner_input` tool without ending its turn.
+When a root run completes with no barring card, the `ShowOwnerRequests` writer
+command stamps each open row's `shown_revision` (pushing only for a revision
+not shown before). The owner's view is a projection of the open, shown rows
+(`owner_requests` on chat detail and `/runtime`, pushed whole as
+`owner_requests_changed`), drawn as one block inside the assistant message
+that ended the turn, above its footer, never saved; it steps aside into a
+folded line for the owner's chat message or a turn the owner did not start,
+and the requests still open return in a fresh block at that turn's end. The owner settles each request on its own by id and the
+revision shown (`POST /api/chats/{id}/input-requests/answers`, `.../{request
+id}/restart`, the sealed submit); one predicate, `offered`, guards every path,
+and each settlement that reaches the agent is one hidden continuation whose
+`owner_answers` (each with the request as asked and the option ids chosen)
+the transcript draws as the answered block, greyed, where it was asked. Only
+the owner settles
+an approval, restart or secret. On an approval and a one-choice question a
+picked option is the whole answer (a pick sent with text or files is refused),
+and a pressed restart reads as restarted once the activation check sees its
+restart happen.
+
+Only `pending_question_id` bars: a key card, a card saved by an earlier
+release, a native provider question; every admission and recovery guard reads
+it alone. Open requests never bar; waiting projections
+(`questions.owner_waiting`, `owner_input_requests.waiting_chat_ids`) read the
+rows, and while a barring card is pending no block is shown.
+
+The settled requests reach the root agent (never helpers) at the next turn
+start; the full open list goes again only where the agent's context lost it
+(a new provider session, a turn after a compaction, and in-turn after a
+compaction through `compaction_context.py`), and an owner message steered
+into a running turn names the open keys.
+
+Options of saved cards (not of requests, whose every answer reaches the agent)
+may explicitly set `on_answer: "close"` (default `"resume"`).
 Every newly saved option receives an immutable ID; the browser sends actual
 selections in `selected_options`, keyed by subquestion ID, alongside the normal
 prompt-keyed `answers`. Free text, including text equal to an option label,
@@ -1750,12 +1810,14 @@ Both transitions use the existing outbox transaction and replay lock. No
 separate failure database or logout lifetime is introduced. The server's queue
 continues to own turn ordering, and each question card owns its answer draft.
 
-Platform restarts use the narrower `mobius_control.request_restart` and
-`POST /api/chats/{id}/restart-request`. The caller supplies no command, commit,
-or option identity. The server derives an immutable action from the relevant
-committed restart-loadable source and adds server-generated option ids to a
-typed card with one **Restart now** action and an ordinary written-response
-path. A selected **Restart now** is an owner action dispatched by the platform,
+Platform restarts are an `owner_input` request of kind `restart`. The caller
+supplies no command, commit, or option identity. When the request is shown,
+the server derives an immutable action from the relevant committed
+restart-loadable source and the current boot into the request's one
+activation wait (`activation-<request id>`, refreshed by later turn ends until
+pressed); the owner gets one **Restart now** button beside an ordinary
+written reply (a card saved by an earlier release keeps its typed card and
+server-generated option id). A pressed **Restart now** is an owner action dispatched by the platform,
 not a synthetic Yes message or a new agent turn. Written feedback atomically
 cancels that card's activation wait and queues a normal continuation without
 granting restart authority. The durable execution claim precedes the side
@@ -1780,10 +1842,15 @@ activation wait; ordinary question,
 secure-input, manual-crash, usage and unrelated wait barriers retain their own
 lifecycle.
 
-Sealed inputs use the same continuation question, with safe `secure_input`
-metadata rendered by `SecureInputCard`. `QuestionCommit` atomically creates a
-private `SavedSecureInput` row containing only command/cwd/action/status, never
-values or a saved agent environment. The helper returns the saved receipt.
+Sealed inputs are an `owner_input` request of kind `secret`, shown with safe
+`secure_input` metadata (on cards saved by an earlier release, on the block,
+rendered by `SecureInputCard`). The request row holds only prompts, labels and
+the pre-authored consumer. The turn end that shows it (on an earlier card,
+`QuestionCommit`) atomically creates a private `SavedSecureInput` row (keyed
+by the request id, or by the card id on an earlier card) containing only
+command/cwd/action/status, never values or a saved agent environment. Values
+go only to `POST /api/secure-inputs/{chat}/{id}/submit`, claimable only while
+the request is offered at the revision the owner filled in.
 `ClaimSecureInput` commits pending → consuming before backend-owned execution;
 values travel solely through RAM/stdin, output is discarded, and execution is
 limited to two minutes. `SettleSecureInput` commits a fixed safe result, answer
@@ -1796,12 +1863,6 @@ existing recovery cadence settle orphan execution claims as outcome-unknown;
 neither ever repeats the consumer. Pending cards survive restart indefinitely;
 submitted values do not. Existing transient requests and explicitly approved
 reveal preserve their live one-use behavior, not a persisted secret path.
-
-Regression coverage: `test_owner_approvals.py` drives the actual control-tool
-dispatch, helper, authenticated route, writer, answer queue, and terminal
-transition. It covers creation retries, save/broadcast failures, immediate
-and late answers, duplicate submissions, stopped/interrupted/failed runs,
-foreign run authority, and native-question overlap.
 
 ## Chat persistence — single-writer actor
 
@@ -1853,6 +1914,7 @@ and ownership semantics without flaky wall-clock thresholds.
 - **Commit-before-ack (strict paths):** the caller's `await` on `QuestionCommit`/`Finalize`/`AnswerQuestion`/`Barrier`/`DrainAndStop` doesn't unblock until the commit succeeds; `PersistTranscript` and `PersistError` are fire-and-forget (submitted without awaiting the ack).
 - **Questions commit-before-broadcast:** a question row is durable before its SSE push fires, so a reconnect's catch-up burst always finds it.
 - **Concurrency invariant:** ack `Future`s are NEVER resolved while a producer lock is held — collect `(ack, value)` under the lock, resolve after release — so even a synchronous done-callback that re-enters `submit()`/`stop()` can't deadlock. Do not move an ack resolution back inside a `with` block.
+- **Queue ordering:** every `pending_messages` write advances `Chat.pending_revision` in the same commit (`_replace_pending`). Every response or event that carries the queue, or acknowledges a queue write (queued send, edit, cancel, steer cut, promotion), carries that revision. The browser keeps the newest revision it has seen and ignores a whole list read at an older one (`usePendingQueue.hydrate`), so a list read before a cancel cannot bring the row back and one read before a confirmed send cannot drop it.
 
 **GUARDRAIL — never write `Chat.messages` / `Chat.live_assistant` / `Chat.pending_messages` directly** from a request handler or SDK runner. SQLite WAL serializes commits but NOT the app-level JSON snapshot READ: two readers both see the pre-write snapshot and one silently overwrites the other (the lost-update race the actor closes). The only justified direct writer is `reconcile_interrupted_chats` (`chat.py`, runs at boot before the actor starts); all runtime writes otherwise pass through the actor.
 
@@ -2035,7 +2097,7 @@ Published apps should generate one random UUID once and declare it as `package_i
 
 **Update discovery.** `GET /api/apps/{id}/update-check` and `GET /api/apps/{id}/update-candidate-preview` fetch the candidate Git commit (optionally from a catalog `manifest_url`) and resolve it to an installed row with the installer's own rule, `install.resolve_package_row`: permanent `package_id`, then the stored or ref-independent address, then a `previous_manifest_url` whose resolved GitHub repository id equals the candidate's (an unresolved identity, as on a legacy row, proves nothing), then a `previous_id` rename. The install preview uses the same rule. A candidate is offered only when that rule names this app, so discovery never offers an update that install would refuse or apply to a different row. When it doesn't, `update-check` returns `update_available: null` with `candidate_rejected: {code, message}`, and the preview answers 409 with the same object as `detail`. Discovery reads a candidate only from the app's own Git origin: a catalog `manifest_url` in another repository (a moved or renamed repository, or another owner's) is not fetched and is reported as `repository_moved`. Reinstalling from the Store follows such a move when the new repository proves it is the same app (a same-owner `previous_id` rename, or matching GitHub repository ids for a permanent package); otherwise it adds a separate app. A candidate in the app's own repository that the rule does not name as this app is `identity_mismatch`. Clients should treat unknown codes the same way. Every other unknown (no Git source, a failed fetch, an unreadable package) keeps `candidate_rejected: null`.
 
-Optional fields the parser recognizes include `package_id`, `moved_to`, `previous_id`, `icon`, colors/display, `offline_capable`, `embeds_agent`, `offline`, `permissions`, `storage_seeds`, `static_assets`, `source_files`, `skills`, `system_prompt`, `schedule`, `agent_activities`, and `shell_shortcuts` (`false` stops the app frame capturing the shell's keyboard shortcuts, for apps such as editors that need those chords). `previous_id` and `previous_manifest_url` remain bounded migration aids for installs that predate permanent package identities; they are not the steady-state identity model. Decorative-only fields such as `author` and `homepage` are not validated or stored. `license` is not stored either, but Store publication requires it to be one of the free licenses the Store offers (`store_licenses.OFFERED_LICENSES`), with its text in a root license file (normally `LICENSE`). An app the Store already lists may instead keep another free license it declares (`store_licenses.LISTED_FREE_SPDX`); the Host admits that update only when the listed revision declares the same one. Three gotchas: (1) **`runtime` (`imports`/`esm_deps`) is informational**; dependency resolution is governed by the pinned self-contained compiler in `app_compile_contract.py`. (2) **`storage_seeds` value type is a switch**: a string is a repo-relative file the installer fetches; a non-string is stored inline as JSON. (3) **`schedule.job` has dual semantics** — with an exactly five-field `schedule.default` it installs recurring cron; without it the script is an on-demand build hook. In either mode the script declares its interpreter with an absolute shebang; the platform never guesses from its filename or executable bit. Logical `static_assets` destination `x` is materialized at source path `static/x`. One 64 MiB `PACKAGE_MAX_BYTES` bounds every file a package declares (entry, icon, job, source files, static assets and file seeds), summed per declaration because each is written separately (`manifest_contract.package_bytes`): HTTP and Git installs charge that sum, local apply and `validate-app.py` check it from file sizes, and Store publication bounds both it and its whole tree, so every published app is installable. Beyond the 64 KiB manifest cap and the skill and system-prompt caps that bound agent context, no declared file or file kind has its own size or count cap; Store publication also limits a release to 250 files. The compile contract refuses a compiled module larger than the 8 MiB the shell loads, so large data belongs in `static_assets`, fetched at runtime.
+Optional fields the parser recognizes include `package_id`, `moved_to`, `previous_id`, `icon`, colors/display, `offline_capable`, `embeds_agent`, `agent_role`, `offline`, `permissions`, `storage_seeds`, `static_assets`, `source_files`, `skills`, `system_prompt`, `schedule`, `agent_activities`, and `shell_shortcuts` (`false` stops the app frame capturing the shell's keyboard shortcuts, for apps such as editors that need those chords). `previous_id` and `previous_manifest_url` remain bounded migration aids for installs that predate permanent package identities; they are not the steady-state identity model. Decorative-only fields such as `author` and `homepage` are not validated or stored. `license` is not stored either, but Store publication requires it to be one of the free licenses the Store offers (`store_licenses.OFFERED_LICENSES`), with its text in a root license file (normally `LICENSE`). An app the Store already lists may instead keep another free license it declares (`store_licenses.LISTED_FREE_SPDX`); the Host admits that update only when the listed revision declares the same one. Three gotchas: (1) **`runtime` (`imports`/`esm_deps`) is informational**; dependency resolution is governed by the pinned self-contained compiler in `app_compile_contract.py`. (2) **`storage_seeds` value type is a switch**: a string is a repo-relative file the installer fetches; a non-string is stored inline as JSON. (3) **`schedule.job` has dual semantics** — with an exactly five-field `schedule.default` it installs recurring cron; without it the script is an on-demand build hook. In either mode the script declares its interpreter with an absolute shebang; the platform never guesses from its filename or executable bit. Logical `static_assets` destination `x` is materialized at source path `static/x`. One 64 MiB `PACKAGE_MAX_BYTES` bounds every file a package declares (entry, icon, job, source files, static assets and file seeds), summed per declaration because each is written separately (`manifest_contract.package_bytes`): HTTP and Git installs charge that sum, local apply and `validate-app.py` check it from file sizes, and Store publication bounds both it and its whole tree, so every published app is installable. Beyond the 64 KiB manifest cap and the skill and system-prompt caps that bound agent context, no declared file or file kind has its own size or count cap; Store publication also limits a release to 250 files. The compile contract refuses a compiled module larger than the 8 MiB the shell loads, so large data belongs in `static_assets`, fetched at runtime.
 
 `agent_activities` is the app-neutral presentation contract for scripts an app
 asks the chat agent to run. Each activity declares an id, a repo-relative
