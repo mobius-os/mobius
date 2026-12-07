@@ -461,8 +461,28 @@ test('the SINGLE tap keeps its drawer job — instant, NO setTimeout on the tap 
   assert.match(shellBrand, /aria-expanded=\{navigationOpen\}/)
   const onClick = shellBrand.match(/onClick=\{\(e\) => \{[\s\S]*?\n {8}\}\}/)?.[0] || ''
   assert.match(onClick, /if \(logoGesture\.consumeSuppressedClick\(e\.detail\)\) return/)
-  assert.match(onClick, /onToggleNavigation\(\)/)
+  assert.match(onClick, /activateNavigation\(\)/)
   assert.doesNotMatch(onClick, /setTimeout\(/, 'the tap path must carry no timer')
+  // A click (mouse, keyboard) and a gesture-resolved touch tap share ONE
+  // activation that toggles the drawer synchronously.
+  const activation = shellBrand.match(/const activateNavigation = \(\) => \{[\s\S]*?\n {2}\}/)?.[0] || ''
+  assert.match(activation, /onToggleNavigation\(\)/)
+  assert.doesNotMatch(activation, /setTimeout\(/)
+  assert.match(shellBrand, /onTap: activateNavigation/)
+})
+
+test('touch taps on the brand bypass the browser gesture, so a hold buzzes exactly once', () => {
+  // Chrome Android runs its own long-press on an uncancelled touch and buzzes at
+  // ~500ms even with contextmenu prevented, doubling the hold's single pulse.
+  // The brand cancels its single-finger touchstart (non-passive) and resolves the
+  // tap itself on pointerup, within a thumb-sized slop, never after a hold/swipe.
+  assert.match(logoGestureSrc, /el\.addEventListener\('touchstart', onTouchStart, \{ passive: false \}\)/)
+  assert.match(logoGestureSrc, /e\.touches\.length === 1 && e\.cancelable\) e\.preventDefault\(\)/)
+  assert.match(logoGestureSrc, /const TAP_SLOP_PX = 24/)
+  assert.match(logoGestureSrc, /e\.pointerType === 'mouse'\s*\? null/)
+  // Hold completion and swipes consume the candidate; a tap re-arms the click guard.
+  assert.match(logoGestureSrc, /tapCandidateRef\.current = null\s*\n\s*const receipt = onToggleMode\?\.\('hold'\)/)
+  assert.match(logoGestureSrc, /armClickSuppression\(candidate\.pointerId\)\s*\n\s*onTap\?\.\(\)/)
 })
 
 test('HOLD (~450ms) and touch swipe-right flip the mode; the hook never touches the drawer', () => {
@@ -492,23 +512,33 @@ test('HOLD (~450ms) and touch swipe-right flip the mode; the hook never touches 
 test('the press state machine is pointer-captured, keyed, and classified by time+displacement', () => {
   // §5: pointerId stored + pointer capture taken; move/up/cancel ignore other pointers.
   assert.match(logoGestureSrc, /pointerId: e\.pointerId/)
-  assert.match(logoGestureSrc, /setPointerCapture\?\.\(e\.pointerId\)/)
-  assert.match(logoGestureSrc, /releasePointerCapture\?\.\(press\.pointerId\)/)
+  assert.match(logoGestureSrc, /setPointerCapture\?\.\(e\.pointerId\); capturedPointerRef\.current = e\.pointerId/)
+  // Capture is released by id, and only once the pointer is fully done — no live
+  // press AND no tap pending — so a drift that abandons the hold keeps capture and
+  // a later out-and-back excursion is still delivered here (real Chromium stops
+  // routing off-brand moves the moment capture drops).
+  assert.match(logoGestureSrc, /releasePointerCapture\?\.\(id\)/)
+  assert.match(logoGestureSrc, /if \(!pressRef\.current && !tapCandidateRef\.current\) releaseCapture\(\)/)
   assert.match(logoGestureSrc, /e\.pointerId !== press\.pointerId\) return/)
   assert.match(logoGestureSrc, /if \(pressRef\.current\) return \/\/ a press is already live/)
   // §4: pointerup classifies by elapsed + displacement, not liveness.
-  assert.match(logoGestureSrc, /if \(swipeAllowed\(press\.pointerType\) && isSwipeRight\(dx, dy\)\) \{ onToggleMode\?\.\('swipe'\); endPress\(\{ suppressClick: true \}\); return \}/)
-  // Displacement rules out the mode FLIP only. Suppressing the click here as well
-  // duplicated the browser's own tap-vs-drag decision with a stricter 10px slop, so
-  // an ordinary drifting thumb tap on the brand silently failed to open the drawer.
-  // Abandoned presses (movement, cancel, lost capture) must leave the click alone.
-  assert.match(logoGestureSrc, /if \(movedBeyondSlop\(dx, dy\)\) \{ endPress\(\{ suppressClick: false \}\); return \}/)
+  assert.match(logoGestureSrc, /if \(swipeAllowed\(press\.pointerType\) && isSwipeRight\(dx, dy\)\) \{ onToggleMode\?\.\('swipe'\); endPress\(\{ suppressClick: true \}\) \}/)
+  // Displacement rules out the mode FLIP only. The flag passed to endPress stays
+  // false on the abandon paths so a MOUSE keeps its native-click tap decision, and
+  // touch/pen drift still resolves as a tap within the wider tap slop. endPress
+  // itself then suppresses the trailing click for touch/pen (the hook owns their
+  // activation) while leaving a mouse's alone — see ownsClick.
+  assert.match(logoGestureSrc, /else if \(movedBeyondSlop\(dx, dy\)\) \{ endPress\(\{ suppressClick: false \}\); releaseAsTap\(e, candidate\) \}/)
   assert.equal((logoGestureSrc.match(/endPress\(\{ suppressClick: false \}\)/g) || []).length, 5,
     'the abandon paths (move-cancel, up-with-drift, pointercancel, lost capture) plus '
-    + 'the plain tap all leave the click to the browser')
-  assert.match(logoGestureSrc, /if \(holdComplete\(elapsed\)\) \{ completeHold\(\); return \}/)
+    + 'the plain tap all pass the flag false; endPress owns the touch/pen click')
+  // A pen's trailing compat click is owned by the hook, like touch — a rejected pen
+  // drag must not ALSO open the drawer through it; a mouse keeps its native click.
+  assert.match(logoGestureSrc, /const ownsClick = !!press && \(press\.pointerType === 'touch' \|\| press\.pointerType === 'pen'\)/)
+  assert.match(logoGestureSrc, /if \(suppressClick \|\| ownsClick\) armClickSuppression\(press\?\.pointerId\)/)
+  assert.match(logoGestureSrc, /else if \(holdComplete\(elapsed\)\) \{ completeHold\(\) \}/)
   // §6: a drawer-open from any path cancels a live hold.
-  assert.match(logoGestureSrc, /if \(drawerOpen && pressRef\.current\) endPress/)
+  assert.match(logoGestureSrc, /if \(!drawerOpen\) return[\s\S]*?tapCandidateRef\.current = null\s*\n\s*if \(pressRef\.current\) endPress\(\{ suppressClick: true \}\)/)
   // §13: a keyboard click (detail 0) is never suppressed.
   assert.match(logoGestureSrc, /if \(detail === 0\) return false/)
 })
@@ -532,8 +562,9 @@ test('completion feedback (SINGLE PULSE): one completion haptic, NO mid-hold ram
   // The spring/snap one-shot is restarted (clear-then-set) and cleared on animationend.
   assert.match(logoGestureSrc, /setFlourish\(''\)\s*\n\s*requestAnimationFrame\(\(\) => setFlourish\(isEntering \? 'igniting' : 'snapping'\)\)/)
   assert.match(logoGestureSrc, /const onAnimationEnd = useCallback\(\(\) => \{ setFlourish\(''\) \}, \[\]\)/)
-  // The rAF is cancelled on unmount so a hold in flight can't tick a dead component.
-  assert.match(logoGestureSrc, /useEffect\(\(\) => \(\) => \{ stopRaf\(\) \}, \[stopRaf\]\)/)
+  // The rAF is cancelled on unmount so a hold in flight can't tick a dead component,
+  // and the click guard and its document-level release observer go with it.
+  assert.match(logoGestureSrc, /useEffect\(\(\) => \(\) => \{\s*stopRaf\(\); clearClickSuppression\(\); stopOwnerReleaseObserver\(\)\s*\}, \[stopRaf, clearClickSuppression, stopOwnerReleaseObserver\]\)/)
 })
 
 test('ShellBrand shows the Staging badge only on the staging launcher side', () => {
@@ -591,7 +622,8 @@ test('the logo mark IS the indicator (CHARGE): compress on hold + spring/snap + 
   assert.match(logoRule, /transition:\s*rotate 300ms cubic-bezier/)
   // The 180° twist is a var flip in builder mode (not a transform override).
   assert.match(shellCss, /\.shell__brand--builder \.shell__logo\s*\{[\s\S]*?--logo-twist:\s*180deg/)
-  assert.match(shellCss, /\.shell__brand--builder \.shell__wordmark\s*\{[\s\S]*?color:\s*var\(--accent\)/)
+  // The wordmark stays in the text colour; the flame carries the builder accent.
+  assert.match(shellCss, /\.shell__brand--builder \.shell__wordmark\s*\{[^}]*?color:\s*var\(--text\)/)
   // INSTANT flip (empty tree) completion keeps the immediate ignite/snap (0.84→1);
   // an ANIMATED beat emits is-beat-held instead (round 4 item 1). Polish item 5's
   // same-beat timing survives (280ms ignite, not 480ms).
@@ -615,12 +647,11 @@ test('the logo mark IS the indicator (CHARGE): compress on hold + spring/snap + 
   assert.match(shellCss, /\.shell__bar\[data-mode-phase="entering"\] \.shell__wordmark \{ transition-duration: 220ms; \}/)
   assert.match(shellCss, /\.shell__bar\[data-mode-phase="exiting"\] \.shell__wordmark \{ transition-duration: 140ms; \}/)
   assert.match(shell, /<header[\s\S]*?className="shell__bar"[\s\S]*?style=\{brandBeatStyle \|\| undefined\}[\s\S]*?data-mode-phase=\{modeView\.active\?\.phase \|\| undefined\}/)
-  // Builder mode gets a faint static halo shared by the logo and wordmark.
-  // Both shadows live on the existing leaves and have no animation/transition.
+  // Builder mode: the mark carries the flame (below) instead of a drop-shadow;
+  // the wordmark keeps its faint static glow. Neither leaf animates itself.
   const builderLogo = shellCss.match(/\.shell__brand--builder \.shell__logo\s*\{[\s\S]*?\}/)?.[0] || ''
   const builderWordmark = shellCss.match(/\.shell__brand--builder \.shell__wordmark\s*\{[\s\S]*?\}/)?.[0] || ''
-  assert.match(builderLogo, /filter:\s*drop-shadow\(/)
-  assert.match(builderLogo, /var\(--accent\) 26%/)
+  assert.doesNotMatch(builderLogo, /filter:/)
   assert.match(builderWordmark, /text-shadow:/)
   assert.match(builderWordmark, /var\(--accent\) 30%/)
   assert.doesNotMatch(`${builderLogo}\n${builderWordmark}`, /animation:|transition:/)
@@ -675,11 +706,26 @@ test('logo pointer provenance EXPIRES so a keyboard context menu reaches the nat
   assert.match(shellBrand, /logoGesture\.onKeyDown\(\)/)
 })
 
-test('the Builder brand indicator is static and has no perpetual frame loop', () => {
+test('the Builder flame is compositor-only and has no perpetual frame loop', () => {
+  // The old living halo wrote CSS vars from a rAF loop every frame, competing
+  // with chat scrolling. The flame (owner choice 2026-11-28, "Silk Wick") is
+  // pure CSS: no JS loop, no per-frame var writes, and its keyframes animate
+  // only transform and opacity so the compositor runs them off the main thread.
   assert.doesNotMatch(shellBrand, /useLivingHalo|haloRef|logo-halo|requestAnimationFrame/)
   assert.doesNotMatch(shell, /haloActive=/)
   assert.doesNotMatch(shellCss, /shell__logo-halo|@keyframes [^{]*halo/)
-  assert.match(shellCss, /\.shell__brand--builder \.shell__logo\s*\{[\s\S]*?filter:\s*drop-shadow/)
+  // Mounted only in builder mode.
+  assert.match(shellBrand, /\{builderModeActive && \(\s*<span className="shell__flame" aria-hidden="true">/)
+  const flameKeyframes = shellCss.match(/@keyframes shell-flame-[\w-]+\s*\{[\s\S]*?\n\}/g) || []
+  assert.ok(flameKeyframes.length >= 5)
+  for (const block of flameKeyframes) {
+    const props = [...block.matchAll(/([a-z-]+)\s*:/g)].map(m => m[1])
+    for (const prop of props) assert.ok(['transform', 'opacity'].includes(prop), `${prop} in ${block.slice(0, 40)}`)
+  }
+  assert.doesNotMatch(shellCss.match(/\.shell__flame[\s\S]*?@keyframes shell-flame-kindle/)?.[0] || '', /filter:|blur\(/)
+  // Reduced motion keeps a still flame.
+  // !important: the pulse :not() guards and per-tongue nth-child rules outrank it.
+  assert.match(shellCss, /prefers-reduced-motion[\s\S]*?\.shell__brand \.shell__logo,\s*\.shell__brand \.shell__wordmark,\s*\.shell__flame,\s*\.shell__flame::before,\s*\.shell__flame-tongue \{ animation: none !important; \}/)
   assert.match(shellCss, /\.shell__brand--builder \.shell__wordmark\s*\{[\s\S]*?text-shadow:/)
 })
 
