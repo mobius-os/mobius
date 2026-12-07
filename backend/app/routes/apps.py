@@ -31,7 +31,8 @@ from app import chat_writer
 from app import (
   activity, app_activity, app_apply, app_badge, app_capability_acceptance,
   app_cron, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
-  git_transfers, icon_cache, models, pending_update, project_git, providers, schemas,
+  git_transfers, icon_cache, models, pending_update, private_shares, project_git,
+  providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
 )
 from app.manifest_identity import (
@@ -1629,7 +1630,9 @@ async def update_check(
   installed_contract = app.capability_contract
   installed_source_identity = app.source_identity
 
-  def _unknown(rejection: dict | None = None) -> schemas.UpdateCheckOut:
+  def _unknown(
+    rejection: dict | None = None, *, source_access: str | None = None,
+  ) -> schemas.UpdateCheckOut:
     # Null is "we can't verify the source" — NOT an error. Do not manufacture
     # an update from a mutable version label. Shared by every precondition miss
     # and fetch failure; a candidate install would refuse says why.
@@ -1640,6 +1643,7 @@ async def update_check(
       installed_source_revision=installed_source_revision,
       checked_at=checked_at,
       candidate_rejected=rejection,
+      source_access=source_access,
     )
 
   if not installed_manifest_url:
@@ -1697,6 +1701,14 @@ async def update_check(
     commit = await _discover_update_commit(repo, fetch_manifest_url)
   except git_transfers.OriginMismatch:
     return _unknown(dict(_REPOSITORY_MOVED))
+  except app_git.GitTransferFailed as exc:
+    # GitHub refusing a privately shared app's source means the sharer took
+    # the owner's access away, not that the network failed.
+    shared = exc.access_denied and await asyncio.to_thread(
+      private_shares.received_for_source,
+      installed_manifest_url, installed_source_identity,
+    )
+    return _unknown(source_access="removed" if shared else None)
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
     return _unknown()
   # This lock is the response's linearization point. A concurrent install

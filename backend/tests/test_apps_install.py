@@ -2234,7 +2234,7 @@ async def test_package_download_encodes_literal_declared_names(monkeypatch):
   """Declared names are literal paths; HTTP installs must request them encoded."""
   requested = []
 
-  async def fake_get(_client, url, _max_bytes, _hops=0):
+  async def fake_get(_client, url, _max_bytes, **_kwargs):
     requested.append(url)
     return b"x"
 

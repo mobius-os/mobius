@@ -55,6 +55,7 @@ from app import (
   applied_app_runtime,
   drawer_pins,
   fs_locks,
+  github_auth,
   icon_assets,
   managed_paths,
   models,
@@ -692,6 +693,30 @@ def _redirect_target(url: str, r: httpx.Response) -> str | None:
   return None
 
 
+def _github_authorization(url: str) -> dict[str, str]:
+  """The owner's GitHub sign-in for one request to GitHub itself, else nothing.
+
+  Only https to ``_GITHUB_HOSTS`` on the default port, with no credentials in
+  the URL, carries the connected account's token, so installs and update
+  checks can read private repositories the owner was given access to.
+  """
+  parsed = urlparse(url)
+  try:
+    port = parsed.port
+  except ValueError:
+    return {}
+  if (
+    parsed.scheme != "https"
+    or parsed.hostname not in _GITHUB_HOSTS
+    or port not in (None, 443)
+    or parsed.username is not None
+    or parsed.password is not None
+  ):
+    return {}
+  token = github_auth.get_token()
+  return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 @asynccontextmanager
 async def _validated_response(
   client: httpx.AsyncClient,
@@ -699,6 +724,8 @@ async def _validated_response(
   method: str = "GET",
   headers: Mapping[str, str] | None = None,
   _hops: int = 0,
+  *,
+  github_sign_in: bool = False,
 ) -> AsyncIterator[httpx.Response]:
   """Open one request with SSRF validation + manual redirect handling.
 
@@ -711,6 +738,14 @@ async def _validated_response(
   `follow_redirects` is False on the client; we walk the chain ourselves with a
   hop count cap, resolving each Location against the original (hostname) URL.
   Yields the final response with its body still unread.
+
+  With `github_sign_in`, hops to GitHub carry the owner's token
+  (`_github_authorization`) until the chain first leaves GitHub; no later hop
+  is signed in, even one that returns. A token GitHub refuses (401) is retried
+  once anonymously, so a revoked connection never breaks reading public apps.
+  Only app installs and updates sign in, so an app shared privately with the
+  owner installs; other readers (skills, catalogs) stay anonymous, so they
+  never gain the owner's private repositories without the GitHub grant.
   """
   if _hops > _MAX_REDIRECTS:
     raise HTTPException(
@@ -718,42 +753,56 @@ async def _validated_response(
     )
   # getaddrinfo blocks; resolve off the event loop.
   pinned_url, host_header, sni_host = await asyncio.to_thread(_validate_url_safe, url)
+  authorization = _github_authorization(url) if github_sign_in else {}
   next_url = None
+  refused_token = False
   try:
     async with client.stream(
       method, pinned_url,
-      headers={**(headers or {}), "Host": host_header},
+      headers={**(headers or {}), **authorization, "Host": host_header},
       # httpcore/anyio expect a hostname string here. Passing bytes worked with
       # older httpx but now reaches idna2008_resolve(), which calls `.encode()`
       # and crashes every real HTTPS install/update before the request is sent.
       extensions={"sni_hostname": sni_host},
     ) as r:
-      next_url = _redirect_target(url, r)
-      if next_url is None:
-        yield r
+      refused_token = bool(authorization) and r.status_code == 401
+      if not refused_token:
+        next_url = _redirect_target(url, r)
+        if next_url is None:
+          yield r
   except httpx.TimeoutException:
     raise HTTPException(504, f"Timeout fetching {url}")
   except httpx.RequestError as exc:
     raise HTTPException(502, f"Failed to fetch {url}: {exc}")
+  if refused_token:
+    async with _validated_response(client, url, method, headers, _hops) as r:
+      yield r
+    return
   if next_url is None:
     return
   # Follow outside the stream context so the previous connection is
   # already released by the time we open the next one.
   async with _validated_response(
     client, next_url, method, headers, _hops + 1,
+    github_sign_in=bool(authorization),
   ) as r:
     yield r
 
 
-async def _http_get(client: httpx.AsyncClient, url: str, max_bytes: int) -> bytes:
-  """GETs a URL through `_validated_response`.
+async def _http_get(
+  client: httpx.AsyncClient, url: str, max_bytes: int,
+  *, github_sign_in: bool = False,
+) -> bytes:
+  """GETs a URL through `_validated_response` (see it for `github_sign_in`).
 
   Reads the body as a stream and aborts as soon as the running byte
   total crosses `max_bytes` — `r.content` would buffer the full
   response before the cap fires, so a hostile upstream could force
   us to allocate `max_bytes` × N pending requests in memory.
   """
-  async with _validated_response(client, url) as r:
+  async with _validated_response(
+    client, url, github_sign_in=github_sign_in,
+  ) as r:
     chunks: list[bytes] = []
     total = 0
     async for chunk in r.aiter_bytes():
@@ -786,7 +835,7 @@ async def _remote_file_size(client: httpx.AsyncClient, url: str) -> int | None:
     return cached[1]
   try:
     async with _validated_response(
-      client, url, "HEAD", {"Accept-Encoding": "identity"},
+      client, url, "HEAD", {"Accept-Encoding": "identity"}, github_sign_in=True,
     ) as r:
       length = r.headers.get("Content-Length", "")
       encoding = r.headers.get("Content-Encoding", "identity")
@@ -859,6 +908,7 @@ class _PackageDownload:
         # Declared names are literal paths; encode them (e.g. `%`, spaces).
         data = await _http_get(
           self._client, self._raw_base + quote(rel), remaining,
+          github_sign_in=True,
         )
       except HTTPException as exc:
         if exc.status_code != 413:
@@ -906,7 +956,7 @@ async def _fetch_github_repository(
   """Return GitHub's numeric id and canonical owner/name for one repository."""
   api_url = f"https://api.github.com/repos/{owner}/{repo}"
   try:
-    raw = await _http_get(client, api_url, 256 * 1024)
+    raw = await _http_get(client, api_url, 256 * 1024, github_sign_in=True)
     metadata = json.loads(raw)
   except (json.JSONDecodeError, UnicodeDecodeError) as exc:
     raise HTTPException(502, "GitHub returned invalid repository metadata.") from exc
@@ -940,7 +990,10 @@ def _wait_label(seconds: int) -> str:
   return f"about {minutes} minute{'s' if minutes != 1 else ''}"
 
 
-_GITHUB_RATE_LIMIT_HOSTS = frozenset((
+# GitHub's own hosts: the only ones whose 403 can be a rate limit, and the only
+# ones a request is signed in to as the owner (`_github_authorization`).
+# `app_git` signs Git transfers in for github.com alone.
+_GITHUB_HOSTS = frozenset((
   "github.com", "api.github.com", "raw.githubusercontent.com",
 ))
 
@@ -965,7 +1018,7 @@ def _is_rate_limited(url: str, status_code: int, headers) -> bool:
   """
   return status_code == 429 or (
     status_code == 403
-    and urlparse(url).hostname in _GITHUB_RATE_LIMIT_HOSTS
+    and urlparse(url).hostname in _GITHUB_HOSTS
     and (
       _header(headers, "x-ratelimit-remaining") == "0"
       or _header(headers, "retry-after") is not None
@@ -995,7 +1048,7 @@ def _rate_limit_wait_seconds(headers) -> int | None:
 def _rate_limit_error(url: str, headers) -> HTTPException:
   """The 429 for a rate-limited fetch, carrying the wait as Retry-After."""
   host = urlparse(url).hostname or "upstream"
-  service = "GitHub" if host in _GITHUB_RATE_LIMIT_HOSTS else host
+  service = "GitHub" if host in _GITHUB_HOSTS else host
   detail = f"{service} rate-limited this app request."
   wait = _rate_limit_wait_seconds(headers)
   if wait is None:
@@ -1733,7 +1786,9 @@ async def _fetch_and_validate_manifest(
   requested_url = manifest_url
   if manifest_url is not None:
     manifest_url = requested_manifest_source(manifest_url)[0]
-    raw = await _http_get(cli, manifest_url, _MANIFEST_MAX_BYTES)
+    raw = await _http_get(
+      cli, manifest_url, _MANIFEST_MAX_BYTES, github_sign_in=True,
+    )
     try:
       loaded = json.loads(raw)
     except json.JSONDecodeError as exc:

@@ -60,6 +60,7 @@ app with no source_dir has no `.git`.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -76,6 +77,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Callable, Iterable, Iterator
+from urllib.parse import urlsplit
 
 from app import managed_paths
 
@@ -130,11 +132,18 @@ class GitTransferFailed(RuntimeError):
   ``transient`` says whether the same transfer may later succeed unchanged: a
   timeout or a dropped connection may, a missing ref or repository, refused
   credentials, a name that does not exist or a full disk will not.
+
+  ``access_denied`` says the host refused this repository to the caller
+  (not found, forbidden, or credentials refused), which for a private source
+  means its access was removed rather than that the network failed.
   """
 
-  def __init__(self, message: str, *, transient: bool = True) -> None:
+  def __init__(
+    self, message: str, *, transient: bool = True, access_denied: bool = False,
+  ) -> None:
     super().__init__(message)
     self.transient = transient
+    self.access_denied = access_denied
 
 
 class GitTransferTimeout(GitTransferFailed):
@@ -2903,6 +2912,76 @@ def _transient_fetch_error(stderr: str) -> bool:
   return answers[0] if answers else True
 
 
+# The host refused this repository to the caller: GitHub answers a private
+# repository the account cannot read as not found, never as forbidden.
+_ACCESS_DENIED_FETCH_ERROR = re.compile(
+  r"repository\b.*\bnot found|returned error: 40[134]\b"
+  r"|authentication failed|could not read (?:username|password)",
+  re.IGNORECASE,
+)
+# A signed-in transfer that needs the old anonymous one instead: GitHub refused
+# the token itself, or answered with a redirect, which a signed-in transfer
+# never follows (see ``_github_transfer_config``). With credential helpers and
+# prompts disabled, Git reports a refused token as unable to read a username.
+_SIGNED_IN_RETRY_ERROR = re.compile(
+  r"returned error: (?:30[1278]|401)\b|authentication failed"
+  r"|could not read (?:username|password)"
+  r"|invalid username or (?:password|token)|unable to update url base from redirection",
+  re.IGNORECASE,
+)
+_GITHUB_GIT_HOST = "github.com"
+
+
+def _github_transfer_config(url: str) -> dict[str, str]:
+  """Command-scope Git config signing one transfer from github.com in, or {}.
+
+  Only an https github.com URL without credentials gets the owner's GitHub
+  token, so an install or update can read a private repository the owner was
+  given access to. The token travels in the environment only: never in argv
+  (visible to every process), never through a credential helper, and never
+  in the repository's config, so a staged clone adopted as the app's checkout
+  keeps no credential. Configured helpers are emptied so the header is the
+  one credential, and redirects are not followed, because Git would keep
+  sending the header to wherever a redirect pointed its later requests.
+  """
+  parsed = urlsplit(url)
+  try:
+    port = parsed.port
+  except ValueError:
+    return {}
+  if (
+    parsed.scheme != "https"
+    or parsed.hostname != _GITHUB_GIT_HOST
+    or port not in (None, 443)
+    or parsed.username is not None
+    or parsed.password is not None
+  ):
+    return {}
+  # Imported here, not at module level: this module is part of the baked boot
+  # transaction's import closure (``platform_activation``), which never
+  # transfers app source.
+  from app import github_auth
+
+  token = github_auth.get_token()
+  if not token:
+    return {}
+  credential = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+  config = (
+    ("credential.helper", ""),
+    ("http.followRedirects", "false"),
+    (f"http.https://{_GITHUB_GIT_HOST}/.extraheader", f"Authorization: Basic {credential}"),
+  )
+  try:
+    first = max(0, int(os.environ.get("GIT_CONFIG_COUNT") or 0))
+  except ValueError:
+    first = 0
+  env = {"GIT_CONFIG_COUNT": str(first + len(config))}
+  for offset, (key, value) in enumerate(config):
+    env[f"GIT_CONFIG_KEY_{first + offset}"] = key
+    env[f"GIT_CONFIG_VALUE_{first + offset}"] = value
+  return env
+
+
 def _transfer(
   stage: Path, url: str, ref: str, *, unshallow: bool,
 ) -> tuple[str, str | None]:
@@ -2929,19 +3008,31 @@ def _transfer(
     [immutable] if immutable
     else [f"refs/heads/{requested}", f"refs/tags/{requested}"]
   )
+  signed_in = _github_transfer_config(url)
+
+  def fetch(source: str, sign_in: dict[str, str]) -> None:
+    _run(
+      stage, *_NO_AUTO_GC,
+      "-c", f"http.lowSpeedLimit={_GIT_LOW_SPEED_LIMIT}",
+      "-c", f"http.lowSpeedTime={_GIT_LOW_SPEED_TIME}",
+      "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+      *(["--unshallow"] if unshallow else []),
+      "--end-of-options", url, f"+{source}:{FETCHED_REF}",
+      # The tag fallback and the failure's classification read Git's
+      # untranslated error text.
+      timeout=_GIT_TRANSFER_TIMEOUT, env={"LC_ALL": "C", **sign_in},
+    )
+
   for source in sources:
     try:
-      _run(
-        stage, *_NO_AUTO_GC,
-        "-c", f"http.lowSpeedLimit={_GIT_LOW_SPEED_LIMIT}",
-        "-c", f"http.lowSpeedTime={_GIT_LOW_SPEED_TIME}",
-        "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-        *(["--unshallow"] if unshallow else []),
-        "--end-of-options", url, f"+{source}:{FETCHED_REF}",
-        # The tag fallback and the failure's classification read Git's
-        # untranslated error text.
-        timeout=_GIT_TRANSFER_TIMEOUT, env={"LC_ALL": "C"},
-      )
+      try:
+        fetch(source, signed_in)
+      except subprocess.CalledProcessError as exc:
+        # A refused token or a moved repository must not break reading a
+        # public app: retry the way the transfer ran before it signed in.
+        if not signed_in or not _SIGNED_IN_RETRY_ERROR.search(exc.stderr or ""):
+          raise
+        fetch(source, {})
       break
     except subprocess.TimeoutExpired as exc:
       raise GitTransferTimeout(
@@ -2953,6 +3044,7 @@ def _transfer(
         raise GitTransferFailed(
           lines[-1] if lines else f"git exited with status {exc.returncode}",
           transient=_transient_fetch_error(exc.stderr or ""),
+          access_denied=bool(_ACCESS_DENIED_FETCH_ERROR.search(exc.stderr or "")),
         ) from exc
   fetched = _resolve_commit(stage, FETCHED_REF)
   if fetched is None:
