@@ -835,3 +835,54 @@ def test_a_colour_outside_the_plain_root_is_never_a_default(tmp_path):
     # No snapshot is written when nothing changed.
     assert list((tmp_path / "shared").glob("theme.css.bak-*")) == [], css
     path.unlink()
+
+
+def test_the_migration_edits_only_the_value_token_and_keeps_every_other_byte(tmp_path):
+  """Regression: the rewrite must touch only the declaration's hex value
+  token, read from the parser, not a raw regex over the declaration's source.
+
+  The old regex rewrote the FIRST `--name: #hex;` it matched inside the
+  declaration span -- an example colour written in a comment -- and its
+  `;`/`}` lookahead skipped a rule's final declaration when it carried no
+  trailing semicolon. Both are byte-exact here: the comment's example colour
+  survives untouched while the real value moves, and the unterminated final
+  declaration still migrates.
+  """
+  from app.theme import migrate_retired_default_palette
+
+  # A comment before the real value holds a full `--bg: #hex;` example.
+  commented = (":root {\n"
+               "  --bg: /* default was --bg: #ffffff; */ #0d0d0d;\n"
+               "  --surface: #171717;\n  --surface-2: #212121;\n}\n")
+  path = _write_theme(tmp_path, commented)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  assert path.read_text(encoding="utf-8") == commented.replace(
+    "#0d0d0d;", "#000000;")  # the comment's #ffffff is preserved verbatim
+
+  # The dark-text set as the rule's last declaration, with no trailing `;`.
+  no_semi = (":root {\n  --bg: #000000;\n  --surface: #171717;\n"
+             "  --surface-2: #212121;\n  --text: #ececec\n}\n")
+  path = _write_theme(tmp_path, no_semi)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  assert path.read_text(encoding="utf-8") == no_semi.replace(
+    "#ececec", "#f5f5f5")
+
+
+def test_the_migration_preserves_crlf_line_endings_byte_for_byte(tmp_path):
+  """Regression: reading theme.css must not normalise newlines. A Windows
+  owner's CRLF file would otherwise be read with universal-newline
+  translation and rewritten LF-only, changing every line ending the migration
+  never meant to touch. Compared on raw bytes."""
+  from app.theme import migrate_retired_default_palette
+
+  shared = tmp_path / "shared"
+  shared.mkdir(exist_ok=True)
+  path = shared / "theme.css"
+  crlf = (":root {\r\n  --bg: #0d0d0d;\r\n  --surface: #171717;\r\n"
+          "  --surface-2: #212121;\r\n}\r\n")
+  path.write_bytes(crlf.encode("utf-8"))
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  assert path.read_bytes() == crlf.replace("#0d0d0d", "#000000").encode("utf-8")
+  # Exactly one newline style survives: no LF was introduced beside the CRLFs.
+  raw = path.read_bytes()
+  assert raw.count(b"\n") == raw.count(b"\r\n")

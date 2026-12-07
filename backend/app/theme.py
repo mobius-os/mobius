@@ -343,8 +343,23 @@ _RETIRED_PAGE_PALETTES = (
 )
 
 
-def _hex_declaration_re(name: str) -> re.Pattern:
-  return re.compile(rf"(?<![\w-]){re.escape(name)}(\s*:\s*)(#[0-9a-fA-F]{{3,8}})(?=\s*[;}}])")
+_HEX_VALUE_RE = re.compile(r"#[0-9a-fA-F]{3,8}")
+
+
+def _hex_value_span(css: str, node: "_CssNode") -> tuple[int, int] | None:
+  """The source span of the hex colour value of declaration `node`, located
+  from the lexer mask so a colon, `#` or hex sequence inside a comment,
+  string or url() is never matched, and so the span is found even when the
+  declaration is the rule's last and carries no trailing `;`. None when the
+  value is not a lone hex colour the mask can point at."""
+  _text, mask, _ok = _lex_theme_css(css[node.start:node.end])
+  colon = mask.find(":")
+  if colon < 0:
+    return None
+  m = _HEX_VALUE_RE.search(mask, colon + 1)
+  if m is None:
+    return None
+  return node.start + m.start(), node.start + m.end()
 
 
 def _apply_retired_palette(css: str, retired: dict[str, str], current: dict[str, str]) -> str:
@@ -374,29 +389,26 @@ def _apply_retired_palette(css: str, retired: dict[str, str], current: dict[str,
       for name, _value, decl_node in _custom_declarations(node.body):
         if name in retired:
           in_root.setdefault(name, (node, decl_node))
-  targets: dict[str, _CssNode] = {}
+  spans: dict[str, tuple[int, int]] = {}
   rule_ids: set[int] = set()
   for name, expected in retired.items():
     occurrence = in_root.get(name)
     decl = _declaration(occurrence[1]) if occurrence else None
+    span = _hex_value_span(css, occurrence[1]) if occurrence else None
     if (counts.get(name, 0) != 1 or occurrence is None or decl is None
+        or span is None
         or _normalized_color(decl[1]) != _normalized_color(expected)):
       return css
-    targets[name] = occurrence[1]
+    spans[name] = span
     rule_ids.add(id(occurrence[0]))
   if len(rule_ids) != 1:
     return css  # the defaults must live together in one plain :root rule
-  edits = []
-  for name, value in current.items():
-    node = targets[name]
-    rewritten = _hex_declaration_re(name).sub(
-        lambda m: f"{name}{m.group(1)}{value}", css[node.start:node.end], count=1)
-    edits.append((node.start, node.end, rewritten))
-  edits.sort()
+  edits = sorted((spans[name][0], spans[name][1], value)
+                 for name, value in current.items())
   out, prev = [], 0
-  for start, end, rewritten in edits:
+  for start, end, value in edits:
     out.append(css[prev:start])
-    out.append(rewritten)
+    out.append(value)
     prev = end
   out.append(css[prev:])
   return "".join(out)
@@ -423,7 +435,11 @@ def migrate_retired_default_palette(data_dir: str) -> bool:
   path = Path(data_dir) / "shared" / "theme.css"
   with THEME_CSS_LOCK:
     try:
-      content = path.read_text(encoding="utf-8")
+      # newline="" keeps CRLF (or lone CR) line endings intact: universal
+      # newline translation would rewrite every one to LF and the atomic
+      # write would then change bytes the owner never touched.
+      with open(path, encoding="utf-8", newline="") as f:
+        content = f.read()
     except OSError:
       return False
     migrated = content
