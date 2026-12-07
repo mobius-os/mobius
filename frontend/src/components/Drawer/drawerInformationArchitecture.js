@@ -193,6 +193,45 @@ export function reconcileStripOrder(previous, recentIds, promote, visibleCount) 
   return next
 }
 
+/**
+ * How many collapsed-strip tiles sit clear of the faded edge, given the row's
+ * available `width` and the rendered `tile`/`gap`/`fade` sizes.
+ *
+ * The fade only hides a tile when the row actually overflows: if every tile
+ * already fits the width there is nothing to scroll to, no fade is drawn, and
+ * all of them are visible. Subtracting the fade unconditionally (the previous
+ * behaviour) made a row whose tiles fit exactly report one fewer visible tile,
+ * so opening that last, fully visible icon reordered it to the front and
+ * persisted the move. Only an overflowing row loses the fade's width.
+ */
+export function visibleStripCount({ width, tile, gap, fade = 0, total }) {
+  const count = Number(total) || 0
+  if (count <= 0) return 0
+  if (tile <= 0) return count
+  // Whole tiles that fit the width: n tiles need n*tile + (n-1)*gap.
+  const fits = n => n * tile + Math.max(0, n - 1) * gap <= width
+  if (fits(count)) return count
+  const faded = Math.max(1, Math.floor((width - fade + gap) / (tile + gap)))
+  return Math.min(faded, count)
+}
+
+/**
+ * Whether a collapsed-row mouse drag session has gone stale on this move.
+ *
+ * A mouse pan captures the pointer only once it starts moving. Until then the
+ * button can lift anywhere off the row, and that release never reaches the
+ * row's own pointerup. A later buttonless move (a plain hover back over the
+ * row) would otherwise be read against the old press point and scroll the row
+ * with no button held. A move for a not-yet-moving mouse session that carries
+ * no primary button is exactly that stale case, so the caller drops it.
+ */
+export function mouseDragWentStale(drag, event) {
+  return !!drag
+    && !drag.moving
+    && event?.pointerType === 'mouse'
+    && (Number(event?.buttons) & 1) === 0
+}
+
 export function filterInstalledApps(apps = [], query = '') {
   const needle = String(query).trim().toLocaleLowerCase()
   if (!needle) return apps

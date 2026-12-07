@@ -70,6 +70,7 @@ async function setup(page, systemRoute) {
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
   await page.waitForFunction(
     () => !!document.querySelector('.shell'),
+    undefined,
     { timeout: 10000 },
   )
 }
@@ -147,6 +148,7 @@ test.describe('shell update — owner-controlled navigation', () => {
 
     await page.waitForFunction(
       () => Number(sessionStorage.getItem('__load_count') || '0') === 1,
+      undefined,
       { timeout: 10000 },
     )
     await expect(page.locator(

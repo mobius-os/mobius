@@ -383,8 +383,13 @@ test('a new turn leaves the old answer’s line to its own reply', () => {
   const messages = [ownerRow, row('a')]
   const settledEnd = footerOf(messages).end
   for (const options of [{}, { liveIndex: 1 }, { questionPending: true }, { questionPending: true, liveIndex: 1 }]) {
-    assert.equal(footerOf(messages, { turnStarting: true, settledEnd, runningRoot: 'next', ...options }).state, null,
+    const starting = { turnStarting: true, settledEnd, runningRoot: 'next', ...options }
+    assert.equal(footerOf(messages, { ...starting, thinkingShown: true }).state, null,
       'another run is starting: its Thinking takes the line’s place, even if the live surface briefly reselects the old reply')
+    // Before that row is drawn the line keeps its box, empty: dropping it
+    // first would shorten the chat and, at the bottom, move what is above.
+    assert.equal(footerOf(messages, starting).state, 'working',
+      'until the Thinking row is drawn, the line stays, so the swap happens in one frame')
   }
   // A hidden trigger continues the stretch, so the new reply holds its footer
   // and the earlier reply keeps none.
@@ -559,4 +564,22 @@ test('every action row reads time, then Copy, then Branch', () => {
     assert.ok(at('<time') >= 0 && at('<time') < at('aria-label="Copy message"')
       && at('aria-label="Copy message"') < at('aria-label="Branch in new chat"'), side)
   }
+})
+
+// The old request card was part of the message that asked, its footer below
+// it. The chat draws what it places after a reply (the block, an answered
+// block, the line one left) between the reply drawn without its footer and
+// that footer drawn apart.
+test('a reply’s footer can be drawn apart, after what the chat places in that message', () => {
+  const whole = renderReply([turn], { metaVisible: true })
+  const apart = renderReply([turn], { metaVisible: true, footerPart: 'apart' })
+  const only = renderReply([turn], { metaVisible: true, footerPart: 'only' })
+  assert.equal(metaRows(apart).length, 0, 'the reply itself without its footer')
+  assert.match(apart, /^<li class="chat__reply chat__reply--split"/)
+  assert.match(apart, /Nothing else is pending\./)
+  assert.match(only, /^<li class="chat__reply chat__reply--foot"><div class="chat__msg-meta/, 'the footer alone, as a reply row')
+  assert.doesNotMatch(only, /Nothing else is pending\./)
+  const meta = html => html.slice(html.indexOf('<div class="chat__msg-meta'), html.lastIndexOf('</li>'))
+  assert.equal(meta(only), meta(whole), 'the same footer')
+  assert.equal(renderReply([turn], { footer: null, footerPart: 'only' }), '', 'no footer: nothing drawn apart')
 })

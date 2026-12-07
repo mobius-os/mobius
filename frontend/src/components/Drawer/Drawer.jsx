@@ -36,7 +36,7 @@ import {
   drawerWidthFromPointerDelta,
   isGeneratedTouchClick,
   isHorizontalDrawerSwipe,
-  shouldRestoreDrawerFocus,
+  restoreDrawerFocus,
   shouldSuppressDrawerSwipeClick,
   shouldAutoRevealActiveChat,
   clearDrawerGestureStyles,
@@ -773,16 +773,12 @@ export default function Drawer({
       // Restore focus when the drawer closes so keyboard users land
       // back on the toggle that opened it (or whatever was focused). Do not
       // steal focus back from a destination that already accepted the handoff.
-      const shouldRestore = shouldRestoreDrawerFocus({
+      restoreDrawerFocus({
+        target: previousFocusRef.current,
         drawer: drawerRef.current,
         activeElement: document.activeElement,
         body: document.body,
       })
-      if (shouldRestore
-          && previousFocusRef.current
-          && typeof previousFocusRef.current.focus === 'function') {
-        previousFocusRef.current.focus()
-      }
       previousFocusRef.current = null
     }
   }, [open, persistent])
@@ -1189,7 +1185,7 @@ export default function Drawer({
 
               {pinnedItems.length > 0 && (
                 <section className="drawer__section" aria-labelledby="drawer-pinned-label">
-                  <h2 id="drawer-pinned-label" className="drawer__label">
+                  <h2 id="drawer-pinned-label" className="drawer__label drawer__label--section">
                     <Pin className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                     <span>Pinned</span>
                     <span className="drawer__section-count">{pinnedItems.length}</span>

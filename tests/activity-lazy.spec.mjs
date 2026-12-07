@@ -8,6 +8,7 @@
 import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -26,12 +27,7 @@ test('the first thinking event becomes interactive without moving the row', asyn
     route.fulfill({ status: 204, body: '' }))
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-      || document.querySelector('.chat__scroll')
-      || document.querySelector('.chat__form')),
-    { timeout: 10000 },
-  )
+  await waitForChatShell(page, { painted: false })
   const chat = await createTaggedChat(page, 'thinking-handoff')
   await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(chat.id)}`, {
     waitUntil: 'domcontentloaded',
@@ -93,12 +89,7 @@ test('the first thinking event becomes interactive without moving the row', asyn
 test('cold historical activity reveals once at its final height', async ({ page }) => {
   await page.setViewportSize({ width: 1180, height: 820 })
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-      || document.querySelector('.chat__scroll')
-      || document.querySelector('.chat__form')),
-    { timeout: 10000 },
-  )
+  await waitForChatShell(page, { painted: false })
   const chat = await createTaggedChat(page, 'atomic-activity-detail')
   const messages = [
     { role: 'user', content: 'Inspect this saved run.', ts: 1700000000000 },
@@ -248,12 +239,7 @@ test('a lone activity is direct and sources render as safe compact pills', async
   })
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-      || document.querySelector('.chat__scroll')
-      || document.querySelector('.chat__form')),
-    { timeout: 10000 },
-  )
+  await waitForChatShell(page, { painted: false })
   const chat = await createTaggedChat(page, 'direct-activity-sources')
   const blocks = [
     {
@@ -374,12 +360,7 @@ test('activity stays nested and lazy, aborts on close, and copies exact tool out
   })
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-      || document.querySelector('.chat__scroll')
-      || document.querySelector('.chat__form')),
-    { timeout: 10000 },
-  )
+  await waitForChatShell(page, { painted: false })
   const chat = await createTaggedChat(page, 'lazy-activity')
 
   const thinkingId = 'thinking-ui-contract'

@@ -1,9 +1,11 @@
 """Routes for agent message sending and SSE streaming."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
+import uuid
 from contextlib import nullcontext
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -40,12 +42,19 @@ from app.chat_writer import (
   cid_of,
   ensure_user_cid,
   get_writer,
+  PressRestartRequest,
   RestartCardActionConflict,
   ResolvePlatformRestartCard,
   RestartCardStateChanged,
 )
 from app.app_chat_scopes import ScopedStartRefused
 from app.continuations import has_runnable_pending
+from app.delegations import (
+  followup_locks,
+  followup_refusal,
+  helper_titles,
+  owner_message_for_helper,
+)
 from app.chat_steering import (
   has_live_steerable_turn,
   steer_into_active_turn,
@@ -63,6 +72,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.memory_observability import record_memory_checkpoint_once
 from app.goal_commands import goal_clear_requested
+from app import connector_confirmations
 from app.owner_input import publish_owner_input_changed
 from app.upload_lifecycle import attachment_names, is_draft, sweep_expired_uploads, upload_file
 from app.deps import (
@@ -197,8 +207,8 @@ async def _send_queue(
   })
 
 
-def _managing_delegation(db: Session, chat_id: str):
-  """The delegation (``id``, ``parent_chat_id``) that owns this chat, if any.
+def _managing_delegation(db: Session, chat_id: str) -> models.Delegation | None:
+  """The delegation that owns this chat, if any.
 
   Keep the send gate beside the route that enforces it. Delegation policy
   loading is intentionally a separate concern and may evolve independently;
@@ -206,9 +216,7 @@ def _managing_delegation(db: Session, chat_id: str):
   the request session. The chat detail reads the same row, so a helper's
   recovery card and its send refusal can never disagree about ownership.
   """
-  return db.query(
-    models.Delegation.id, models.Delegation.parent_chat_id,
-  ).filter(
+  return db.query(models.Delegation).filter(
     models.Delegation.child_chat_id == chat_id,
   ).limit(1).first()
 
@@ -222,8 +230,9 @@ def _delegation_manages_chat(db: Session, chat_id: str) -> str | None:
 def _owner_chat_above(db: Session, chat_id: str, parent_chat_id: str) -> str | None:
   """The nearest live chat above a helper that accepts owner messages.
 
-  A nested helper's parent is itself a helper chat and refuses owner sends
-  too, so walk the delegation rows up to the first chat no delegation owns.
+  A nested helper's parent is itself a helper chat, which only takes an
+  owner message its helper can admit, so walk the delegation rows up to the
+  first chat no delegation owns.
   A cycle or a deleted chat yields None: there is nowhere useful to link.
   """
   seen = {chat_id}
@@ -250,25 +259,155 @@ def helper_chat_ref(db: Session, chat_id: str) -> dict | None:
   if row is None:
     return None
   return {
+    "delegation": row,
     "delegation_id": row.id,
     "parent_chat_id": _owner_chat_above(db, chat_id, row.parent_chat_id),
   }
 
 
+# What the owner reads when a helper cannot take their message now. Any reason
+# but the helper's own state means its parent could not own a new result.
+_OWNER_HELPER_REFUSALS = {
+  "helper_stopped": "This helper was stopped. Ask its parent chat to start a new one.",
+  "helper_cannot_resume": "This helper can't continue. Ask its parent chat to start a new one.",
+  "helper_awaiting_parent": (
+    "This helper is waiting for its parent chat to answer a question. "
+    "Message it once that is answered, or stop it."
+  ),
+  "followup_owner_unavailable": (
+    "This helper's original work has ended, so a new result would have "
+    "nowhere to go. Ask its parent chat to start a new helper."
+  ),
+}
+
+
 def _delegation_managed_conflict(
-  db: Session, chat_id: str, parent_chat_id: str,
+  db: Session, chat_id: str, parent_chat_id: str, reason: str | None = None,
 ) -> HTTPException:
-  # A helper chat is messaged through its parent (message_agent), never
-  # directly, so the refusal names that route and, when it can, links the
-  # chat where the owner can actually write.
+  # Agents, apps and guests message a helper through its parent
+  # (message_agent), and the owner does too when the helper cannot take a
+  # direct message now (``reason``, from followup_refusal). The refusal names
+  # that route and, when it can, links the chat where the owner can write.
   detail = {
     "code": "delegation_managed",
     "message": "This is a helper's chat. Message it from its parent chat.",
   }
+  if reason is not None:
+    if reason not in _OWNER_HELPER_REFUSALS:
+      reason = "followup_owner_unavailable"
+    detail.update(reason=reason, message=_OWNER_HELPER_REFUSALS[reason])
   owner_chat_id = _owner_chat_above(db, chat_id, parent_chat_id)
   if owner_chat_id is not None:
     detail["parent_chat_id"] = owner_chat_id
   return HTTPException(status_code=409, detail=detail)
+
+
+def owner_may_message_helper(principal: Principal) -> bool:
+  """Only the installation owner's own browser input messages a helper directly.
+
+  Agent run tokens, delegated bearers, apps, chat embeds and shared-browser
+  guests keep the ``delegation_managed`` refusal: their messages reach a
+  helper through its parent (message_agent) or not at all.
+  """
+  return (
+    principal.scope == "owner" and principal.browser is None
+    and is_owner_input_principal(principal)
+  )
+
+
+def _core_helper_row(db: Session, chat_id: str) -> models.Delegation | None:
+  """The core helper whose chat this is; an app's helper stays the app's."""
+  return db.query(models.Delegation).filter(
+    models.Delegation.child_chat_id == chat_id,
+    models.Delegation.app_id.is_(None),
+    models.Delegation.source_work_id.is_(None),
+  ).first()
+
+
+async def send_owner_message_to_helper(
+  db: Session,
+  row: models.Delegation,
+  body: schemas.SendMessage,
+  principal: Principal,
+) -> JSONResponse:
+  """Deliver an owner message into a helper's own chat, then tell its parent.
+
+  The message is an ordinary owner send into the child chat: a running
+  helper takes it as a steer into its current turn or queues it for its next
+  turn, and a settled one starts a follow-up turn. This holds the Goal
+  owner's and the parent's transition locks (``followup_locks``); the send
+  takes the helper chat's own and judges the message under all three
+  (``_refuse_owner_helper_send``). A refused message saves nothing.
+  """
+  body._helper_owner_message = True
+  # The parent's note is keyed on the message's own identity, so a retried
+  # send never posts a second note.
+  body.cid = body.cid or f"owner-{uuid.uuid4().hex}"
+  note_send_id = "owner-" + hashlib.sha256(body.cid.encode("utf-8")).hexdigest()[:40]
+  child_chat_id, parent_chat_id = row.child_chat_id, row.parent_chat_id
+  async with followup_locks(db, row, helper=False):
+    response = await _send_message_impl(
+      body, child_chat_id, principal, db, restore_archived=False,
+    )
+    try:
+      status = json.loads(bytes(response.body)).get("status")
+    except (AttributeError, TypeError, ValueError):
+      status = None
+    if status in ("queued", "started"):
+      # The writer accepted a message that becomes a new helper run, so its
+      # result is the parent's to receive on its wake path, like
+      # message_agent's follow-up. A steer leaves the running turn's routing
+      # as it was. Nothing can run the message before this commits. A steer
+      # the turn accepted but ended before consuming becomes a new turn with
+      # the flag unchanged, so a parent that claimed the result inline is not
+      # woken for that turn.
+      db.rollback()
+      row.notify_parent_on_complete = True
+      db.commit()
+  # A force-steer or an empty Send moves rows the owner already sent, whose
+  # note went out when they were sent.
+  if (
+    status in ("queued", "steered", "started") and not body.force_steer
+    and body.continuation != "queue"
+  ):
+    from app.agent_coordination import note_owner_message_to_parent
+    try:
+      db.rollback()
+      note_owner_message_to_parent(
+        db,
+        owner_id=principal.owner.id,
+        helper_chat_id=child_chat_id,
+        parent_chat_id=parent_chat_id,
+        body=(
+          f"The owner messaged your helper {helper_titles(db, [row])[row.id]} "
+          f"(helper_id {row.id}) directly in its chat. Its result still "
+          f"returns to you. The owner wrote:\n\n{body.content}"
+        ),
+        send_id=note_send_id,
+      )
+    except Exception:
+      # Advisory: the helper already has the message, and its result still
+      # reaches the parent; only this heads-up is lost.
+      log.exception("owner helper note failed delegation_id=%s", row.id)
+  return response
+
+
+def _refuse_owner_helper_send(
+  db: Session, chat_id: str, parent_chat_id: str,
+) -> None:
+  """Raise the refusal for an owner message this helper cannot take now.
+
+  Runs inside ``_send_message_locked``: the helper chat's transition lock is
+  held, and ``send_owner_message_to_helper`` holds the Goal owner's and the
+  parent's, so a Stop or settle that landed while this send waited is judged
+  as it is now.
+  """
+  row = _core_helper_row(db, chat_id)
+  if row is None:
+    raise _delegation_managed_conflict(db, chat_id, parent_chat_id)
+  reason = followup_refusal(db, row, running_ok=True)
+  if reason is not None:
+    raise _delegation_managed_conflict(db, chat_id, row.parent_chat_id, reason)
 
 
 def _pending_question_open_conflict() -> HTTPException:
@@ -382,6 +521,8 @@ _KEEPALIVE_INTERVAL = 30  # seconds
 # identity, or a durable transcript boundary that tells the client to refresh.
 _SNAPSHOT_REPLAY_EVENT_TYPES = frozenset({
   "answers_applied",
+  # The whole current projection; the newest is the state.
+  "owner_requests_changed",
   "app_updated",
   "build_phase",
   # A complete current reading; the log keeps only the newest.
@@ -463,11 +604,14 @@ MAX_QUESTION_ATTACHMENTS = 20
 
 def _canonical_question_attachments(
   chat: models.Chat, attachments: list[dict] | None, card: dict | None = None,
+  *, request_ids: set[str] | None = None,
 ) -> list[dict] | None:
   """Resolve an answer's file references once, before either answer path writes.
 
   A file may name the saved card's `question` it answers, so the card shows it
-  under that answer; untagged files (older clients) stay card-level.
+  under that answer; untagged files (older clients) stay card-level. Answers
+  to open requests (``request_ids``) instead tag every file with the
+  `request_id` of one answer the submission carries.
   """
   if not attachments:
     return None
@@ -477,7 +621,9 @@ def _canonical_question_attachments(
       detail=f"Attach at most {MAX_QUESTION_ATTACHMENTS} files to one card.",
     )
   uploads = {entry.get("name"): entry for entry in (chat.uploads or [])}
-  asked = {q.get("question") for q in (card or {}).get("questions") or []}
+  tag = "question" if request_ids is None else "request_id"
+  asked = request_ids if request_ids is not None else {
+    q.get("question") for q in (card or {}).get("questions") or []}
   canonical: dict[tuple[str, str | None], dict] = {}
   for attachment in attachments:
     name = attachment.get("name") if isinstance(attachment, dict) else None
@@ -488,18 +634,20 @@ def _canonical_question_attachments(
         status_code=409,
         detail=f"{label} is no longer available. Remove it and attach it again.",
       )
-    question = attachment.get("question")
-    if question is not None and (not isinstance(question, str) or question not in asked):
+    question = attachment.get(tag)
+    if ((question is not None or request_ids is not None)
+        and (not isinstance(question, str) or question not in asked)):
       raise HTTPException(
         status_code=422,
-        detail=f"{label} is attached to a question this card does not ask.",
+        detail=f"{label} is attached to a question this card does not ask."
+        if request_ids is None else f"{label} is not attached to an answer this submission sends.",
       )
     # Same shape as composer attachments: the file is addressed by name.
     canonical.setdefault((name, question), {
       "name": name,
       "size": entry.get("size", 0),
       "mime_type": entry.get("mime_type", "application/octet-stream"),
-      **({"question": question} if question is not None else {}),
+      **({tag: question} if question is not None else {}),
     })
   return list(canonical.values())
 
@@ -912,6 +1060,13 @@ async def send_message(
   was_archived = bool(
     restore and get_active_chat_for_principal(db, chat_id, principal).archived_at
   )
+  if (
+    owner_may_message_helper(principal) and body.continuation != "manual"
+    and not (body.answers or body.selected_options)
+  ):
+    helper = _core_helper_row(db, chat_id)
+    if helper is not None:
+      return await send_owner_message_to_helper(db, helper, body, principal)
   try:
     return await _send_message_impl(body, chat_id, principal, db, restore)
   finally:
@@ -970,6 +1125,10 @@ async def _send_message_impl(
         status_code=410,
         detail="The question is no longer accepting answers.",
       )
+    if connector_confirmations.owner_only_card(exact_card):
+      # A connected service's held action or permission: only the owner may
+      # answer, so an agent can never approve its own call.
+      raise HTTPException(status_code=403, detail="Only the owner can answer this.")
     exact_retry = "answers" in exact_card or "selected_options" in exact_card
     if not exact_retry and not questions.accepts_saved_answer(
       chat, body.question_id,
@@ -1207,7 +1366,7 @@ async def _send_message_impl(
       },
     )
   managing_parent = _delegation_manages_chat(db, chat_id)
-  if managing_parent is not None:
+  if managing_parent is not None and not body._helper_owner_message:
     raise _delegation_managed_conflict(db, chat_id, managing_parent)
   # AskUserQuestion answer delivery. If a live SDK turn is blocked waiting for
   # the answer (held in `questions._pending[chat_id]`), persist through the
@@ -1567,7 +1726,7 @@ def _owner_model_use_send(principal: Principal, body: schemas.SendMessage) -> bo
   return (
     principal.scope == "owner" and principal.browser is None
     and is_owner_input_principal(principal)
-    and not body.hidden
+    and not body.hidden and not body._helper_owner_message
     and not body.answers and not body.selected_options
     and not body._scoped_start and not body.force_steer
     and body.continuation not in ("manual", "queue")
@@ -1591,7 +1750,9 @@ async def _send_message_locked(
 
   managing_parent = _delegation_manages_chat(db, chat_id)
   if managing_parent is not None:
-    raise _delegation_managed_conflict(db, chat_id, managing_parent)
+    if not body._helper_owner_message:
+      raise _delegation_managed_conflict(db, chat_id, managing_parent)
+    _refuse_owner_helper_send(db, chat_id, managing_parent)
 
   if body.continuation == "manual" and principal.app_id is not None:
     raise HTTPException(
@@ -1775,6 +1936,26 @@ async def _send_message_locked(
         user_msgs = [reserved]
         consume_cids = [reserved_cid] if reserved_cid is not None else []
         steer_content = reserved.get("content", "")
+      if body._helper_owner_message:
+        # The provider's copy puts the owner's words in the owner block.
+        steer_content = owner_message_for_helper(steer_content)
+      if is_owner_input_principal(principal) and not body.hidden:
+        # The owner wrote into a running turn while requests are open, as a new
+        # turn's start says too: the agent settles what the message answers, by
+        # key. The running context holds the requests it asked, so the keys are
+        # enough. Read now, so they are the ones this message lands beside; only
+        # the provider's copy is framed. The message is written instead of
+        # answering only when the writer found an open request shown to the
+        # owner as it accepted the message (`_past_request_card`); one recorded
+        # earlier in this turn has not been shown yet. A helper chat records no
+        # requests, so it never gets this list.
+        from app.owner_input_requests import build_open_requests_context
+        requests_text = build_open_requests_context(
+          db, chat_id, full=False,
+          owner_wrote_instead=any(row.get("_past_request_card") for row in user_msgs),
+        )
+        if requests_text:
+          steer_content = f"{requests_text}\n\n{steer_content}"
       if questions.is_waiting(chat_id):
         # A new-message steer awaits AppendPending above. A question can
         # register during that actor round-trip even though the entry gate was
@@ -2063,6 +2244,176 @@ async def _send_message_locked(
   )
 
 
+# ---- Answering the owner's requests -------------------------------------------
+
+def _request_changed(exc) -> HTTPException:
+  return HTTPException(status_code=409, detail={
+    "code": exc.code, "message": str(exc),
+    **({"request_ids": exc.request_ids} if hasattr(exc, "request_ids") else {}),
+  })
+
+
+def _owner_requests_now(db: Session, chat_id: str) -> list[dict]:
+  from app.owner_input_requests import owner_requests
+
+  db.expire_all()
+  chat = db.get(models.Chat, chat_id)
+  return owner_requests(db, chat) if chat is not None else []
+
+
+@router.post(
+  "/{chat_id}/input-requests/answers",
+  status_code=202,
+  dependencies=[Depends(reject_cross_site)],
+)
+async def answer_owner_requests(
+  body: schemas.OwnerRequestAnswers,
+  chat_id: str,
+  principal: Principal = Depends(get_chat_view_principal),
+  db: Session = Depends(get_db),
+):
+  """Answer some or all of the chat's open requests, by id and revision.
+
+  The answers and the one hidden continuation that carries them to the agent
+  commit together (`AppendPending.owner_answers`); the continuation starts a
+  turn now, or waits behind the running one. Refused whole, with nothing
+  written, when any item names a request no longer offered at that revision.
+  Any participant that can read the chat may answer a question; only the
+  owner settles an approval or a restart. A retry with the same ``cid`` is
+  acknowledged without a second answer.
+  """
+  require_chat_embed_operation(principal, "chat:send")
+  owner = is_owner_input_principal(principal)
+  restore = principal.scope == "owner" and owner
+  chat = get_active_chat_for_principal(db, chat_id, principal)
+  was_archived = bool(restore and chat.archived_at)
+  if body.attachments and not owner:
+    # As on a card: another participant answers, but attaches nothing.
+    raise HTTPException(status_code=409, detail={
+      "code": "answer_invalid", "message": "Only the owner attaches files to an answer.",
+    })
+  attachments = _canonical_question_attachments(
+    chat, body.attachments, request_ids={item.request_id for item in body.answers},
+  )
+  user_msg = {
+    "role": "user", "hidden": True, "kind": "continuation",
+    "continuation_reason": "question_answer",
+    "content": _content_with_uploads(chat, "", attachments),
+    "ts": int(time.time() * 1000),
+    **({"cid": body.cid} if body.cid else {}),
+    **({"attachments": attachments} if attachments else {}),
+  }
+  ensure_user_cid(user_msg)
+  from app.owner_input_requests import RequestError
+  try:
+    async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
+      running = is_chat_running(chat_id)
+      if not running and not await _model_available_for_queued_start(chat):
+        raise _model_selection_required_conflict()
+      if running:
+        # Answered while that run writes below the block: its record belongs
+        # where the block was then, not after the run's reply.
+        run = (db.query(models.ChatRun.id)
+               .filter(models.ChatRun.chat_id == chat_id, models.ChatRun.status == "running")
+               .order_by(models.ChatRun.started_at.desc()).first())
+        if run is not None:
+          user_msg["answered_during_run"] = run.id
+      try:
+        result = await await_ack(get_writer().submit(AppendPending(
+          chat_id=chat_id, run_token="", user_msg=user_msg, front=True,
+          owner_answers=[item.model_dump() for item in body.answers],
+          initiated_by_app_id=principal.app_id,
+          browser_grant_id=principal.browser_grant_id,
+          owner_input=owner, restore_archived=restore,
+        )))
+      except RequestError as exc:
+        raise _request_changed(exc) from exc
+      except Exception as exc:
+        raise _message_persist_unavailable(exc, chat_id=chat_id) from exc
+      started = None
+      if not result.get("duplicate") and not is_chat_running(chat_id):
+        try:
+          started = await start_queued_owner_continuation(chat_id, db)
+        except chat_queue.PendingAdmissionBlocksPromotion:
+          # Durable and queued; the blocking admission (a restart, a
+          # barrier) releases it as it would any queued message.
+          started = None
+  finally:
+    if was_archived:
+      db.rollback()
+      chat = get_active_chat_for_principal(db, chat_id, principal)
+      if chat.archived_at is None:
+        chat_archive.publish_archive_changed(chat)
+  from app.chat import publish_owner_requests_changed
+  publish_owner_requests_changed(chat_id)
+  return JSONResponse(status_code=202, content={
+    "status": "duplicate" if result.get("duplicate") else "started" if started else "queued",
+    "answer_turn": "none" if result.get("duplicate") else "new" if started else "queued",
+    "message": started or result["stored"],
+    "requests": _owner_requests_now(db, chat_id),
+    "block_run_id": db.get(models.Chat, chat_id).owner_block_run_id,
+    "requests_version": db.get(models.Chat, chat_id).owner_requests_version,
+  })
+
+
+@router.post(
+  "/{chat_id}/input-requests/{request_id}/restart",
+  status_code=202,
+  dependencies=[Depends(reject_cross_site)],
+)
+async def press_restart_request(
+  body: schemas.RestartRequestPress,
+  chat_id: str,
+  request_id: str,
+  principal: Principal = Depends(get_chat_view_principal),
+  db: Session = Depends(get_db),
+):
+  """Restart now on an open restart request, dispatched at most once.
+
+  Only the owner presses it. The writer approves the request's activation
+  wait and answers it in one commit and dispatches only on that commit; a
+  repeat finds the recorded press. It is not a message: no ordinary send
+  check (queueing, a running turn, model admission) guards anything it needs.
+  """
+  require_chat_embed_operation(principal, "chat:send")
+  if not is_owner_input_principal(principal):
+    raise HTTPException(403, detail="Only the owner can restart Möbius.")
+  chat = get_active_chat_for_principal(db, chat_id, principal)
+  async with chat_queue.get_transition_lock(chat_id), chat_queue.get_lock(chat_id):
+    try:
+      result = await await_ack(get_writer().submit(PressRestartRequest(
+        chat_id=chat_id, request_id=request_id, revision=body.revision,
+        restore_archived=principal.scope == "owner" and bool(chat.archived_at),
+      )))
+    except RestartCardStateChanged as exc:
+      raise HTTPException(status_code=409, detail={
+        "code": "request_changed", "message": "This restart is no longer offered.",
+        "request_ids": [request_id],
+      }) from exc
+    except RestartCardActionConflict as exc:
+      raise HTTPException(status_code=409, detail={
+        "code": "restart_unavailable", "message": str(exc),
+      }) from exc
+    except Exception as exc:
+      log.exception("Restart press failed chat_id=%s request_id=%s", chat_id, request_id)
+      raise HTTPException(
+        status_code=503, detail="Möbius could not save that Restart choice. Please try again.",
+      ) from exc
+  from app.chat import publish_owner_requests_changed
+  publish_owner_requests_changed(chat_id)
+  background = None
+  if result["dispatch"]:
+    async def execute_restart() -> None:
+      from app.restart_util import restart_this_worker
+      await restart_this_worker()
+    background = BackgroundTask(execute_restart)
+  return JSONResponse(status_code=202, content={
+    "status": result["status"], "requests": _owner_requests_now(db, chat_id),
+    "block_run_id": db.get(models.Chat, chat_id).owner_block_run_id,
+    "requests_version": db.get(models.Chat, chat_id).owner_requests_version,
+  }, background=background)
+
+
 @router.delete(
   "/{chat_id}/pending/{cid}",
   status_code=200,
@@ -2122,7 +2473,8 @@ async def update_pending_message(
   """Edits one queued (not-yet-started) user message in place, identified by
   its stable `cid`. Only the visible text changes; the actor's UpdatePending
   preserves the row's identity, ordering, attachments, and queue position.
-  Rewrites by an agent keep those facts but drop direct-owner authority.
+  Rewrites by an agent keep those facts but drop direct-owner authority; only
+  the owner may rewrite a row a Stop held or a browser guest's row (403).
 
   The request carries just the owner's text. The hidden session-file manifest
   is re-derived here through the same `_content_with_uploads` the send path
@@ -2156,9 +2508,19 @@ async def update_pending_message(
       run_token="",
       cid=cid,
       content=content,
+      # A guest's rewrite cannot run as the owner's input either.
+      owner_input=(
+        is_owner_input_principal(principal) and principal.browser is None
+      ),
+      browser_grant_id=principal.browser_grant_id,
     )
   )
   result = await await_ack(ack)
+  if result.get("refused"):
+    raise HTTPException(
+      status_code=403,
+      detail="Only the owner can edit a held queued message or another sender's.",
+    )
   return {
     "updated": result["updated"],
     "pending_messages": result["pending"],

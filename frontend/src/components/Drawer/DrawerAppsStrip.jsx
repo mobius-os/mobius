@@ -5,14 +5,17 @@ import AppIcon from '../AppIcon.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import { drawerNameMaxLength } from './drawerRename.js'
-import { appTileLabel, appTileMarker, reconcileStripOrder, wheelRowScrollDelta } from './drawerInformationArchitecture.js'
+import { appTileLabel, appTileMarker, mouseDragWentStale, reconcileStripOrder, visibleStripCount, wheelRowScrollDelta } from './drawerInformationArchitecture.js'
 import { PRESS_DRAG_HOLD_MS } from '../Shell/dragController.js'
+import { dpx } from '../../lib/desktopDensity.js'
 
 const STORAGE_KEY = 'mobius.drawer.appsExpanded'
 const ORDER_KEY = 'mobius.drawer.appsOrder'
 const TILE = 48
-// Fixed spacing between icons; it never stretches with the sidebar width.
-const GAP = 10
+// Fixed spacing between icons in the collapsed strip, and the minimum grid
+// gap when expanded. Mirrors the gap the collapsed row inherits in Drawer.css,
+// so the fit maths below agrees with what the row actually lays out.
+const GAP = 8
 // Widest an edge fade grows, in px.
 const EDGE_FADE = 40
 // A wheel glide closes about 63% of its remaining distance every this many ms.
@@ -39,6 +42,16 @@ function readExpanded() {
 // `data-drawer-key`; the drag key stays `app:<id>` so a drop opens the app.
 export function stripTileGestureKey(appId) {
   return `apps-strip:${appId}`
+}
+
+// Every way out of a row gesture must also retire its window release watch.
+// A vertical move abandons the gesture before its eventual pointerup arrives.
+export function endRowDragSession(dragRef, detachRelease, pointerId) {
+  const drag = dragRef.current
+  if (!drag || drag.id !== pointerId) return null
+  dragRef.current = null
+  detachRelease()
+  return drag
 }
 
 // One app icon. Touch press-and-hold, mouse drag into the workspace, and the
@@ -219,6 +232,26 @@ export default function DrawerAppsStrip({
   const wheelGlideRef = useRef(null)
   // The click that ends a mouse pan must not open the app under the pointer.
   const swallowClickRef = useRef(false)
+  // A pending mouse pan captures the pointer only once it actually moves, so
+  // until then a button lifted anywhere on the page — most often off the row —
+  // never reaches the row's own pointerup. These window listeners end such a
+  // session wherever the release lands, so a stale drag can never survive to
+  // scroll the row on the next buttonless hover. Torn down as the session ends.
+  const releaseWatchRef = useRef(null)
+  function detachRelease() {
+    releaseWatchRef.current?.()
+    releaseWatchRef.current = null
+  }
+  function watchRelease() {
+    if (releaseWatchRef.current || typeof window === 'undefined') return
+    const end = event => onRowPointerEnd(event)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+    releaseWatchRef.current = () => {
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+    }
+  }
   function stopGlide() {
     cancelAnimationFrame(glideRef.current)
     glideRef.current = 0
@@ -230,6 +263,7 @@ export default function DrawerAppsStrip({
     const row = rowRef.current
     if (!row) return
     stopGlide()
+    detachRelease()
     dragRef.current = {
       id: event.pointerId,
       x: event.clientX,
@@ -241,20 +275,28 @@ export default function DrawerAppsStrip({
       lastT: performance.now(),
       velocity: 0,
     }
+    if (event.pointerType === 'mouse') watchRelease()
   }
   function onRowPointerMove(event) {
     const drag = dragRef.current
     const row = rowRef.current
     if (!drag || !row || event.pointerId !== drag.id) return
+    // A buttonless mouse move on a not-yet-captured session means the button
+    // was released off the row before the pan began: drop the stale session
+    // rather than scroll the row when no primary button is down.
+    if (mouseDragWentStale(drag, event)) {
+      endRowDragSession(dragRef, detachRelease, event.pointerId)
+      return
+    }
     const dx = event.clientX - drag.x
     const dy = event.clientY - drag.y
     if (!drag.moving) {
       if (Math.abs(dx) < 6 || Math.abs(dx) < Math.abs(dy)) {
-        if (Math.abs(dy) > 10) dragRef.current = null
+        if (Math.abs(dy) > 10) endRowDragSession(dragRef, detachRelease, event.pointerId)
         return
       }
       if (event.pointerType !== 'mouse' && performance.now() - drag.downAt >= PRESS_DRAG_HOLD_MS) {
-        dragRef.current = null
+        endRowDragSession(dragRef, detachRelease, event.pointerId)
         return
       }
       drag.moving = true
@@ -270,10 +312,9 @@ export default function DrawerAppsStrip({
     row.scrollLeft = drag.left - dx
   }
   function onRowPointerEnd(event) {
-    const drag = dragRef.current
+    const drag = endRowDragSession(dragRef, detachRelease, event.pointerId)
     const row = rowRef.current
-    if (!drag || event.pointerId !== drag.id) return
-    dragRef.current = null
+    if (!drag) return
     if (!drag.moving || !row) return
     if (event.type === 'pointercancel') return
     // The lifted finger or released button must not also open the app under
@@ -293,7 +334,7 @@ export default function DrawerAppsStrip({
     }
     glideRef.current = requestAnimationFrame(step)
   }
-  useEffect(() => stopGlide, [])
+  useEffect(() => () => { stopGlide(); detachRelease() }, [])
 
   // A mouse wheel scrolls the collapsed row sideways while the row can still
   // move that way; at either end the wheel scrolls the sidebar as usual. A
@@ -396,19 +437,27 @@ export default function DrawerAppsStrip({
     const host = row?.parentElement
     if (!row || !host) return undefined
     const measure = () => {
-      // The row's 4px side padding is not room for a tile.
-      const width = host.clientWidth - 8
-      setPerRow(Math.max(2, Math.floor((width + GAP) / (TILE + GAP))))
-      // The collapsed row fills the sidebar and fades wherever its edge falls;
-      // icons clear of that fade count as visible.
-      setVisibleCount(Math.max(1, Math.floor((width - EDGE_FADE + GAP) / (TILE + GAP))))
+      // TILE, GAP and the 4px side padding mirror Drawer.css: read them as
+      // rendered (the whole-pixel desktop-density copy inside the dense shell),
+      // so the fit maths agrees with what the row actually lays out. The row's
+      // 4px side padding is not room for a tile.
+      const tile = dpx(TILE, { even: true })
+      const gap = dpx(GAP)
+      const pad = 2 * dpx(4)
+      const width = host.clientWidth - pad
+      setPerRow(Math.max(2, Math.floor((width + gap) / (tile + gap))))
+      // The collapsed row fills the sidebar and fades at an edge it can still
+      // scroll past; tiles clear of that fade count as visible. A row whose
+      // tiles already fit has no overflow and so no fade, so every tile is
+      // visible and opening one never reorders an icon that was in plain view.
+      setVisibleCount(visibleStripCount({ width, tile, gap, fade: dpx(EDGE_FADE), total: apps.length }))
       updateEdges()
     }
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(host)
     return () => observer.disconnect()
-  }, [hasApps, updateEdges])
+  }, [apps.length, updateEdges])
 
   // Any change to this card's height (expanding, the rename field, wrapping
   // to more grid rows on resize) moves the windowed Recents list below it, so

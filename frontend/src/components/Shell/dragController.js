@@ -21,7 +21,7 @@
 // measures that real rect rather than pretending every strip is inside a pane.
 
 import {
-  STRIP_H, PANE_GAP,
+  stripH, paneGap,
   canSplit as paneCanSplit, canRootSplit, projectLayout,
 } from './paneModel.js'
 import { tabKey } from './tabModel.js'
@@ -202,7 +202,7 @@ function paneStripRect(pane) {
     x: pane.rect.x,
     y: pane.rect.y,
     w: pane.rect.w,
-    h: STRIP_H,
+    h: stripH(),
   }
 }
 
@@ -226,8 +226,8 @@ export function edgeBands(rect, mode) {
 // the divider gap, matching the renderer's committed geometry closely enough
 // that the preview morphs into the real result.
 export function edgePreviewRect(rect, edge) {
-  const halfW = (rect.w - PANE_GAP) / 2
-  const halfH = (rect.h - PANE_GAP) / 2
+  const halfW = (rect.w - paneGap()) / 2
+  const halfH = (rect.h - paneGap()) / 2
   switch (edge) {
     case 'left': return { x: rect.x, y: rect.y, w: halfW, h: rect.h }
     case 'right': return { x: rect.x + rect.w - halfW, y: rect.y, w: halfW, h: rect.h }
@@ -497,7 +497,7 @@ export function buildScene(ws, projection, mode, contentRect, source, allowRootE
       paneId,
       rect,
       stripRect: measuredStrip?.rect || {
-        x: rect.x, y: rect.y, w: rect.w, h: STRIP_H,
+        x: rect.x, y: rect.y, w: rect.w, h: stripH(),
       },
       // The key of this pane's SOLE tab (else null): edgeZone suppresses a split
       // that would just rename a single-tab pane, including a drawer drag of the

@@ -1,13 +1,17 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { endRowDragSession } from '../../Drawer/DrawerAppsStrip.jsx'
 
 import {
   appTileLabel,
   appTileMarker,
   buildDrawerSections,
   findDrawerMenuItem,
+  mouseDragWentStale,
   nextPendingPinnedAt,
   projectPendingDrawerPins,
+  reconcileStripOrder,
+  visibleStripCount,
   wheelRowScrollDelta,
 } from '../../Drawer/drawerInformationArchitecture.js'
 
@@ -162,6 +166,79 @@ test('an Apps-row icon is announced with the status its dot shows', () => {
   assert.equal(appTileLabel('Notes', { fresh: true }), 'Notes, new')
   assert.equal(appTileLabel('Notes', { needsYou: true, building: true }), 'Notes, needs you, building')
   assert.equal(appTileLabel(''), 'App')
+})
+
+// The collapsed row only hides tiles behind its faded edge when it actually
+// overflows. A row whose tiles all fit has no fade, so every tile is visible
+// and opening the last one never reorders an icon that was in plain view.
+test('every tile that fits counts as visible, so a fitting row never reorders', () => {
+  // Five 48px tiles with four 8px gaps need 272px; 280px fits them exactly.
+  assert.equal(visibleStripCount({ width: 280, tile: 48, gap: 8, fade: 40, total: 5 }), 5)
+  // A hair under the exact fit still fits five (ceil of nothing left over).
+  assert.equal(visibleStripCount({ width: 272, tile: 48, gap: 8, fade: 40, total: 5 }), 5)
+  // Far wider than the apps need: all of them are visible, no phantom fade.
+  assert.equal(visibleStripCount({ width: 600, tile: 48, gap: 8, fade: 40, total: 3 }), 3)
+  const ids = ['a', 'b', 'c', 'd', 'e']
+  assert.deepEqual(reconcileStripOrder(ids, ids, 'e', 5), ids)
+})
+
+test('abandoning a vertical mouse gesture retires its outside-release watch', () => {
+  const drag = { id: 7, moving: false }
+  const dragRef = { current: drag }
+  let detached = 0
+  const detachRelease = () => { detached += 1 }
+
+  // The vertical-move path calls this same session end before pointerup.
+  assert.equal(endRowDragSession(dragRef, detachRelease, 7), drag)
+  assert.equal(dragRef.current, null)
+  assert.equal(detached, 1)
+  assert.equal(endRowDragSession(dragRef, detachRelease, 7), null,
+    'a later outside pointerup cannot leave or reattach a listener')
+  assert.equal(detached, 1)
+})
+
+test('an outside mouse release ends only its own pending gesture without turning a click into a pan', () => {
+  const drag = { id: 9, moving: false }
+  const dragRef = { current: drag }
+  let detached = 0
+  const detachRelease = () => { detached += 1 }
+
+  assert.equal(endRowDragSession(dragRef, detachRelease, 10), null,
+    'another pointer must not end the active mouse press')
+  assert.equal(dragRef.current, drag)
+  assert.equal(detached, 0)
+  assert.equal(endRowDragSession(dragRef, detachRelease, 9), drag)
+  assert.equal(drag.moving, false, 'a plain press/release remains a click')
+  assert.equal(dragRef.current, null)
+  assert.equal(detached, 1)
+})
+
+// When the row genuinely overflows, the faded edge hides the tiles it covers,
+// so only the ones clear of the fade count as visible.
+test('an overflowing row hides the tiles under its faded edge', () => {
+  // Six tiles need 328px but only 280px is available: it overflows. Clear of
+  // the 40px fade, floor((280-40+8)/56)=4 tiles are visible.
+  assert.equal(visibleStripCount({ width: 280, tile: 48, gap: 8, fade: 40, total: 6 }), 4)
+  // Even a tight overflow keeps at least one tile visible.
+  assert.equal(visibleStripCount({ width: 50, tile: 48, gap: 8, fade: 40, total: 3 }), 1)
+  // The visible count never exceeds the number of apps present.
+  assert.equal(visibleStripCount({ width: 280, tile: 48, gap: 8, fade: 40, total: 0 }), 0)
+})
+
+// A collapsed-row mouse pan captures the pointer only once it moves. If the
+// button lifts off the row first, a later buttonless hover must not be read as
+// a drag and scroll the row.
+test('a buttonless move on a pending mouse session is stale, a held one is not', () => {
+  const pending = { moving: false }
+  assert.equal(mouseDragWentStale(pending, { pointerType: 'mouse', buttons: 0 }), true)
+  assert.equal(mouseDragWentStale(pending, { pointerType: 'mouse', buttons: 1 }), false,
+    'primary button still held: a real pan')
+  assert.equal(mouseDragWentStale({ moving: true }, { pointerType: 'mouse', buttons: 0 }), false,
+    'already panning (pointer captured): the real pointerup ends it')
+  assert.equal(mouseDragWentStale(pending, { pointerType: 'touch', buttons: 0 }), false,
+    'touch never reports buttons and uses the native path')
+  assert.equal(mouseDragWentStale(null, { pointerType: 'mouse', buttons: 0 }), false,
+    'no session, nothing to drop')
 })
 
 // A plain mouse wheel scrolls the collapsed Apps row sideways, but never traps
