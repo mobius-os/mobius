@@ -6896,12 +6896,15 @@ class ChatWriterActor:
 
       # Only the transcript tail can be this run's terminal segment. A steer
       # gives the later reply a suffixed ID; looking up the bare run ID would
-      # instead find and patch its pre-steer reply. reverse_iter reads one row
-      # here, not the potentially multi-megabyte transcript.
-      tail = next(transcript_rows.reverse_iter(db, chat), None)
+      # instead find and patch its pre-steer reply. Read the tail by its seq
+      # (one bounded row), never an unbounded scan of the possibly
+      # multi-megabyte transcript.
+      tail_index = transcript_rows.count(db, chat) - 1
+      tail_message = (
+        transcript_rows.at(db, chat, tail_index) if tail_index >= 0 else None
+      )
       recovery_index = -1
-      if tail is not None:
-        tail_index, tail_message = tail
+      if isinstance(tail_message, dict):
         if (
           tail_message.get("role") == "assistant"
           and (tail_message.get("id") is None or
