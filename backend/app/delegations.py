@@ -48,6 +48,83 @@ _HELPER_ANSWER_RUN_PREFIX = "helper-answer-"
 REVIEW_REQUIRED_MARKER = "DELEGATION_WRITE_REVIEW_REQUIRED"
 
 
+def held_helper_may_start_fresh(
+  db: Session, chat: models.Chat, run_token: str | None,
+) -> bool:
+  """Whether a sessionless helper's history is only one turn held at admission.
+
+  The write-replay review gate exists because a helper with history but no
+  resumable session may already have changed state. A helper whose every
+  earlier turn was deferred at admission (for memory, storage or processes)
+  never reached a provider, so it did no work and its resource-park
+  continuation is its first real start. Proof is the run ledger, never
+  transcript text: every earlier run must be recorded as not admitted, and
+  every assistant row must belong to one of those runs. A row without a run
+  identity, or a run upgraded with unknown admission (NULL), counts as work.
+
+  The earlier runs must also be one logical turn (one root): the fresh
+  provider learns its task only from ``continuations.undelivered_input``,
+  which re-sends the input of that turn's own held attempts and stops at
+  another root's row. Held turns of several roots keep the review gate.
+
+  The current run must itself be the held turn's own resource-park
+  continuation, not an unrelated follow-up. A plain follow-up (an owner send
+  or a parent ``message_agent``) opens an ordinary run with no continuation
+  control, so it would reach a fresh provider carrying its own new input
+  instead of the helper's original task and constraints. Require durable
+  continuation identity from the run ledger: ``run_token`` must carry a
+  resource-park continuation control bound by ``supersedes_run_token`` to a
+  held run, and that continuation must actually re-deliver the original task
+  (``undelivered_input`` is non-empty). Identity comes from
+  ``ChatRun.continuation_json``, never transcript text, so a fabricated or
+  owner-typed row cannot forge it.
+  """
+  from app.chat_message_identity import assistant_message_run_id
+  from app.continuations import undelivered_input
+
+  # The current turn must be the held run's own durable resource-park
+  # continuation. Its identity is the writer-committed control, never a
+  # transcript row an unrelated follow-up could supply.
+  current = db.get(models.ChatRun, run_token) if run_token else None
+  control = current.continuation_json if current is not None else None
+  if not isinstance(control, dict):
+    return False
+  if control.get("reason") not in models.RESOURCE_PARK_REASONS:
+    return False
+  superseded_id = control.get("supersedes_run_token")
+  if not isinstance(superseded_id, str) or not superseded_id:
+    return False
+  superseded = db.get(models.ChatRun, superseded_id)
+  if (
+    superseded is None
+    or superseded.chat_id != chat.id
+    or superseded.provider_execution_admitted is not False
+  ):
+    return False
+  # The continuation must carry the helper's original task forward; otherwise
+  # the fresh provider would start without its assignment and constraints.
+  if not undelivered_input(db, chat, superseded):
+    return False
+
+  earlier = models.ChatRun.chat_id == chat.id
+  if run_token:
+    earlier = and_(earlier, models.ChatRun.id != run_token)
+  runs = db.query(
+    models.ChatRun.id, models.ChatRun.root_run_id,
+    models.ChatRun.provider_execution_admitted,
+  ).filter(earlier).all()
+  if any(admitted is not False for _id, _root, admitted in runs):
+    return False
+  if len({root or run_id for run_id, root, _admitted in runs}) > 1:
+    return False
+  held = {run_id for run_id, _root, _admitted in runs}
+  return all(
+    assistant_message_run_id(row.get("id")) in held
+    for row in transcript_rows.history(chat)
+    if row.get("role") == "assistant"
+  )
+
+
 @dataclass(frozen=True)
 class RunPolicy:
   """Immutable execution policy projected from a Delegation record."""
@@ -169,6 +246,104 @@ def helper_titles(db: Session, rows) -> dict[str, str]:
     row.id: helper_chat_title(chat_titles.get(row.child_chat_id), row.task_key)
     for row in rows
   }
+
+
+def uncounted_goal_helpers(db: Session, chat_id: str) -> list[dict]:
+  """Unowned helpers whose live work or unconsumed result matters to this chat."""
+  rows = db.query(models.Delegation).filter(
+    models.Delegation.parent_chat_id == chat_id,
+    models.Delegation.goal_id.is_(None),
+  ).order_by(models.Delegation.created_at.asc()).all()
+  unowned = []
+  for row in rows:
+    if (row.app_id is not None or row.source_work_id is not None
+        or row.scope != "write" or delegation_goal_id(db, row) is not None):
+      continue
+    status, run, _ = derived_status(db, row, load_result=False)
+    adoptable = (status in ACTIVE_DELEGATION_STATUSES | AWAITING_INPUT_DELEGATION_STATUSES
+                 and (run is not None or row.startup_prompt is not None))
+    unconsumed = (status in {"completed", "failed", "needs_review", "stopped", "cancelled"}
+                  and run is not None and row.delivered_run_id != run.id)
+    if adoptable or unconsumed:
+      unowned.append((row, status, adoptable))
+  titles = helper_titles(db, [row for row, _, _ in unowned])
+  return [{"name": row.task_key, "title": titles[row.id], "helper_id": row.id,
+           "status": status, "adoptable": adoptable}
+          for row, status, adoptable in unowned]
+
+
+def uncounted_goal_helper_notice(db: Session, chat_id: str) -> dict:
+  """Bound owner-facing projection; adoption validation still sees all rows."""
+  rows = uncounted_goal_helpers(db, chat_id)
+  return {"uncounted_helpers": rows[:5],
+          **({"uncounted_helpers_omitted": len(rows) - 5} if len(rows) > 5 else {})}
+
+
+def without_helper_adoptions(tasks: list) -> list:
+  """Task edits as the plan stores them: adoption is a command, not a field.
+
+  Only a coordinator's promote_goal or update_goal strips ``helper`` after
+  adopting; any other caller passes it on and the plan refuses it as unknown.
+  """
+  return [{key: value for key, value in task.items() if key != "helper"}
+          if isinstance(task, dict) else task for task in tasks]
+
+
+def adopt_goal_helpers(db: Session, chat_id: str, goal_id: str,
+                       tasks: list[dict]) -> None:
+  """Bind only explicitly named, live same-chat helpers to checklist tasks."""
+  from app.goal_plans import GoalPlanError
+  requested = []
+  for task in tasks:
+    if not isinstance(task, dict) or "helper" not in task:
+      continue
+    name = task["helper"]
+    if not isinstance(name, str) or not name.strip():
+      raise GoalPlanError(f"helper for {task['id']} must be a helper name or helper_id")
+    requested.append((task["id"], name.strip()))
+  if not requested:
+    return
+  if len({name for _, name in requested}) != len(requested):
+    raise GoalPlanError("A helper may be adopted by only one task")
+  live = {item["helper_id"] for item in uncounted_goal_helpers(db, chat_id)
+          if item["adoptable"]}
+  for task_id, name in requested:
+    by_id = db.get(models.Delegation, name)
+    matches = [by_id] if by_id is not None else db.query(models.Delegation).filter(
+      models.Delegation.parent_chat_id == chat_id,
+      models.Delegation.task_key == name,
+    ).all()
+    if not matches:
+      raise GoalPlanError(f"Helper {name} was not found")
+    if len(matches) != 1:
+      raise GoalPlanError(f"Helper {name} is ambiguous; use helper_id")
+    row = matches[0]
+    if row.parent_chat_id != chat_id:
+      raise GoalPlanError(f"Helper {name} belongs to another chat")
+    if delegation_goal_id(db, row) is not None:
+      raise GoalPlanError(f"Helper {name} already belongs to a Goal")
+    if row.app_id is not None or row.source_work_id is not None:
+      raise GoalPlanError(f"Helper {name} was started by an app or for source work")
+    if row.id not in live:
+      raise GoalPlanError(f"Helper {name} is settled or cannot resume its parent")
+    row.goal_id = goal_id
+    row.goal_task_id = task_id
+    row.notify_parent_on_complete = True
+    # Existing nested work must route by the same Goal identity as its newly
+    # adopted parent. Stop at a separately owned branch, never cross into an
+    # unrelated top-level helper.
+    frontier = [row.child_chat_id]
+    while frontier:
+      descendants = db.query(models.Delegation).filter(
+        models.Delegation.parent_chat_id.in_(frontier),
+        models.Delegation.goal_id.is_(None),
+        models.Delegation.app_id.is_(None),
+        models.Delegation.source_work_id.is_(None),
+      ).all()
+      for descendant in descendants:
+        descendant.goal_id = goal_id
+        descendant.notify_parent_on_complete = True
+      frontier = [descendant.child_chat_id for descendant in descendants]
 
 
 # Introduces the provider's copy of a message the owner typed into a helper's
@@ -726,9 +901,8 @@ def retired_delegation_for_chat(db: Session, chat_id: str) -> bool:
   ).first() is not None
 
 
-def delegation_depth(db: Session, row: models.Delegation) -> int:
-  """Return durable local-ownership depth by following parent child chats."""
-  depth = 1
+def _ancestors(db: Session, row: models.Delegation):
+  """The delegations above ``row``, nearest first, following parent child chats."""
   parent_chat_id = row.parent_chat_id
   seen = {row.id}
   while True:
@@ -736,12 +910,25 @@ def delegation_depth(db: Session, row: models.Delegation) -> int:
       models.Delegation.child_chat_id == parent_chat_id,
     ).first()
     if parent is None:
-      return depth
+      return
     if parent.id in seen:
       raise RuntimeError("delegation parentage contains a cycle")
     seen.add(parent.id)
-    depth += 1
+    yield parent
     parent_chat_id = parent.parent_chat_id
+
+
+def delegation_depth(db: Session, row: models.Delegation) -> int:
+  """Return durable local-ownership depth by following parent child chats."""
+  return 1 + sum(1 for _ in _ancestors(db, row))
+
+
+def top_level_chat_id(db: Session, row: models.Delegation) -> str:
+  """The chat whose agent started this helper's tree (no helper itself)."""
+  top = row
+  for top in _ancestors(db, row):
+    pass
+  return top.parent_chat_id
 
 
 def latest_run(db: Session, chat_id: str) -> models.ChatRun | None:

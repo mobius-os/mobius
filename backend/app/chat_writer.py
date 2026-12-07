@@ -809,6 +809,7 @@ class GoalPromotionRejected:
   """Expected refusal when a run cannot accept the requested Goal."""
 
   reason: str
+  detail: str | None = None
 
 
 @dataclass
@@ -1015,6 +1016,7 @@ class PromoteRunToGoal(_Command):
   chat_id: str = ""
   run_token: str = ""
   objective: str = ""
+  tasks: list[dict] | None = None
   resume_goal_id: str | None = None
 
 
@@ -1062,6 +1064,7 @@ class AppendPending(_Command):
   # Answers to open requests (`owner_input_requests.stage_owner_answers`),
   # recorded in the same commit that queues this continuation.
   owner_answers: list | None = None
+  answer_site_run_id: str | None = None
 
 
 @dataclass
@@ -1190,20 +1193,22 @@ class RejectBrowserPending(_Command):
 
 @dataclass
 class UpdatePending(_Command):
-  """Replace one queued message's text without changing its identity.
+  """Edit one queued message without changing its identity.
 
-  The stable `cid`, ordering `ts`, attachments, and queue position stay
-  untouched. The latest editor decides the row's provenance, as if it had
-  queued the text itself. Returns `{"updated", "pending"}`; `updated` is
-  False when a racing promotion or cancellation already pulled the row from
-  the queue, so the caller can tell a real edit from a no-op instead of
-  assuming success. `refused` is True when a non-owner may not edit the row.
+  The stable `cid`, ordering `ts`, and queue position stay untouched;
+  attachments change only when the caller passes the full new list. The
+  latest editor decides the row's provenance, as if it had queued the text
+  itself. Returns `{"updated", "pending"}`; `updated` is False when a racing
+  promotion or cancellation already pulled the row from the queue, so the
+  caller can tell a real edit from a no-op instead of assuming success.
+  `refused` is True when a non-owner may not edit the row.
   """
 
   chat_id: str = ""
   run_token: str = ""
   cid: str = ""
   content: str = ""
+  attachments: list[dict] | None = None
   # Whether the editor is direct owner input; any other editor's text loses
   # the row's owner-input proof and becomes an agent's row.
   owner_input: bool = False
@@ -1421,6 +1426,11 @@ class RecoverWedgedRun(_Command):
   # wait that resolves itself) instead of closed as an interrupted failure.
   parked_until: datetime | None = None
   park_reason: str | None = None
+  # Used instead of `interruption_block` when the run's reply is already in
+  # the transcript and no unsaved live snapshot remains: the turn's ending
+  # failed, not its response, so the generic "could not be saved" would
+  # misreport what was lost.
+  saved_reply_block: dict | None = None
 
 
 @dataclass
@@ -1450,7 +1460,7 @@ class ParkRun(_Command):
 
 @dataclass
 class PrepareRestartIntents(_Command):
-  """Stamp the exact live runs covered by one planned restart.
+  """Stamp live runs and still-pending parks covered by this boot's restart.
 
   This happens BEFORE provider interruption. A slow provider stop or failed
   terminal transcript write must not erase the one fact startup needs to
@@ -1467,6 +1477,7 @@ class PrepareRestartIntents(_Command):
 
   restart_nonce: str = ""
   runs: list[dict[str, str]] = field(default_factory=list)
+  previous_restart_nonce: str = ""
 
 
 @dataclass
@@ -2140,7 +2151,7 @@ class ChatWriterActor:
           result = self._dispatch(self._db, cmd)
           _end_uncommitted_writes(self._db)
           _safe_set_result(cmd.ack, result)
-        except SQLAlchemyError:
+        except SQLAlchemyError as exc:
           # A DB-level failure (broken session / commit error the helpers
           # didn't swallow) can poison the session for every later command.
           # Roll back, fail this ack, and recreate the session so the actor
@@ -2153,11 +2164,14 @@ class ChatWriterActor:
           # dead session. `_recreate_session` re-sets it once a fresh session
           # opens (or leaves it clear and goes fatal if the factory fails).
           self._session_ready.clear()
-          log.exception(
-            "chat writer DB error on %s; recreating session",
-            type(cmd).__name__,
+          if hasattr(exc, "hide_parameters"):
+            exc.hide_parameters = True
+          # SQLAlchemy's exception string/traceback includes bound values,
+          # potentially transcript content. Log only the DBAPI result code.
+          log.warning(
+            "chat writer DB error on %s; recreating session: %s",
+            type(cmd).__name__, _dbapi_error_text(exc),
           )
-          exc = sys.exc_info()[1]
           _safe_set_exception(cmd.ack, exc)
           _safe_set_exception(self._inflight_ack, exc)
           self._inflight_ack = None
@@ -2172,6 +2186,8 @@ class ChatWriterActor:
           if isinstance(exc, ScopedStartRefused):
             # An expected outcome the caller maps, not a writer failure.
             log.info("chat writer refused a scoped start: %s", exc)
+          elif isinstance(exc, CommitDropped):
+            log.warning("chat writer command dropped: %s", type(cmd).__name__)
           elif isinstance(exc, (RequestChanged, RestartCardStateChanged)):
             # An owner request that changed since it was read: refused, mapped.
             log.info("chat writer refused %s: %s", type(cmd).__name__, exc)
@@ -4954,8 +4970,26 @@ class ChatWriterActor:
         models.ChatWait.resume_delivered_at.is_(None),
         (models.ChatWait.status == "armed") | _FIRED_UNDELIVERED,
       ).update({models.ChatWait.goal_id: goal_id}, synchronize_session=False)
-      # A helper spawned before promotion has no Goal snapshot yet. Adopt only
-      # this physical attempt's helpers, never an earlier turn sharing its root.
+    if cmd.tasks is not None:
+      # The same plan contract as update_goal, in the promotion's transaction.
+      from app.goal_plans import staged_task_edits, GoalPlanError
+      from app.delegations import adopt_goal_helpers, without_helper_adoptions
+      from app.owner_input_requests import RequestError, require_tasks_not_waiting_on_owner
+      try:
+        db.flush()
+        goal = db.get(models.ChatGoal, goal_id)
+        require_tasks_not_waiting_on_owner(db, goal, cmd.tasks, completing=False)
+        document = staged_task_edits(goal, without_helper_adoptions(cmd.tasks))
+        adopt_goal_helpers(db, cmd.chat_id, goal_id, cmd.tasks)
+      except (GoalPlanError, RequestError) as exc:
+        db.rollback()
+        return GoalPromotionRejected("plan_invalid", str(exc))
+      goal.plan_json = document
+      goal.revision += 1
+    if was_goal_less:
+      # Helpers born in this physical attempt are already part of its work.
+      # Preserve the original same-turn adoption, including settled children;
+      # explicit task adoption above additionally covers earlier attempts.
       frontier = [cmd.chat_id]
       first = True
       while frontier:
@@ -4971,18 +5005,20 @@ class ChatWriterActor:
           row.goal_id = goal_id
         frontier = [row.child_chat_id for row in rows]
         first = False
-    if (identity_changed or goal_was_missing or reopening) and not _commit_or_rollback(db):
+    if (identity_changed or goal_was_missing or reopening or cmd.tasks is not None) and not _commit_or_rollback(db):
       raise _PersistFailed("PromoteRunToGoal did not persist")
-    if not identity_changed and not goal_was_missing and not reopening:
+    if not identity_changed and not goal_was_missing and not reopening and cmd.tasks is None:
       db.rollback()
     else:
       _publish_goal_runtime_changed(db, cmd.chat_id)
+    from app.delegations import uncounted_goal_helper_notice
     return {
       "objective": cmd.objective,
       "goal_id": goal_id,
       "root_run_id": root_id,
       "run_id": run.id,
       "state": "promoted" if identity_changed else "active",
+      **uncounted_goal_helper_notice(db, cmd.chat_id),
     }
 
   def _clear_presented_goal(
@@ -5149,7 +5185,7 @@ class ChatWriterActor:
     wait.action_approved_at = now
     if not requests.stage_answered(
       db, row, requests.press_answer(requests.press_record_cid(db, chat, row.id),
-                                    block_run_id=chat.owner_block_run_id),
+                                    block_run_id=requests.validated_answer_site(db, chat, None)),
       revision=cmd.revision,
     ):
       # Reworded or withdrawn after the read above: the writer rolls back.
@@ -5867,6 +5903,36 @@ class ChatWriterActor:
       )
 
   def _promote_pending(self, db, cmd: PromotePending) -> dict:
+    """Run one promotion; a PRE-commit lock timeout becomes a `CommitDropped`.
+
+    Row inserts (the promoted transcript rows) execute before the commit — a
+    later query autoflushes them, or ``commit()`` does — so SQLite's busy
+    timeout can surface at any statement up to and including the commit.
+    Rolled back there, nothing landed and the queue caller may resubmit.
+
+    A lock that surfaces AFTER the commit (the handoff is already durable) must
+    never reach this handler as an `OperationalError`: resubmitting would
+    re-run a promotion that already succeeded and overwrite the live run it
+    handed off. `_promote_pending_once` therefore does no refreshing DB read
+    past its commit, and `_commit_admitted_run_start` swallows a post-commit
+    notification lock. So an `OperationalError` here is always pre-commit.
+    """
+    from sqlalchemy.exc import OperationalError
+
+    try:
+      return self._promote_pending_once(db, cmd)
+    except OperationalError as exc:
+      if not _is_sqlite_lock_error(exc):
+        raise
+      log.warning(
+        "PromotePending rolled back behind a lock: %s", _dbapi_error_text(exc),
+      )
+      db.rollback()
+      # Do not retain the parameter-bearing SQLAlchemy wrapper as a logged
+      # traceback cause when a caller reports this dropped command.
+      raise CommitDropped("PromotePending rolled back behind a lock") from None
+
+  def _promote_pending_once(self, db, cmd: PromotePending) -> dict:
     """Move pending follow-ups into the transcript and mark the run.
 
     Replicates `promote_pending_messages_locked`: builds the next-turn
@@ -5884,6 +5950,12 @@ class ChatWriterActor:
     chat = _active_chat(db, cmd.chat_id)
     if chat is None:
       raise _PersistFailed("PromotePending: chat not found or deleted")
+    # Read the session id now, while the row is attached and current. The
+    # session expires attributes on commit, so reading it to build a return
+    # value AFTER the commit would issue a refreshing SELECT — a lock there
+    # would be mistaken for a pre-commit rollback and resubmit a promotion
+    # that already landed. PromotePending never changes session_id.
+    session_id = chat.session_id
     # Moving queued rows into the transcript is a turn-admission operation,
     # just like StartTurn / StartContinuation. Keep the owner-question barrier
     # at the actor-owned commit boundary so every caller — including recovery
@@ -5947,9 +6019,9 @@ class ChatWriterActor:
       settlement = self._settle_unhanded_goal(db, chat, cmd)
       if settlement is not None:
         return settlement
-      if (retired_control or rejected_changed) and not _commit_or_rollback(db):
-        raise _PersistFailed("PromotePending could not retire stale control")
-      return {"history": [], "promoted": None, "session_id": chat.session_id}
+      if retired_control or rejected_changed:
+        _commit_or_drop(db, "PromotePending could not retire stale control")
+      return {"history": [], "promoted": None, "session_id": session_id}
     existing = transcript_rows.read_all(db, chat)
     from app.continuations import (
       continuation_reason,
@@ -6136,14 +6208,16 @@ class ChatWriterActor:
         settings["model"] = effective["model"]
         chat.agent_settings_json = settings
       self._remember_admitted_owner_model_use(db, effective.get("model"))
-    self._commit_admitted_run_start(
+    notification_failed = self._commit_admitted_run_start(
       db, chat, new_run, assistant_ts,
       failure_message="PromotePending did not persist",
     )
+    if notification_failed:
+      returned_promoted["_post_commit_notification_failed"] = True
     return {
       "history": history,
       "promoted": returned_promoted,
-      "session_id": chat.session_id,
+      "session_id": session_id,
     }
 
   def _clean_recovery_owner(self, db, chat, cmd: PromotePending):
@@ -6213,9 +6287,11 @@ class ChatWriterActor:
                        "code": "goal_settlement_unfinished"})
       target["blocks"] = blocks
       transcript_rows.update_at(db, chat, target_seq, target)
-      if not _commit_or_rollback(db):
-        raise _PersistFailed("Goal settlement recovery note did not persist")
-      return {"history": [], "promoted": None, "session_id": chat.session_id,
+      # Captured before the commit: reading it after would refresh the expired
+      # row and a lock on that read must not look like a dropped commit.
+      session_id = chat.session_id
+      _commit_or_drop(db, "Goal settlement recovery note did not persist")
+      return {"history": [], "promoted": None, "session_id": session_id,
               "settlement_error": note}
     return self._admit_goal_settlement(db, chat, prior, goal=goal)
 
@@ -6229,6 +6305,20 @@ class ChatWriterActor:
       reason="goal_settlement", control_id=token, run_token=token,
       source_work_id=prior.id, goal_id=goal.id if goal else None,
     )
+    from app.delegations import uncounted_goal_helper_notice
+    notice = uncounted_goal_helper_notice(db, chat.id)
+    uncounted = notice["uncounted_helpers"]
+    if uncounted:
+      named = ", ".join(
+        f"{item['name']} ({item['title']}, helper_id {item['helper_id']}, {item['status']})"
+        for item in uncounted
+      )
+      source["content"] += (
+        "\n\nHelpers of this chat not owned by any Goal: " + named
+        + (f"; {notice['uncounted_helpers_omitted']} more" if notice.get("uncounted_helpers_omitted") else "")
+        + ". Adopt a live helper with helper on its task in update_goal tasks. "
+        "For a settled unconsumed result, read list_agents(helper=helper_id) and reconcile it manually; it is not Goal work."
+      )
     source["ts"] = _next_row_ts(db, chat)
     for key in ("viewport", "timezone"):
       for _seq, message in transcript_rows.reverse_iter(db, chat):
@@ -6255,34 +6345,83 @@ class ChatWriterActor:
       ),
     )
     chat.updated_at = now
-    self._commit_admitted_run_start(
+    # Captured before the commit expires these rows; see `_promote_pending_once`.
+    # A post-commit attribute refresh (session_id, goal.id/objective) could hit
+    # the lock and be misread as a dropped commit, resubmitting a durable run.
+    session_id = chat.session_id
+    goal_id = goal.id if goal else None
+    goal_objective = goal.objective if goal else None
+    notification_failed = self._commit_admitted_run_start(
       db, chat, new_run, source["ts"],
       failure_message="Clean recovery attempt did not persist",
     )
-    return {"history": history, "session_id": chat.session_id,
+    return {"history": history, "session_id": session_id,
             "promoted": {**source, "_messages": [], "_consumed_cids": [],
-                         "_goal_id": goal.id if goal else None,
-                         "_goal_objective": goal.objective if goal else None}}
+                         "_goal_id": goal_id,
+                         "_goal_objective": goal_objective,
+                         "_post_commit_notification_failed": notification_failed}}
 
   def _commit_admitted_run_start(
     self, db, chat, run: models.ChatRun, assistant_ts: float,
     *, failure_message: str,
-  ) -> None:
+  ) -> bool:
     """Persist an already-authorized run and fence its token only after commit.
 
     Callers own queue/history, root/Goal attribution, and admission policy.
-    Nothing here grants provider execution permission or retries a failed ack.
+    Nothing here grants provider execution permission or retries; a dropped
+    commit raises `CommitDropped` so the submitting caller can decide to.
     """
     chat.live_assistant = {
       "id": run.id, "role": "assistant", "blocks": [], "ts": assistant_ts,
     }
     chat.active_assistant_message_id = run.id
     db.add(run)
-    if not _commit_or_rollback(db):
-      raise _PersistFailed(failure_message)
-    self._run_token_owner[chat.id] = run.id
-    if run.goal_id is not None:
-      _publish_goal_runtime_changed(db, chat.id)
+    # SQLAlchemy expires persistent rows on commit. Never refresh these ORM
+    # attributes after the handoff has already become durable.
+    chat_id, run_id, run_goal_id = chat.id, run.id, run.goal_id
+    _commit_or_drop(db, failure_message)
+    # Past the commit the run is durable. The remaining work is a cache
+    # invalidation only, and its query can itself hit SQLite's lock; swallow
+    # that so the committed handoff is never unwound or resubmitted (that
+    # would re-run a promotion that already landed). The owner's view
+    # self-heals on its next fetch.
+    self._run_token_owner[chat_id] = run_id
+    if run_goal_id is not None:
+      try:
+        self._publish_goal_runtime_after_commit(db, chat_id)
+      except Exception as exc:
+        # The handoff is already committed. Return its success to the caller
+        # so it can schedule the runner, while reporting this separate
+        # notification failure. Never retry the promotion or log SQL params.
+        log.error(
+          "goal-runtime notification failed after committed run start "
+          "chat_id=%s error_type=%s", chat_id, type(exc).__name__,
+        )
+        return True
+    return False
+
+  def _publish_goal_runtime_after_commit(self, db, chat_id: str) -> None:
+    """Best-effort post-commit Goal-runtime publish; a lock here is swallowed.
+
+    A transient SQLite lock on this notification must not propagate: the
+    submitting caller treats a lock as a dropped commit and resubmits, but
+    the commit this follows already succeeded.
+    """
+    from sqlalchemy.exc import OperationalError
+
+    try:
+      _publish_goal_runtime_changed(db, chat_id)
+    except OperationalError as exc:
+      if not _is_sqlite_lock_error(exc):
+        raise
+      log.warning(
+        "goal-runtime publish skipped after a committed run start (lock): %s",
+        _dbapi_error_text(exc),
+      )
+      try:
+        db.rollback()
+      except Exception:
+        pass
 
   def _cancel_pending(self, db, cmd: CancelPending) -> dict:
     """Remove the queued message whose `cid` matches; return the remainder.
@@ -6310,11 +6449,11 @@ class ChatWriterActor:
     return {"pending": remaining, "pending_revision": revision}
 
   def _update_pending(self, db, cmd: UpdatePending) -> dict:
-    """Replace one still-queued message's text and preserve its identity.
+    """Edit one still-queued message and preserve its identity.
 
     Matches on `cid_of` like `_cancel_pending`. `updated` reports whether the
     row is still queued (True even for a no-op edit to identical text); the
-    commit and `updated_at` bump happen only when the content actually changed,
+    commit and `updated_at` bump happen only when the content or attachments changed,
     mirroring `_cancel_pending`. `updated` is False only when a racing promote
     or cancel already removed the row, so the caller can distinguish a real
     edit from a message that has already left the queue. A non-owner editor
@@ -6344,10 +6483,15 @@ class ChatWriterActor:
             "pending_revision": chat.pending_revision,
           }
         updated = True
-        if message.get("content") == cmd.content:
+        if message.get("content") == cmd.content and (
+          cmd.attachments is None or message.get("attachments") == cmd.attachments
+        ):
           next_pending.append(message)
         else:
           replacement = {**message, "content": cmd.content}
+          if cmd.attachments is not None:
+            replacement["attachments"] = cmd.attachments
+            claim_uploads(chat, cmd.attachments)
           # Same provenance AppendPending gives a row this editor queues.
           if cmd.owner_input:
             replacement.pop("_agent_input", None)
@@ -6774,6 +6918,7 @@ class ChatWriterActor:
     from datetime import UTC, datetime
 
     from app.models import Chat, ChatRun
+    from app.chat_message_identity import assistant_message_run_id
 
     if cmd.terminal_status not in ("failed", "interrupted"):
       raise _PersistFailed(
@@ -6835,21 +6980,60 @@ class ChatWriterActor:
         else:
           transcript_rows.append(db, chat, live)
 
-      note = copy.deepcopy(cmd.interruption_block)
+      # Only the transcript tail can be this run's terminal segment. A steer
+      # gives the later reply a suffixed ID; looking up the bare run ID would
+      # instead find and patch its pre-steer reply. Read the tail by its seq
+      # (one bounded row), never an unbounded scan of the possibly
+      # multi-megabyte transcript.
+      tail_index = transcript_rows.count(db, chat) - 1
+      tail_message = (
+        transcript_rows.at(db, chat, tail_index) if tail_index >= 0 else None
+      )
+      recovery_index = -1
+      if isinstance(tail_message, dict):
+        if (
+          tail_message.get("role") == "assistant"
+          and (tail_message.get("id") is None or
+               assistant_message_run_id(tail_message.get("id")) == cmd.run_token)
+        ):
+          # A trailing id-less assistant retains rolling-upgrade adoption,
+          # but never proves the current run's reply was saved.
+          recovery_index = tail_index
+      previous = (
+        transcript_rows.at(db, chat, recovery_index)
+        if recovery_index >= 0 else None
+      )
+      reply_was_saved = (
+        cmd.saved_reply_block is not None
+        and not (isinstance(live, dict) and live.get("blocks"))
+        and previous is not None
+        # Only this run's own row proves its reply was saved: the trailing
+        # id-less fallback could be an earlier turn's reply.
+        and assistant_message_run_id(previous.get("id")) == cmd.run_token
+        and any(block.get("type") == "text" and block.get("content")
+                for block in previous.get("blocks") or [])
+      )
+      note = copy.deepcopy(
+        cmd.saved_reply_block if reply_was_saved else cmd.interruption_block
+      )
       if not isinstance(note, dict) or note.get("type") != "error":
         raise _PersistFailed("RecoverWedgedRun requires an error block")
 
-      recovery_identity = (
-        live
-        if isinstance(live, dict) and live.get("id") is not None
-        else {"id": cmd.run_token}
-      )
-      # assistant_index also adopts a trailing id-less assistant row (the
-      # rolling-upgrade rule); a different explicit id is never patched.
-      recovery_index = transcript_rows.assistant_index(db, chat, recovery_identity)
       pending = list(chat.pending_messages or [])
-      if recovery_index >= 0:
-        previous = transcript_rows.at(db, chat, recovery_index)
+      def fresh_recovery_id() -> str:
+        candidate = cmd.run_token or f"assistant-{uuid.uuid4().hex}"
+        segment = 0
+        while True:
+          index = transcript_rows.assistant_index(db, chat, {"id": candidate})
+          row = transcript_rows.at(db, chat, index) if index >= 0 else None
+          # assistant_index may adopt a trailing id-less row; that is not an
+          # exact collision with this candidate.
+          if row is None or row.get("id") != candidate:
+            return candidate
+          segment += 1
+          candidate = f"{cmd.run_token}:assistant:{segment}"
+
+      if previous is not None:
         blocks = copy.deepcopy(previous.get("blocks") or [])
         finalize_blocks(blocks)
         # Keep unanswered question cards as the terminal affordance.  The
@@ -6869,8 +7053,7 @@ class ChatWriterActor:
         recovered = build_assistant_message(blocks)
         recovered["id"] = (
           previous.get("id")
-          or cmd.run_token
-          or f"assistant-{uuid.uuid4().hex}"
+          or fresh_recovery_id()
         )
         recovered["ts"] = (
           previous.get("ts")
@@ -6880,7 +7063,10 @@ class ChatWriterActor:
         transcript_rows.update_at(db, chat, recovery_index, recovered)
       else:
         recovered = build_assistant_message([note])
-        recovered["id"] = cmd.run_token or f"assistant-{uuid.uuid4().hex}"
+        # A pre-steer root or earlier segment may already exist. Give this
+        # missing terminal segment a fresh run-scoped identity, never a
+        # duplicate of an earlier row that future snapshots could mis-target.
+        recovered["id"] = fresh_recovery_id()
         recovered["ts"] = _next_row_ts(db, chat, pending)
         transcript_rows.append(db, chat, recovered)
 
@@ -6989,7 +7175,7 @@ class ChatWriterActor:
   def _prepare_restart_intents(
     self, db, cmd: PrepareRestartIntents,
   ) -> list[dict[str, str]]:
-    """Bind one authenticated-restart nonce to exact live run rows."""
+    """Carry exact live runs and acknowledged parks into one planned boot."""
     from app.models import Chat, ChatRun
 
     if not cmd.restart_nonce:
@@ -7024,6 +7210,27 @@ class ChatWriterActor:
         run.restart_nonce = cmd.restart_nonce
         changed = True
       accepted.append({"chat_id": chat_id, "run_token": run_token})
+
+    # A second planned boot can happen before every park from the first has
+    # resumed. Carry only parks authorized by this boot's trusted nonce;
+    # never adopt an old crash, superseded turn, or a different kind of park.
+    if cmd.previous_restart_nonce:
+      parks = db.query(ChatRun).join(Chat, Chat.id == ChatRun.chat_id).filter(
+        ChatRun.status.in_(("parked", "resume_pending")),
+        ChatRun.park_reason == "restart",
+        ChatRun.restart_nonce.in_((cmd.previous_restart_nonce, cmd.restart_nonce)),
+        Chat.deleted_at.is_(None),
+      ).all()
+      for run in parks:
+        key = (run.chat_id, run.id)
+        owner = self._run_token_owner.get(run.chat_id)
+        if (key in seen or (owner is not None and owner != run.id)
+            or not self._run_is_latest(db, run)):
+          continue
+        if run.restart_nonce != cmd.restart_nonce:
+          run.restart_nonce = cmd.restart_nonce
+          changed = True
+        accepted.append({"chat_id": run.chat_id, "run_token": run.id})
 
     if changed and not _commit_or_rollback(db):
       raise _PersistFailed("PrepareRestartIntents did not persist")
@@ -7260,6 +7467,22 @@ class _PersistFailed(Exception):
   without poisoning the actor.  Distinct from `SQLAlchemyError`, so it
   does NOT trigger a session recreate (the session is fine; the write was
   legitimately impossible)."""
+
+
+class CommitDropped(_PersistFailed):
+  """The command's whole transaction was rolled back by a transient database
+  error (normally SQLite's busy timeout behind another writer's lock).
+
+  Unlike an ack timeout this is definitive: nothing from the command landed,
+  so the caller may submit the same command again as though it were simply
+  late. Raised only where the rollback covers every change the command made.
+  """
+
+
+def _commit_or_drop(db, failure_message: str) -> None:
+  """Commit, or raise `CommitDropped` after rolling the whole command back."""
+  if not _commit_or_rollback(db):
+    raise CommitDropped(failure_message)
 
 
 class _SelectedResultUnavailable(_PersistFailed):
@@ -7723,17 +7946,19 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   and keeps any upload note the route added (each attached file is named
   under the answer it belongs to); `owner_answers`, with
   `owner_unanswered` (the rest of the block answered on), is what the
-  transcript keeps as the answered block, where it was asked. Its Goal and
+  transcript keeps as the answered block, where it was answered. Its Goal and
   source are the answered requests' own when they share one.
   """
-  from app.owner_input_requests import answers_message, asked_entry, owner_requests, stage_owner_answers, owner_record_fields
+  from app.owner_input_requests import answers_message, asked_entry, owner_requests, stage_owner_answers, owner_record_fields, validated_answer_site
 
   files: dict[str, list[str]] = {}
   for attachment in new_msg.get("attachments") or []:
     files.setdefault(attachment["request_id"], []).append(attachment["name"])
   # The block as the owner was shown it, read before the answers settle it.
   shown = {entry["id"]: asked_entry(entry) for entry in owner_requests(db, chat)}
-  # Freeze the one server-owned aggregate anchor before any answers settle.
+  # A saved answer belongs at the reply where its live block sat, not at the
+  # aggregate asking anchor. Validate within this same transcript transaction.
+  answer_site = validated_answer_site(db, chat, cmd.answer_site_run_id)
   reports = stage_owner_answers(
     db, chat, cmd.owner_answers, owner=cmd.owner_input, files=files,
   )
@@ -7747,7 +7972,7 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   # The rest of that block, still open: kept folded under the answers.
   unanswered = [entry for request_id, entry in shown.items()
                 if request_id not in {row.id for row in rows}]
-  new_msg.update(owner_record_fields(chat.owner_block_run_id, answers=answers, unanswered=unanswered))
+  new_msg.update(owner_record_fields(answer_site, answers=answers, unanswered=unanswered))
   new_msg["content"] = "\n\n".join(part for part in (
     answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
   ) if part)
@@ -7813,6 +8038,26 @@ def _delegation_browser_lineage(db, child_chat_id: str) -> str | None:
   return row.browser_grant_id
 
 
+def _dbapi_error_text(exc: BaseException) -> str:
+  """Safe diagnostic: never format SQLAlchemy's bound statement parameters."""
+  orig = getattr(exc, "orig", None)
+  code = getattr(orig, "sqlite_errorcode", None)
+  if isinstance(code, int):
+    return f"sqlite error {code} ({getattr(orig, 'sqlite_errorname', 'unknown')})"
+  return type(orig).__name__ if orig is not None else type(exc).__name__
+
+
+def _is_sqlite_lock_error(exc: BaseException) -> bool:
+  """Use SQLite's primary DBAPI result code, including extended variants."""
+  import sqlite3
+
+  orig = getattr(exc, "orig", None)
+  code = getattr(orig, "sqlite_errorcode", None)
+  return isinstance(orig, sqlite3.Error) and isinstance(code, int) and (
+    code & 0xFF
+  ) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def _commit_or_rollback(db) -> bool:
   """Commit and return True; on OperationalError roll back and return False.
 
@@ -7828,7 +8073,9 @@ def _commit_or_rollback(db) -> bool:
     db.commit()
     return True
   except OperationalError as exc:
-    log.warning("db commit dropped (rolled back): %s", exc)
+    if not _is_sqlite_lock_error(exc):
+      raise
+    log.warning("db commit dropped (rolled back): %s", _dbapi_error_text(exc))
     try:
       db.rollback()
     except Exception:

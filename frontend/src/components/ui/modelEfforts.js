@@ -39,9 +39,10 @@ export function modelEfforts(providerEfforts, model) {
   return resolved.length ? resolved : defaults
 }
 
-export function validEffort(efforts, preferred) {
+export function validEffort(efforts, preferred, modelDefault) {
   const rows = Array.isArray(efforts) ? efforts : []
   if (rows.some((effort) => effort.value === preferred)) return preferred
+  if (rows.some((effort) => effort.value === modelDefault)) return modelDefault
   return rows.find((effort) => effort.value === 'medium')?.value
     || rows[0]?.value
     || null

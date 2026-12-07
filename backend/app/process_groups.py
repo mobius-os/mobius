@@ -15,6 +15,16 @@ BACKGROUND_PROCESS_NICE = 5
 # Marking agent groups as the preferred victim makes an out-of-memory event
 # cost the one chat that grew, which then shows an ordinary resumable error.
 AGENT_OOM_SCORE_ADJ = 1000
+# A turn the owner started directly stays killable before the server (which
+# keeps the container's value) but well after helper, delegated, scheduled and
+# automatic work, so a helper's test run is what an out-of-memory event takes
+# rather than the owner's own chat. Tool commands inherit the value.
+OWNER_TURN_OOM_SCORE_ADJ = 300
+
+
+def agent_oom_score_adj(*, owner_turn: bool) -> int:
+  """The OOM preference for one agent turn's processes."""
+  return OWNER_TURN_OOM_SCORE_ADJ if owner_turn else AGENT_OOM_SCORE_ADJ
 
 
 def isolated_process_group_id(pid: object) -> int | None:
@@ -35,12 +45,14 @@ def lower_process_group_priority(
   *,
   logger: logging.Logger,
   label: str,
+  oom_score_adj: int = AGENT_OOM_SCORE_ADJ,
 ) -> bool:
   """Give one proven-private process group background priority.
 
   Background means two things the kernel decides separately: CPU (nice) and
   which process dies first when the container runs out of memory
-  (``oom_score_adj``). Setting the group leader before it creates most
+  (``oom_score_adj``, the preferred-victim ``AGENT_OOM_SCORE_ADJ`` unless the
+  caller names another). Setting the group leader before it creates most
   descendants also makes both values the inherited default for later
   children. Failure is intentionally non-fatal: isolation and cleanup remain
   useful even on a runtime without ``setpriority`` or ``/proc`` support.
@@ -64,7 +76,7 @@ def lower_process_group_priority(
   for pid in _process_group_members(pgid):
     try:
       with open(f"/proc/{pid}/oom_score_adj", "w") as handle:
-        handle.write(str(AGENT_OOM_SCORE_ADJ))
+        handle.write(str(oom_score_adj))
     except OSError as exc:
       # A member that already exited (a startup command its parent has not
       # reaped yet) holds no memory, and the kernel gives its /proc files to
@@ -188,8 +200,7 @@ def run_owned_processes(marker: str) -> list[tuple[int, int]]:
     return []
   # The chat's browser has its own graceful owner (turn teardown closes it so
   # the profile flushes before anything is killed); never pre-empt it here.
-  from app.browser_processes import BROWSERS, DAEMONS
-  spared = BROWSERS | DAEMONS
+  from app.browser_processes import is_browser_argv0
   needle = f"{RUN_MARKER_ENV}={marker}".encode()
   own = os.getpid()
   owned: list[tuple[int, int]] = []
@@ -207,7 +218,7 @@ def run_owned_processes(marker: str) -> list[tuple[int, int]]:
           continue
       with open(f"/proc/{pid}/cmdline", "rb") as handle:
         argv0 = handle.read().split(b"\0", 1)[0].decode("utf-8", "replace")
-      if os.path.basename(argv0) in spared:
+      if is_browser_argv0(argv0):
         continue
       owned.append((pid, _start_ticks(pid)))
     except (OSError, ProcessLookupError, ValueError, IndexError):
@@ -369,10 +380,23 @@ def terminate_run_processes(
   """TERM then KILL every process still carrying one ended run's marker."""
   if not marker:
     return 0
-  owned = run_owned_processes(marker)
-  if not owned:
-    return 0
-  signalled = [p for p in owned if _signal_same_process(*p, signal.SIGTERM)]
+  signalled = terminate_exact_processes(
+    run_owned_processes(marker), grace_seconds=grace_seconds,
+  )
+  if signalled:
+    logger.info("%s: ended %d leftover run process(es)", label, signalled)
+  return signalled
+
+
+def terminate_exact_processes(
+  processes: list[tuple[int, int]], *, grace_seconds: float = 0.25,
+) -> int:
+  """TERM, then KILL after ``grace_seconds``, each ``(pid, start_ticks)``.
+
+  Every signal revalidates the start time, so a pid reused since the list was
+  taken is never touched. Returns how many processes received SIGTERM.
+  """
+  signalled = [p for p in processes if _signal_same_process(*p, signal.SIGTERM)]
   survivors = signalled
   deadline = time.monotonic() + max(0.0, grace_seconds)
   while survivors and time.monotonic() < deadline:
@@ -380,8 +404,6 @@ def terminate_run_processes(
     survivors = [p for p in survivors if _is_same_process(*p)]
   for pid, ticks in survivors:
     _signal_same_process(pid, ticks, signal.SIGKILL)
-  if signalled:
-    logger.info("%s: ended %d leftover run process(es)", label, len(signalled))
   return len(signalled)
 
 

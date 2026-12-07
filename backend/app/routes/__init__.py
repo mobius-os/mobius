@@ -72,9 +72,12 @@ model_relay_router = _load("model_relay")
 chat_logs_router = _load("chat_logs")
 connectors_router = _load("connectors")
 connectors_public_router = _load("connectors", "public_router")
+google_connection_router = _load("google_connection")
+connector_confirmations_router = _load("connector_confirmations")
 proxy_router = _load("proxy")
 public_apps_router = _load("public_apps")
 public_storage_router = _load("public_storage")
+live_rooms_router = _load("live_rooms")
 local_services_router = _load("local_services")
 location_router = _load("location")
 notify_router = _load("notify")
@@ -97,6 +100,7 @@ push_router = _load("push")
 channels_router = _load("channels")
 notifications_router = _load("notifications")
 debug_router = _load("debug")
+memory_router = _load("memory")
 delegations_router = _load("delegations")
 chat_waits_router = _load("chat_waits")
 goal_plans_router = _load("goal_plans")
@@ -114,6 +118,7 @@ contribution_relay_router = _load("contribution_relay")
 platform_router = _load("platform")
 published_router = _load("published")
 connect_router = _load("connect")
+connect_offers_router = _load("connect_offers")
 keys_router = _load("keys")
 app_secrets_compat_router = _load("app_secrets_compat")
 browser_access_router = _load("browser_access")
@@ -150,9 +155,12 @@ __all__ = [
   "chat_logs_router",
   "connectors_router",
   "connectors_public_router",
+  "google_connection_router",
+  "connector_confirmations_router",
   "proxy_router",
   "public_apps_router",
   "public_storage_router",
+  "live_rooms_router",
   "local_services_router",
   "location_router",
   "notify_router",
@@ -173,6 +181,7 @@ __all__ = [
   "channels_router",
   "notifications_router",
   "debug_router",
+  "memory_router",
   "delegations_router",
   "chat_waits_router",
   "goal_plans_router",
@@ -202,5 +211,6 @@ __all__ = [
   "project_change_stream_router",
   "project_guest_chats_router",
   "live_copies_router",
+  "connect_offers_router",
   "shared_apps_router",
 ]

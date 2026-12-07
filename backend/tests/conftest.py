@@ -180,6 +180,20 @@ def idle_storage_guard(monkeypatch):
   monkeypatch.setattr(storage_guard.StorageGuard, "run", idle)
 
 
+@pytest.fixture(autouse=True)
+def roomy_turn_admission(monkeypatch):
+  """Admit agent turns whatever the test host's real RAM, disk and processes.
+
+  Turn admission and the continuation sweep's resource check otherwise read
+  the machine running the suite, so a busy host would hold turns that a test
+  expects to start. Admission's own tests pass a ``status_reader`` or replace
+  this stub with the pressure they mean.
+  """
+  from app import agent_admission
+
+  monkeypatch.setattr(agent_admission, "resource_status", lambda _data_dir: {})
+
+
 @pytest.fixture
 def allow_local_test_remotes(monkeypatch):
   """For tests that stand in for GitHub with local bare repositories.

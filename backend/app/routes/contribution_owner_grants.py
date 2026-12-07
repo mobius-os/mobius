@@ -148,18 +148,23 @@ def _asked_of(body) -> list[dict]:
   return []
 
 
-async def _describe_status(ask: Ask, name: str) -> dict:
+async def _describe_status(ask: Ask, name: str, *, chat_approval=False) -> dict:
   """A status change on a pull request, in the PR machine's own words for that action."""
   change, body = pull_status.CHANGES[name], ask.body
-  _target, pull, facts = await _read(pull_status._read_pull_facts, body)
+  target, pull, facts = await _read(pull_status._read_pull_facts, body)
   action = next((a for a in machine.decide(facts)["actions"] if a["id"] == change.machine_action), None)
   if action is None:  # the machine has no words for an action this role does not have
     raise HTTPException(409, machine.action_blocker(facts, change.machine_action))
   # The sheet is the confirmation the Close action's own detail ("Asks you to confirm first.") promises.
   detail = [_fact("What happens", action["detail"])] if action["detail"] and name != "close" else []
-  return _sheet(f"{action['title']}: {body.repo}#{body.number}",
-                [*_pull_facts(body, pull), *detail, *_asked_of(body), _standing(facts)], action["title"],
-                "caution" if name in ("close", "ask-approval") else "plain")
+  sheet = _sheet(f"{action['title']}: {body.repo}#{body.number}",
+                 [*_pull_facts(body, pull), *detail, *_asked_of(body), _standing(facts)], action["title"],
+                 "caution" if name in ("close", "ask-approval") else "plain")
+  if chat_approval:
+    pr_facts = sheet["facts"]
+    pr_facts.append(_fact("GitHub account", target["actor_login"] or target["actor_id"]))
+    sheet["identity"] = pull_status.status_identity(target)
+  return sheet
 
 
 def _stored_proposal(ask: Ask) -> dict:

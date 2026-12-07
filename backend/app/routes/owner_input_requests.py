@@ -73,6 +73,10 @@ def edit_input_requests(
     raise HTTPException(status_code=409, detail="This agent turn is no longer current.")
   if body.op == "list":
     return requests.list_snapshot(db, chat_id)
+  # Status approvals are platform-authored, exact-payload requests. An agent
+  # cannot replace their words, choose their answer, or recycle their key.
+  if body.op != "withdraw" and (body.key or "").startswith("pr-status-"):
+    raise HTTPException(403, "This status approval is controlled by the platform.")
   result = _edit(db, chat, run, principal, body, spec)
   # A shown request the agent revised, withdrew or resolved changes the
   # owner's block at once; a new one waits for the turn end.
