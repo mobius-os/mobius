@@ -104,6 +104,13 @@ class LocalTestRun:
   unavailable: str | None = None
   # Wall time the run took, for diagnosing slow checks; never compared.
   seconds: float = 0.0
+  # The suite's real input entrypoints (``backend`` or ``frontend/<file>``) --
+  # the files handed to the runner, not the definition paths its report names.
+  # ``rerun_keys`` carries these forward: a passing identity's report ``file``
+  # is where a test is DEFINED, which for an imported test is a shared module
+  # the candidate owns under no suite, so keying the rerun by it would skip the
+  # entrypoint that actually ran it.
+  inputs: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -339,20 +346,31 @@ def _frontend_suites(
 
 def _frontend_plan(
   repo: Path, tests: list[str], deadline: float,
-) -> dict[str, tuple[str, list[str]]] | str:
-  """Frontend-relative test files grouped by owning suite, with its loader."""
+) -> tuple[dict[str, tuple[str, list[str]]], list[str]] | str:
+  """Frontend-relative test files grouped by owning suite, plus the unowned.
+
+  A file this revision lists under no suite is returned separately rather than
+  failing the whole plan: it cannot be run here, but the runnable peers beside
+  it still must be, so a regression in them is not lost to one unowned file.
+  A file in more than one suite is a genuine package.json break with no single
+  place to run it, so it still fails the plan.
+  """
   if not (repo / FRONTEND_RUNNER).is_file():
     return f"{FRONTEND_RUNNER} is missing"
   suites = _frontend_suites(repo / "frontend", deadline)
   if isinstance(suites, str):
     return suites
   chosen: dict[str, tuple[str, list[str]]] = {}
+  unowned: list[str] = []
   for test in tests:
     owners = [name for name, (_, members) in suites.items() if test in members]
-    if len(owners) != 1:
-      return f"frontend test is not in exactly one suite: {test}"
+    if len(owners) > 1:
+      return f"frontend test is in more than one suite: {test}"
+    if not owners:
+      unowned.append(test)
+      continue
     chosen.setdefault(owners[0], (suites[owners[0]][0], []))[1].append(test)
-  return chosen
+  return chosen, unowned
 
 
 def _run_frontend_suite(repo: Path, loader: str, files: list[str], deadline: float) -> LocalTestRun:
@@ -436,11 +454,14 @@ def run_suites(
   suite for a later run (the candidate after the baseline).
 
   ``only`` limits the rerun to what can show a regression, as the keys
-  ``rerun_keys`` carries from the baseline: the ``backend`` suite and the
-  frontend test FILES that passed. A suite runs when it owns one of those
-  files, so a file the candidate's ``package.json`` regroups into a different
-  npm suite is still rerun where it now lives rather than silently skipped.
-  Suites outside ``only`` are reported as not run.
+  ``rerun_keys`` carries from the baseline: the ``backend`` suite and the real
+  input ENTRYPOINTS of the frontend suites that passed. A suite runs when it
+  owns one of those entrypoints, so a file the candidate's ``package.json``
+  regroups into a different npm suite is still rerun where it now lives rather
+  than silently skipped. Suites outside ``only`` are reported as not run.
+
+  A selected entrypoint the candidate lists under no suite is reported on its
+  own key as carrying no evidence, so its runnable peers still run.
   """
   if not tests:
     return {"selection": LocalTestRun(unavailable="no local tests selected for the changed files")}
@@ -468,7 +489,14 @@ def run_suites(
     if isinstance(plan, str):
       results["frontend"] = LocalTestRun(unavailable=plan)
     else:
-      for name, (loader, files) in plan.items():
+      chosen, unowned = plan
+      for file in unowned:
+        # Reported separately so the owned peers still run; it carries no
+        # evidence, so the comparison stays incomplete rather than all-clear.
+        results[f"frontend/{file}"] = LocalTestRun(
+          unavailable=f"frontend test {file} is in no suite on this revision",
+        )
+      for name, (loader, files) in chosen.items():
         planned[name] = lambda until, loader=loader, files=files: _run_frontend_suite(
           repo, loader, files, until,
         )
@@ -476,12 +504,19 @@ def run_suites(
   runnable = [name for name in planned if only is None or members[name] & only]
   for name in planned:
     if name not in runnable:
-      results[name] = LocalTestRun(unavailable=f"{name} not rerun: nothing in it passed on the baseline")
+      results[name] = LocalTestRun(
+        unavailable=f"{name} not rerun: nothing in it passed on the baseline",
+        inputs=frozenset(members[name]),
+      )
   for index, name in enumerate(runnable):
     started = time.monotonic()
     slots = len(runnable) - index + (len(runnable) if reserve else 0)
     outcome = planned[name](started + max(0.0, deadline - started) / slots)
-    results[name] = replace(outcome, seconds=time.monotonic() - started)
+    # Carry the suite's real input entrypoints on its result; ``rerun_keys``
+    # keys the candidate rerun by these, not by the report's definition paths.
+    results[name] = replace(
+      outcome, seconds=time.monotonic() - started, inputs=frozenset(members[name]),
+    )
   return results
 
 
@@ -490,9 +525,15 @@ def rerun_keys(results: dict[str, LocalTestRun]) -> set[str]:
 
   Frontend npm-suite membership is recomputed from each revision's
   ``package.json``, so a selected file that passed can land in a different
-  suite on the candidate. Keying the rerun by the passing FILE (and the stable
-  ``backend`` suite), not by the baseline suite name, reruns it wherever the
-  candidate now groups it, so a real failure there cannot be silently skipped.
+  suite on the candidate. Keying the rerun by the suite's real input
+  ENTRYPOINTS (and the stable ``backend`` suite), not by the baseline suite
+  name, reruns each entrypoint wherever the candidate now groups it, so a real
+  failure there cannot be silently skipped.
+
+  The entrypoints come from ``run.inputs``, the files handed to the runner, not
+  from a passing identity's report ``file``: that is where a test is DEFINED,
+  which for a test imported from a shared module is a path the candidate owns
+  under no suite, so keying by it would skip the entrypoint that ran it.
   """
   keys: set[str] = set()
   for name, run in results.items():
@@ -501,7 +542,7 @@ def rerun_keys(results: dict[str, LocalTestRun]) -> set[str]:
     if name == "backend":
       keys.add("backend")
     else:
-      keys.update(file for file in map(_frontend_file, run.passed) if file)
+      keys.update(run.inputs)
   return keys
 
 
