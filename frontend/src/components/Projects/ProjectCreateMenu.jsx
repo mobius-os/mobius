@@ -10,6 +10,7 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
+import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import AppIcon from '../AppIcon.jsx'
 import { defaultProjectName, globalProjectTemplates } from '../../lib/projectTypes.js'
@@ -45,6 +46,7 @@ export default function ProjectCreateMenu({
   const cardRef = useRef(null)
   const triggerRef = useRef(null)
   const firstItemRef = useRef(null)
+  const nameInputRef = useRef(null)
   const availableTemplates = useMemo(
     () => globalProjectTemplates(templates?.length ? templates : FALLBACK_TEMPLATES),
     [templates],
@@ -60,10 +62,27 @@ export default function ProjectCreateMenu({
   const [handles, setHandles] = useState([])
   const [handleDraft, setHandleDraft] = useState('')
   const [wantLink, setWantLink] = useState(false)
-  // After creation with invitations: what was sent and the private link.
+  // After creation with invitations: who was invited (with delivery), what
+  // failed, and the private link.
   const [summary, setSummary] = useState(null)
   const [copied, setCopied] = useState(false)
+  // 'creating' while the project is made, 'inviting' while invitations go out.
+  const [phase, setPhase] = useState(null)
   const selectedTemplate = availableTemplates.find(template => template.key === templateKey) || availableTemplates[0]
+
+  // The send-by-handle route refuses every handle when this Möbius has no
+  // @handle of its own or isn't signed in to a Möbius account, so adding
+  // people by handle would create the project and then fail every invitation.
+  // In those two predictable cases offer only the private invite link, which
+  // needs neither. Other states (loading, unavailable) leave the handle field
+  // in place and let the server have the final say.
+  const account = useMobiusAccountSummary()
+  const signedIn = account.status === 'linked' || account.status === 'managed'
+  const handleInviteBlock = account.status === 'signed_out'
+    ? 'signed_out'
+    : signedIn && !account.handle
+      ? 'no_handle'
+      : null
 
   function openDialog() {
     setOpen(true); setView('types'); setError(''); setSummary(null); setCopied(false)
@@ -73,7 +92,7 @@ export default function ProjectCreateMenu({
     if (busyKey) return
     setOpen(false)
   }
-  useDialogFocus({ open, containerRef: cardRef, initialFocusRef: firstItemRef, restoreFocusRef: triggerRef, onClose: closeDialog })
+  useDialogFocus({ open, containerRef: cardRef, initialFocusRef: nameInputRef, restoreFocusRef: triggerRef, onClose: closeDialog })
 
   // A typed @handle, normalised, or null with the reason shown when it isn't one.
   function checkedHandle(raw) {
@@ -96,34 +115,45 @@ export default function ProjectCreateMenu({
     if (busyKey || !selectedTemplate) return
     // A handle still in the box counts, but only once it is a real @handle:
     // nothing is created while the box holds something that is not.
-    const draft = sharing === 'team' && handleDraft.trim() ? checkedHandle(handleDraft) : null
-    if (sharing === 'team' && handleDraft.trim() && !draft) return
-    const pending = draft ? [...new Set([...handles, draft])] : handles
+    // Handle invitations are offered only when this Möbius can actually send
+    // them; otherwise the box is hidden and nothing by handle is attempted.
+    const byHandle = sharing === 'team' && !handleInviteBlock
+    const draft = byHandle && handleDraft.trim() ? checkedHandle(handleDraft) : null
+    if (byHandle && handleDraft.trim() && !draft) return
+    const pending = byHandle ? (draft ? [...new Set([...handles, draft])] : handles) : []
     const inviting = sharing === 'team' && (pending.length > 0 || wantLink)
     setBusyKey(selectedTemplate.key)
+    setPhase('creating')
     setError('')
     try {
       const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null })
       if (!inviting || !project?.id) { setOpen(false); return }
-      const sent = []
+      setPhase('inviting')
+      // Send every invitation at once so the wait is one delivery budget, not
+      // one per handle, and keep delivered and unconfirmed apart: a 202 means
+      // the other Möbius never confirmed it received the invitation.
       const failed = []
-      for (const handle of pending) {
-        try {
-          await jsonOrThrow(await api.projects.sendHandleInvite({ project_id: project.id, handle, role: 'editor' }), 'Invitation failed:')
-          sent.push(handle)
-        } catch (cause) { failed.push({ handle, message: cause?.message || 'Could not send.' }) }
-      }
+      const settled = await Promise.allSettled(pending.map(async handle => {
+        const result = await jsonOrThrow(await api.projects.sendHandleInvite({ project_id: project.id, handle, role: 'editor' }), 'Invitation failed:')
+        return { handle, delivery: result?.delivery === 'unconfirmed' ? 'unconfirmed' : 'delivered' }
+      }))
+      const invited = []
+      settled.forEach((outcome, index) => {
+        if (outcome.status === 'fulfilled') invited.push(outcome.value)
+        else failed.push({ handle: pending[index], message: outcome.reason?.message || 'Could not send.' })
+      })
       let link = null
       if (wantLink) {
         try {
           link = (await jsonOrThrow(await api.projects.createInvite(project.id, { invitee_name: null, role: 'editor' }), 'Invitation failed:')).join_url
         } catch (cause) { failed.push({ handle: null, message: cause?.message || 'Could not create the link.' }) }
       }
-      setSummary({ name: project.name, sent, failed, link })
+      setSummary({ name: project.name, invited, failed, link })
     } catch (cause) {
       setError(cause?.message || 'Could not create that project.')
     } finally {
       setBusyKey(null)
+      setPhase(null)
     }
   }
 
@@ -201,7 +231,8 @@ export default function ProjectCreateMenu({
     <div className="project-new__summary" role="status">
       <span className="project-new__done" aria-hidden="true"><Check size={20} /></span>
       <h3>{summary.name} is ready</h3>
-      {summary.sent.length > 0 && <p>Invited {summary.sent.map(handle => `@${handle}`).join(', ')} as {summary.sent.length === 1 ? 'an editor' : 'editors'}. They'll get a notification in their Möbius.</p>}
+      {summary.invited.some(row => row.delivery === 'delivered') && <p>Invited {summary.invited.filter(row => row.delivery === 'delivered').map(row => `@${row.handle}`).join(', ')} as {summary.invited.filter(row => row.delivery === 'delivered').length === 1 ? 'an editor' : 'editors'}. They'll get a notification in their Möbius.</p>}
+      {summary.invited.filter(row => row.delivery === 'unconfirmed').map(row => <p key={`unconfirmed-${row.handle}`} className="project-new__failed">Couldn’t confirm @{row.handle} received it. The invitation may still have arrived, so it stays under Pending invitations — revoke it from Share if they don’t see it.</p>)}
       {summary.link && <>
         <p>Send this private link to someone. It works once and expires in 7 days.</p>
         <div className="project-new__link">
@@ -217,7 +248,7 @@ export default function ProjectCreateMenu({
     <form className="project-new__form" onSubmit={createProject}>
       <label className="project-new__field">
         <span>Name</span>
-        <input value={newName} maxLength={256} placeholder={defaultProjectName(selectedTemplate)} disabled={busyKey != null} onChange={event => setNewName(event.target.value)} />
+        <input ref={nameInputRef} value={newName} maxLength={256} placeholder={defaultProjectName(selectedTemplate)} disabled={busyKey != null} onChange={event => setNewName(event.target.value)} />
       </label>
 
       <fieldset className="project-new__group">
@@ -240,29 +271,33 @@ export default function ProjectCreateMenu({
         </div>
         {sharing === 'team' && (
           <div className="project-new__invite">
-            <div className="project-new__handles" onClick={event => event.currentTarget.querySelector('input')?.focus()}>
-              <AtSign size={15} aria-hidden="true" />
-              {handles.map(handle => (
-                <span key={handle} className="project-new__chip">@{handle}<button type="button" aria-label={`Remove @${handle}`} onClick={() => setHandles(current => current.filter(item => item !== handle))}><X size={12} /></button></span>
-              ))}
-              <input
-                value={handleDraft}
-                placeholder={handles.length ? 'Add another' : 'Add people by their Möbius @handle'}
-                aria-label="Collaborator @handle"
-                autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={40}
-                disabled={busyKey != null}
-                onChange={event => setHandleDraft(event.target.value)}
-                onKeyDown={event => {
-                  if (['Enter', ',', ' ', 'Tab'].includes(event.key) && handleDraft.trim()) { event.preventDefault(); addHandle() }
-                  if (event.key === 'Backspace' && !handleDraft && handles.length) setHandles(current => current.slice(0, -1))
-                }}
-                onBlur={() => { if (handleDraft.trim()) addHandle() }}
-              />
-            </div>
+            {handleInviteBlock
+              ? <p className="project-new__notice" role="note">{handleInviteBlock === 'no_handle'
+                  ? 'Choose your @handle in Möbius · You to invite people by their @handle. You can still create a private invite link below.'
+                  : 'Sign in to Möbius · You to invite people by their @handle. You can still create a private invite link below.'}</p>
+              : <div className="project-new__handles" onClick={event => event.currentTarget.querySelector('input')?.focus()}>
+                  <AtSign size={15} aria-hidden="true" />
+                  {handles.map(handle => (
+                    <span key={handle} className="project-new__chip">@{handle}<button type="button" aria-label={`Remove @${handle}`} onClick={() => setHandles(current => current.filter(item => item !== handle))}><X size={12} /></button></span>
+                  ))}
+                  <input
+                    value={handleDraft}
+                    placeholder={handles.length ? 'Add another' : 'Add people by their Möbius @handle'}
+                    aria-label="Collaborator @handle"
+                    autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={40}
+                    disabled={busyKey != null}
+                    onChange={event => setHandleDraft(event.target.value)}
+                    onKeyDown={event => {
+                      if (['Enter', ',', ' ', 'Tab'].includes(event.key) && handleDraft.trim()) { event.preventDefault(); addHandle() }
+                      if (event.key === 'Backspace' && !handleDraft && handles.length) setHandles(current => current.slice(0, -1))
+                    }}
+                    onBlur={() => { if (handleDraft.trim()) addHandle() }}
+                  />
+                </div>}
             <label className="project-new__check">
               <input type="checkbox" checked={wantLink} disabled={busyKey != null} onChange={event => setWantLink(event.target.checked)} />
               <Link2 size={15} aria-hidden="true" />
-              <span>Also create a private invite link <small>for someone without Möbius · works once, 7 days</small></span>
+              <span>{handleInviteBlock ? 'Create' : 'Also create'} a private invite link <small>for someone without Möbius · works once, 7 days</small></span>
             </label>
           </div>
         )}
@@ -274,7 +309,9 @@ export default function ProjectCreateMenu({
           {onImportSource && <button type="button" disabled={busyKey != null} onClick={() => void openSources()}><Folder width={15} height={15} aria-hidden="true" /> Add existing work</button>}
         </div>
         <button type="submit" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
-          {busyKey ? 'Creating…' : sharing === 'team' && (handles.length || handleDraft.trim() || wantLink) ? 'Create and invite' : 'Create project'}
+          {busyKey
+            ? (phase === 'inviting' ? 'Inviting…' : 'Creating…')
+            : sharing === 'team' && (handles.length || handleDraft.trim() || wantLink) ? 'Create and invite' : 'Create project'}
         </button>
       </div>
     </form>

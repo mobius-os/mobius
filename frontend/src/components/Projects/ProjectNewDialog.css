@@ -91,6 +91,11 @@
 .project-new__check input { appearance: auto; -webkit-appearance: checkbox; flex: 0 0 auto; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 .project-new__check > svg { color: var(--muted); }
 .project-new__check small { color: var(--muted); font-size: 12px; }
+.project-new__notice {
+  margin: 0; padding: 9px 11px; box-sizing: border-box;
+  border: 1px solid var(--border); border-radius: 11px; background: var(--surface-2);
+  color: var(--muted); font-size: 12.5px; line-height: 1.45;
+}
 
 .project-new__actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px; }
 .project-new__imports { display: flex; flex-wrap: wrap; gap: 4px; }
