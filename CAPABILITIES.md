@@ -798,7 +798,7 @@ stages the app. Source: `backend/app/app_consent.py`.
 
 ## App agent access
 
-An app's `agent` declaration (`scope`, `allow_tools`, `reason`) decides what
+An app's `agent` declaration (`scope`, `allow_tools`, `reason`, `connections`) decides what
 every agent it starts can reach (manifest shape in the `building-apps` skill). Source: `backend/app/agent_roles.py`,
 `backend/app/agent_gateway.py` and `backend/scripts/mobius_fence.py`.
 
@@ -841,10 +841,11 @@ every agent it starts can reach (manifest shape in the `building-apps` skill). S
   inside its room. `allow_tools` adds Möbius tools that reach beyond it. `web` is
   provider-hosted search through the gateway plus `open_page` through the
   guarded `/api/proxy`; each opened page is recorded as an `app_agent_web`
-  activity. `notify` is `notify_owner`. `ask` is `request_question` and
-  `request_approval` for the run's own chat (a confined key is an agent run of
-  that chat; an approval's work claim is namespaced to the app and chat; Codex
-  ends the turn through the owner-card hook inside the room).
+  activity. `notify` is `notify_owner`. `ask` is `owner_input` question and
+  approval requests on the run's own chat (a confined key is an agent run of
+  that chat; an approval's work claim is namespaced to the app and chat;
+  secret and restart requests are refused). Asking never ends the turn: the
+  open requests are shown on one card when it ends by itself.
   `screenshot` is `app_screenshot`: Möbius captures the app's own standalone
   page outside the room, with a sign-in bound to the run. That capture browser
   is signed in as the owner, so the app's page could navigate it; the popup's
@@ -871,6 +872,17 @@ every agent it starts can reach (manifest shape in the `building-apps` skill). S
   reason and the requested tools. Admin and undeclared agent apps use the
   critical `agent_start` row ("Full access to your Möbius"), which covers every
   confined scope; dropping an accepted scope asks for it.
+- **The owner's connections.** App chats get none of the owner's MCP
+  connections, except that an `admin` declaration may name managed services in
+  `connections` (`<manager>/<service>`, such as `google/calendar`; names from
+  `connection_managers`). That app's own chats then get exactly those
+  connections, and their helpers never more than the chat that started their
+  helper tree (`agent_roles.owner_connection_urls`). A chat the app started
+  with narrower `agent_access` runs confined and gets none, and a confined
+  scope cannot name any. A Store app asks with an `agent_connections` row
+  naming each connection, so adding one asks again; for a local app the
+  declaration is the owner's grant. For an Admin app this is least privilege
+  by default rather than a wall: its agents already have full access.
 - **History.** A confined agent continues only its own grant's session. The
   chat transcript is never reseeded into a room, because it may hold what a
   wider grant (or the era before scopes) read.

@@ -23,6 +23,7 @@ import { QueryClient, dehydrate } from '@tanstack/react-query'
 import { createAsyncStoragePersister } from '@tanstack/query-async-storage-persister'
 import { get, set, del } from 'idb-keyval'
 import { compactPersistedChatDetailCacheValue } from './lib/chatDetailCache.js'
+import { applyModelPrefsQueryDefaults, confirmedModelPrefs } from './hooks/queries.js'
 
 const QUERY_CACHE_KEY = 'mobius-query-cache'
 const QUERY_CACHE_BUSTER = 'v1'
@@ -40,34 +41,55 @@ export const queryClient = new QueryClient({
   },
 })
 
+// Before any query is hydrated from disk or observed, so an optimistic model-
+// prefs edit's confirmed baseline survives a save against a seeded cache.
+applyModelPrefsQueryDefaults(queryClient)
+
 const idbStorage = {
   getItem: (key) => get(key),
   setItem: (key, value) => set(key, value),
   removeItem: (key) => del(key),
 }
 
-/** Bound steady-state IndexedDB growth without changing the live query cache.
- * An explicit shell reload writes the full current window separately below. */
-export function compactPersistedChatDetails(persistedClient) {
+const MODEL_PREFS_PERSIST_KEY = JSON.stringify(['owner', 'model-prefs'])
+
+/** Model preferences persist only their server-confirmed set, so a pending,
+ * unsaved visibility edit never reopens as a saved choice. The in-cache
+ * overlay marker (confirmedModelPrefs) must never reach disk on ANY write
+ * path, so both the throttled save and the explicit reload handoff apply this.
+ * A genuinely errored or confirmed entry is left as it is. */
+function confirmedModelPrefsEntry(query) {
+  if (JSON.stringify(query?.queryKey) !== MODEL_PREFS_PERSIST_KEY) return query
+  return { ...query, state: { ...query.state, data: confirmedModelPrefs(query.state?.data) } }
+}
+
+/** Map every persisted query through `mapEntry`, leaving the rest of the
+ * persisted client untouched. */
+function mapPersistedQueries(persistedClient, mapEntry) {
   const queries = persistedClient?.clientState?.queries
   if (!Array.isArray(queries)) return persistedClient
   return {
     ...persistedClient,
-    clientState: {
-      ...persistedClient.clientState,
-      queries: queries.map(query => (
-        query?.queryKey?.[0] !== 'chat-messages'
-          ? query
-          : {
-              ...query,
-              state: {
-                ...query.state,
-                data: compactPersistedChatDetailCacheValue(query.state?.data),
-              },
-            }
-      )),
-    },
+    clientState: { ...persistedClient.clientState, queries: queries.map(mapEntry) },
   }
+}
+
+/** Normalise one cache entry before the throttled save writes it to IndexedDB,
+ * without touching the live query cache. Chat transcripts are compacted to
+ * bound steady-state growth; model preferences keep only their confirmed set.
+ * An explicit shell reload writes the full current window separately below. */
+function persistedCacheEntry(query) {
+  if (query?.queryKey?.[0] === 'chat-messages') {
+    return {
+      ...query,
+      state: { ...query.state, data: compactPersistedChatDetailCacheValue(query.state?.data) },
+    }
+  }
+  return confirmedModelPrefsEntry(query)
+}
+
+export function compactPersistedChatDetails(persistedClient) {
+  return mapPersistedQueries(persistedClient, persistedCacheEntry)
 }
 
 // Earlier releases stored this value as one large JSON string. Keep restore
@@ -108,8 +130,13 @@ export const persistOptions = {
 //   - ['settings','provider-usage',<id>]    → each provider's usage snapshot
 //   - ['auth','providers','status']         → canonical provider state
 //   - ['platform','status']                 → last-known release identity
+//   - ['platform','auto-update']            → the automatic update schedule
 //   - ['github','status']                   → GitHub login and scope flags
 //   - ['identity-summary']                  → Möbius handle, avatar fingerprint, mode
+// The model picker persists what it needs to offer the owner's own choices
+// while the server restarts or after a cold offline open:
+//   - ['models', 'registry']                → the model catalogue
+//   - ['owner', 'model-prefs']              → hidden/recent models, saved agent
 // Everything else under ['auth'] and ['identity'] stays in memory: the
 // setup-status gate is short-lived, and the full Möbius identity carries the
 // private email, the avatar address and the account's deployments. A shared-browser guest uses
@@ -119,8 +146,11 @@ const PERSISTED_FULL_KEYS = new Set([
   JSON.stringify(['settings']),
   JSON.stringify(['auth', 'providers', 'status']),
   JSON.stringify(['platform', 'status']),
+  JSON.stringify(['platform', 'auto-update']),
   JSON.stringify(['github', 'status']),
   JSON.stringify(['identity-summary']),
+  JSON.stringify(['models', 'registry']),
+  JSON.stringify(['owner', 'model-prefs']),
 ])
 
 export function shouldPersistQueryKey(queryKey) {
@@ -146,11 +176,14 @@ export function shouldPersistQuery(query) {
  * handoff snapshots the same allowlisted cache without changing steady-state
  * throttling. */
 export async function flushPersistedQueryCache(client = queryClient) {
-  const persistedClient = {
+  // Preserve the complete loaded chat window (no transcript compaction) but
+  // still keep an unsaved preference edit from being written as the owner's
+  // confirmed choice, exactly as the throttled save does.
+  const persistedClient = mapPersistedQueries({
     buster: QUERY_CACHE_BUSTER,
     timestamp: Date.now(),
     clientState: dehydrate(client, persistOptions.dehydrateOptions),
-  }
+  }, confirmedModelPrefsEntry)
   await idbStorage.setItem(QUERY_CACHE_KEY, persistedClient)
 }
 

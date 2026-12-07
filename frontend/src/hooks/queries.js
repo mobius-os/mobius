@@ -48,6 +48,7 @@ const modelPrefsKey = ['owner', 'model-prefs']
 const walkthroughKey = ['owner', 'walkthrough']
 const versionKey = ['version']
 const platformStatusKey = ['platform', 'status']
+const platformAutoUpdateKey = ['platform', 'auto-update']
 
 async function fetchTheme() {
   const res = await api.theme.get()
@@ -440,20 +441,71 @@ function useModelRegistryQuery(options) {
 }
 
 async function fetchModelPrefs() {
-  // After the same bounded retry budget as registry reads, an unreadable
-  // preference set resolves to "hide nothing" so the chat picker still offers
-  // every model. `unavailable` tells editors this is not the saved state, so
-  // they never show it as such. React Query cannot retry a resolved fallback.
+  // The same bounded retry budget as registry reads, spent inside one fetch so
+  // React Query does not multiply it. A read that still fails throws: React
+  // Query then keeps the last-known preferences (restored from disk after a
+  // reload) instead of replacing them, so a restart never makes the picker
+  // forget the owner's choices. Readers decide what an unreadable,
+  // never-loaded set means (see `modelPrefsView`).
+  let lastError
   for (let attempt = 0; attempt <= MODEL_READ_RETRY_COUNT; attempt += 1) {
     try {
       const res = await api.owner.modelPrefs.get()
       const data = await jsonOrThrow(res, 'model prefs fetch failed:')
       return { hidden_ids: data?.hidden_ids || [], recent_ids: data?.recent_ids || [],
         selected_agent: data?.selected_agent || null }
-    } catch {
-      if (attempt === MODEL_READ_RETRY_COUNT) return { hidden_ids: [], recent_ids: [], unavailable: true }
+    } catch (error) {
+      lastError = error
     }
   }
+  throw lastError
+}
+
+const SHOW_ALL_MODEL_PREFS = Object.freeze({ hidden_ids: [], recent_ids: [] })
+
+/**
+ * What a preferences reader shows. `prefs` is the last-known saved set, even
+ * while the server is unreachable; only when none was ever read and the read
+ * failed does it fall back to hiding nothing, so a chat picker still offers
+ * every model. `unavailable` means the server could not confirm `prefs` just
+ * now, so editors and confirmations never present it as the saved state.
+ */
+function modelPrefsView(prefsQuery) {
+  const unavailable = prefsQuery.isError
+  return {
+    prefs: prefsQuery.data ?? (unavailable ? SHOW_ALL_MODEL_PREFS : undefined),
+    unavailable,
+  }
+}
+
+// An optimistic visibility edit is shown at once but is not yet saved. It
+// carries the server-confirmed set it overlays under this field so a reload
+// during a restart persists the confirmed choices, never the pending edit (see
+// confirmedModelPrefs and queryClient.js). The field is NON-ENUMERABLE: readers
+// and the public cache shape see only hidden_ids/recent_ids/selected_agent, so
+// attaching it never changes what an editor or a cache comparison observes. It
+// is dropped the instant the newest save confirms or a fresh read lands.
+const CONFIRMED_PREFS_FIELD = '__confirmedPrefs'
+
+/** Attach `confirmed` to a public prefs object without changing its enumerable
+ * shape, so only persistence (via confirmedModelPrefs) reads it. */
+function withConfirmedBase(prefs, confirmed) {
+  return Object.defineProperty(prefs, CONFIRMED_PREFS_FIELD, {
+    value: confirmed, enumerable: false, writable: true, configurable: true,
+  })
+}
+
+/**
+ * The server-confirmed preferences behind any pending optimistic visibility
+ * edit: the overlaid base when one is pending, the plain saved set when none
+ * is, or undefined when none was ever read. Persistence keeps only this, so a
+ * reopened shell never turns a pending, unsaved edit into a saved choice.
+ */
+export function confirmedModelPrefs(data) {
+  if (data && typeof data === 'object' && CONFIRMED_PREFS_FIELD in data) {
+    return data[CONFIRMED_PREFS_FIELD]
+  }
+  return data
 }
 
 // Picker visibility saves from every editor reach the server one at a time,
@@ -494,23 +546,41 @@ async function saveModelPrefsChanges(queryClient, changes) {
       if (hide) hidden.add(id)
       else hidden.delete(id)
     }
-    return { ...prev, hidden_ids: [...hidden] }
+    // Keep the confirmed set this edit overlays so a reload cannot persist the
+    // pending edit as saved; a stacked edit reuses the one true confirmed base.
+    return withConfirmedBase({ ...prev, hidden_ids: [...hidden] }, confirmedModelPrefs(prev))
   })
   const optimisticPrefs = queryClient.getQueryData(modelPrefsKey)
   const save = latestPrefsSave.then(() => sendModelPrefsChanges(changes))
   latestPrefsSave = save
   const saved = await save
-  if (latestPrefsSave === save) {
-    if (saved) queryClient.setQueryData(modelPrefsKey, previous => ({
-      ...previous,
+  if (saved) queryClient.setQueryData(modelPrefsKey, previous => {
+    if (latestPrefsSave === save) {
+      // The newest save: its acknowledged list is both the confirmed state and
+      // what shows now, so drop the overlay and persist a plain saved set.
+      const { [CONFIRMED_PREFS_FIELD]: _confirmedBase, ...base } = previous || {}
+      return {
+        ...base,
+        hidden_ids: saved.hidden_ids,
+        // The server response includes concurrent sends committed before this
+        // visibility save. Keep a newer cache refresh only when one actually
+        // landed after our optimistic write.
+        recent_ids: previous === optimisticPrefs
+          ? (saved.recent_ids ?? [])
+          : (base.recent_ids ?? saved.recent_ids ?? []),
+      }
+    }
+    // A superseded save whose serialized response the server still acknowledged:
+    // advance the confirmed base to its list so a reload cannot lose it, while
+    // keeping the newer optimistic choice on screen.
+    const prevBase = confirmedModelPrefs(previous)
+    return withConfirmedBase({ ...previous }, {
+      ...prevBase,
       hidden_ids: saved.hidden_ids,
-      // The server response includes concurrent sends committed before this
-      // visibility save. Keep a newer cache refresh only when one actually
-      // landed after our optimistic write.
-      recent_ids: previous === optimisticPrefs
-        ? (saved.recent_ids ?? [])
-        : (previous?.recent_ids ?? saved.recent_ids ?? []),
-    }))
+      recent_ids: saved.recent_ids ?? prevBase?.recent_ids ?? [],
+    })
+  })
+  if (latestPrefsSave === save) {
     if (!saved || prefsSaveOutcomeUnknown) void queryClient.invalidateQueries({ queryKey: modelPrefsKey })
     prefsSaveOutcomeUnknown = false
   }
@@ -527,6 +597,22 @@ function modelPrefsQueryOptions({ enabled = true } = {}) {
     enabled,
     retry: false,
   }
+}
+
+/**
+ * Register the model-prefs query defaults on a client at its ownership, before
+ * any query is hydrated from disk or an observer mounts. An optimistic edit
+ * records the confirmed set it overlays on a non-enumerable field (see
+ * withConfirmedBase); structural sharing would rebuild the cached object from
+ * its enumerable keys alone and drop that field, so a save against a
+ * seeded/rehydrated cache would persist the pending edit instead of the
+ * confirmed baseline. Disabling it as a query default (not just in the observer
+ * options) makes the query carry the setting from the moment it is built.
+ * Production registers this on the shared client; tests that save must mirror
+ * it on their own client.
+ */
+export function applyModelPrefsQueryDefaults(queryClient) {
+  queryClient.setQueryDefaults(modelPrefsKey, { structuralSharing: false })
 }
 
 function useModelPrefsQuery(options) {
@@ -613,6 +699,21 @@ export const versionQueries = {
     useQuery: useVersionQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: versionKey }),
   },
+}
+
+async function fetchPlatformAutoUpdate() {
+  const res = await api.platform.autoUpdate()
+  return jsonOrThrow(res, 'automatic update schedule fetch failed:')
+}
+
+function usePlatformAutoUpdateQuery({ enabled = true } = {}) {
+  // Persisted like the status above: the row paints its last-known schedule
+  // at once and refreshes on every Settings visit.
+  return useQuery({ queryKey: platformAutoUpdateKey, queryFn: fetchPlatformAutoUpdate, enabled, staleTime: 0 })
+}
+
+export const platformAutoUpdateQueries = {
+  current: { key: platformAutoUpdateKey, useQuery: usePlatformAutoUpdateQuery },
 }
 
 export const platformStatusQueries = {
@@ -878,6 +979,7 @@ export const modelQueries = {
     fetch: fetchModelPrefs,
     options: modelPrefsQueryOptions,
     useQuery: useModelPrefsQuery,
+    view: modelPrefsView,
     saveChanges: saveModelPrefsChanges,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: modelPrefsKey }),
   },

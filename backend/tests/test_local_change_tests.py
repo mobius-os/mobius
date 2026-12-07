@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -58,7 +59,7 @@ def test_frontend_tests_that_reach_a_changed_file_are_selected(history):
   candidate = _commit(repo, {
     "frontend/src/components/Sources.jsx": "export default function Sources({ groups }) {}\n",
   })
-  assert lt.select(repo, release, candidate, baseline) == [
+  assert lt.select(repo, release, candidate, baseline).tests == [
     # Through Reply.jsx, by Vite path, and by reading the source as text.
     "frontend/src/components/__tests__/loaded.test.js",
     "frontend/src/components/__tests__/reply.test.js",
@@ -69,7 +70,7 @@ def test_frontend_tests_that_reach_a_changed_file_are_selected(history):
 def test_tests_the_release_added_are_not_selected_without_an_earlier_run(history):
   repo, baseline, release = history
   candidate = _commit(repo, {"frontend/src/components/Reply.jsx": "export default 1\n"})
-  selected = lt.select(repo, release, candidate, baseline)
+  selected = lt.select(repo, release, candidate, baseline).tests
   assert "frontend/src/components/__tests__/added.test.js" not in selected
   assert "frontend/src/components/__tests__/reply.test.js" in selected
 
@@ -77,7 +78,27 @@ def test_tests_the_release_added_are_not_selected_without_an_earlier_run(history
 def test_a_change_outside_frontend_source_selects_no_frontend_tests(history):
   repo, baseline, release = history
   candidate = _commit(repo, {"frontend/README.md": "notes\n"})
-  assert lt.select(repo, release, candidate, baseline) == []
+  assert lt.select(repo, release, candidate, baseline).tests == []
+
+
+def test_an_edit_to_a_widely_imported_module_runs_only_the_nearest_tests(history, monkeypatch):
+  repo, baseline, release = history
+  monkeypatch.setattr(lt, "FRONTEND_TEST_LIMIT", 2)
+  candidate = _commit(repo, {
+    "frontend/src/components/Sources.jsx": "export default function Sources({ groups }) {}\n",
+  })
+  selection = lt.select(repo, release, candidate, baseline)
+  # text.test.js reads Sources.jsx itself (one hop); reaching Reply.jsx's
+  # tests takes two, so the farthest is counted rather than run.
+  assert selection.tests == [
+    "frontend/src/components/__tests__/loaded.test.js",
+    "frontend/src/components/__tests__/text.test.js",
+  ]
+  assert selection.omitted == 1
+  never_run = lt.LocalTestRun(unavailable="not run")
+  report = lt.compare(selection.tests, never_run, never_run, omitted=selection.omitted)
+  assert report["selection_omitted"] == 1
+  assert any("not run (nearest 2 only)" in reason for reason in report["incomplete"])
 
 
 def test_every_frontend_test_belongs_to_exactly_one_npm_suite():
@@ -185,6 +206,42 @@ printf '<testsuites><testcase name="t" classname="test" file="%s"/>\
 <!-- skipped 0 --><!-- todo 0 --></testsuites>' "$file" > "$report"
 """
 
+_FAKE_NPM_FAIL = """#!/bin/bash
+for arg in "$@"; do
+  case "$arg" in --test-reporter-destination=*) report="${arg#*=}" ;; esac
+done
+file="$PWD/$(dirname "$0")/../frontend/${@: -1}"
+printf '<testsuites><testcase name="t" classname="test" file="%s"><failure type="x"/></testcase>\
+<!-- tests 1 --><!-- pass 0 --><!-- fail 1 --><!-- cancelled 0 -->\
+<!-- skipped 0 --><!-- todo 0 --></testsuites>' "$file" > "$report"
+exit 1
+"""
+
+# node --test attributes an imported test to the shared module where it is
+# DEFINED, not the entrypoint that imported and ran it. These report a FIXED
+# shared-module path regardless of which entrypoint was passed, so the report's
+# ``file`` is never one of the suite's input entrypoints.
+_FAKE_NPM_IMPORTED = """#!/bin/bash
+for arg in "$@"; do
+  case "$arg" in --test-reporter-destination=*) report="${arg#*=}" ;; esac
+done
+file="$PWD/$(dirname "$0")/../frontend/src/lib/_shared.js"
+printf '<testsuites><testcase name="t" classname="test" file="%s"/>\
+<!-- tests 1 --><!-- pass 1 --><!-- fail 0 --><!-- cancelled 0 -->\
+<!-- skipped 0 --><!-- todo 0 --></testsuites>' "$file" > "$report"
+"""
+
+_FAKE_NPM_IMPORTED_FAIL = """#!/bin/bash
+for arg in "$@"; do
+  case "$arg" in --test-reporter-destination=*) report="${arg#*=}" ;; esac
+done
+file="$PWD/$(dirname "$0")/../frontend/src/lib/_shared.js"
+printf '<testsuites><testcase name="t" classname="test" file="%s"><failure type="x"/></testcase>\
+<!-- tests 1 --><!-- pass 0 --><!-- fail 1 --><!-- cancelled 0 -->\
+<!-- skipped 0 --><!-- todo 0 --></testsuites>' "$file" > "$report"
+exit 1
+"""
+
 
 def test_frontend_tests_run_with_their_own_suites_loader(tmp_path):
   (tmp_path / "scripts").mkdir()
@@ -212,11 +269,240 @@ def test_frontend_tests_run_with_their_own_suites_loader(tmp_path):
   }
 
 
+def _suite_checkout(tmp_path, backend_runner: str) -> Path:
+  (tmp_path / "scripts").mkdir()
+  (tmp_path / "scripts/wt-npm.sh").write_text(_FAKE_NPM)
+  (tmp_path / "scripts/wt-pytest.sh").write_text(backend_runner)
+  (tmp_path / "backend/tests").mkdir(parents=True)
+  (tmp_path / "backend/tests/test_local.py").touch()
+  frontend = tmp_path / "frontend"
+  (frontend / "src/lib").mkdir(parents=True)
+  (frontend / "src/lib/a.test.js").write_text("")
+  (frontend / "package.json").write_text(json.dumps({"scripts": {
+    "test:lib": "node --loader=./lib-loader.mjs --test $(find src/lib -name '*.test.js')",
+    "test:hooks": "node --loader=./hooks-loader.mjs --test $(find src/lib -name '*.hooktest.js')",
+  }}))
+  return tmp_path
+
+
+_TESTS = ["backend/tests/test_local.py", "frontend/src/lib/a.test.js"]
+
+
+def test_a_hanging_suite_cannot_starve_the_suites_after_it(tmp_path):
+  repo = _suite_checkout(tmp_path, "sleep 60\n")
+  results = lt.run_suites(repo, _TESTS, deadline=time.monotonic() + 6)
+  assert "timed out" in results["backend"].unavailable
+  assert results["backend"].seconds < 4.5
+  assert results["test:lib"].passed == {"frontend/src/lib/a.test.js::test::t"}
+
+
+def test_the_baseline_leaves_the_candidate_its_share_of_one_budget(tmp_path):
+  repo = _suite_checkout(tmp_path, "sleep 60\n")
+  started = time.monotonic()
+  results = lt.run_suites(repo, _TESTS, deadline=started + 8, reserve=True)
+  # Two suites now and two reserved for later: the hang gets a quarter.
+  assert results["backend"].seconds < 3
+  assert time.monotonic() - started < 5
+
+
+def test_suites_left_out_of_a_rerun_are_reported_not_run(tmp_path):
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  results = lt.run_suites(
+    repo, _TESTS, deadline=time.monotonic() + 30, only={"frontend/src/lib/a.test.js"},
+  )
+  assert "not rerun" in results["backend"].unavailable
+  assert results["test:lib"].passed
+
+
+def test_rerun_keys_carry_the_passing_suites_input_entrypoints():
+  results = {
+    "backend": lt.LocalTestRun(
+      passed=frozenset({"tests.test_a::test_a"}), inputs=frozenset({"backend"}),
+    ),
+    "test:lib": lt.LocalTestRun(
+      # The passing identity names where the test is DEFINED -- a shared helper
+      # module the entrypoint imported, not the entrypoint node --test ran.
+      # rerun_keys must carry the entrypoint from inputs, never that path.
+      passed=frozenset({"frontend/src/lib/_shared.js::test::t"}),
+      inputs=frozenset({"frontend/src/lib/a.test.js"}),
+    ),
+    "test:hooks": lt.LocalTestRun(
+      unavailable="frontend tests produced no report (exit 3)",
+      inputs=frozenset({"frontend/src/hooks/b.hooktest.js"}),
+    ),
+  }
+  # The backend sentinel and the passing suite's entrypoint -- not the shared
+  # definition path, and nothing from the suite that passed nothing.
+  assert lt.rerun_keys(results) == {"backend", "frontend/src/lib/a.test.js"}
+
+
+def test_a_file_the_candidate_regroups_is_rerun_where_it_now_lives(tmp_path):
+  # The file passed under test:lib on the baseline; the candidate's package.json
+  # now groups it under test:hooks. Keying the rerun by passing file (not by
+  # suite name) reruns it there, so a failure cannot be silently skipped.
+  baseline = {"test:lib": lt.LocalTestRun(
+    passed=frozenset({"frontend/src/lib/a.test.js::test::t"}),
+    inputs=frozenset({"frontend/src/lib/a.test.js"}),
+  )}
+  only = lt.rerun_keys(baseline)
+  assert only == {"frontend/src/lib/a.test.js"}
+
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  (repo / "frontend/package.json").write_text(json.dumps({"scripts": {
+    "test:lib": "node --loader=./lib-loader.mjs --test $(find src/lib -name '*.nomatch.js')",
+    "test:hooks": "node --loader=./hooks-loader.mjs --test $(find src/lib -name '*.test.js')",
+  }}))
+  results = lt.run_suites(
+    repo, ["frontend/src/lib/a.test.js"], deadline=time.monotonic() + 30, only=only,
+  )
+  assert results["test:hooks"].passed == {"frontend/src/lib/a.test.js::test::t"}
+
+
+def test_a_failing_regrouped_candidate_file_is_a_regression_not_incomplete(tmp_path):
+  # End to end: the file passed under test:lib on the baseline and the
+  # candidate regroups it under test:hooks, where it now FAILS. Keying the
+  # rerun by passing file reruns it there, so the comparison reports a
+  # regression instead of silently downgrading to incomplete.
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  (repo / "scripts/wt-npm.sh").write_text(_FAKE_NPM_FAIL)
+  (repo / "frontend/package.json").write_text(json.dumps({"scripts": {
+    "test:lib": "node --loader=./lib-loader.mjs --test $(find src/lib -name '*.nomatch.js')",
+    "test:hooks": "node --loader=./hooks-loader.mjs --test $(find src/lib -name '*.test.js')",
+  }}))
+  ident = "frontend/src/lib/a.test.js::test::t"
+  baseline = {"test:lib": lt.LocalTestRun(
+    passed=frozenset({ident}), inputs=frozenset({"frontend/src/lib/a.test.js"}),
+  )}
+  candidate = lt.run_suites(
+    repo, ["frontend/src/lib/a.test.js"], deadline=time.monotonic() + 30,
+    only=lt.rerun_keys(baseline),
+  )
+  assert candidate["test:hooks"].failed == {ident}
+  report = lt.compare(
+    ["frontend/src/lib/a.test.js"],
+    lt.combine(list(baseline.values())), lt.combine(list(candidate.values())),
+  )
+  assert report["status"] == "regression"
+  assert report["regressions"] == [ident]
+
+
+def test_an_imported_tests_regression_is_not_skipped_by_its_definition_path(tmp_path):
+  # End to end: the entrypoint passes on the baseline but node --test reports
+  # its test under the shared module where it is DEFINED. Keying the candidate
+  # rerun by that definition path would find it in no suite and skip the
+  # entrypoint; carrying the real input entrypoint reruns it and, when it now
+  # fails, reports the regression instead of a silent all-clear.
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  (repo / "frontend/src/lib/shared.test.js").write_text("")
+  (repo / "frontend/package.json").write_text(json.dumps({"scripts": {
+    "test:lib": "node --loader=./lib-loader.mjs --test $(find src/lib -name '*.test.js')",
+    "test:hooks": "node --loader=./hooks-loader.mjs --test $(find src/lib -name '*.hooktest.js')",
+  }}))
+  tests = ["frontend/src/lib/shared.test.js"]
+  ident = "frontend/src/lib/_shared.js::test::t"
+
+  (repo / "scripts/wt-npm.sh").write_text(_FAKE_NPM_IMPORTED)
+  baseline = lt.run_suites(repo, tests, deadline=time.monotonic() + 30, reserve=True)
+  # The identity names the shared definition module, not the entrypoint.
+  assert baseline["test:lib"].passed == {ident}
+  # The carried key is the real input entrypoint, never the definition path.
+  only = lt.rerun_keys(baseline)
+  assert only == {"frontend/src/lib/shared.test.js"}
+
+  (repo / "scripts/wt-npm.sh").write_text(_FAKE_NPM_IMPORTED_FAIL)
+  candidate = lt.run_suites(repo, tests, deadline=time.monotonic() + 30, only=only)
+  assert candidate["test:lib"].failed == {ident}
+  report = lt.compare(
+    tests, lt.combine(list(baseline.values())), lt.combine(list(candidate.values())),
+  )
+  assert report["status"] == "regression"
+  assert report["regressions"] == [ident]
+
+
+def test_an_unowned_selected_file_does_not_skip_its_runnable_peers(tmp_path):
+  # Mixed owned/unowned: two entrypoints pass on the baseline; the candidate
+  # lists one under a suite (owned) and drops the other from every suite glob
+  # (unowned). The unowned file is reported on its own key as carrying no
+  # evidence, and the owned peer still runs -- so its pass-to-fail is reported
+  # as a regression rather than lost to the one unowned file.
+  (repo := tmp_path / "repo").mkdir()
+  (repo / "scripts").mkdir()
+  (repo / "scripts/wt-npm.sh").write_text(_FAKE_NPM)
+  frontend = repo / "frontend"
+  (frontend / "src/lib").mkdir(parents=True)
+  (frontend / "src/lib/a.test.js").write_text("")
+  (frontend / "src/lib/b.hooktest.js").write_text("")
+  (frontend / "package.json").write_text(json.dumps({"scripts": {
+    "test:lib": "node --loader=./lib-loader.mjs --test $(find src/lib -name '*.test.js')",
+    "test:hooks": "node --loader=./hooks-loader.mjs --test $(find src/lib -name '*.hooktest.js')",
+  }}))
+  tests = ["frontend/src/lib/a.test.js", "frontend/src/lib/b.hooktest.js"]
+  owned = "frontend/src/lib/a.test.js::test::t"
+  peer = "frontend/src/lib/b.hooktest.js::test::t"
+
+  baseline = lt.run_suites(repo, tests, deadline=time.monotonic() + 30, reserve=True)
+  assert baseline["test:lib"].passed == {owned}
+  assert baseline["test:hooks"].passed == {peer}
+  only = lt.rerun_keys(baseline)
+  assert only == {"frontend/src/lib/a.test.js", "frontend/src/lib/b.hooktest.js"}
+
+  # The candidate keeps a.test.js under test:lib but lists b.hooktest.js nowhere.
+  (repo / "scripts/wt-npm.sh").write_text(_FAKE_NPM_FAIL)
+  (frontend / "package.json").write_text(json.dumps({"scripts": {
+    "test:lib": "node --loader=./lib-loader.mjs --test $(find src/lib -name 'a.test.js')",
+    "test:hooks": "node --loader=./hooks-loader.mjs --test $(find src/lib -name 'none.hooktest.js')",
+  }}))
+  candidate = lt.run_suites(repo, tests, deadline=time.monotonic() + 30, only=only)
+  # The owned peer ran and failed; the unowned file is reported on its own key.
+  assert candidate["test:lib"].failed == {owned}
+  assert "in no suite" in candidate["frontend/src/lib/b.hooktest.js"].unavailable
+
+  report = lt.compare(
+    tests, lt.combine(list(baseline.values())), lt.combine(list(candidate.values())),
+  )
+  assert report["status"] == "regression"
+  assert report["regressions"] == [owned]
+  assert any("in no suite" in reason for reason in report["incomplete"])
+
+
+def test_suite_discovery_is_bounded_to_its_budget_share(tmp_path, monkeypatch):
+  # Discovery listings must share the one budget like the runs, not spend it
+  # all before the runs (and the candidate's reserved half) start. Rather than
+  # sleep in a real shell, capture the timeout each listing is actually given.
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  timeouts: list[float] = []
+  real_run = subprocess.run
+
+  def capture(argv, **kwargs):
+    if argv[:2] == ["sh", "-c"]:
+      timeouts.append(kwargs.get("timeout"))
+    return real_run(argv, **kwargs)
+
+  monkeypatch.setattr(lt.subprocess, "run", capture)
+  started = time.monotonic()
+  # backend plus two frontend suites, reserved for the candidate: six shares.
+  lt.run_suites(repo, _TESTS, deadline=started + 60, reserve=True)
+  assert timeouts and all(t is not None and t <= 60 / 6 + 1 for t in timeouts)
+
+
+def test_frontend_suite_discovery_counts_against_the_budget(tmp_path):
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  results = lt.run_suites(repo, _TESTS[1:], deadline=time.monotonic() - 1)
+  assert "no time left" in results["frontend"].unavailable
+
+
+def test_a_rerun_without_frontend_suites_skips_their_discovery(tmp_path):
+  repo = _suite_checkout(tmp_path, "exit 1\n")
+  (repo / "frontend/package.json").write_text("not json")
+  results = lt.run_suites(repo, _TESTS, deadline=time.monotonic() + 30, only={"backend"})
+  assert "not rerun" in results["frontend"].unavailable
+
+
 def test_frontend_evidence_missing_does_not_hide_backend_evidence():
   backend = lt.LocalTestRun(passed=frozenset({"tests.test_a::test_a"}))
   frontend = lt.LocalTestRun(unavailable="frontend tests produced no report (exit 3)")
-  before = lt._combine([backend, frontend])
-  after = lt._combine([lt.LocalTestRun(failed=frozenset({"tests.test_a::test_a"})), frontend])
+  before = lt.combine([backend, frontend])
+  after = lt.combine([lt.LocalTestRun(failed=frozenset({"tests.test_a::test_a"})), frontend])
   report = lt.compare(["backend/tests/test_a.py", "frontend/src/a.test.js"], before, after)
   assert report["regressions"] == ["tests.test_a::test_a"]
   assert report["status"] == "regression"

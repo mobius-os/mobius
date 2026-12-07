@@ -82,6 +82,7 @@ from app.compiler import (
 )
 from app.chat_start import start_programmatic_chat_turn
 from app.config import get_settings
+from app.resource_access import get_active_chat_or_404
 from app.database import get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
@@ -802,12 +803,8 @@ def list_chat_app_artifacts(
   _: models.Owner = Depends(get_current_owner),
 ):
   """Return the live apps this chat successfully created or updated."""
-  chat_exists = db.query(models.Chat.id).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat_exists is None:
-    raise HTTPException(status_code=404, detail="Chat not found")
+  # 404s a missing chat, and a project member's own chat, which is theirs.
+  get_active_chat_or_404(db, chat_id)
   return [
     schemas.ChatAppArtifactOut(
       app=app,
@@ -830,12 +827,8 @@ def mark_chat_app_artifacts_seen(
   _: models.Owner = Depends(get_current_owner),
 ):
   """Acknowledge the exact app updates visible when this Brain was opened."""
-  chat_exists = db.query(models.Chat.id).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat_exists is None:
-    raise HTTPException(status_code=404, detail="Chat not found")
+  # 404s a missing chat, and a project member's own chat, which is theirs.
+  get_active_chat_or_404(db, chat_id)
   chat_app_artifacts.mark_chat_touches_seen(
     db,
     chat_id=chat_id,
@@ -1484,6 +1477,28 @@ def _read_pending_update(repo: Path, app_id: int) -> tuple[
   return receipt, state
 
 
+def _update_check_access_change(
+  app_id: int, candidate_manifest: dict,
+) -> Literal["widens", "changed", "unchanged"] | None:
+  """Compare access under the source lock, after the unlocked network fetch."""
+  from app import database
+
+  with database.SessionLocal() as db:
+    row = db.get(models.App, app_id)
+    installed = row.capability_contract if row is not None else None
+  if not isinstance(installed, dict):
+    return None
+  try:
+    difference = diff_contracts(installed, contract_from_manifest(candidate_manifest))
+  except (AttributeError, KeyError, TypeError, ValueError, HTTPException):
+    return None
+  if difference["widens"]:
+    return "widens"
+  if any(difference[key] for key in ("added", "removed", "changed")):
+    return "changed"
+  return "unchanged"
+
+
 def _update_candidate_rejection(
   app_id: int,
   manifest: dict,
@@ -1687,6 +1702,7 @@ async def update_check(
   # This lock is the response's linearization point. A concurrent install
   # cannot advance ``upstream`` or create a receipt between reading the
   # candidate and comparing it with the recorded baseline.
+  access_change = None
   async with fs_locks.source_dir_lock(str(repo)):
     try:
       # Discovery needs only the complete package identity, not its payload.
@@ -1716,6 +1732,10 @@ async def update_check(
       # Real legacy owner data has no package manifest. Preserve its bridge /
       # executable-source comparison, while ordinary packages stream bytes.
       recorded_tree = None
+      if recorded_package is None or recorded_package[1] != candidate.source_digest:
+        access_change = await settled.run_settled(
+          _update_check_access_change, target_app_id, candidate.manifest,
+        )
       if recorded_package is None:
         # Only real pre-manifest owner data needs source bytes. Re-read the
         # immutable candidate already fetched above, never another network ref.
@@ -1770,6 +1790,7 @@ async def update_check(
     local_version=local_version,
     installed_source_revision=installed_source_revision,
     candidate_source_digest=candidate.source_digest,
+    access_change=access_change if update_available else None,
     checked_at=checked_at,
   )
 
@@ -3569,6 +3590,16 @@ async def delete_app(
         "App %s was deleted but its source cron could not be disabled",
         app_id,
       )
+
+  # The tombstone withdraws the app's agent grant; end turns started under it.
+  # Like the cleanups above, a failure here must not undo the committed
+  # uninstall's 204: a retry would only find the app already gone.
+  from app.agent_roles import stop_runs_outside_grant
+  try:
+    if not await stop_runs_outside_grant(db, app_id):
+      log.warning("App %s was deleted but some of its running agents did not stop", app_id)
+  except Exception:
+    log.exception("App %s was deleted but its running agents could not be stopped", app_id)
 
   return Response(status_code=204, headers={
     "X-Recovery-Notification-Id": recovery_notification_id,

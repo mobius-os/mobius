@@ -5,7 +5,8 @@ import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import InlineContent from './InlineContent.jsx'
 import { copyPlainText } from '../messageCopy.js'
 import { useMathHtml } from './math.js'
-import { highlightSync, highlightCode } from './highlight.js'
+import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight.js'
+import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
 import { followTableScrollbarPointer, tableScrollbarThumb } from './tableScrollbar.js'
@@ -40,29 +41,73 @@ export function Heading({ token, onInternalNav, mediaDimensions }) {
   )
 }
 
+// A block still being written changes on every streamed frame. It shows its
+// latest highlight, refreshed at most this often, followed by the text written
+// since as plain text; once its fence closes it is highlighted once more,
+// through the shared cache, exactly as a saved block renders.
+export const LIVE_HIGHLIGHT_INTERVAL_MS = 250
+
+/** A fenced block whose closing fence has not arrived: text still being
+ *  written. The closing rule is marked's: the opening fence, then any more
+ *  fence characters, then spaces. */
+export function fencedCodeIsOpen(token) {
+  if (token.codeBlockStyle === 'indented') return false
+  const raw = token.raw || ''
+  const fence = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1]
+  if (!fence) return false
+  let end = raw.length
+  while (end > 0 && raw[end - 1] === '\n') end -= 1
+  const lastBreak = raw.lastIndexOf('\n', end - 1)
+  if (lastBreak < 0) return true
+  return !new RegExp(`^ {0,3}${fence}[~\`]* *$`).test(raw.slice(lastBreak + 1, end))
+}
+
+/** The sanitised highlighted HTML a code block shows. A finished block reads
+ *  the shared cache during render; an open one is highlighted off the render
+ *  path at most every LIVE_HIGHLIGHT_INTERVAL_MS, and `rest` is the text
+ *  written after that highlight. Null until the highlighter has loaded. */
+function useCodeHtml(code, lang, open) {
+  const settled = open ? null : settledCodeHtml(code, lang)
+  const [latest, setLatest] = useState(null)
+  const lastLiveRunRef = useRef(-Infinity)
+  const pending = settled == null
+    && !(latest?.code === code && latest.lang === lang && latest.open === open)
+
+  useEffect(() => {
+    if (!pending) return undefined
+    let active = true
+    const delay = open
+      ? Math.max(0, lastLiveRunRef.current + LIVE_HIGHLIGHT_INTERVAL_MS - Date.now())
+      : 0
+    const timer = setTimeout(() => {
+      whenHighlighterReady().then(ready => {
+        if (!active || !ready) return
+        if (open) lastLiveRunRef.current = Date.now()
+        const html = open ? liveCodeHtml(code, lang) : settledCodeHtml(code, lang)
+        if (html != null) setLatest({ code, lang, open, html })
+      })
+    }, delay)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [pending, code, lang, open])
+
+  if (settled != null) return { html: settled, rest: null }
+  if (!latest || latest.lang !== lang) return null
+  if (!open) return latest.code === code ? { html: latest.html, rest: null } : null
+  return code.startsWith(latest.code) ? { html: latest.html, rest: code.slice(latest.code.length) } : null
+}
+
 export function CodeBlock({ token }) {
   const lang = token.lang || ''
   const code = token.text || ''
-
-  // Try synchronous highlight first (no reflow).
-  // The first code block falls back to plain text briefly while the lazy
-  // highlighter loads; later blocks usually highlight synchronously.
-  const syncHtml = highlightSync(code, lang)
-  const [asyncHtml, setAsyncHtml] = useState(null)
+  const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
 
   // Copy affordance: the raw token text goes to the clipboard (never the
   // highlighted HTML), with a brief check-icon acknowledgement.
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef(null)
-
-  useEffect(() => {
-    if (syncHtml) return  // already highlighted synchronously
-    let cancelled = false
-    highlightCode(code, lang).then(html => {
-      if (!cancelled && html) setAsyncHtml(html)
-    })
-    return () => { cancelled = true }
-  }, [code, lang, syncHtml])
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), [])
 
@@ -73,22 +118,24 @@ export function CodeBlock({ token }) {
     copyTimerRef.current = setTimeout(() => setCopied(false), 1600)
   }
 
-  const html = syncHtml || asyncHtml
+  const codeClass = `md-code language-${lang}`
+  let codeElement = <code className={codeClass}>{code}</code>
+  if (highlighted?.rest != null) {
+    codeElement = (
+      <code className={codeClass}>
+        <span dangerouslySetInnerHTML={{ __html: highlighted.html }} />
+        {highlighted.rest}
+      </code>
+    )
+  } else if (highlighted) {
+    codeElement = <code className={codeClass} dangerouslySetInnerHTML={{ __html: highlighted.html }} />
+  }
 
   return (
     <div className="md-code-wrap">
       <pre className="md-code-block">
         {lang && <span className="md-code-lang">{lang}</span>}
-        {html ? (
-          <code
-            className={`md-code language-${lang}`}
-            dangerouslySetInnerHTML={{
-              __html: DOMPurify.sanitize(html),
-            }}
-          />
-        ) : (
-          <code className={`md-code language-${lang}`}>{code}</code>
-        )}
+        {codeElement}
       </pre>
       <button
         type="button"
@@ -269,13 +316,20 @@ const KATEX_PURIFY_CONFIG = {
   FORCE_BODY: true,
 }
 
-export function MathBlock({ tex }) {
+// Sanitised display math by KaTeX output: remounting a saved answer, or the
+// renderer re-rendering around a streaming reply, reuses the clean HTML.
+const safeMathHtml = createRenderCache({ maxEntries: 256, maxChars: 1_000_000 })
+
+/** Display math. Memoised on its TeX, so a streaming reply's frames never
+ *  re-render (or re-sanitise) the formulas above its growing tail. */
+export const MathBlock = memo(function MathBlock({ tex }) {
   const html = useMathHtml(tex, true)
   if (html) {
-    return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html, KATEX_PURIFY_CONFIG) }} />
+    const clean = safeMathHtml.read(html, () => DOMPurify.sanitize(html, KATEX_PURIFY_CONFIG))
+    return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: clean }} />
   }
   return <div className="md-math-block">{tex}</div>
-}
+})
 
 export function HorizontalRule() {
   return <hr className="md-hr" />

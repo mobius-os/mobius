@@ -82,7 +82,7 @@ test('an attached file comes out of the text share, not on top of it', async ({ 
   await composer.fill(LONG_DRAFT)
   const before = await settledGeometry(page)
 
-  await painted.locator('input[type="file"]').setInputFiles({
+  await painted.locator('input[data-attach="composer"]').setInputFiles({
     name: 'growth-cap.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('attachment'),
@@ -116,7 +116,7 @@ test('a short keyboard room compacts the attachment before eclipsing the transcr
     chat.style.setProperty('--composer-room', '190px')
   })
   await composer.fill(LONG_DRAFT)
-  await painted.locator('input[type="file"]').setInputFiles({
+  await painted.locator('input[data-attach="composer"]').setInputFiles({
     name: 'short-room.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('attachment'),

@@ -39,7 +39,7 @@ from urllib.parse import quote
 from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter
 from sqlalchemy import Text, cast, or_
 from sqlalchemy.orm import Session, load_only, selectinload
@@ -191,6 +191,7 @@ from app.github_contributions import (
   _parse_pr_number,
   _reviewed_pr_labels,
   _apply_reviewed_pr_labels,
+  pr_label_has_hidden_characters,
   _authoritative_public_reconciliation,
   observe_publication_effect,
   _exact_reviewed_pr_text,
@@ -1209,6 +1210,17 @@ class ContributionStageBody(BaseModel):
   # Replaces the attached screenshots; [] removes them, None keeps them.
   screenshots: list[ContributionScreenshotItem] | None = None
 
+  @field_validator("labels")
+  @classmethod
+  def labels_are_visible(cls, value):
+    # An invisible character would let the card and Send disagree about
+    # which labels the owner reviewed.
+    if value and any(pr_label_has_hidden_characters(label) for label in value):
+      raise ValueError(
+        "Labels cannot contain control, format or non-ASCII whitespace characters."
+      )
+    return value
+
 
 class ContributionReviewBody(BaseModel):
   """A review verdict for the exact staged head and diff the reviewer read."""
@@ -1282,9 +1294,14 @@ class AutopilotCompleteBody(BaseModel):
   head_sha: str | None = None
 
 
+# The hand-back note is shown whole on the PR page, so a note that would not fit is refused
+# (the agent writes a shorter one) rather than cut off mid-sentence.
+ESCALATE_NOTE_MAX = 1200
+
+
 class AutopilotEscalateBody(BaseModel):
   run_id: str | None = None
-  message: str = ""
+  message: str = Field(default="", max_length=ESCALATE_NOTE_MAX)
   # Points the round cannot decide alone, each with its options (contribution_choices).
   choices: contribution_choices.Choices | None = None
 
@@ -1815,7 +1832,7 @@ def _inspect_prepared_review(
     if not (repo / ".git").exists():
       return _review_status_problem(record_id, code="missing_checkout")
     status = app_git._run(
-      repo, "status", "--porcelain", read_only=True,
+      repo, "status", "--porcelain", "--ignore-submodules=none", read_only=True,
     ).stdout.strip()
     if status:
       raise ContributionSubmitError(
@@ -5888,6 +5905,12 @@ async def refresh_contribution_checks(
 _HUMAN_REQUIRED_TITLE = "Your contribution needs you"
 
 
+def _headline(note: str, limit: int = 140) -> str:
+  """The first sentence of a hand-back note: a push shows one line, the PR page the rest."""
+  first = re.split(r"(?<=[.!?])\s|\n", note.strip(), maxsplit=1)[0]
+  return first if len(first) <= limit else first[: limit - 1].rstrip() + "…"
+
+
 def _require_autopilot_agent(principal: Principal) -> None:
   """Mutation rounds run under the owner's agent credential, never an app JWT."""
   require_installation_owner_control(principal)
@@ -6019,7 +6042,7 @@ async def _autopilot_escalate_and_notify(
     "type": "human_required",
     "key": f"human_required:{_now_iso()}",
     "title": "Needs your input",
-    "message": str(message or "Autopilot could not finish this on its own.")[:500],
+    "message": str(message or "Autopilot could not finish this on its own."),
     "url": (record or {}).get("url") or "",
     "detected_at": _now_iso(),
   }
@@ -6032,7 +6055,7 @@ async def _autopilot_escalate_and_notify(
     notify_owner(
       db, owner_id,
       title=_HUMAN_REQUIRED_TITLE,
-      body=f"{title} — {attention['message']}",
+      body=f"{title} — {_headline(attention['message'])}",
       source_type="app", source_id=str(app_id),
       # Open the escalated contribution itself, not the app's front page.
       target=f"/shell/?app={app_id}&intent=review:{record_id}",
@@ -6726,12 +6749,12 @@ async def autopilot_toggle(
     )
   if row is None:
     raise HTTPException(status_code=404, detail="No autopilot grant for this record.")
-  if body.enabled and not started:
-    # Resume clears the human_required flag the owner is acting on, and no other:
-    # a failing check or a conflict on GitHub is still there. It looks at the flag
-    # on show alone, as it always did: the ones waiting behind it were never its
-    # to clear. A first grant has raised none, and the record's attention is not
-    # its to clear.
+  if not started:
+    # Resume and Pause both answer the hand-back the owner is looking at, so both clear the
+    # human_required flag, and no other: a failing check or a conflict on GitHub is still
+    # there. It looks at the flag on show alone, as it always did: the ones waiting behind it
+    # were never its to clear. A first grant has raised none, and the record's attention is
+    # not its to clear.
     await autopilot.clear_ledger_attention(
       app_id, record_id, ["human_required"], untyped=True, shown_only=True,
     )
