@@ -1265,6 +1265,20 @@ def test_newline_after_backslash_is_not_an_identifier_or_url_escape(newline):
   assert not _scan_unquoted_url(url, 0, len(url))[1]
 
 
+def test_quoted_string_trailing_backslash_at_eof_keeps_mask_length_and_no_write(tmp_path):
+  from app.theme import _lex_theme_css, _parse_css, migrate_retired_default_palette
+
+  css = (':root { --bg: #0d0d0d; --surface: #171717; '
+         '--surface-2: #212121; --note: "' + "\\")
+  text, mask, exact = _lex_theme_css(css)
+  assert text == css and len(text) == len(mask) == len(css)
+  assert not exact and not _parse_css(css)[1]
+  path = _write_theme(tmp_path, css)
+  assert migrate_retired_default_palette(str(tmp_path)) is False
+  assert path.read_bytes() == css.encode()
+  assert list(path.parent.glob("theme.css.bak-*")) == []
+
+
 # =============================================================
 # url() TOKEN BOUNDARY (core #2386)
 # =============================================================

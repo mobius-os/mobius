@@ -1014,7 +1014,7 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
           # A string's escaped newline is a continuation. CSS treats CRLF as
           # one newline, so consume both bytes; leaving its LF behind would
           # incorrectly mark this otherwise valid string as unterminated.
-          end = i + 2
+          end = min(i + 2, n)
           if css[i + 1:i + 2] == "\r" and css[i + 2:i + 3] == "\n":
             end += 1
           text.append(css[i:end])
