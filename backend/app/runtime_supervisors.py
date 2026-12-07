@@ -643,10 +643,18 @@ class RuntimeSupervisors:
     async def platform_update_watch_loop():
       # An unfinished update whose resolver stopped stays parked silently
       # until the owner opens Settings; tell them once per stall episode.
-      from app.platform_update import notify_update_stall_once
+      # A re-conflict notice a finish recorded but did not deliver (the
+      # process stopped in between) is delivered first.
+      from app.platform_update import notify_owed_reconflict, notify_update_stall_once
 
       await asyncio.sleep(300)
       while True:
+        try:
+          await notify_owed_reconflict()
+        except asyncio.CancelledError:
+          raise
+        except Exception as exc:
+          self.log.error("platform re-conflict notice failed: %s", exc, exc_info=True)
         try:
           await notify_update_stall_once(SessionLocal)
         except asyncio.CancelledError:
@@ -729,6 +737,8 @@ class RuntimeSupervisors:
       self._spawn("live-copy-sync", supervise_live_copies())
     self._spawn("repair-checkout-gc", self._repair_checkout_gc_loop())
     self._spawn("platform-update-watch", platform_update_watch_loop())
+    from app.platform_auto_runner import run_forever as run_automatic_updates
+    self._spawn("platform-auto-update", run_automatic_updates(SessionLocal))
 
   async def stop(self) -> None:
     """Cancel and observe every task, then stop external watcher resources."""

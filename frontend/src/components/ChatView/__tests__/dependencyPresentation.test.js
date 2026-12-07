@@ -1,12 +1,16 @@
 /* Mounted markup contracts for quiet handoffs, source context and recovery. */
-import { after, test } from 'node:test'
+import { after, afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createElement as h } from 'react'
+import { act, createElement as h } from 'react'
 import { renderToStaticMarkup as render } from 'react-dom/server'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
+// mountedRender installs the fake window/document react-dom needs and must keep
+// them; preserve its globals while adding the location the static renders read.
+import { click, mount, unmountAll } from './mountedRender.js'
 const previousWindow = globalThis.window
-globalThis.window = { location: { href: 'http://localhost/' } }
+globalThis.window = { ...globalThis.window, location: { href: 'http://localhost/' } }
 after(() => { globalThis.window = previousWindow })
+afterEach(() => unmountAll())
 const vite = await createSsrRenderServer()
 after(() => vite.close())
 const load = async path => (await vite.ssrLoadModule('/src/components/' + path + '.jsx')).default
@@ -16,6 +20,8 @@ const Details = await load('ChatView/GoalPlanDetails')
 const Recovery = await load('ChatView/ErrorCard')
 const History = await load('ChatView/WaitHistoryCard')
 const Question = await load('ChatView/QuestionCard')
+const { DependencyRowTexts } = await vite.ssrLoadModule('/src/components/ChatView/DependencyFullText.jsx')
+const apiClient = await vite.ssrLoadModule('/src/api/client.js')
 const goal = { chat_id: 'dependent', title: 'Finish blocked update' }
 
 test('hold has its own square shape and name without changing marker precedence', () => {
@@ -137,4 +143,117 @@ test('only active owner details expose a quiet exact-edge stop control', () => {
   const withdrawn = render(h(History, { summary: { ...dependency, disposition: 'withdrawn', outcome: { kind: 'answered', answers: { q: 'Not now' } } } }))
   assert.match(withdrawn, /You stopped following this/)
   assert.doesNotMatch(withdrawn, /You chose|Continues automatically/)
+})
+
+
+test('legacy work evidence is disclosed, never concatenated into the collapsed receipt', () => {
+  const evidence = 'Commit deadbeef; isolated only, not live. '.repeat(80)
+  const summary = { id: 'work', target_kind: 'claim_acquisition', condition: 'Technical condition',
+    source_chat_title: 'Repair', source_chat_id: 'source', outcome: { kind: 'completed', outcome: evidence } }
+  const html = render(h(History, { summary }))
+  const collapsed = html.match(/<summary[^>]*>(.*?)<\/summary>/s)[1]
+  assert.match(collapsed, /Work completed/)
+  assert.match(collapsed, /Work this Goal was waiting for/)
+  assert.match(collapsed, /From Repair/)
+  assert.doesNotMatch(collapsed, /deadbeef|Technical condition|installed|live/)
+  assert.ok(html.indexOf(evidence) > html.indexOf('</summary>'))
+  assert.match(html, /Technical handoff|not completion of the whole Goal/)
+  assert.match(html, /Open chat · Repair/)
+  assert.doesNotMatch(html, /<details[^>]* open/)
+})
+
+test('authored work reports show purpose, result and next step without inventing installation state', () => {
+  for (const report of [
+    { purpose: 'Make saves reliable', result: 'Verified in isolation; not live.', next_step: 'Review before activation.' },
+    { purpose: 'Compare travel options', result: 'Three routes compared.' },
+  ]) {
+    const html = render(h(History, { summary: { target_kind: 'claim_acquisition', condition: 'Exact action',
+      source_chat_title: 'Research', outcome: { kind: 'completed', work_report: report, outcome: 'Full evidence' } } }))
+    const collapsed = html.match(/<summary[^>]*>(.*?)<\/summary>/s)[1]
+    assert.ok(collapsed.includes(report.purpose))
+    assert.ok(collapsed.includes(report.result))
+    if (report.next_step) assert.ok(collapsed.includes(`Next: ${report.next_step}`))
+    else assert.doesNotMatch(collapsed, /Next:|installed|activation|live/)
+    assert.doesNotMatch(collapsed, /Full evidence/)
+  }
+})
+
+test('Goal plan uses a settled report as the row title and keeps exact claim texts in valid flow content', () => {
+  const dependency = { id: 'reported', target_kind: 'claim_acquisition', disposition: 'delivered',
+    condition: 'Exact technical condition', truncated: true,
+    outcome: { kind: 'completed', outcome: 'Exact technical outcome', work_report: {
+      purpose: 'Make saved work reliable', result: 'Verified in isolation.', next_step: 'Review before activation.',
+    } } }
+  const html = render(h(Details, { dependencyHistory: [dependency] }))
+  const row = html.match(/<div class="chat__goal-task-copy">(.*?)<\/div>/s)?.[1]
+  assert.ok(row)
+  assert.match(row, /<span class="chat__goal-task-title">Make saved work reliable<\/span>/)
+  assert.match(row, /Verified in isolation\. Next: Review before activation\./)
+  assert.match(row, /<details class="chat__goal-task-meta"><summary>Technical handoff<\/summary>/)
+  assert.ok(row.indexOf('Exact technical condition') > row.indexOf('<summary>Technical handoff</summary>'))
+  assert.ok(row.indexOf('Exact technical outcome') > row.indexOf('<summary>Technical handoff</summary>'))
+  assert.match(row, /Show full text/)
+  assert.doesNotMatch(row, /<span[^>]*>[^<]*<details/)
+
+  const legacy = render(h(Details, { dependencyHistory: [{ ...dependency,
+    outcome: { kind: 'completed', outcome: 'Legacy exact outcome' },
+  }] }))
+  assert.match(legacy, /<span class="chat__goal-task-title">Exact technical condition<\/span>/)
+  assert.match(legacy, /Legacy exact outcome/)
+  assert.match(legacy, /Show full text/)
+  const active = render(h(Details, { dependencies: [{ ...dependency, disposition: null }] }))
+  assert.match(active, /<span class="chat__goal-task-title">Exact technical condition<\/span>/)
+  assert.doesNotMatch(active, /Make saved work reliable|Verified in isolation/)
+})
+
+test('released failed stopped and withdrawn shared work never say completed', () => {
+  for (const kind of ['released', 'failed', 'stopped', 'cancelled', 'owner_not_progressing']) {
+    const html = render(h(History, { summary: { target_kind: 'claim_acquisition', condition: 'Shared action',
+      outcome: { kind, outcome: 'Evidence' } } }))
+    assert.doesNotMatch(html, /Work completed/)
+    assert.match(html, /Technical handoff/)
+  }
+  const html = render(h(History, { summary: { target_kind: 'claim_acquisition', disposition: 'withdrawn',
+    outcome: { kind: 'completed', outcome: 'Source completed after withdrawal' } } }))
+  assert.match(html, /You stopped following this/)
+  assert.doesNotMatch(html, /Work completed/)
+})
+
+// Driving the real click (not a static render) is the only way to see that
+// "Show full text" reveals the exact texts it loads instead of hiding them in
+// a collapsed disclosure. Only the text reader's HTTP boundary is stubbed.
+const showFullButton = container => container.querySelectorAll('button').find(node => /Show full text/.test(node.textContent))
+
+test('Show full text opens the Technical handoff so the exact texts it loads are revealed, not hidden in a closed disclosure', async () => {
+  const fullCondition = 'Exact technical condition kept whole for the reader'
+  const fullOutcome = 'Exact technical outcome kept whole for the reader'
+  const dependency = {
+    id: 'reported', target_kind: 'claim_acquisition', disposition: 'delivered', truncated: true,
+    condition: 'Exact technical cond…',
+    outcome: {
+      kind: 'completed', outcome: 'Exact technical out…',
+      work_report: { purpose: 'Make saved work reliable', result: 'Verified in isolation.', next_step: 'Review before activation.' },
+    },
+  }
+  const originalReader = apiClient.api.chatWaits.dependencyText
+  apiClient.api.chatWaits.dependencyText = async () => ({ ok: true, json: async () => ({ condition: fullCondition, outcome: fullOutcome }) })
+  try {
+    const view = mount(h(DependencyRowTexts, { dependency }))
+    const collapsed = view.container.querySelector('details')
+    assert.ok(collapsed, 'the Technical handoff disclosure is present')
+    assert.equal(collapsed.hasAttribute('open'), false, 'the handoff starts collapsed')
+    const button = showFullButton(view.container)
+    assert.ok(button, '"Show full text" is offered while the text is truncated')
+
+    click(button)
+    await act(async () => {})
+
+    const revealed = view.container.querySelector('details')
+    assert.equal(revealed.hasAttribute('open'), true, 'the handoff opens so the revealed text is actually shown')
+    assert.match(revealed.textContent, new RegExp(fullCondition), 'the exact condition is now disclosed')
+    assert.match(revealed.textContent, new RegExp(fullOutcome), 'the exact outcome is now disclosed')
+    assert.equal(showFullButton(view.container), undefined, 'the action is gone once the full text is shown')
+  } finally {
+    apiClient.api.chatWaits.dependencyText = originalReader
+  }
 })

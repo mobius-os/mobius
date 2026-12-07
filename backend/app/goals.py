@@ -1,7 +1,6 @@
 """Goal intent and attempt admission. No provider state or transcript inference."""
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import UTC, datetime
 from sqlalchemy import or_, update
@@ -326,68 +325,6 @@ def turn_goal_brief(db, chat_id, run_id, *, delegated):
   return helper_goal_brief(db, chat_id) if delegated else resume_context(db, run_id)
 
 
-class CompactionBriefRefresh:
-  """Carry one fresh Goal brief across provider-native context compaction.
-
-  Turn starts already carry the brief. Within a turn, a provider that compacts
-  its context marks this stale, and the next supported provider boundary
-  (Claude PostToolUse context or Codex SessionStart compact context, whose
-  arrival is itself the compaction signal) takes the current brief once. Nothing is
-  stored in the transcript and no model call is added. The loader opens its
-  own short session: provider turns run after the request session is released.
-
-  Delivery is exactly once per need: concurrent boundaries (parallel tool
-  results) serialize, a failed load keeps the need for the next boundary, and
-  a compaction during an in-flight load is a new need, never absorbed by it.
-  """
-
-  def __init__(self, load, pointer="read_goal re-reads it"):
-    self._load = load
-    self._pointer = pointer
-    self._marked = 0
-    self._delivered = 0
-    self._lock = asyncio.Lock()
-
-  @property
-  def stale(self):
-    return self._marked > self._delivered
-
-  def mark_compacted(self):
-    self._marked += 1
-
-  async def take(self):
-    if not self.stale:
-      return ""
-    async with self._lock:
-      need = self._marked
-      if need <= self._delivered:
-        return ""
-      try:
-        brief = await asyncio.to_thread(self._load)  # unsettled: read-only (loads the Goal brief)
-      except Exception:
-        log.warning("Goal brief refresh failed; retrying at the next boundary",
-                    exc_info=True)
-        return ""
-      # An empty brief is a successful load: the Goal ended, nothing to restore.
-      self._delivered = max(self._delivered, need)
-    if not brief:
-      return ""
-    # The re-read pointer leads so a provider that clips hook context still
-    # tells the agent where the full brief is.
-    return f"Context was compacted; current Goal brief follows ({self._pointer}).\n" + brief
-
-
-def compaction_brief_refresh(chat_id, run_id, *, delegated):
-  def load():
-    from app.database import SessionLocal
-    with SessionLocal() as db:
-      return turn_goal_brief(db, chat_id, run_id, delegated=delegated)
-  # A helper re-reads its brief with read_goal; a coordinator's overview is
-  # update_goal with no arguments (read_goal there only expands a task).
-  return CompactionBriefRefresh(load, "read_goal re-reads it" if delegated else
-                                "update_goal with no arguments shows the plan")
-
-
 async def settle_after_goal_completion(chat_id: str) -> None:
   """Finish what a committed terminal Goal outcome leaves for other owners.
 
@@ -507,7 +444,8 @@ def _unseen_goal_result_queries(db, run, goal):
 
 def update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
                        next_action=None, complete=None, cannot_complete=None,
-                       cancel=None, defer=None, tasks=None, finished_claims=()):
+                       cancel=None, defer=None, tasks=None, finished_claims=(),
+                       claim_reports=None):
   # Completion may also file the chat. Take the drawer lock before the first
   # Goal write, in the same order as an owner's archive transaction.
   if complete is not None:
@@ -517,19 +455,20 @@ def update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
         db, run, goal, expected_revision, checkpoint=checkpoint,
         next_action=next_action, complete=complete,
         cannot_complete=cannot_complete, cancel=cancel, defer=defer,
-        tasks=tasks, finished_claims=finished_claims,
+        tasks=tasks, finished_claims=finished_claims, claim_reports=claim_reports,
       )
   return _update_goal_record(
     db, run, goal, expected_revision, checkpoint=checkpoint,
     next_action=next_action, complete=complete,
     cannot_complete=cannot_complete, cancel=cancel, defer=defer,
-    tasks=tasks, finished_claims=finished_claims,
+    tasks=tasks, finished_claims=finished_claims, claim_reports=claim_reports,
   )
 
 
 def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
                        next_action=None, complete=None, cannot_complete=None,
-                       cancel=None, defer=None, tasks=None, finished_claims=()):
+                       cancel=None, defer=None, tasks=None, finished_claims=(),
+                       claim_reports=None):
   from app.goal_plans import (
     GoalPlanConflict, GoalPlanError, named_ids, normalize_tasks, staged_task_edits,
   )
@@ -541,6 +480,11 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
   outcomes = [complete is not None, cannot_complete is not None, cancel is not None]
   if sum(outcomes + [defer is not None, next_action is not None]) > 1:
     raise GoalPlanError("Choose one Goal outcome, deferral, or next action")
+  from app.agent_work_claims import WorkReport
+  reports = {key: WorkReport.model_validate(report).model_dump(exclude_none=True)
+             for key, report in (claim_reports or {}).items()}
+  if reports.keys() - set(finished_claims):
+    raise GoalPlanError("Claim reports must name only finished_claims")
   if finished_claims and complete is None:
     raise GoalPlanError("Only verified completion may name finished claims")
   status = ("completed" if complete is not None else
@@ -584,11 +528,25 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
       ).all()}
       if set(finished_claims) - completed_keys:
         raise GoalPlanError("A replay cannot finish new work claims")
+    if reports:
+      saved_reports = {row.work_key: row.work_report for row in db.query(models.AgentWorkClaim).filter(
+        models.AgentWorkClaim.owner_chat_id == goal.chat_id,
+        models.AgentWorkClaim.work_key.in_(reports),
+      ).all()}
+      if any(saved_reports.get(key) != report for key, report in reports.items()):
+        raise GoalPlanConflict("A settled work report cannot change")
     return {"goal_id": goal.id, "status": goal.status, "revision": goal.revision}
   if goal.status != "open":
     raise GoalPlanConflict("Goal is not open")
   values = {"revision": expected_revision + 1}
   consumed_waits = 0
+  from app.owner_input_requests import RequestError, require_tasks_not_waiting_on_owner
+  try:
+    require_tasks_not_waiting_on_owner(
+      db, goal, tasks or [], completing=status == "completed",
+    )
+  except RequestError as exc:
+    raise GoalPlanError(str(exc)) from exc
   if tasks is not None:
     document = staged_task_edits(goal, tasks)
     if status is None and defer is None and next_action is None and checkpoint is None:
@@ -663,6 +621,12 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
         "Not an open work claim of this Goal: " + named_ids(sorted(unknown))
         + ". " + held_claims_hint(held)
       )
+    from app.owner_input_requests import RequestError, require_approval_answered
+    try:
+      for work_key in sorted(set(finished_claims)):
+        require_approval_answered(db, goal.chat_id, work_key)
+    except RequestError as exc:
+      raise GoalPlanError(str(exc)) from exc
     values.update(status=status, result=outcome_text, next_action=None,
                   completed_at=datetime.now(UTC), completion_run_id=run.id)
   else:
@@ -698,6 +662,7 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
     stage_settle_goal_claims(
       db, chat_id=goal.chat_id, goal_id=goal.id, status=values["status"],
       result=outcome_text or defer_reason, finished_keys=finished_claims,
+      claim_reports=reports,
     )
   if status is not None:
     from app.activity_position import record_activity_position

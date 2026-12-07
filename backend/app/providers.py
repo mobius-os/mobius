@@ -549,9 +549,9 @@ def snapshot_chat_agent_settings(
 
   A provider-specific creator (app chat, delegation, unattended follow-up)
   supplies its own fallback model so it can never manufacture a model-less
-  chat. Unknown future model ids remain valid for their declared provider, just
-  as they do in ``effective_agent_settings``; known cross-provider ids fail
-  instead of being silently rewritten.
+  chat. Native providers may accept unknown future IDs; service-owned and
+  app-declared catalogues require current membership. Known cross-provider
+  IDs fail instead of being silently rewritten.
   """
   sync_app_model_providers(data_dir)
   if provider not in PROVIDERS:
@@ -568,7 +568,7 @@ def snapshot_chat_agent_settings(
   effective = effective_agent_settings(
     data_dir, overrides or None, provider=provider, file_layer=file_layer,
   )
-  if provider == "mobius" and chosen_model and not effective.get("model"):
+  if isinstance(PROVIDERS[provider], (MobiusProvider, AppModelProvider)) and chosen_model and not effective.get("model"):
     return None
   chosen_model = effective.get("model") or fallback_model
   if not isinstance(chosen_model, str) or not chosen_model.strip():
@@ -999,18 +999,27 @@ CODEX_NATIVE_HELPERS_OFF = (
 # Agent Coaching) pass CODEX_TOOLS_OFF last, so it wins over a provider's own
 # settings (the Möbius subscription turns web search on for chats).
 #
-# Traced on Codex 0.167.2 on 2026-11-13 with the same native-helper and
-# tool-off overrides used by fork and compaction, against a local fake
-# Responses endpoint (no paid request). A known model, gpt-5.6-sol, sent
-# `tools: []`; an unknown fallback model offered only `request_user_input`.
-# `codex features list` also reported every switch below known and false.
-# The earlier 0.163.0 trace additionally exercised a local `exec` call to
-# inspect deferred tools; do that again if a future release exposes exec here.
+# Traced on Codex 0.173.0 on 2026-12-03 with the same MCP-isolation,
+# native-helper and tool-off overrides used by fork and compaction, against a
+# local fake Responses endpoint (no paid request). A known model, gpt-5.6-sol,
+# leaves the `tools` field empty and sends its tools as an `additional_tools`
+# input item instead: one `functions` namespace holding `exec`, `wait` and
+# `request_user_input`, the same set 0.167.2 sends (the 0.167.2 note read
+# only the empty `tools` field). An unknown fallback model offered only
+# `request_user_input`. A scripted `exec` call was refused with "code-mode
+# host is disabled" and wrote nothing; with only code_mode_host left on, the
+# same call ran and reached apply_patch and the MCP resource readers, so
+# code_mode_host=false is what keeps them unreachable. `wait` serves exec cells
+# only, and request_user_input only asks the user. A model without code mode
+# (gpt-5.5) gets a direct apply_patch instead, and the read-only sandbox
+# rejects its writes. `codex features list` also reported every switch below
+# known and false.
 #
-# Re-trace the same way before changing CODEX_TOOLS_OFF_VERIFIED_FOR. A test
-# fails while it differs from the Dockerfile's CODEX_VERSION, and session
-# forks refuse to run unless Codex reports every feature below as known and off.
-CODEX_TOOLS_OFF_VERIFIED_FOR = "0.167.2"
+# Re-trace the same way before changing CODEX_TOOLS_OFF_VERIFIED_FOR, reading
+# both `tools` and any `additional_tools` input item. A test fails while it
+# differs from the Dockerfile's CODEX_VERSION, and session forks refuse to run
+# unless Codex reports every feature below as known and off.
+CODEX_TOOLS_OFF_VERIFIED_FOR = "0.173.0"
 CODEX_TOOL_FEATURES_OFF = (
   "shell_tool",
   "apps",
@@ -1590,6 +1599,8 @@ class AppModelProvider(BaseProvider):
     return self.declaration["models"]
 
   def resolve_selection(self, model, effort):
+    if model is not None and model not in {row["id"] for row in self.declaration["models"]}:
+      return None, None
     # An effort inherited from another provider (Claude's ultracode or xhigh,
     # a level this model lacks) is not sent: the provider's own default
     # applies. A model with no declared levels takes the provider's scale.

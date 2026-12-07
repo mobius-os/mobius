@@ -222,12 +222,8 @@ export function PrimaryAction({
         key="primary"
         className="chat__action chat__send"
         type="button"
-        // Keep the textarea focused until ChatView snapshots the scroll
-        // position in doSend(). On touch browsers, the native focus shift from
-        // textarea → button can collapse the keyboard before the handler runs;
-        // that changes the viewport geometry and can invalidate an otherwise
-        // eligible FOLLOW_BOTTOM submit. ChatView snapshots the complete
-        // mode+geometry decision first, then explicitly blurs on touch devices.
+        // A button tap must not take focus from the composer: ordinary Send
+        // keeps the keyboard open and lets the owner type a follow-up.
         onPointerDown={(e) => e.preventDefault()}
         onTouchEnd={(e) => { e.preventDefault(); onSubmit(e) }}
         onClick={onSubmit}
@@ -830,6 +826,8 @@ export default function ChatInputBar({
       {!attachmentsDisabled && (
         <input
           type="file"
+          data-attach="composer"
+          aria-label="Attach files to message"
           multiple
           ref={fileInputRef}
           onChange={handleFileSelect}

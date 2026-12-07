@@ -112,6 +112,11 @@ body,
      define everything else we consume — radius, motion, switch
      defaults — so we only set what we want to OVERRIDE.) */
   --color-ring: var(--accent);
+  --shell-secondary-ink: color-mix(in srgb, var(--text) 92%, var(--bg));
+}
+
+@media (min-width: 1024px) {
+  :root { --shell-secondary-ink: light-dark(color-mix(in srgb, var(--text) 78%, var(--bg)), #bcbdc6); }
 }
 
 :root[data-theme="light"] {
@@ -309,6 +314,15 @@ body {
   font-feature-settings: 'cv01', 'ss01';
 }
 
+/* The SDK's grayscale smoothing thins light-on-dark text. Use native
+   desktop rendering for dark prose; keep the existing phone treatment. */
+@media (min-width: 1024px) {
+  :root[data-theme="dark"] body {
+    -webkit-font-smoothing: auto;
+    -moz-osx-font-smoothing: auto;
+  }
+}
+
 button {
   cursor: pointer;
   font-family: inherit;
@@ -351,6 +365,20 @@ textarea:focus-visible {
 
 :root {
   --ease-out-soft: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* A card's action button, sized like the question block's Submit: drawn
+   36px tall with a 14px label, a 9px corner and 16px sides, at the card's
+   trailing edge. On a touch screen its tap area reaches 4px above and below
+   (an absolutely placed ::after, or a transparent border where the button
+   clips), so a thumb still gets 44px without a taller drawn button. */
+:root {
+  --card-action-height: 36px;
+  --card-action-touch-reach: 4px;
+  --card-action-min-width: 104px;
+  --card-action-pad: 16px;
+  --card-action-radius: 9px;
+  --card-action-font: 14px;
 }
 
 /* Restored chat history must not replay entrance motion. New rows already have
