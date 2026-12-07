@@ -25,6 +25,7 @@ Concurrency model (single uvicorn worker, single event loop):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import json
@@ -758,6 +759,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
 
     status = "error"
     build_dir = None
+    moved = None
     try:
       source_path = (root / source).resolve() if source else None
       if (
@@ -801,12 +803,21 @@ async def run_build(project_id: str, artifact_id: str) -> None:
           await builder(
             root=root, source=source, output_dir=staged, log_path=log_path,
           )
-        if staged.is_symlink() or not staged.is_dir():
+        # A process the build left running keeps its write grant on the
+        # wrapper, so it could swap ``output`` for a link after any check made
+        # there. Move the output out of the wrapper first (a link moves as the
+        # link); the confined build cannot write where it lands.
+        moved = artifact_dir / f"{build_dir.name}-out"
+        try:
+          staged.rename(moved)
+        except FileNotFoundError:
+          raise RuntimeError("builder output is not a directory") from None
+        if moved.is_symlink() or not moved.is_dir():
           raise RuntimeError("builder output is not a directory")
         entry = output_entry(artifact_type, source)
-        if entry is None or not (staged / entry).is_file():
+        if entry is None or not (moved / entry).is_file():
           raise RuntimeError("builder finished without its declared output")
-        _publish_build_output(staged, output_dir)
+        _publish_build_output(moved, output_dir)
         status = "ok"
     except asyncio.CancelledError:
       _append_log(log_path, "\nBuild cancelled.\n")
@@ -817,8 +828,16 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     except Exception as exc:
       _append_log(log_path, f"\nBuild failed: {exc}\n")
     finally:
+      # A leftover build process may still be writing in the wrapper; a
+      # failed cleanup must not skip the final status below.
       if build_dir is not None:
-        shutil.rmtree(build_dir)
+        shutil.rmtree(build_dir, ignore_errors=True)
+      if moved is not None and (moved.is_symlink() or moved.exists()):
+        if moved.is_symlink() or not moved.is_dir():
+          with contextlib.suppress(OSError):
+            moved.unlink()
+        else:
+          shutil.rmtree(moved, ignore_errors=True)
 
     duration_ms = int((time.monotonic() - started) * 1000)
     _write_status(

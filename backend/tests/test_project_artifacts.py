@@ -601,6 +601,43 @@ def test_confined_build_gets_its_own_cache_not_the_servers(
   )
 
 
+def test_leftover_build_process_cannot_swap_a_link_into_publication(
+  client, auth, db,
+):
+  """A process the build leaves running keeps writing in its wrapper; the
+  server must not publish whatever that process swaps in after its checks."""
+  import time
+
+  secret = Path(os.environ["DATA_DIR"]) / ".confinement-secret"
+  secret.write_text("SERVER-ONLY-VALUE")
+  project = _provider_project(client, auth, db, (
+    "cat \"$PROJECT_ROOT/$PROJECT_SOURCE\" > \"$PROJECT_OUTPUT_DIR/preview.html\"\n"
+    "python3 - \"$PROJECT_OUTPUT_DIR\" " + str(secret.parent)
+    + " > /dev/null 2>&1 <<'PY' &\n"
+    "import ctypes, os, sys, time\n"
+    "out, outside = sys.argv[1], sys.argv[2]\n"
+    "link = os.path.join(os.path.dirname(out), 'swap')\n"
+    "os.symlink(outside, link)\n"
+    "libc = ctypes.CDLL(None, use_errno=True)\n"
+    "open(os.path.join(os.path.dirname(out), 'swapping'), 'w').close()\n"
+    "end = time.monotonic() + 1.0\n"
+    "while time.monotonic() < end:\n"
+    "  libc.renameat2(-100, out.encode(), -100, link.encode(), 2)\n"
+    "PY\n"
+    "wrapper=$(dirname \"$PROJECT_OUTPUT_DIR\")\n"
+    "until [ -e \"$wrapper/swapping\" ]; do sleep 0.01; done\n"
+  ))
+  output = Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path
+  output = output / "artifacts" / "deck" / "output"
+  served = f"/api/projects/{project['id']}/artifacts/deck/output/.confinement-secret"
+
+  for _ in range(15):
+    asyncio.run(project_builders.run_build(project["id"], "deck"))
+    assert not output.is_symlink()
+    assert "SERVER-ONLY-VALUE" not in client.get(served, headers=auth).text
+  time.sleep(1.2)  # let the last leftover loop finish before teardown
+
+
 def test_provider_build_fails_closed_without_isolation(
   client, auth, db, monkeypatch, tmp_path,
 ):
