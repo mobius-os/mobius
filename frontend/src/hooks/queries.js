@@ -1,7 +1,8 @@
+import { createContext, useContext } from 'react'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { api, isSharedBrowserAuth } from '../api/client.js'
 import { appTokenRefreshInterval } from '../lib/appToken.js'
-import { chatDetailCacheValue } from '../lib/chatDetailCache.js'
+import { waitingPaymentsRefresh, withoutPayment } from '../lib/creditsPayment.js'
 
 function jsonOrThrow(res, label) {
   if (!res.ok) throw new Error(`${label} ${res.status}`)
@@ -47,6 +48,7 @@ const modelPrefsKey = ['owner', 'model-prefs']
 const walkthroughKey = ['owner', 'walkthrough']
 const versionKey = ['version']
 const platformStatusKey = ['platform', 'status']
+const platformAutoUpdateKey = ['platform', 'auto-update']
 
 async function fetchTheme() {
   const res = await api.theme.get()
@@ -217,17 +219,6 @@ async function fetchChats({ signal, timeoutMs, cache } = {}) {
   return Array.isArray(data) ? data : []
 }
 
-async function fetchChatMessages(chatId, { signal } = {}) {
-  const res = await api.chats.detail(chatId, {
-    limit: 20,
-    compact: true,
-    signal,
-    timeoutMs: 15_000,
-  })
-  const data = await jsonOrThrow(res, 'chat fetch failed:')
-  return chatDetailCacheValue(data)
-}
-
 async function fetchChatCurrentUsage(
   chatId,
   provider,
@@ -341,6 +332,25 @@ function useAppConsentQuery(appId) {
   })
 }
 
+// Whether a new waiting payment reaches this page as a system event: the shell
+// provides true, since its stream invalidates the waiting payments on
+// `credits_charge_requested`, and reads them slowly anyway in case one was
+// lost. Elsewhere (an app on its own page) they are polled faster while the
+// app is on screen (see waitingPaymentsRefresh).
+export const WaitingPaymentsPushedContext = createContext(false)
+
+// The app's credits charges waiting for the owner's Pay or Cancel. `visible`
+// is whether the app is on screen, where its Pay sheet can show.
+function useAppWaitingPaymentsQuery(appId, { enabled = true, visible = true } = {}) {
+  const pushed = useContext(WaitingPaymentsPushedContext)
+  return useQuery({
+    queryKey: ['app-credits-payments', appId],
+    enabled: !!appId && enabled,
+    queryFn: async () => jsonOrThrow(await api.apps.waitingPayments(appId), 'waiting payments fetch failed:'),
+    ...waitingPaymentsRefresh({ pushed, visible }),
+  })
+}
+
 function useAppTokenQuery(appId, { enabled = true } = {}) {
   return useQuery({
     queryKey: ['app-token', appId],
@@ -399,7 +409,11 @@ function markProviderConnected(queryClient, providerId) {
 async function fetchModelRegistry() {
   const res = await api.models.list()
   const data = await jsonOrThrow(res, 'model registry fetch failed:')
-  return data?.providers || {}
+  return {
+    providers: data?.providers || {},
+    defaults: data?.defaults || {},
+    replacements: data?.replacements || {},
+  }
 }
 
 // These are three cheap, read-only attempts after the initial request. The
@@ -415,8 +429,8 @@ function modelRegistryQueryOptions({ enabled = true } = {}) {
     enabled,
     // Mirror the server-side cache TTL so the client doesn't refetch
     // more often than upstream gives us new data. Refetches happen
-    // through explicit invalidation (the manage-models modal's
-    // refresh button) — not on every popover open.
+    // through explicit invalidation (a provider or account change), not on
+    // every popover open.
     staleTime: 5 * 60_000,
     retry: MODEL_READ_RETRY_COUNT,
   }
@@ -427,47 +441,92 @@ function useModelRegistryQuery(options) {
 }
 
 async function fetchModelPrefs() {
-  // After the same bounded retry budget as registry reads, an unreadable
-  // preference set resolves to "hide nothing" so the chat picker still offers
-  // every model. `unavailable` tells editors this is not the saved state, so
-  // they never show it as such. React Query cannot retry a resolved fallback.
+  // The same bounded retry budget as registry reads, spent inside one fetch so
+  // React Query does not multiply it. A read that still fails throws: React
+  // Query then keeps the last-known preferences (restored from disk after a
+  // reload) instead of replacing them, so a restart never makes the picker
+  // forget the owner's choices. Readers decide what an unreadable,
+  // never-loaded set means (see `modelPrefsView`).
+  let lastError
   for (let attempt = 0; attempt <= MODEL_READ_RETRY_COUNT; attempt += 1) {
     try {
       const res = await api.owner.modelPrefs.get()
       const data = await jsonOrThrow(res, 'model prefs fetch failed:')
-      return { hidden_ids: data?.hidden_ids || [] }
-    } catch {
-      if (attempt === MODEL_READ_RETRY_COUNT) return { hidden_ids: [], unavailable: true }
+      return { hidden_ids: data?.hidden_ids || [], recent_ids: data?.recent_ids || [],
+        selected_agent: data?.selected_agent || null }
+    } catch (error) {
+      lastError = error
     }
   }
+  throw lastError
 }
 
-/** The per-model changes (`{ id: hidden }`) that turn one hidden list into another. */
-export function hiddenChanges(fromIds, toIds) {
-  const from = new Set(fromIds)
-  const to = new Set(toIds)
-  const changes = {}
-  for (const id of new Set([...from, ...to])) {
-    if (from.has(id) !== to.has(id)) changes[id] = to.has(id)
+const SHOW_ALL_MODEL_PREFS = Object.freeze({ hidden_ids: [], recent_ids: [] })
+
+/**
+ * What a preferences reader shows. `prefs` is the last-known saved set, even
+ * while the server is unreachable; only when none was ever read and the read
+ * failed does it fall back to hiding nothing, so a chat picker still offers
+ * every model. `unavailable` means the server could not confirm `prefs` just
+ * now, so editors and confirmations never present it as the saved state.
+ */
+function modelPrefsView(prefsQuery) {
+  const unavailable = prefsQuery.isError
+  return {
+    prefs: prefsQuery.data ?? (unavailable ? SHOW_ALL_MODEL_PREFS : undefined),
+    unavailable,
   }
-  return changes
 }
 
-// Picker visibility saves from every editor (Settings switches, Manage
-// models) reach the server one at a time, in the order they were made, so two
-// quick taps on one switch never land out of order. Only the newest save may
-// replace the cache with the server's list, so an earlier answer never briefly
-// undoes a later change still shown optimistically. Each save is time-boxed so
-// one stuck request cannot hold back every later save for the page's life.
+// An optimistic visibility edit is shown at once but is not yet saved. It
+// carries the server-confirmed set it overlays under this field so a reload
+// during a restart persists the confirmed choices, never the pending edit (see
+// confirmedModelPrefs and queryClient.js). The field is NON-ENUMERABLE: readers
+// and the public cache shape see only hidden_ids/recent_ids/selected_agent, so
+// attaching it never changes what an editor or a cache comparison observes. It
+// is dropped the instant the newest save confirms or a fresh read lands.
+const CONFIRMED_PREFS_FIELD = '__confirmedPrefs'
+
+/** Attach `confirmed` to a public prefs object without changing its enumerable
+ * shape, so only persistence (via confirmedModelPrefs) reads it. */
+function withConfirmedBase(prefs, confirmed) {
+  return Object.defineProperty(prefs, CONFIRMED_PREFS_FIELD, {
+    value: confirmed, enumerable: false, writable: true, configurable: true,
+  })
+}
+
+/**
+ * The server-confirmed preferences behind any pending optimistic visibility
+ * edit: the overlaid base when one is pending, the plain saved set when none
+ * is, or undefined when none was ever read. Persistence keeps only this, so a
+ * reopened shell never turns a pending, unsaved edit into a saved choice.
+ */
+export function confirmedModelPrefs(data) {
+  if (data && typeof data === 'object' && CONFIRMED_PREFS_FIELD in data) {
+    return data[CONFIRMED_PREFS_FIELD]
+  }
+  return data
+}
+
+// Picker visibility saves from every editor reach the server one at a time,
+// in the order they were made, so two quick taps on one switch never land out
+// of order. Only the newest save may replace the cache with the server's list,
+// so an earlier answer never briefly undoes a later change still shown
+// optimistically. Each save is time-boxed so one stuck request cannot hold
+// back every later save for the page's life. A save the browser gave up on
+// may still reach the server after a later one, so once any save's outcome is
+// unknown the newest save re-reads the list instead of trusting its answer.
 const MODEL_PREFS_SAVE_TIMEOUT_MS = 15_000
 let latestPrefsSave = Promise.resolve(null)
+let prefsSaveOutcomeUnknown = false
 
 async function sendModelPrefsChanges(changes) {
   try {
     const res = await api.owner.modelPrefs.update(changes, { timeoutMs: MODEL_PREFS_SAVE_TIMEOUT_MS })
     const saved = res.ok ? await res.json() : null
-    return Array.isArray(saved?.hidden_ids) ? saved.hidden_ids : null
+    return Array.isArray(saved?.hidden_ids) ? saved : null
   } catch {
+    prefsSaveOutcomeUnknown = true
     return null
   }
 }
@@ -475,7 +534,8 @@ async function sendModelPrefsChanges(changes) {
 /**
  * Shows `changes` (`{ id: hidden }`) at once and saves only them. Resolves
  * true when the server applied them. After the newest save settles the cache
- * holds the server's list: its answer, or a fresh read after a failure.
+ * holds the server's list: its answer, or a fresh read after a failure or
+ * after any save timed out.
  */
 async function saveModelPrefsChanges(queryClient, changes) {
   // A read already in flight would land the list from before this change.
@@ -486,25 +546,73 @@ async function saveModelPrefsChanges(queryClient, changes) {
       if (hide) hidden.add(id)
       else hidden.delete(id)
     }
-    return { hidden_ids: [...hidden] }
+    // Keep the confirmed set this edit overlays so a reload cannot persist the
+    // pending edit as saved; a stacked edit reuses the one true confirmed base.
+    return withConfirmedBase({ ...prev, hidden_ids: [...hidden] }, confirmedModelPrefs(prev))
   })
+  const optimisticPrefs = queryClient.getQueryData(modelPrefsKey)
   const save = latestPrefsSave.then(() => sendModelPrefsChanges(changes))
   latestPrefsSave = save
-  const hiddenIds = await save
+  const saved = await save
+  if (saved) queryClient.setQueryData(modelPrefsKey, previous => {
+    if (latestPrefsSave === save) {
+      // The newest save: its acknowledged list is both the confirmed state and
+      // what shows now, so drop the overlay and persist a plain saved set.
+      const { [CONFIRMED_PREFS_FIELD]: _confirmedBase, ...base } = previous || {}
+      return {
+        ...base,
+        hidden_ids: saved.hidden_ids,
+        // The server response includes concurrent sends committed before this
+        // visibility save. Keep a newer cache refresh only when one actually
+        // landed after our optimistic write.
+        recent_ids: previous === optimisticPrefs
+          ? (saved.recent_ids ?? [])
+          : (base.recent_ids ?? saved.recent_ids ?? []),
+      }
+    }
+    // A superseded save whose serialized response the server still acknowledged:
+    // advance the confirmed base to its list so a reload cannot lose it, while
+    // keeping the newer optimistic choice on screen.
+    const prevBase = confirmedModelPrefs(previous)
+    return withConfirmedBase({ ...previous }, {
+      ...prevBase,
+      hidden_ids: saved.hidden_ids,
+      recent_ids: saved.recent_ids ?? prevBase?.recent_ids ?? [],
+    })
+  })
   if (latestPrefsSave === save) {
-    if (hiddenIds) queryClient.setQueryData(modelPrefsKey, { hidden_ids: hiddenIds })
-    else void queryClient.invalidateQueries({ queryKey: modelPrefsKey })
+    if (!saved || prefsSaveOutcomeUnknown) void queryClient.invalidateQueries({ queryKey: modelPrefsKey })
+    prefsSaveOutcomeUnknown = false
   }
-  return Boolean(hiddenIds)
+  return Boolean(saved)
 }
 
 function modelPrefsQueryOptions({ enabled = true } = {}) {
   return {
     queryKey: modelPrefsKey,
     queryFn: fetchModelPrefs,
+    // A newly opened job picker must confirm the latest saved agent, not a
+    // still-fresh snapshot from before a chat model or effort change.
+    staleTime: 0,
     enabled,
     retry: false,
   }
+}
+
+/**
+ * Register the model-prefs query defaults on a client at its ownership, before
+ * any query is hydrated from disk or an observer mounts. An optimistic edit
+ * records the confirmed set it overlays on a non-enumerable field (see
+ * withConfirmedBase); structural sharing would rebuild the cached object from
+ * its enumerable keys alone and drop that field, so a save against a
+ * seeded/rehydrated cache would persist the pending edit instead of the
+ * confirmed baseline. Disabling it as a query default (not just in the observer
+ * options) makes the query carry the setting from the moment it is built.
+ * Production registers this on the shared client; tests that save must mirror
+ * it on their own client.
+ */
+export function applyModelPrefsQueryDefaults(queryClient) {
+  queryClient.setQueryDefaults(modelPrefsKey, { structuralSharing: false })
 }
 
 function useModelPrefsQuery(options) {
@@ -593,6 +701,21 @@ export const versionQueries = {
   },
 }
 
+async function fetchPlatformAutoUpdate() {
+  const res = await api.platform.autoUpdate()
+  return jsonOrThrow(res, 'automatic update schedule fetch failed:')
+}
+
+function usePlatformAutoUpdateQuery({ enabled = true } = {}) {
+  // Persisted like the status above: the row paints its last-known schedule
+  // at once and refreshes on every Settings visit.
+  return useQuery({ queryKey: platformAutoUpdateKey, queryFn: fetchPlatformAutoUpdate, enabled, staleTime: 0 })
+}
+
+export const platformAutoUpdateQueries = {
+  current: { key: platformAutoUpdateKey, useQuery: usePlatformAutoUpdateQuery },
+}
+
 export const platformStatusQueries = {
   current: {
     key: platformStatusKey,
@@ -659,6 +782,22 @@ export const appQueries = {
     fetch: fetchAppConsent,
     useQuery: useAppConsentQuery,
     invalidate: (queryClient, appId) => queryClient.invalidateQueries({ queryKey: ['app-consent', appId] }),
+    // Accepting or revoking an app's access (or an update that asks again)
+    // also decides whether its project types are offered in New project.
+    changed: (queryClient, appId) => Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['app-consent', appId] }),
+      queryClient.invalidateQueries({ queryKey: projectTemplatesKey }),
+    ]),
+  },
+  creditsPayments: {
+    useQuery: useAppWaitingPaymentsQuery,
+    invalidate: (queryClient, appId) => queryClient.invalidateQueries({
+      predicate: q => q.queryKey[0] === 'app-credits-payments' && String(q.queryKey[1]) === String(appId),
+    }),
+    // An answered payment leaves the list before it is read again.
+    remove: (queryClient, appId, paymentId) => queryClient.setQueriesData({
+      predicate: q => q.queryKey[0] === 'app-credits-payments' && String(q.queryKey[1]) === String(appId),
+    }, data => withoutPayment(data, paymentId)),
   },
   uninstalled: {
     key: uninstalledAppsKey,
@@ -777,7 +916,6 @@ export const chatQueries = {
   },
   messages: {
     key: (chatId) => ['chat-messages', chatId],
-    fetch: fetchChatMessages,
     remove: (queryClient, chatId) => queryClient.removeQueries({ queryKey: ['chat-messages', chatId] }),
   },
   usage: {
@@ -841,6 +979,7 @@ export const modelQueries = {
     fetch: fetchModelPrefs,
     options: modelPrefsQueryOptions,
     useQuery: useModelPrefsQuery,
+    view: modelPrefsView,
     saveChanges: saveModelPrefsChanges,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: modelPrefsKey }),
   },

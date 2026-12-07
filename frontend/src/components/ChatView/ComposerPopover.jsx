@@ -37,7 +37,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ChevronDown,
   Code,
   FileDocument,
   InfoCircle,
@@ -47,6 +46,7 @@ import ChatAgentNetwork from './ChatAgentNetwork.jsx'
 import BrainUsageIcon from './BrainUsageIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
 import ChatSettingsPanel from './ChatSettingsPanel.jsx'
+import { providerSetupHandlers } from './ModelPickerRow.jsx'
 import ArtifactPickerSection from './ArtifactPickerSection.jsx'
 import {
   chatArtifactPickerItems,
@@ -57,7 +57,6 @@ import { chatAppArtifactQueries, chatQueries } from '../../hooks/queries.js'
 import { measurePopoverMaxHeight } from './composerPopoverHeight.js'
 import { focusComposerElement } from './composerFocusPolicy.js'
 import useModelSelectionPopover from './hooks/useModelSelectionPopover.js'
-import useScrollActivity from './hooks/useScrollActivity.js'
 import useComposerPopoverClose from './hooks/useComposerPopoverClose.js'
 import { resolvedChatSettings } from './modelSelectionPolicy.js'
 import { compactChangesSummary } from './chatChanges.js'
@@ -80,6 +79,7 @@ export default function ComposerPopover({
   chatReady = true,
   onAttachClick,
   onChangeChatInfo,
+  onOpenProviderSettings,
   // Live-derived in the parent: `chatInfo.has_assistant_turns` is
   // set once on mount and never refreshed when the running turn
   // finishes. Without the live override, cross-provider picks would
@@ -132,7 +132,6 @@ export default function ComposerPopover({
     modelSelectionRequest,
     composerInputRef,
   )
-  useScrollActivity(panelRef, open)
   const usageQuery = chatQueries.usage.useQuery(chatId, {
     enabled: Boolean(open && !embedded && chatReady && chatId && onOpenUsage),
   })
@@ -149,8 +148,10 @@ export default function ComposerPopover({
       chatId,
       { signal, request: apiFetch, relatedApps: appArtifacts },
     ),
-    enabled: Boolean(open && !embedded && chatReady && artifactsAppId && chatId),
-    staleTime: 0,
+    // Load with the chat, not with the menu: opening the picker should not
+    // insert artifacts after the rest of the menu has already painted.
+    enabled: Boolean(!embedded && chatReady && artifactsAppId && chatId),
+    staleTime: 30_000,
   })
   // Changes is informational, so its summary is read only while the menu
   // that shows it is open.
@@ -159,8 +160,6 @@ export default function ComposerPopover({
   })
   const chatArtifacts = artifactsQuery.data || []
   const artifactItems = chatArtifactPickerItems(appArtifacts, chatArtifacts)
-  const latestArtifact = artifactItems[0] || null
-  const otherArtifacts = artifactItems.slice(1)
   const [artifactsExpanded, setArtifactsExpanded] = useState(false)
   const [iconDropQueue, setIconDropQueue] = useState([])
   const artifactTouchesRef = useRef(null)
@@ -451,7 +450,7 @@ export default function ComposerPopover({
               </button>
             )}
           </div>
-          {!embedded && artifactsAppId && artifactsQuery.isError && !latestArtifact && (
+          {!embedded && artifactsAppId && artifactsQuery.isError && !artifactItems.length && (
             <div className="composer-popover__section composer-popover__section--artifacts">
               <button
                 type="button"
@@ -468,15 +467,12 @@ export default function ComposerPopover({
               </button>
             </div>
           )}
-          {!embedded && latestArtifact && (
+          {!embedded && artifactItems.length > 0 && (
             <ArtifactPickerSection
-              latestArtifact={latestArtifact}
-              otherArtifacts={otherArtifacts}
+              artifacts={artifactItems}
               expanded={artifactsExpanded}
               onToggle={() => setArtifactsExpanded(value => !value)}
               onOpenArtifact={handleOpenArtifactItem}
-              documentIcon={<FileDocument width={18} height={18} />}
-              disclosureIcon={<ChevronDown width={15} height={15} aria-hidden="true" />}
             />
           )}
           {chatReady && chatInfo && chatId && (
@@ -492,6 +488,12 @@ export default function ComposerPopover({
                 autoResumeError={autoResumeError}
                 onAutoResumeChange={onAutoResumeChange}
                 onChange={onChangeChatInfo}
+                {...providerSetupHandlers({
+                  embedded,
+                  onOpenProviderSettings,
+                  onOpenApp: onOpenAppArtifact,
+                  close: () => setOpen(false),
+                })}
                 providerSwitchState={providerSwitchState}
                 settingsSaveTailRef={settingsSaveTailRef}
                 providerUsage={providerUsage}

@@ -1,8 +1,11 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+// The production CSS minifier: Vite depends on it directly and minifies the
+// shell's CSS with it.
+import { transform } from 'lightningcss'
 
 // CSS invariants the manual scroll model depends on (CLAUDE.md "Chat UX —
 // non-negotiable constraints"). These live in ChatView.css but were asserted
@@ -59,7 +62,7 @@ test('the composer and transcript use the same chat bottom inset', () => {
 
   // One value: zero while the shell is fitted above a keyboard, otherwise the
   // platform's share (default all) of the device bottom safe area.
-  assert.match(chat, /--chat-foot-safe-bottom:\s*var\(\s*--chat-foot-bottom-inset,\s*calc\(env\(safe-area-inset-bottom,\s*0px\)\s*\*\s*var\(--chat-foot-inset-reserve,\s*1\)\)\s*\)/)
+  assert.match(chat, /--chat-foot-safe-bottom:\s*var\(\s*--shell-bottom-inset,\s*calc\(env\(safe-area-inset-bottom,\s*0px\)\s*\*\s*var\(--chat-foot-inset-reserve,\s*1\)\)\s*\)/)
   assert.match(foot, /bottom:\s*var\(--chat-foot-safe-bottom\)/)
   assert.match(list, /var\(--composer-h,\s*80px\)\s*\+\s*var\(--chat-foot-safe-bottom\)\s*\+\s*16px/)
   // Only installed iOS narrows it, to the Android composer position.
@@ -70,24 +73,69 @@ test('the composer and transcript use the same chat bottom inset', () => {
   assert.doesNotMatch(list, /safe-area-inset-bottom[\s\S]*-\s*14px/)
 })
 
+// App frames read 0 for env(safe-area-inset-bottom), and outside full
+// immersive AppCanvas forwards zero insets (lib/safeAreaInsets.js), so the
+// surface hosting a frame owns the device bottom inset. Without it, an app's
+// bottom controls sit under the home indicator / navigation bar of an
+// edge-to-edge host, while the chat beside it clears them.
+const componentsDir = join(dir, '..', '..')
+function cssRuleBody(file, selector) {
+  const source = '\n' + readFileSync(join(componentsDir, ...file.split('/')), 'utf8')
+  const start = source.indexOf(`\n${selector} {`)
+  assert.notEqual(start, -1, `selector ${selector} not found in ${file}`)
+  const open = source.indexOf('{', start)
+  return source.slice(open + 1, source.indexOf('}', open)).replace(/\/\*[\s\S]*?\*\//g, '')
+}
+// The same keyboard override as the composer: 0 while the shell is fitted
+// above a keyboard, so a frame rests directly on it.
+const KEYBOARD_AWARE_BOTTOM_PADDING =
+  /padding-bottom:\s*var\(\s*--shell-bottom-inset,\s*env\(safe-area-inset-bottom,\s*0px\)\s*\)/
+const DEVICE_BOTTOM_PADDING = /padding-bottom:\s*env\(safe-area-inset-bottom,\s*0px\)/
+
+test('the shell keeps app frames above the device bottom bar', () => {
+  assert.match(cssRuleBody('Shell/Shell.css', '.shell__app-view'), KEYBOARD_AWARE_BOTTOM_PADDING)
+})
+
+test('only full immersive app frames run full-bleed to the bottom edge', () => {
+  // Full immersive alone receives the real insets. Bar-collapse still gets
+  // zeros, so it must keep the shell's padding.
+  const shellCss = readFileSync(join(componentsDir, 'Shell', 'Shell.css'), 'utf8')
+  assert.match(cssRuleBody('Shell/Shell.css', '.shell--immersive .shell__app-view'), /padding-bottom:\s*0;/)
+  assert.doesNotMatch(shellCss, /\.shell--bar(?:collapsed|hidden)\s+\.shell__app-view/)
+})
+
+test('standalone, shared, and project app frames stay above the device bottom bar', () => {
+  assert.match(cssRuleBody('StandaloneApp/StandaloneApp.css', '.standalone-app'), DEVICE_BOTTOM_PADDING)
+  assert.match(cssRuleBody('Projects/SharedApp.css', '.shared-app'), DEVICE_BOTTOM_PADDING)
+  assert.match(
+    cssRuleBody(
+      'Projects/Projects.css',
+      '.project-preview:not(.project-preview--asset),\n.project-finder__live-preview,\n.artifact-viewer__website',
+    ),
+    KEYBOARD_AWARE_BOTTOM_PADDING,
+  )
+})
+
 test('the composer backdrop fills the safe area without moving controls into it', () => {
   const backdrop = ruleBody('.chat__foot::before')
-  const embeddedBackdrop = ruleBody('.chat-embed .chat__foot::before')
 
   assert.match(
     backdrop,
     /bottom:\s*calc\(0px\s*-\s*var\(--chat-foot-safe-bottom\)\)/,
   )
-  assert.match(embeddedBackdrop, /bottom:\s*0/)
+  // The embedded chat zeroes the gap itself (tested below), so its backdrop
+  // ends flush with the sheet through this same rule.
 })
 
 test('the durable-wait disclosure and cancel controls receive footer taps', () => {
   const foot = ruleBody('.chat__foot')
   assert.match(foot, /pointer-events:\s*none/)
+  // The handoff stack opts in as a whole: its wait controls, helper rows and
+  // revealed command all take taps, and the stack scrolls inside itself.
   assert.match(
     css,
-    /\.chat__foot \.chat__wait-summary,[\s\S]*?\.chat__foot \.chat__wait-cancel,[\s\S]*?\{\s*pointer-events:\s*auto;\s*\}/,
-    'the pointer-transparent footer must opt both wait controls back in',
+    /\.chat__foot \.chat__waits,[\s\S]*?\{\s*pointer-events:\s*auto;\s*\}/,
+    'the pointer-transparent footer must opt the wait controls back in',
   )
 })
 
@@ -96,4 +144,91 @@ test('.spacer-dynamic has no CSS transition (instant height change)', () => {
   // and desyncs the scrollTop math from the painted layout.
   const body = ruleBody('.spacer-dynamic')
   assert.doesNotMatch(body, /transition/)
+})
+
+test('the handoff stack respects measured keyboard room and owns the only helper scroller', () => {
+  const stack = ruleBody('.chat__foot .chat__waits')
+  assert.match(stack, /max-height: min\(40dvh, calc\(var\(--composer-room, 100dvh\) \* 0\.4\)\)/)
+  assert.match(stack, /overflow-y: auto/)
+  assert.doesNotMatch(ruleBody('.chat__helper-list'), /max-height|overflow/)
+})
+
+test('the field and Brain share one see-through frost while empty and while typing', () => {
+  const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
+  assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/, 'typing keeps the see-through field')
+  assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/, 'an expanded multi-line draft keeps the same material')
+  assert.doesNotMatch(css, /\.chat__pill::before/, 'the field border and focus line stay on top')
+  assert.match(shared, /background-color: var\(--composer-backdrop-color\);/)
+  assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
+  // Strong enough to dissolve chat text behind into a wash; a light blur leaves
+  // a smeared ghost that makes the glyph and typed words look blurred.
+  const blur = Number(css.match(/--composer-backdrop-blur: (\d+(?:\.\d+)?)px;/)?.[1])
+  assert.ok(blur >= 12, `composer blur ${blur}px is too light`)
+  // Desktop pointers carry the tint only: under the shell zoom Chrome drew
+  // ghost copies of nearby buttons with a backdrop filter on.
+  const sharedAt = css.indexOf('.chat__pill,\n.chat__plus {\n  background-color: var(--composer-backdrop-color);')
+  const desktopAt = css.search(/@media \(min-width: 1024px\) \{\s*\.chat__pill,\s*\.chat__plus \{ backdrop-filter: none; \}\s*\}/)
+  assert.ok(sharedAt >= 0 && desktopAt > sharedAt, 'the desktop no-blur override follows the shared rule, so it wins')
+  assert.doesNotMatch(css, /\.chat__foot::after/, 'no second blur layer over the transcript')
+  assert.match(css, /--composer-backdrop-color: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
+  assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
+    'both themes take the tint from the page colour, with no separate dark value')
+  assert.doesNotMatch(css, /\.chat__input-row:has\(\.chat__pill:focus-within/,
+    'focusing the editor must not switch the Brain surface')
+})
+
+test('every error card keeps its icon on the title line', () => {
+  assert.match(css, /\n\.chat__text--error > \.chat__lifecycle-icon \{ height: 18px; \}/)
+  assert.doesNotMatch(css, /\.chat__text--(error|parked) > \.chat__lifecycle-icon \{[^}]*align-self: center/,
+    'opening Technical details must never move the icon')
+})
+
+test('a plain error icon box matches its 24px head row', () => {
+  assert.match(css, /\.chat__text--error:has\(\.chat__error-head \.chat__msg-copy\) > \.chat__lifecycle-icon \{ height: 24px; \}/)
+  const copy = css.match(/\n\.chat__msg-copy,\n\.chat__msg-branch \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(copy, /min-height: 24px;/, 'the icon height follows the copy button that sets the head row')
+})
+
+test('the fade below the composer starts at the field on desktop too', () => {
+  assert.match(css, /transparent calc\(100% - var\(--chat-foot-safe-bottom\) - var\(--chat-foot-fade-room, var\(--chat-foot-pad-block\)\)\)/)
+  assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ padding-bottom: 20px; \}\s*\}/,
+    'the desktop gutter it follows')
+  assert.match(css, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ --chat-foot-fade-room: 20px; \}\s*\}/)
+})
+
+test('the embedded chat zeroes its bottom gap at the one source the foot, fade and list share', () => {
+  assert.match(css, /\n\.chat-embed \.chat \{ --chat-foot-safe-bottom: 0px; \}/)
+  // No embedded rule pins a geometry piece by hand: each follows the shared gap,
+  // so the fade cannot start inside the field when the device has a bottom inset.
+  assert.doesNotMatch(css, /\.chat-embed \.chat__foot(::before|::after)?[^{]*\{[^}]*bottom: 0;/)
+  // Its fade starts at its own flat gutter, not the desktop composer's.
+  const embedFoot = ruleBody('.chat-embed .chat__foot')
+  const gutter = embedFoot.match(/padding-bottom:\s*(\d+px);/)?.[1]
+  assert.ok(gutter, 'the embedded foot sets its gutter')
+  assert.match(embedFoot, new RegExp(`--chat-foot-fade-room:\\s*${gutter};`))
+})
+
+// The composer's blur (and every other frosted surface) must survive the
+// production build. A hand-written -webkit-backdrop-filter after the standard
+// declaration makes the minifier keep only the prefixed form, which current
+// Chrome ignores: the surface blurs in development and silently loses its blur
+// in production. Vite's default target still includes Safari 16, so the
+// minifier adds the prefix itself when only the standard property is written.
+test('every blurred surface keeps the standard backdrop-filter after minification', () => {
+  const src = join(dir, '..', '..', '..')
+  const targets = { chrome: 107 << 16, edge: 107 << 16, firefox: 104 << 16, safari: 16 << 16 }
+  const cssFiles = (folder) => readdirSync(folder).flatMap((name) => {
+    const path = join(folder, name)
+    if (statSync(path).isDirectory()) return cssFiles(path)
+    return name.endsWith('.css') ? [path] : []
+  })
+  const lost = cssFiles(src).flatMap((path) => {
+    const built = transform({
+      filename: path, code: readFileSync(path), minify: true, targets, errorRecovery: true,
+    }).code.toString()
+    const standard = (built.match(/[;{]backdrop-filter:/g) || []).length
+    const prefixed = (built.match(/-webkit-backdrop-filter:/g) || []).length
+    return standard === prefixed ? [] : [`${relative(src, path)}: ${standard} standard, ${prefixed} prefixed`]
+  })
+  assert.deepEqual(lost, [], 'write only backdrop-filter; the build adds the -webkit- form')
 })

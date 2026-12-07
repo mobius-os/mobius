@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-import json
 import logging
 import secrets
 import dataclasses
+import json
 from contextlib import aclosing
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -20,8 +20,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import access_signal
+from app import connection_managers
+from app import connector_confirmations as confirmations
 from app import connectors as core
 from app import connector_oauth as connector_oauth_mod
+from app import key_vault
 from app import models
 from app.database import SessionLocal, get_db
 from app.deps import (
@@ -88,6 +91,15 @@ class _BrokerSnapshot:
   # of (name, value) pairs keeps the frozen snapshot cleanly copyable through
   # ``dataclasses.replace`` when the OAuth token is attached.
   extra_headers: tuple[tuple[str, str], ...] = ()
+  # The connection's display name, for an owner confirmation prompt.
+  name: str = ""
+  # For a managed connection's service (connection_managers): the permissions
+  # granted, so the tool list marks the tools they do not allow yet and calling
+  # one asks the owner for its permission. None for every other connection.
+  granted_scopes: tuple[str, ...] | None = None
+  # True once an OAuth access token fills auth_header/secret, so a replay
+  # after a long owner confirmation re-resolves (and refreshes) it.
+  oauth_attached: bool = False
   # Access-change revision captured before this snapshot's lineage was last
   # validated; any later revocation advances past it.
   access_revision: int = 0
@@ -160,6 +172,9 @@ def _public(
     "user_project": (
       oauth.user_project if oauth is not None else None
     ),
+    # Set up and owned by a settings area (connection_managers): its sign-in,
+    # client, sign-out and removal happen there. None for other connections.
+    "managed_by": connection_managers.public(str(row.url)),
   }
 
 
@@ -329,6 +344,11 @@ def _snapshot_broker_row(
     generation=str(row.capability_id),
     lineage=lineage,
     extra_headers=extra_headers,
+    name=str(row.name),
+    granted_scopes=(
+      tuple(oauth.scopes_granted or ())
+      if oauth is not None and connection_managers.manager_for(str(row.url)) else None
+    ),
   )
 
 
@@ -351,89 +371,56 @@ def _broker_request_headers(
   return headers
 
 
-def _broker_secret_patterns(snapshot: _BrokerSnapshot) -> tuple[bytes, ...]:
+def _broker_secret_echoes(snapshot: _BrokerSnapshot):
+  """The key vault's matcher for every echo of the connection credential,
+  however the service escaped it (JSON ``\\/`` and ``\\u`` escapes, percent
+  encoding, HTML entities, base64), or None when the request sends no secret.
+  Slow for a long token: call it off the event loop, once per request."""
   if not snapshot.secret:
-    return ()
+    return None
   submitted = snapshot.secret
   values = {
     submitted,
     core.bare_secret(snapshot.auth_header, submitted),
     *core.auth_headers(snapshot.auth_header, submitted).values(),
   }
-  # JSON string escaping can transform quotes/newlines in a reflected key.
-  values.update(json.dumps(value)[1:-1] for value in tuple(values))
-  return tuple(sorted(
-    {value.encode("utf-8") for value in values if value},
-    key=len,
-    reverse=True,
-  ))
+  return key_vault.secret_echoes(*(value for value in values if value))
 
 
 def _broker_response_headers(
   upstream: httpx.Response,
-  snapshot: _BrokerSnapshot,
+  echoes,
 ) -> dict[str, str]:
   """Forward only transport headers whose values cannot reflect a secret."""
-  patterns = _broker_secret_patterns(snapshot)
   return {
     name: value
     for name, value in upstream.headers.items()
     if name.lower() in _BROKER_RESPONSE_HEADERS
-    and not any(pattern in value.encode("utf-8") for pattern in patterns)
+    and not (echoes and echoes.pattern.search(value.encode("utf-8")))
   }
 
 
 async def _redacted_broker_stream(
   upstream: httpx.Response,
-  snapshot: _BrokerSnapshot,
+  echoes,
 ):
   """Stream MCP bytes without leaking a reflected connection credential."""
-  patterns = _broker_secret_patterns(snapshot)
-  if not patterns:
+  if echoes is None:
     async for chunk in upstream.aiter_bytes():
       yield chunk
     return
-
-  pending = b""
-  keep = max(len(pattern) for pattern in patterns) - 1
-  replacement = b"[redacted]"
+  redactor = key_vault.stream_redactor(echoes, b"[redacted]")
   async for chunk in upstream.aiter_bytes():
-    pending += chunk
-    scan_before = max(0, len(pending) - keep)
-    if not scan_before:
-      continue
-    output = bytearray()
-    position = 0
-    while position < scan_before:
-      match = next(
-        (pattern for pattern in patterns if pending.startswith(pattern, position)),
-        None,
-      )
-      if match is not None:
-        output.extend(replacement)
-        position += len(match)
-      else:
-        output.append(pending[position])
-        position += 1
-    pending = pending[position:]
-    if output:
-      yield bytes(output)
-  while pending:
-    match = next(
-      (pattern for pattern in patterns if pending.startswith(pattern)),
-      None,
-    )
-    if match is not None:
-      yield replacement
-      pending = pending[len(match):]
-    else:
-      yield pending[:1]
-      pending = pending[1:]
+    if out := redactor.feed(chunk):
+      yield out
+  if out := redactor.finish():
+    yield out
 
 
 async def _open_broker_upstream(
   request: Request,
   snapshot: _BrokerSnapshot,
+  body: bytes | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
   try:
     pinned_url, host_header, sni_host = await asyncio.wait_for(
@@ -461,6 +448,7 @@ async def _open_broker_upstream(
       or "transfer-encoding" in request.headers
     )
     content = (
+      body if body is not None else
       _revocable_broker_upload(request, snapshot.connector_id, snapshot)
       if has_body and snapshot.connector_id is not None else
       request.stream() if has_body else None
@@ -558,24 +546,7 @@ async def broker_connector(
   capability = _require_loopback(request)
   try:
     snapshot = _snapshot_broker_row(db, connector_id, capability)
-    # OAuth connections carry no static key: resolve (and refresh, if near
-    # expiry) the access token here, while the session is still live and
-    # before any upstream streaming. Refresh-before-attach means the broker
-    # never has to retry a non-replayable request body after a 401.
-    if snapshot.auth_header is None:
-      from app import connector_oauth
-      oauth = _oauth_row(db, connector_id)
-      if oauth is not None:
-        token = await connector_oauth.usable_access_token(
-          db, connector_id, generation=snapshot.generation,
-        )
-        if token is None:
-          raise HTTPException(
-            status_code=404, detail="MCP connection unavailable.",
-          )
-        snapshot = dataclasses.replace(
-          snapshot, auth_header="Authorization", secret=token,
-        )
+    snapshot = await _attach_oauth_token(db, connector_id, snapshot)
   finally:
     db.close()
 
@@ -586,12 +557,56 @@ async def broker_connector(
   )
   if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
     raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
+  echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+  manager = connection_managers.manager_for(snapshot.url)
+  if request.method == "POST" and manager is not None:
+    return await _broker_managed_exchange(request, connector_id, snapshot, echoes, manager)
   client, upstream = await _open_broker_upstream(request, snapshot)
+  return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
 
+
+async def _attach_oauth_token(
+  db: Session, connector_id: int, snapshot: _BrokerSnapshot,
+) -> _BrokerSnapshot:
+  """Attach a usable OAuth access token, refreshing it if near expiry.
+
+  OAuth connections carry no static key: the token is resolved while the
+  session is live and before any upstream streaming. Refresh-before-attach
+  means the broker never has to retry a non-replayable request body after a
+  401. A connection with a static key is returned unchanged.
+  """
+  from app import connector_oauth
+
+  if snapshot.auth_header is not None and not snapshot.oauth_attached:
+    return snapshot  # a static API key
+  if _oauth_row(db, connector_id) is None:
+    return snapshot  # a keyless service
+  try:
+    token = await connector_oauth.usable_access_token(
+      db, connector_id, generation=snapshot.generation,
+    )
+  except connector_oauth.ClientBlocked as exc:
+    # The owner's client is kept but not given out now (a locked key): say
+    # so, so the agent can tell the owner what to unlock.
+    raise HTTPException(status_code=503, detail=str(exc)) from exc
+  if token is None:
+    raise HTTPException(status_code=404, detail="MCP connection unavailable.")
+  return dataclasses.replace(
+    snapshot, auth_header="Authorization", secret=token, oauth_attached=True,
+  )
+
+
+def _streamed_broker_response(
+  connector_id: int,
+  snapshot: _BrokerSnapshot,
+  echoes,
+  client: httpx.AsyncClient,
+  upstream: httpx.Response,
+) -> StreamingResponse:
   async def stream():
     try:
       async with aclosing(_until_broker_revoked(
-        _redacted_broker_stream(upstream, snapshot), connector_id, snapshot,
+        _redacted_broker_stream(upstream, echoes), connector_id, snapshot,
       )) as chunks:
         async for chunk in chunks:
           yield chunk
@@ -601,12 +616,341 @@ async def broker_connector(
       await upstream.aclose()
       await client.aclose()
 
-  headers = _broker_response_headers(upstream, snapshot)
+  headers = _broker_response_headers(upstream, echoes)
   return StreamingResponse(
     stream(),
     status_code=upstream.status_code,
     headers=headers,
   )
+
+
+_CONFIRMING_BODY_LIMIT = 8 * 1024 * 1024
+
+
+async def _read_broker_body(request: Request) -> bytes:
+  body = bytearray()
+  async for chunk in request.stream():
+    body.extend(chunk)
+    if len(body) > _CONFIRMING_BODY_LIMIT:
+      raise HTTPException(status_code=413, detail="The MCP request is too large.")
+  return bytes(body)
+
+
+# A managed exchange reads the whole response to inspect it (granted tools,
+# held actions). Drive downloads arrive inline as base64, so this is larger
+# than the request cap; past it the call fails instead of buffering on.
+_MANAGED_RESPONSE_LIMIT = 32 * 1024 * 1024
+
+
+class _ResponseTooLarge(Exception):
+  pass
+
+
+async def _read_managed_response(
+  connector_id: int, snapshot: _BrokerSnapshot,
+  client: httpx.AsyncClient, upstream: httpx.Response,
+) -> bytes:
+  """The whole upstream response, capped, and only while the capability is live.
+
+  The streamed path rechecks revocation as it relays; a read-whole response
+  rechecks once it has it, before any of it reaches the agent.
+  """
+  body = bytearray()
+  try:
+    async for chunk in upstream.aiter_bytes():
+      body.extend(chunk)
+      if len(body) > _MANAGED_RESPONSE_LIMIT:
+        raise _ResponseTooLarge()
+  finally:
+    await upstream.aclose()
+    await client.aclose()
+  if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
+    raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
+  return bytes(body)
+
+
+def _redacted_body(body: bytes, echoes) -> bytes:
+  if echoes is None:
+    return body
+  redactor = key_vault.stream_redactor(echoes, b"[redacted]")
+  return redactor.feed(body) + redactor.finish()
+
+
+async def _granted_tool_list(
+  request: Request, connector_id: int, snapshot: _BrokerSnapshot, echoes, message: dict,
+  manager: connection_managers.Manager,
+):
+  """List a managed service's tools, each saying whether its permission is granted.
+
+  A tool whose permission the owner has not granted stays listed with a note,
+  so the agent can still call it: the call asks the owner for that permission
+  (step-up). Only a tool no offered permission allows is left out.
+  """
+  from fastapi.responses import Response
+
+  client, upstream = await _open_broker_upstream(request, snapshot, body=json.dumps(message).encode())
+  try:
+    body = await _read_managed_response(connector_id, snapshot, client, upstream)
+  except _ResponseTooLarge:
+    raise HTTPException(status_code=502, detail="The MCP response is too large.") from None
+  headers = _broker_response_headers(upstream, echoes)
+  rpc = confirmations.rpc_from_response(body, upstream.headers.get("content-type", ""), message.get("id"))
+  result = rpc.get("result") if rpc else None
+  if isinstance(result, dict) and isinstance(result.get("tools"), list):
+    service = manager.service(snapshot.url)
+    tools = []
+    for tool in result["tools"]:
+      if not isinstance(tool, dict):
+        continue
+      name = str(tool.get("name"))
+      if service.allows_tool(name, snapshot.granted_scopes):
+        tools.append(tool)
+      elif (permission := service.permission_for(name)) is not None:
+        note = (
+          f"Needs the owner's {service.name} permission “{permission.label}”, not granted yet. "
+          f"Calling it asks the owner to grant it on {manager.connection}'s consent screen, then runs."
+        )
+        description = str(tool.get("description") or "").strip()
+        tools.append({**tool, "description": f"{note}\n\n{description}" if description else note})
+    result["tools"] = tools
+    body = json.dumps(rpc).encode()
+    headers = {**headers, "content-type": "application/json"}
+  return Response(content=_redacted_body(body, echoes), status_code=upstream.status_code, headers=headers)
+
+
+# A permission sign-in: the owner's answer, then Google's consent screen.
+_STEP_UP_SECONDS = confirmations.CONFIRMATION_TIMEOUT_SECONDS + 120
+_STEP_UP_POLL_SECONDS = 1.0
+
+
+def _grant_state(connector_id: int) -> tuple[tuple[str, ...], object]:
+  with SessionLocal() as db:
+    oauth = _oauth_row(db, connector_id)
+    if oauth is None:
+      return (), None
+    return tuple(oauth.scopes_granted or ()), oauth.connected_at
+
+
+async def _step_up(
+  connector_id: int,
+  snapshot: _BrokerSnapshot,
+  manager: connection_managers.Manager,
+  service: connection_managers.Service,
+  tool: str,
+  permission: connection_managers.Permission,
+  chat_id: str | None,
+  turn: object | None,
+) -> str | None:
+  """Ask the owner for ``permission`` and wait for the provider's sign-in to add it.
+
+  None once it is granted; otherwise why the call cannot run, for the agent.
+  The wait belongs to the turn that made the call: when that turn ends (Stop,
+  say) the call ends with it, even if the owner later finishes the sign-in.
+  """
+  scope = permission.scope
+  _, signed_in_before = await asyncio.to_thread(_grant_state, connector_id)
+  deadline = asyncio.get_running_loop().time() + _STEP_UP_SECONDS
+
+  async def start_sign_in() -> str:
+    with SessionLocal() as db:
+      return await manager.add_permission(db, scope)
+
+  allowed = await confirmations.ask_owner_to_grant(
+    permission.label,
+    chat_id=chat_id,
+    service=service.name,
+    provider=manager.connection,
+    tool=tool,
+    start_sign_in=start_sign_in,
+  )
+  refused = (
+    f"{tool} needs the {service.name} permission “{permission.label}”, and the owner did not "
+    "grant it. Do not retry; tell the owner what you wanted to do and that it needs this permission."
+  )
+  if not allowed:
+    return refused
+  closed = confirmations.sign_in_closed(allowed)
+  try:
+    while asyncio.get_running_loop().time() < deadline:
+      if not confirmations.turn_still_running(chat_id, turn):
+        return _turn_ended(tool)
+      window_closed = closed is not None and closed.is_set()
+      granted, signed_in = await asyncio.to_thread(_grant_state, connector_id)
+      if scope in granted:
+        return None
+      if signed_in != signed_in_before or window_closed:
+        # Signed in but left the permission unticked, or closed the sign-in
+        # window without finishing: either way it was not granted.
+        return refused
+      try:
+        await asyncio.wait_for(closed.wait(), _STEP_UP_POLL_SECONDS) if closed else (
+          await asyncio.sleep(_STEP_UP_POLL_SECONDS))
+      except TimeoutError:
+        pass
+  finally:
+    confirmations.end_sign_in(allowed)
+  return (
+    f"The owner allowed the {service.name} permission “{permission.label}” but did not finish "
+    f"the {manager.connection} sign-in in time, so {tool} did not run. Ask them before trying again."
+  )
+
+
+def _turn_ended(tool: str) -> str:
+  return f"This turn ended while {tool} waited for the owner, so it did not run."
+
+
+def _tool_error(rpc_id: object, text: str):
+  from fastapi.responses import JSONResponse
+
+  return JSONResponse({
+    "jsonrpc": "2.0", "id": rpc_id,
+    "result": {"content": [{"type": "text", "text": text}], "isError": True},
+  })
+
+
+async def _broker_managed_exchange(
+  request: Request,
+  connector_id: int,
+  snapshot: _BrokerSnapshot,
+  echoes,
+  manager: connection_managers.Manager,
+):
+  """Relay one exchange with a managed connection (``connection_managers``).
+
+  ``tools/list`` marks the tools a permission not granted yet would allow, and
+  a ``tools/call`` needing one first asks the owner for it (step-up). When the
+  manager's servers hold actions for the owner's OK, every ``tools/list`` and
+  ``tools/call`` declares the form-elicitation capability, and a call answered
+  with ``input_required`` is asked of the owner (``connector_confirmations``),
+  then replayed with the service's state and the owner's answer; the provider
+  only ever sees the final reply. Anything else is forwarded unchanged.
+  """
+  raw = await _read_broker_body(request)
+  try:
+    message = json.loads(raw) if raw else None
+  except ValueError:
+    message = None
+  method = message.get("method") if isinstance(message, dict) else None
+  if method not in ("tools/list", "tools/call"):
+    client, upstream = await _open_broker_upstream(request, snapshot, body=raw)
+    return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
+  if manager.holds_actions:
+    message["params"] = confirmations.declare_capability(message.get("params"))
+  if method == "tools/list" and snapshot.granted_scopes is None:
+    client, upstream = await _open_broker_upstream(
+      request, snapshot, body=json.dumps(message).encode(),
+    )
+    return _streamed_broker_response(connector_id, snapshot, echoes, client, upstream)
+
+  if method == "tools/list":
+    return await _granted_tool_list(request, connector_id, snapshot, echoes, message, manager)
+
+  lineage = snapshot.lineage or {}
+  chat_id = lineage.get("chat_id") if isinstance(lineage.get("chat_id"), str) else None
+  params = message.get("params")
+  tool = str(params.get("name") or "") if isinstance(params, dict) else ""
+  original_id = message.get("id")
+  try:
+    return await _managed_call(
+      request, connector_id, snapshot, echoes, manager, message,
+      chat_id=chat_id, tool=tool, original_id=original_id,
+      # The turn that made this call; a call that waited on the owner runs
+      # only while it is still that chat's live turn.
+      turn=confirmations.running_turn(chat_id),
+    )
+  except confirmations.OwnerBusy:
+    return _tool_error(original_id, confirmations.OwnerBusy.message)
+  except _ResponseTooLarge:
+    return _tool_error(
+      original_id,
+      f"{snapshot.name or 'The service'} answered with more than "
+      f"{_MANAGED_RESPONSE_LIMIT // (1024 * 1024)} MB, too much to relay.",
+    )
+
+
+async def _managed_call(
+  request: Request,
+  connector_id: int,
+  snapshot: _BrokerSnapshot,
+  echoes,
+  manager: connection_managers.Manager,
+  message: dict,
+  *,
+  chat_id: str | None,
+  tool: str,
+  original_id: object,
+  turn: object | None,
+):
+  """One managed ``tools/call``: step-up if needed, then held-action rounds."""
+  from fastapi.responses import Response
+
+  waited = False  # on the owner: a permission card, or a held action's card
+  service = manager.service(snapshot.url)
+  if (
+    service is not None and snapshot.granted_scopes is not None
+    and not service.allows_tool(tool, snapshot.granted_scopes)
+    and (permission := service.permission_for(tool)) is not None
+  ):
+    refusal = await _step_up(
+      connector_id, snapshot, manager, service, tool, permission, chat_id, turn,
+    )
+    if refusal is not None:
+      return _tool_error(original_id, refusal)
+    waited = True
+    # The new grant carries a new access token.
+    if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
+      raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
+    with SessionLocal() as db:
+      snapshot = await _attach_oauth_token(db, connector_id, snapshot)
+    echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+  for round_number in range(confirmations.MAX_CONFIRMATION_ROUNDS + 1):
+    # After any wait on the owner, the call goes out only if its turn is
+    # still the chat's live one, checked last, just before it is sent.
+    if waited and not confirmations.turn_still_running(chat_id, turn):
+      return _tool_error(original_id, _turn_ended(tool))
+    client, upstream = await _open_broker_upstream(
+      request, snapshot, body=json.dumps(message).encode(),
+    )
+    body = await _read_managed_response(connector_id, snapshot, client, upstream)
+    headers = _broker_response_headers(upstream, echoes)
+    rpc = confirmations.rpc_from_response(
+      body, upstream.headers.get("content-type", ""), message.get("id"),
+    )
+    held = confirmations.parse_input_required(rpc.get("result")) if rpc else None
+    if held is None or round_number == confirmations.MAX_CONFIRMATION_ROUNDS:
+      if round_number and rpc is not None:
+        # A replay carried its own JSON-RPC id; answer under the provider's.
+        rpc["id"] = original_id
+        body = json.dumps(rpc).encode()
+        headers = {**headers, "content-type": "application/json"}
+      return Response(
+        content=_redacted_body(body, echoes),
+        status_code=upstream.status_code,
+        headers=headers,
+      )
+    held_request, state = held
+    answer = await confirmations.ask_owner(
+      held_request,
+      chat_id=chat_id,
+      service=snapshot.name or "This connection",
+      provider=manager.connection,
+    )
+    waited = True
+    # The owner may have disconnected while deciding, and the access token may
+    # have aged past its refresh margin: recheck both before replaying.
+    if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
+      raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
+    previous_secret = snapshot.secret
+    with SessionLocal() as db:
+      snapshot = await _attach_oauth_token(db, connector_id, snapshot)
+    if snapshot.secret != previous_secret:
+      echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+    message["params"] = confirmations.replay_params(
+      message["params"], state, held_request.field, answer,
+    )
+    # MCP's multi round-trip requests: the retry is a new request with its own id.
+    message["id"] = f"mobius-confirmed-{secrets.token_hex(6)}"
+  raise AssertionError("unreachable")
 
 
 @router.get("")
@@ -655,6 +999,31 @@ async def add_connector(
       normalized_header,
       auth_value or None,
     )
+  except core.ConnectorError as exc:
+    raise HTTPException(status_code=422, detail=str(exc)) from exc
+  row = await add_probed_connection(
+    db, url=url, name=body.name.strip(),
+    auth_header=normalized_header, auth_secret=normalized_secret,
+  )
+  return _public(row, _oauth_row(db, row.id))
+
+
+async def add_probed_connection(
+  db: Session,
+  *,
+  url: str,
+  name: str,
+  auth_header: str | None,
+  auth_secret: str | None,
+) -> models.Connector:
+  """Probe ``url`` and save it as a connection; raises HTTPException on refusal.
+
+  Shared by the Integrations add form and Settings › Google, so both apply the
+  same handshake, sign-in gate discovery, connection limit and slug rules.
+  An OAuth-gated service is saved signed out with its discovery cached.
+  """
+  normalized_header, normalized_secret = auth_header, auth_secret
+  try:
     # The probe can consume the complete handshake deadline. Release the
     # checked-out connection first; this Session reacquires only after the
     # network result is back in hand.
@@ -686,7 +1055,7 @@ async def add_connector(
 
   parsed = urlparse(url)
   name = (
-    body.name.strip()
+    name
     or (probe["name"] if probe else "")
     or (parsed.hostname or "MCP server")
   )
@@ -732,7 +1101,7 @@ async def add_connector(
     row.slug,
     "oauth sign-in required" if discovery else f"{len(probe['tools'])} tools",
   )
-  return _public(row, _oauth_row(db, row.id))
+  return row
 
 
 @router.patch(
@@ -785,20 +1154,21 @@ async def patch_connector(
   return _public(current, _oauth_row(db, connector_id))
 
 
-def _gcloud_refresh_shared(
+def _refresh_token_shared(
   db: Session, connector_id: int, refresh_plaintext: str,
 ) -> bool:
-  """True if another Google connection still holds this exact refresh token.
+  """True if another connection still holds this exact refresh token.
 
-  Reuse copies a credential, so several connections can share one refresh
-  token. Fernet ciphertext is non-deterministic, so equality is decided on the
+  Several connections can share one grant: a reused Google Cloud credential,
+  or one sign-in for several services at the same provider (``begin_sign_in``
+  members). Revoking it would end access for all of them, at any provider
+  that revokes the whole grant. Fernet ciphertext is non-deterministic, so equality is decided on the
   decrypted value. Used so sign-out revokes upstream only when it is safe —
   i.e. no sibling would be signed out by Google killing the shared token.
   """
   rows = (
     db.query(models.ConnectorOAuth)
     .filter(
-      models.ConnectorOAuth.auth_mode == "gcloud",
       models.ConnectorOAuth.connector_id != connector_id,
       models.ConnectorOAuth.refresh_token_encrypted.isnot(None),
     )
@@ -919,9 +1289,12 @@ async def refresh_connector(
     grant_state = _oauth_state_fingerprint(oauth)
     # May refresh the token. The helper releases this request Session before
     # waiting on its single-flight lock or the provider.
-    token = await connector_oauth.usable_access_token(
-      db, connector_id, generation=generation,
-    )
+    try:
+      token = await connector_oauth.usable_access_token(
+        db, connector_id, generation=generation,
+      )
+    except connector_oauth.ClientBlocked as exc:
+      raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.close()
     if token is None:
       # ``None`` can also mean a newer same-generation sign-in superseded an
@@ -1037,13 +1410,29 @@ async def delete_connector(
   _owner: models.Owner = Depends(get_owner_or_app_with_connections_manage),
   db: Session = Depends(get_db),
 ):
+  _refuse_if_managed(db, connector_id, generation)
+  if not delete_connection_rows(db, connector_id, generation):
+    raise HTTPException(status_code=404, detail="Connection not found.")
+  return {"ok": True}
+
+
+def _refuse_if_managed(db: Session, connector_id: int, generation: str) -> None:
+  """The per-connection actions a managing settings area owns (connection_managers)."""
+  connection_managers.refuse_if_managed(str(_get_row(db, connector_id, generation).url))
+
+
+def delete_connection_rows(db: Session, connector_id: int, generation: str) -> bool:
+  """Delete one connection and its sign-in grant at this exact generation.
+
+  Returns False (and changes nothing) when the generation no longer matches.
+  """
   deleted = db.query(models.Connector).filter(
     models.Connector.id == connector_id,
     models.Connector.capability_id == generation,
   ).delete(synchronize_session=False)
   if deleted != 1:
     db.rollback()
-    raise HTTPException(status_code=404, detail="Connection not found.")
+    return False
   # Delete the paired OAuth grant in the same transaction. SQLite FK cascade
   # is not enforced here, and SQLite reuses INTEGER primary keys after a
   # delete — an orphaned grant row would let a later connection that reused
@@ -1054,7 +1443,7 @@ async def delete_connector(
     models.ConnectorOAuth.connector_id == connector_id,
   ).delete(synchronize_session=False)
   db.commit()
-  return {"ok": True}
+  return True
 
 
 # ── OAuth sign-in ──────────────────────────────────────────────────────────
@@ -1089,6 +1478,74 @@ async def oauth_start(
   """
   from app import connector_oauth
 
+  _refuse_if_managed(db, connector_id, generation)
+  try:
+    authorize_url = await begin_sign_in(db, connector_id, generation)
+  except connector_oauth.ClientSetupRequired as needs:
+    # The provider can't self-register and the owner hasn't supplied a client
+    # yet. Not an error — tell the app to collect credentials. The redirect
+    # URI comes from the server's authoritative value so the owner pastes the
+    # exact string the callback validates.
+    return {
+      "needs_client_setup": True,
+      "issuer": needs.issuer,
+      "redirect_uri": connector_oauth.redirect_uri(),
+    }
+  return {"authorize_url": authorize_url}
+
+
+@dataclass(frozen=True)
+class SignInMember:
+  """A connection that shares one sign-in's grant (several MCP servers of one
+  provider, one consent screen). It receives the grant when the owner granted
+  at least one permission in ``accepts`` (its access levels); otherwise it
+  stays signed out."""
+
+  connector_id: int
+  generation: str
+  accepts: tuple[str, ...] = ()
+
+  def sealed(self) -> dict:
+    return {
+      "connector_id": self.connector_id,
+      "generation": self.generation,
+      "accepts": list(self.accepts),
+    }
+
+  @classmethod
+  def from_sealed(cls, item: object) -> "SignInMember | None":
+    if not isinstance(item, dict):
+      return None
+    try:
+      accepts = item.get("accepts")
+      return cls(
+        connector_id=int(item["connector_id"]),
+        generation=str(item["generation"]),
+        accepts=tuple(str(s) for s in accepts) if isinstance(accepts, list) else (),
+      )
+    except (KeyError, TypeError, ValueError):
+      return None
+
+
+async def begin_sign_in(
+  db: Session,
+  connector_id: int,
+  generation: str,
+  *,
+  scopes: list[str] | None = None,
+  members: tuple[SignInMember, ...] = (),
+  incremental: bool = False,
+) -> str:
+  """Return the provider authorization URL for one connection's sign-in.
+
+  ``scopes`` requests exactly that access instead of everything the resource
+  advertises; ``incremental`` adds it to the existing grant. ``members`` makes it one shared sign-in for several connections
+  at the same provider (this connection among them): one consent screen, and
+  the callback stores the grant on each member whose permissions were granted.
+  Raises ``ClientSetupRequired`` when the owner must supply an OAuth client.
+  """
+  from app import connector_oauth
+
   stored = _get_row(db, connector_id, generation)
   oauth = _oauth_row(db, connector_id)
   if oauth is None:
@@ -1115,23 +1572,20 @@ async def oauth_start(
       "verifier": verifier,
       "client_id": client_id,
       "issuer": discovery.issuer,
+      "members": [member.sealed() for member in members],
     })
-    authorize_url = connector_oauth.authorization_url(
-      discovery, client_id, challenge, state,
+    resources = [
+      str(member_oauth.resource) for member in members
+      if (member_oauth := _oauth_row(db, member.connector_id)) is not None
+    ]
+    return connector_oauth.authorization_url(
+      discovery, client_id, challenge, state, scopes, resources or None,
+      incremental=incremental,
     )
-  except connector_oauth.ClientSetupRequired as needs:
-    # The provider can't self-register and the owner hasn't supplied a client
-    # yet. Not an error — tell the app to collect credentials. The redirect
-    # URI comes from the server's authoritative value so the owner pastes the
-    # exact string the callback validates.
-    return {
-      "needs_client_setup": True,
-      "issuer": needs.issuer,
-      "redirect_uri": connector_oauth.redirect_uri(),
-    }
+  except connector_oauth.ClientSetupRequired:
+    raise
   except core.ConnectorError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
-  return {"authorize_url": authorize_url}
 
 
 # ── Google-account sign-in (link + pasted code, no console app) ─────────────
@@ -1701,6 +2155,7 @@ async def oauth_set_client(
   conflicts. The secret is sealed and never returned or logged.
   """
   _get_row(db, connector_id, generation)
+  _refuse_if_managed(db, connector_id, generation)
   oauth = _oauth_row(db, connector_id)
   if oauth is None:
     raise HTTPException(
@@ -1752,7 +2207,7 @@ async def oauth_clear_client(
   the next refresh then needs a re-setup. Automatically registered clients are
   not owner-supplied and cannot be removed here.
   """
-  _get_row(db, connector_id, generation)
+  _refuse_if_managed(db, connector_id, generation)
   oauth = _oauth_row(db, connector_id)
   if oauth is None:
     raise HTTPException(
@@ -1804,45 +2259,60 @@ async def oauth_callback(
       return _oauth_result_page(ok=False)
 
     discovery = connector_oauth.Discovery.from_row(oauth)
-    _client_id, client_secret = connector_oauth._client_for_refresh(db, oauth)
+    client = connector_oauth._client_for_refresh(db, oauth)
     db.close()
     try:
       tokens = await connector_oauth.exchange_code(
-        discovery, str(flow["client_id"]), client_secret,
+        discovery, str(flow["client_id"]), await client.secret(),
         code, str(flow["verifier"]),
       )
     except core.ConnectorError:
       return _oauth_result_page(ok=False)
 
+    members = [SignInMember.from_sealed(item) for item in flow.get("members") or []]
+    members = [member for member in members if member is not None] or [
+      SignInMember(int(flow["connector_id"]), str(flow.get("generation") or "")),
+    ]
+    granted = set(str(tokens.get("scope") or "").split())
+    signed_in: list[tuple[int, str, str]] = []
     db = _reopen()
-    oauth = _oauth_row(db, int(flow["connector_id"]))
-    row = db.query(models.Connector).filter(
-      models.Connector.id == int(flow["connector_id"]),
-      # Honor the sealed generation: if the connection was disconnected or
-      # deleted-and-reused between start and callback, its capability_id has
-      # rotated, so this write must NOT revive a revoked grant or land tokens
-      # on a reused row id. Every other mutation is generation-guarded too.
-      models.Connector.capability_id == str(flow.get("generation") or ""),
-    ).first()
-    if oauth is None or row is None:
-      return _oauth_result_page(ok=False)
-    connector_oauth._store_authorization_tokens(oauth, tokens)
-    oauth.connected_at = now_naive_utc()
-    row.status = "ok"
-    row.status_detail = None
-    row_url = str(row.url)
-    row_generation = str(row.capability_id)
+    for member in members:
+      oauth = _oauth_row(db, member.connector_id)
+      row = db.query(models.Connector).filter(
+        models.Connector.id == member.connector_id,
+        # Honor the sealed generation: if the connection was disconnected or
+        # deleted-and-reused between start and callback, its capability_id has
+        # rotated, so this write must NOT revive a revoked grant or land tokens
+        # on a reused row id. Every other mutation is generation-guarded too.
+        models.Connector.capability_id == member.generation,
+      ).first()
+      if oauth is None or row is None:
+        continue
+      if granted and member.accepts and not set(member.accepts) & granted:
+        # Unticked on the provider's consent screen: hold no grant for it.
+        oauth.access_token_encrypted = None
+        oauth.refresh_token_encrypted = None
+        oauth.access_expires_at = None
+        oauth.scopes_granted = []
+        row.status = "oauth_required"
+        row.status_detail = "Not granted on the sign-in screen."
+        continue
+      connector_oauth._store_authorization_tokens(oauth, tokens)
+      oauth.connected_at = now_naive_utc()
+      row.status = "ok"
+      row.status_detail = None
+      signed_in.append((member.connector_id, str(row.url), str(row.capability_id)))
     db.commit()
   finally:
     db.close()
   # Populate tools + cost immediately with the fresh grant. Best-effort: the
   # sign-in already succeeded, and a transient probe failure only leaves the
   # detail note that the card's next auto-check clears.
-  await _probe_signed_in(
-    row_url, int(flow["connector_id"]), row_generation,
-    str(tokens["access_token"]), "ok",
-  )
-  return _oauth_result_page(ok=True)
+  for connector_id, row_url, row_generation in signed_in:
+    await _probe_signed_in(
+      row_url, connector_id, row_generation, str(tokens["access_token"]), "ok",
+    )
+  return _oauth_result_page(ok=bool(signed_in))
 
 
 @router.post(
@@ -1859,6 +2329,7 @@ async def oauth_disconnect(
   from app import connector_oauth
 
   row = _get_row(db, connector_id, generation)
+  connection_managers.refuse_if_managed(str(row.url))
   oauth = _oauth_row(db, connector_id)
   if oauth is None:
     raise HTTPException(
@@ -1866,17 +2337,13 @@ async def oauth_disconnect(
     )
   refresh_encrypted = oauth.refresh_token_encrypted
   revocation_endpoint = oauth.revocation_endpoint
-  # A gcloud credential may be SHARED with sibling connections that adopted it
-  # (reuse), and Google keeps a revoked refresh token dead for every holder — so
-  # revoking a shared token would silently sign the siblings out too. Skip the
-  # upstream revoke ONLY when a sibling still holds this exact token; an unshared
-  # grant revokes normally, so a lone connection's sign-out truly ends access.
-  if (
-    oauth.auth_mode == "gcloud"
-    and refresh_encrypted
-    and _gcloud_refresh_shared(
-      db, connector_id, core.decrypt_oauth(refresh_encrypted),
-    )
+  # A grant may be SHARED with sibling connections (a reused Google Cloud
+  # credential, or one sign-in for several services), and a provider that
+  # revokes the whole grant would sign the siblings out too. Skip the upstream
+  # revoke ONLY when a sibling still holds this exact token; an unshared grant
+  # revokes normally, so a lone connection's sign-out truly ends access.
+  if refresh_encrypted and _refresh_token_shared(
+    db, connector_id, core.decrypt_oauth(refresh_encrypted),
   ):
     revocation_endpoint = None
   issuer = oauth.issuer

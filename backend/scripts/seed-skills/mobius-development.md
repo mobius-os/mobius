@@ -41,17 +41,24 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   the commit holding the old copies at
   `refs/mobius/platform-set-aside/retired-<time>-<release>` (the three most
   recently retired stay).
-- **Owner-input cards.** Card access is deliberately uniform: any authenticated
-  participant that can read a Q&A, Restart, or sealed-input card may answer it
-  through that card's ordinary endpoint. The chat access check and exact card
-  identity are the authority boundary; do not add a second card-answer role or
+- **Owner-input settlement.** The chat access check and the request's exact id
+  and revision (`owner_input_requests.offered`) are the authority boundary; any
+  participant that can read the chat may answer a question, and only the owner
+  settles an approval, restart or secret. Do not add a second answer role or
   token hierarchy.
-- **Restart cards.** `request_restart` binds its card to the current run and
-  ready boot and owns at-most-once admission for that exact action; the worker
-  admits one drain and restart handoff. A lost response, duplicate click, or
-  ambiguous process death must never cause an agent to replay the restart. Any
-  later ready boot resumes every linked Restart-card chat independently, and
-  each resumed agent verifies whether its changes loaded.
+- **Owner-input requests.** Agents record what they need on the chat's
+  durable request list (`owner_input`, `app/owner_input_requests.py`); asking
+  never ends a turn, and a turn end shows what is open as a projection of the
+  rows, never a transcript block. Never reintroduce a tool or receipt that
+  cuts a turn at a card, or a card minted per turn; read that module's
+  docstring before changing how requests are asked, shown or answered.
+- **Restart requests.** A restart request's one activation wait is bound, when
+  it is shown, to the showing run and ready boot and owns at-most-once admission
+  for that exact action; the worker admits one drain and restart handoff. A lost
+  response, duplicate click, or ambiguous process death must never cause an
+  agent to replay the restart. Any later ready boot resumes every chat with a
+  linked restart independently, and each resumed agent verifies whether its
+  changes loaded.
 - **Schema migrations.** SQLAlchemy `create_all` creates missing tables but never
   adds a column to an existing one. A new model field needs a new numbered,
   idempotent function at the append-only end of
@@ -115,7 +122,10 @@ reason to hide or skip validation. Inside Möbius:
   directly;
 - if the worktree runner says the checkout lock differs from the image runtime,
   treat those results as useful but not dependency-authoritative and use a
-  lock-matched environment or hosted checks for that contract; and
+  lock-matched environment or hosted checks for that contract. When it refuses
+  because the checkout locks different backend Node tools, set
+  `MOBIUS_WT_PYTEST_NODE_DRIFT=1` only for tests that never compile an app, and
+  say so in the PR text; and
 - for concurrency or ordering, persistence, auth or security, migrations,
   provider protocols, dependency/runtime changes, or broad cross-cutting work,
   explicitly recommend opening or updating a **Draft PR** through Contribute,

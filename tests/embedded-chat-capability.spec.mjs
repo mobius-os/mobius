@@ -205,12 +205,12 @@ test('opaque embedded chat completes authenticated flow and survives remount', a
     expect(embedResponses.at(-1).headers['x-content-type-options']).toBe('nosniff')
 
     // Picker + real attachment path use the same chat-only principal.
-    // Keyboard activation avoids Playwright's root-zoom frame projection;
-    // workspace-panes separately exercises a physical cross-frame click.
+    // Keyboard activation keeps this test about the principal, not pointer
+    // geometry; workspace-panes separately exercises a physical cross-frame click.
     await chatFrame.getByRole('button', { name: 'Attach files', exact: true }).press('Enter')
     const attachDialog = chatFrame.getByRole('dialog', { name: 'Chat options' })
     await expect(attachDialog.getByRole('button', { name: /Attach files/ })).toBeVisible()
-    await chatFrame.locator('input[type="file"]').setInputFiles({
+    await chatFrame.locator('input[data-attach="composer"]').setInputFiles({
       name: 'e2e.txt',
       mimeType: 'text/plain',
       buffer: Buffer.from('scoped upload'),
@@ -221,7 +221,7 @@ test('opaque embedded chat completes authenticated flow and survives remount', a
     // the child turn deterministic so a coding model does not infer a file
     // edit from the injected app context and turn a transport assertion into
     // a model-behavior benchmark.
-    await chatFrame.locator('textarea').fill(
+    await chatFrame.locator('.chat__editor-content').fill(
       'This is a transport test. Reply exactly `capability-ok`; do not call tools or edit files.',
     )
     const send = chatFrame.getByRole('button', { name: 'Send', exact: true })

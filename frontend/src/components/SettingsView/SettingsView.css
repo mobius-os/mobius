@@ -2,7 +2,10 @@
 .settings {
   height: 100%;
   overflow-y: auto;
-  padding: 28px 22px 20px;
+  /* The shell draws edge-to-edge, so the last rows must scroll clear of the
+     device's navigation bar / home indicator. --shell-bottom-inset is 0 while
+     the shell is fitted above a keyboard, which already covers the bar. */
+  padding: 28px 22px calc(20px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
   scrollbar-gutter: stable;
 }
 
@@ -52,66 +55,6 @@
 .settings__subtext a {
   color: var(--accent-text, var(--accent));
   text-decoration: underline;
-}
-
-.settings__btn {
-  align-self: flex-start;
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
-  border: none;
-  border-radius: 8px;
-  padding: 10px 18px;
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.15s;
-}
-
-/* Keyboard focus ring on primary + outline buttons. */
-.settings__btn:focus-visible,
-.settings__btn--outline:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .settings__btn:hover:not(:disabled) {
-    background: var(--accent-fill-hover, var(--accent-hover));
-  }
-}
-
-.settings__btn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.settings__btn--sm {
-  padding: 5px 12px;
-  font-size: 13px;
-  min-height: 32px;
-  /* Uniform width + centered label so short row actions ("Open", "Update",
-     "Restart", "Retry") render at the same size — a button and an anchor with
-     different label lengths otherwise read as mismatched controls. line-height
-     pins the box height so a <button> and an <a> match exactly. */
-  min-width: 80px;
-  text-align: center;
-  line-height: 1.4;
-  box-sizing: border-box;
-}
-
-.settings__btn--outline {
-  display: inline-block;
-  background: transparent;
-  color: var(--text);
-  border: 1px solid var(--border);
-  text-decoration: none;
-  margin-top: 0;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .settings__btn--outline:hover {
-    background: var(--surface-2);
-  }
 }
 
 .settings__appearance-toggle {
@@ -321,6 +264,8 @@
   white-space: nowrap;
 }
 
+.settings-provider-summary__copy small.settings-provider-summary__notice { color: var(--warning-text, var(--warning)); }
+
 /* Background-model row on a provider page. */
 .settings-model-row--off .settings-item__title { color: var(--muted); }
 
@@ -404,7 +349,10 @@
     row-gap: 8px;
     padding-right: 14px;
   }
-  .settings-provider-summary__icon { grid-area: icon; width: 32px; height: 32px; }
+  /* The icon spans both rows and sits in their middle, like the drag handle
+     beside it and the Accounts avatars; on the first row alone it lined up
+     with the title and looked misaligned against the centred handle. */
+  .settings-provider-summary__icon { grid-column: 1; grid-row: 1 / -1; align-self: center; width: 32px; height: 32px; }
   .settings-provider-summary__copy { grid-area: copy; }
   .settings-provider-summary > .settings-badge { grid-area: trail; }
   .settings-provider-summary > .settings-meter--compact { grid-area: meter; width: 100%; }
@@ -416,7 +364,7 @@
    overflow. Tested against the 280px pane floor. */
 @container settings (max-width: 400px) {
   .settings {
-    padding: 18px 14px 16px;
+    padding: 18px 14px calc(16px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
   }
 
   .settings__title {
@@ -432,3 +380,7 @@
 
 /* Keep full action labels intact without changing the shared provider layout. */
 .settings .provider-row__action { white-space: nowrap; }
+
+/* A provider page's sign-in notice: the badge, then when the sign-in may end. */
+.settings-signin-notice { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.settings-signin-notice__when { color: var(--muted); font-size: 13px; }

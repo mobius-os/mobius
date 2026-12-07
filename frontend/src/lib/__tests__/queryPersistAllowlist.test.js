@@ -15,10 +15,12 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { dehydrate, QueryClient } from '@tanstack/react-query'
-import { persistQueryClientRestore } from '@tanstack/react-query-persist-client'
+import { dehydrate, QueryClient, QueryObserver } from '@tanstack/react-query'
+import { persistQueryClientRestore, persistQueryClientSave } from '@tanstack/react-query-persist-client'
 import { indexedDB } from 'fake-indexeddb'
-import { get } from 'idb-keyval'
+import { del, get } from 'idb-keyval'
+import { accountSummary, avatarKey } from '../../hooks/mobiusAccountQueries.js'
+import { applyModelPrefsQueryDefaults, modelQueries } from '../../hooks/queries.js'
 import {
   awaitCacheFlushBeforeReload,
   compactPersistedChatDetails,
@@ -91,6 +93,48 @@ test('settings + owner status queries persist by full key', () => {
     true,
   )
   assert.equal(shouldPersistQueryKey(['platform', 'status']), true)
+  assert.equal(shouldPersistQueryKey(['platform', 'auto-update']), true)
+})
+
+test('Settings opens filled: usage, GitHub and the Möbius summary persist', () => {
+  for (const provider of ['claude', 'codex', 'mobius', 'app-12']) {
+    assert.equal(shouldPersistQueryKey(['settings', 'provider-usage', provider]), true)
+  }
+  assert.equal(shouldPersistQueryKey(['github', 'status']), true)
+  assert.equal(shouldPersistQueryKey(['identity-summary']), true)
+})
+
+test('the full Möbius identity, model access and deployments never persist', () => {
+  for (const key of [['identity', 'account'], ['identity', 'agent'], ['identity', 'railway'], ['identity']]) {
+    assert.equal(shouldPersistQueryKey(key), false, JSON.stringify(key))
+  }
+})
+
+test('what reaches IndexedDB about the accounts is the summary only: no email, deployments, avatar address or sign-in code', async () => {
+  const previousIndexedDb = globalThis.indexedDB
+  globalThis.indexedDB = indexedDB
+  try {
+    const client = new QueryClient()
+    const identity = {
+      account_mode: 'linked',
+      email: 'private@example.test',
+      profile: { handle: 'test_handle', avatar_url: 'https://account.example/avatar/1' },
+      deployments: [{ id: 'dep-1', name: 'private deployment' }],
+    }
+    client.setQueryData(['identity', 'account'], identity)
+    client.setQueryData(['identity', 'railway'], { instances: [{ id: 'private' }] })
+    client.setQueryData(['identity-summary'], accountSummary(identity))
+    client.setQueryData(['github', 'status'], { state: 'connected', login: 'octo-test', scopes: ['repo'], signInAvailable: true })
+    await flushPersistedQueryCache(client)
+    const persisted = await get('mobius-query-cache')
+    assert.deepEqual(persisted.clientState.queries.map(q => q.queryKey), [['identity-summary'], ['github', 'status']])
+    assert.deepEqual(persisted.clientState.queries[0].state.data, {
+      status: 'linked', mode: 'linked', handle: 'test_handle', avatar: avatarKey(identity),
+    })
+    assert.doesNotMatch(JSON.stringify(persisted), /private|attempt|user_code|account\.example/)
+  } finally {
+    globalThis.indexedDB = previousIndexedDb
+  }
 })
 
 test('short-lived auth queries do NOT persist despite sharing the head', () => {
@@ -102,8 +146,13 @@ test('short-lived auth queries do NOT persist despite sharing the head', () => {
   )
 })
 
+test('the model picker\'s catalogue and the owner\'s model choices persist for offline opens', () => {
+  assert.equal(shouldPersistQueryKey(['models', 'registry']), true)
+  assert.equal(shouldPersistQueryKey(['owner', 'model-prefs']), true)
+})
+
 test('unrelated keys do not persist', () => {
-  assert.equal(shouldPersistQueryKey(['models', 'registry']), false)
+  assert.equal(shouldPersistQueryKey(['models', 'catalog-probe']), false)
   assert.equal(shouldPersistQueryKey(['app-token', 'some-app']), false)
   assert.equal(shouldPersistQueryKey(['owner', 'walkthrough']), false)
 })
@@ -120,7 +169,7 @@ test('explicit reload handoff preserves the complete loaded chat window', async 
         content: `line-${index}`,
       })),
     })
-    client.setQueryData(['models', 'registry'], { mustNotPersist: true })
+    client.setQueryData(['app-token', 'some-app'], { mustNotPersist: true })
 
     await flushPersistedQueryCache(client)
     const persisted = await get('mobius-query-cache')
@@ -135,6 +184,87 @@ test('explicit reload handoff preserves the complete loaded chat window', async 
   } finally {
     globalThis.indexedDB = previousIndexedDb
   }
+})
+
+test('the explicit reload handoff persists confirmed prefs, never a pending edit', async () => {
+  const previousIndexedDb = globalThis.indexedDB
+  globalThis.indexedDB = indexedDB
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ detail: 'restarting' }, { status: 503 })
+  try {
+    await del('mobius-query-cache')
+    // Configured as production does, so the optimistic edit's confirmed base (a
+    // non-enumerable field) is not stripped by structural sharing.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    applyModelPrefsQueryDefaults(client)
+    const confirmed = { hidden_ids: ['kept'], recent_ids: [], selected_agent: null }
+    client.setQueryData(modelQueries.prefs.key, confirmed)
+    // The owner hides another model, but the save cannot reach the server.
+    assert.equal(await modelQueries.prefs.saveChanges(client, { pending: true }), false)
+
+    await flushPersistedQueryCache(client)
+    const persisted = await get('mobius-query-cache')
+    const entry = persisted.clientState.queries.find(
+      q => JSON.stringify(q.queryKey) === JSON.stringify(modelQueries.prefs.key))
+    assert.deepEqual(entry.state.data, confirmed,
+      'the terminal handoff writes only the confirmed choices, never the unsaved overlay')
+  } finally {
+    globalThis.fetch = originalFetch
+    globalThis.indexedDB = previousIndexedDb
+  }
+})
+
+// A query on its first fetch carries an in-flight Promise that IndexedDB's
+// structured clone rejects; were it written, the whole save would fail.
+function pendingQuery(client, queryKey) {
+  void client.prefetchQuery({ queryKey, queryFn: () => new Promise(() => {}) })
+}
+
+test('the reload handoff saves everything else while an allowlisted query is still on its first fetch', async () => {
+  const previousIndexedDb = globalThis.indexedDB
+  globalThis.indexedDB = indexedDB
+  try {
+    await del('mobius-query-cache')
+    const client = new QueryClient()
+    client.setQueryData(['chats'], [{ id: 'chat-1' }])
+    client.setQueryData(['chat-messages', 'chat-1'], { offset: 0, messages: [{ role: 'assistant', content: 'final reply' }] })
+    pendingQuery(client, ['settings', 'provider-usage', 'codex'])
+    pendingQuery(client, ['chat-messages', 'chat-2'])
+
+    await flushPersistedQueryCache(client)
+    const persisted = await get('mobius-query-cache')
+    assert.deepEqual(persisted.clientState.queries.map(q => q.queryKey), [['chats'], ['chat-messages', 'chat-1']])
+    assert.equal(persisted.clientState.queries[1].state.data.messages[0].content, 'final reply')
+  } finally {
+    globalThis.indexedDB = previousIndexedDb
+  }
+})
+
+test('the background save still writes after usage readings are reset while Settings reads them', async t => {
+  const previousIndexedDb = globalThis.indexedDB
+  globalThis.indexedDB = indexedDB
+  t.after(() => { globalThis.indexedDB = previousIndexedDb })
+  await del('mobius-query-cache')
+  const client = new QueryClient()
+  client.setQueryData(['chats'], [{ id: 'chat-1' }])
+  client.setQueryData(['settings', 'provider-usage', 'claude'], { state: 'ready', windows: [] })
+  // What the shell does on model_providers_changed / provider_usage_changed.
+  const reader = new QueryObserver(client, {
+    queryKey: ['settings', 'provider-usage', 'claude'],
+    queryFn: () => new Promise(() => {}),
+    staleTime: Infinity,
+  })
+  t.after(reader.subscribe(() => {}))
+  void client.resetQueries({ queryKey: ['settings', 'provider-usage'] })
+  assert.equal(client.getQueryState(['settings', 'provider-usage', 'claude']).status, 'pending')
+
+  await persistQueryClientSave({ queryClient: client, ...persistOptions })
+  let persisted
+  for (let waited = 0; !persisted && waited < 3000; waited += 50) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+    persisted = await get('mobius-query-cache')
+  }
+  assert.deepEqual(persisted?.clientState.queries.map(q => q.queryKey), [['chats']])
 })
 
 test('persisted cache restore accepts both structured and legacy JSON values', () => {

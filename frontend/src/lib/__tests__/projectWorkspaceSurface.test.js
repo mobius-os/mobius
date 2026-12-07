@@ -14,7 +14,7 @@ const { default: ProjectWorkspace } = await vite.ssrLoadModule(
 
 after(() => vite.close())
 
-function renderWorkspace(props = {}, status) {
+function renderWorkspace(props = {}, status, projectFields = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -24,6 +24,7 @@ function renderWorkspace(props = {}, status) {
     name: 'Research notes',
     project_type: 'blank',
     chats: [],
+    ...projectFields,
   }
   return renderToStaticMarkup(
     React.createElement(
@@ -68,6 +69,29 @@ test('the file explorer owns filtering and creation while the workspace has no r
   assert.doesNotMatch(markup, /project-build-button/)
 })
 
+
+test('project chat rows stay plain rows whose actions open only on request', () => {
+  const markup = renderWorkspace({
+    project: {
+      id: 'project-chats',
+      name: 'Research notes',
+      chats: [
+        { id: 'used', title: 'Plan', has_messages: true },
+        { id: 'blank', title: '', has_messages: false },
+        { id: 'filed', title: 'Old', has_messages: true, archived_at: '2026-10-01T00:00:00Z' },
+        { id: 'live', title: '', has_messages: false },
+      ],
+    },
+    liveChatById: new Map([['live', { id: 'live', title: 'Draft outline', has_messages: true, running: true }]]),
+    pinnedChatIds: new Set(),
+    chatActions: { onPin() {}, onSetArchived() {}, onRename() {}, onDelete() {} },
+  })
+  assert.equal((markup.match(/class="project-chats__row"/g) || []).length, 4)
+  assert.match(markup, /<strong>New chat<\/strong><small>Empty<\/small>/)
+  assert.match(markup, /<strong>Old<\/strong><small>Archived<\/small>/)
+  assert.match(markup, /<strong>Draft outline<\/strong><small class="project-chats__status--working">Working…<\/small>/)
+  assert.doesNotMatch(markup, /role="menu"/)
+})
 
 test('the first build shows progress instead of requesting a nonexistent Creation', () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -158,6 +182,14 @@ test('theme belongs beside Files, and collaboration and activity remain distinct
   assert.match(markup, /aria-label="(?:Collaborate|Share project)"/)
   assert.match(markup, /aria-label="Project activity"/)
   assert.doesNotMatch(markup, /No uncommitted changes|Checking local changes/)
+})
+
+
+test('a live copy shows its sync with the sharer instead of Share', () => {
+  const markup = renderWorkspace({}, undefined, { template: { live_copy: { from_handle: 'ana' } } })
+  assert.match(markup, /Syncing with @ana/)
+  assert.doesNotMatch(markup, /aria-label="Share project"/)
+  assert.match(markup, /aria-label="Project activity"/)
 })
 
 

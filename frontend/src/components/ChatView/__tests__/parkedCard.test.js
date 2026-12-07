@@ -7,6 +7,7 @@ import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mj
 import { upsertTerminalErrorItem } from '../streamReducers.js'
 import { ownsRecoveryAction } from '../recoveryCard.js'
 import { isProviderLimitPause, pauseTiming } from '../resetTime.js'
+import { isResourcePause, resourcePausePresentation } from '../waitingPresentation.js'
 
 const vite = await createSsrRenderServer()
 const { default: ErrorCard } = await vite.ssrLoadModule(
@@ -96,7 +97,7 @@ test('provider date beyond bounded check remains separate and elapsed checks do 
 
 test('resource and model-capacity checks never claim provider quota resets', () => {
   const check_at = '2099-09-14T12:00:00Z'
-  for (const kind of ['memory', 'storage', 'model_capacity']) {
+  for (const kind of ['memory', 'storage', 'processes', 'model_capacity']) {
     const block = { type: 'error', pause: { kind, check_at } }
     const html = renderToStaticMarkup(createElement(ErrorCard, { block }))
     assert.doesNotMatch(html, /Provider reports the limit resets|Provider reset time unknown|Rate limit/)
@@ -130,6 +131,7 @@ for (const [label, overrides, kind] of [
   ['historical card', { isLastMsg: false }, 'limit'],
   ['memory wait', {}, 'memory'],
   ['storage wait', {}, 'storage'],
+  ['process wait', {}, 'processes'],
 ]) {
   test(`early retry does not bypass ${label} ownership`, () => {
     const html = renderToStaticMarkup(createElement(MsgContent, {
@@ -151,6 +153,7 @@ for (const [label, overrides, kind] of [
 // promote-to-block, and the shared ErrorCard renderer. MsgContent owns the
 // block tree for BOTH persisted and live data, so those sources cannot diverge.
 const msgContent = readFileSync(new URL('../MsgContent.jsx', import.meta.url), 'utf8')
+const recoveryActions = readFileSync(new URL('../RecoveryActions.jsx', import.meta.url), 'utf8')
 const streamingMessage = readFileSync(new URL('../AssistantReply.jsx', import.meta.url), 'utf8')
 const errorCard = readFileSync(new URL('../ErrorCard.jsx', import.meta.url), 'utf8')
 const resetTime = readFileSync(new URL('../resetTime.js', import.meta.url), 'utf8')
@@ -292,7 +295,7 @@ test('a provider refusal offers moves that change the request, never a timed ret
     msg: { role: 'assistant', content: '', blocks: [refusalBlock] },
     isLastMsg: true,
     onResume() {},
-    onRefusalModelChoice() {},
+    onChooseModel() {},
     onRefusalFreshSession() {},
   }))
   assert.match(html, /This model declined to continue/)
@@ -311,7 +314,7 @@ test('a refusal card away from the transcript tail offers no actions', (t) => {
     msg: { role: 'assistant', content: '', blocks: [refusalBlock] },
     isLastMsg: false,
     onResume() {},
-    onRefusalModelChoice() {},
+    onChooseModel() {},
     onRefusalFreshSession() {},
   }))
   assert.match(html, /This model declined to continue/)
@@ -336,7 +339,7 @@ function refusalCardFor(viewer) {
     msg: { role: 'assistant', content: '', blocks: [refusalBlock] },
     isLastMsg: true,
     onResume() {},
-    onRefusalModelChoice: viewer.showPicker ? () => {} : undefined,
+    onChooseModel: viewer.showPicker ? () => {} : undefined,
     onRefusalFreshSession: freshSession ? () => {} : undefined,
   }))
 }
@@ -379,45 +382,6 @@ test('the refusal sentence names exactly the offered actions', () => {
   assert.equal(refusalActionSentence({ freshSession: true }), 'Start a fresh session from a summary of this chat.')
   assert.match(refusalActionSentence({ switchModel: true, freshSession: true }), /^Switch model.*fresh session/)
 })
-
-for (const [continuationWait, title, explanation] of [
-  ['restoring_edits', 'Waiting for the platform update', 'while the update restores unfinished work'],
-  ['restart_required', 'Waiting for a server restart', 'until a server restart loads the restored work'],
-]) {
-  test(`busy-model retry names ${continuationWait} instead of promising a deadline`, (t) => {
-    const previousWindow = globalThis.window
-    globalThis.window = { location: { href: 'https://mobius.test/' } }
-    t.after(() => {
-      if (previousWindow === undefined) delete globalThis.window
-      else globalThis.window = previousWindow
-    })
-    const msg = { role: 'assistant', content: '', blocks: [{
-      type: 'error', resumable: true,
-      message: 'Selected model is at capacity.',
-      pause: { kind: 'model_capacity', resets_at: '2026-09-04T09:00:00Z' },
-    }] }
-    const props = { msg, isLastMsg: true, onResume() {}, continuationWait, handoff: { kind: 'automatic', reason: 'model_capacity' } }
-    const blocked = renderToStaticMarkup(createElement(MsgContent, props))
-    assert.ok(blocked.includes(title))
-    assert.ok(blocked.includes(explanation))
-    assert.match(blocked, /Automatic retries are paused/)
-    assert.match(blocked, /Technical details/)
-    assert.match(blocked, /Selected model is at capacity/)
-    assert.doesNotMatch(blocked, /Trying again|up to five times/)
-
-    // Clearing the live hold restores the ordinary retry presentation without
-    // changing the saved provider failure or its retry deadline.
-    const cleared = renderToStaticMarkup(createElement(MsgContent, {
-      ...props, continuationWait: null,
-    }))
-    assert.match(cleared, /Trying again/)
-    assert.doesNotMatch(cleared, /Automatic retries are paused/)
-    const historical = renderToStaticMarkup(createElement(MsgContent, {
-      ...props, isLastMsg: false,
-    }))
-    assert.doesNotMatch(historical, /Automatic retries are paused/)
-  })
-}
 
 test('the one block renderer owns ErrorCard for both active sources', () => {
   // The live/catch-up surface once hardcoded a red "Error" card, so a benign
@@ -486,11 +450,11 @@ test('the parked card has styling distinct from a plain error', () => {
 })
 
 test('the rate-limit card keeps automatic recovery and an explicit early retry', () => {
-  assert.match(msgContent, /recoveryOwner && parked && !modelCapacity && autoResumeAvailable && onAutoResumeChange/,
+  assert.match(msgContent, /recoveryOwner && parked && !modelCapacity\s+&& autoResumeAvailable && !!onAutoResumeChange/,
     'the action must require the tail resumable rate-limit state')
-  assert.match(msgContent, /Auto-continue this chat/,
+  assert.match(recoveryActions, /Auto-continue this chat/,
     'a future reset names the persistent chat policy')
-  assert.match(msgContent, /Turn off auto-continue/,
+  assert.match(recoveryActions, /Turn off auto-continue/,
     'an enabled policy stays reversible without a competing retry')
   const earlyRetry = renderToStaticMarkup(createElement(MsgContent, {
     msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'usage_limit' } }] },
@@ -500,7 +464,7 @@ test('the rate-limit card keeps automatic recovery and an explicit early retry',
     'manual continuation remains available when credits restore usage early')
   assert.match(errorCard, /Continuing now may use it/,
     'paid recovery makes potential provider charges explicit')
-  assert.doesNotMatch(msgContent, /<Switch/,
+  assert.doesNotMatch(msgContent + recoveryActions, /<Switch/,
     'the card must not present a switch beside a competing action')
   assert.match(css, /\.chat__recovery-actions\s*\{/,
     'the in-card action has a dedicated layout')
@@ -545,7 +509,7 @@ test('continuations render as product markers, not user bubbles', () => {
   assert.match(continuationCard, /Resumed manually/)
   assert.match(continuationCard, /Server restarted — continuing automatically/)
   assert.match(continuationCard, /Retry check due — trying the provider again/)
-  assert.match(msgContent, /onClick=\{\(\) => onResume\(\{ allowLowStorage: storageOverrideAvailable \}\)\}/,
+  assert.match(msgContent, /onClick: \(\) => onResume\(\{ allowLowStorage: continueAnywayAvailable \}\)/,
     'Resume delegates the lifecycle action instead of manufacturing owner text')
   assert.match(chatView, /const markerRow = isContinuationMessage\(msg\)/,
     'continuation rows are marker rows')
@@ -619,14 +583,14 @@ test('resource parks appear in the standard Waiting surface', () => {
     'the durable tail pause must drive the live waiting presentation')
   assert.match(chatView, /classifyChatHandoff\(\{[\s\S]*resourcePause: pendingResumeBlock,[\s\S]*authoritativeHandoff: serverHandoff,[\s\S]*\}\)/,
     'resource waits must share the self-resuming handoff visibility rule')
-  assert.match(chatView, /<WaitingChip[\s\S]*resourcePause=\{resourcePause \|\| \(modelCapacityPause/,
+  assert.match(chatView, /const footResourcePause = turnActive[\s\S]*resourcePause \|\| \(modelCapacityPause[\s\S]*<WaitingChip[\s\S]*resourcePause=\{footResourcePause\}/,
     'the standard Waiting component must receive the resource handoff')
   assert.match(waitingChip, /function ResourceCard/,
     'the shared Waiting surface should explain resource ownership and wake-up')
   assert.match(chatView, /const hasPendingResume = !!pendingResumeBlock[\s\S]*&& !resourcePause/,
     'an automatically managed resource wait must not advertise a manual resume nudge')
-  assert.match(chatView, /Waiting for storage headroom\. This chat will resume automatically\./,
-    'the screen-reader status must describe the actual automatic handoff')
+  assert.match(chatView, /resourcePausePresentation\(resourcePause\)\.summary\}\. This chat will resume automatically\./,
+    'the screen-reader status must describe the actual automatic handoff for every resource kind')
 })
 
 test('the park card keeps provider mechanics behind progressive disclosure', () => {
@@ -675,52 +639,32 @@ test('a genuine resumable failure remains an error, not a Goal pause', (t) => {
 })
 
 
-for (const [continuationWait, expected] of [
-  ['restoring_edits', /Waiting for the update to restore unfinished work/],
-  ['restart_required', /Waiting for a server restart to load the restored work/],
-  ['restart', /continue automatically when the restart is complete/],
-]) {
-  test(`restart card names the current ${continuationWait} blocker`, () => {
-    const msg = { role: 'assistant', content: '', blocks: [{
-      type: 'error', message: 'Paused for a platform update.', resumable: true,
-      pause: { kind: 'restart' },
-    }] }
-    const html = renderToStaticMarkup(createElement(MsgContent, {
-      msg, isLastMsg: true, onResume() {}, continuationWait,
-      handoff: { kind: 'automatic', reason: 'restart' },
-    }))
-    assert.match(html, expected)
-    assert.doesNotMatch(html, /chat__recovery-title[^>]*>Error/)
-    const history = renderToStaticMarkup(createElement(MsgContent, {
-      msg, isLastMsg: false, onResume() {}, continuationWait,
-    }))
-    assert.doesNotMatch(history, /Waiting for (the update|a server restart)/)
-  })
-}
+test('restart card promises automatic continuation after the restart', () => {
+  const msg = { role: 'assistant', content: '', blocks: [{
+    type: 'error', message: 'Paused for a platform update.', resumable: true,
+    pause: { kind: 'restart' },
+  }] }
+  const html = renderToStaticMarkup(createElement(MsgContent, {
+    msg, isLastMsg: true, onResume() {},
+    handoff: { kind: 'automatic', reason: 'restart' },
+  }))
+  assert.match(html, /continue automatically when the restart is complete/)
+  assert.doesNotMatch(html, /chat__recovery-title[^>]*>Error/)
+})
 
 test('manual restart recovery never promises automatic continuation', () => {
   const html = renderToStaticMarkup(createElement(ErrorCard, {
     block: { type: 'error', resumable: true, pause: { kind: 'restart', manual: true } },
-    continuationWait: 'restart_required',
   }))
   assert.match(html, /Your work is saved. Resume to continue/)
   assert.doesNotMatch(html, /automatically|Waiting for a server restart/)
 })
 
-test('continuation blocker changes survive mounted and cached runtime reconciliation', () => {
-  assert.match(msgContent, /prev\.continuationWait === next\.continuationWait/)
-  assert.match(chatView, /setContinuationWait\(activationCache\?\.continuationWait \|\| null\)/)
-  for (const source of ['data', 'runtime']) {
-    assert.ok(chatView.includes(`setContinuationWait(${source}.continuation_wait || null)`))
-    assert.ok(chatView.includes(`continuationWait: ${source}.continuation_wait || null`))
-  }
-})
-
-test('manual recovery remains available while only storage waits offer a warned override', () => {
-  for (const kind of ['memory', 'storage', 'model_capacity']) {
+test('manual recovery remains available while only storage and process waits offer a warned override', () => {
+  for (const kind of ['memory', 'storage', 'processes', 'model_capacity']) {
     const props = {
       msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind } }] },
-      isLastMsg: true, onResume() {}, resumeState: {}, canOverrideStorage: true,
+      isLastMsg: true, onResume() {}, resumeState: {}, canContinueAnyway: true,
     }
     const manual = renderToStaticMarkup(createElement(MsgContent, { ...props, handoff: { kind: 'recovery' } }))
     assert.match(manual, /class="chat__resume chat__recovery-action"/)
@@ -728,10 +672,12 @@ test('manual recovery remains available while only storage waits offer a warned 
     const unknown = renderToStaticMarkup(createElement(MsgContent, props))
     assert.doesNotMatch(unknown, /class="chat__resume chat__recovery-action"/)
     const automatic = renderToStaticMarkup(createElement(MsgContent, { ...props, handoff: { kind: 'automatic', reason: kind } }))
-    if (kind === 'storage') {
+    if (kind === 'storage' || kind === 'processes') {
       assert.match(automatic, />Continue anyway<\/button>/)
       assert.match(manual, />Continue anyway<\/button>/)
-      assert.match(automatic, /If the disk fills completely, saving may fail\./)
+      assert.match(automatic, kind === 'storage'
+        ? /If the disk fills completely, saving may fail\./
+        : /If the limit is reached, tools may fail to start\./)
       assert.match(automatic, /continue automatically/)
       assert.doesNotMatch(manual, />Resume<\/button>/)
     } else {
@@ -753,15 +699,12 @@ for (const [name, overrides] of [
     { type: 'error', resumable: false, pause: { kind: 'memory' } },
   ] } }],
   ['working', { handoff: { kind: 'working' } }],
-  // The server's real shape for a storage wait during an update.
-  ['waiting for restart', { handoff: { kind: 'recovery', reason: 'restart_required' } }],
-  ['restoring work', { handoff: { kind: 'automatic', reason: 'restoring_edits' } }],
 ]) {
   test(`${name} storage pause cannot offer Continue anyway`, () => {
     const html = renderToStaticMarkup(createElement(MsgContent, {
       msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'storage' } }] },
       isLastMsg: true, onResume() {}, handoff: { kind: 'automatic', reason: 'storage' },
-      canOverrideStorage: true, ...overrides,
+      canContinueAnyway: true, ...overrides,
     }))
     assert.doesNotMatch(html, /Continue anyway/)
   })
@@ -769,20 +712,20 @@ for (const [name, overrides] of [
 
 test('only the installation owner is offered Continue anyway; guests and embeds keep Resume', () => {
   // ChatView derives the prop from the same owner rule as a fresh session.
-  assert.match(chatView, /canOverrideStorage=\{canStartFreshSession\}/)
+  assert.match(chatView, /canContinueAnyway=\{canStartFreshSession\}/)
   const props = {
     msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'storage' } }] },
     isLastMsg: true, onResume() {}, resumeState: {}, handoff: { kind: 'recovery' },
   }
   for (const viewer of [{ embedded: true }, { ownerWorkspace: false }]) {
     const html = renderToStaticMarkup(createElement(MsgContent, {
-      ...props, canOverrideStorage: canStartRefusalFreshSession(viewer),
+      ...props, canContinueAnyway: canStartRefusalFreshSession(viewer),
     }))
     assert.doesNotMatch(html, /Continue anyway|If the disk fills completely/)
     assert.match(html, /class="chat__resume chat__recovery-action"[^>]*>(Resume|Try now)<\/button>/)
   }
   const owner = renderToStaticMarkup(createElement(MsgContent, {
-    ...props, canOverrideStorage: canStartRefusalFreshSession({ embedded: false, ownerWorkspace: true }),
+    ...props, canContinueAnyway: canStartRefusalFreshSession({ embedded: false, ownerWorkspace: true }),
   }))
   assert.match(owner, />Continue anyway<\/button>/)
 })
@@ -792,7 +735,7 @@ for (const state of [{ pending: true }, { unavailable: true }]) {
     const html = renderToStaticMarkup(createElement(MsgContent, {
       msg: { role: 'assistant', blocks: [{ type: 'error', resumable: true, pause: { kind: 'storage' } }] },
       isLastMsg: true, onResume() {}, handoff: { kind: 'automatic', reason: 'storage' }, resumeState: state,
-      canOverrideStorage: true,
+      canContinueAnyway: true,
     }))
     assert.match(html, /disabled=""/)
     assert.match(html, state.pending ? /Continuing…/ : /Reconnecting…/)
@@ -830,4 +773,14 @@ test('an error card’s Copy hands its button the raw error message', () => {
   walk(ErrorCard({ block: { type: 'error', message } }))
   assert.equal(found.length, 1)
   assert.deepEqual(found[0].read({}), { plainText: message })
+})
+
+test('process-headroom waits present as an automatic Möbius resource wait', () => {
+  const block = { type: 'error', resumable: true, pause: { kind: 'processes' } }
+  assert.equal(isResourcePause(block), true)
+  const view = resourcePausePresentation(block)
+  assert.equal(view.summary, 'Waiting for process headroom')
+  assert.equal(view.owner, 'Möbius resource monitor')
+  assert.equal(view.manual, false)
+  assert.equal(view.wakeUp, 'This chat resumes automatically when pressure clears')
 })

@@ -2252,6 +2252,19 @@ def test_reviewed_pr_labels_are_bounded_to_the_visible_two():
   assert github_routes._reviewed_pr_labels({"labels": "bug"}) == []
 
 
+def test_reviewed_pr_labels_never_reach_past_what_the_card_shows():
+  """The card (JS trim, UTF-16 length) shows ["\\x1f", "docs"],
+  ["\\x85", "docs"] and ["docs"]; Send must not apply an unseen third label
+  or one the card dropped as too long."""
+  rocket_label = "\U0001F680" * 26  # 26 code points, 52 UTF-16 units
+  for labels in (
+    ["\x1f", "docs", "breaking-change"],
+    ["\x85", "docs", "breaking-change"],
+    [rocket_label, "docs"],
+  ):
+    assert github_routes._reviewed_pr_labels({"labels": labels}) == ["docs"]
+
+
 def test_pr_labels_apply_only_existing_names_and_preserve_missing(
   monkeypatch, tmp_path,
 ):
@@ -5502,6 +5515,72 @@ def test_autopilot_update_rechecks_current_source_before_push(
   ).exists()
 
 
+@pytest.mark.parametrize("public_change", ["title", "body", "screenshots"])
+def test_autopilot_grant_cannot_publish_pr_text_or_screenshots(
+  client, owner_token, monkeypatch, public_change,
+):
+  from app import contribution_autopilot
+  from app.database import SessionLocal
+
+  _write_token(login="octocat", user_id=42)
+  app_id, _app_token_value = _app_token(client, owner_token, github_access=True)
+  repo, record, diff_text = _prepared_real_review(
+    app_id, f"autopilot-public-text-{public_change}",
+  )
+  record.update({
+    "status": "open", "number": 58,
+    "url": "https://github.com/mobius-os/app-demo/pull/58",
+    "head_repository": "octocat/app-demo",
+  })
+  record["plan"]["action"] = "pr_update"
+  record["plan"]["pr_metadata"] = {
+    "old_title": record["plan"]["title"],
+    "old_body": record["plan"]["body_draft"],
+  }
+  if public_change == "title":
+    record["plan"]["title"] = record["title"] = "Unapproved new title"
+  elif public_change == "body":
+    record["plan"]["body_draft"] = "Unapproved new body."
+  else:
+    record["plan"]["screenshots"] = [{"name": "new"}]
+  _write_contribution(app_id, record["id"], record, diff_text)
+  session = SessionLocal()
+  try:
+    contribution_autopilot.stamp_grant(
+      session, app_id, record["id"], head_sha=record["plan"]["head_sha"],
+      target_repo=record["repo"], target_pr_number=58,
+      target_head_repository=record["head_repository"],
+      target_branch=record["branch"], target_repo_path=str(repo.resolve()),
+    )
+    run_id = contribution_autopilot.claim_for_round(
+      session, app_id, record["id"], attention_key="review:source-only",
+      event_at="2026-08-31T12:30:00Z",
+    )["run_id"]
+  finally:
+    session.close()
+  monkeypatch.setattr(github_routes, "_autopilot_live_target", lambda *_args: {
+    "error": None, "head_sha": record["plan"]["head_sha"],
+    "base_branch": "main", "base_sha": record["plan"]["base_sha"],
+    "title": record["plan"]["pr_metadata"]["old_title"],
+    "body": record["plan"]["pr_metadata"]["old_body"],
+  })
+  monkeypatch.setattr(
+    github_routes, "_submit_prepared_pr",
+    lambda *_a, **_k: pytest.fail("standing grant cannot publish public text"),
+  )
+  response = client.post(
+    f"/api/github/contributions/{app_id}/{record['id']}/update",
+    headers={"Authorization": f"Bearer {owner_token}"},
+    json={"run_id": run_id, "head_sha": record["plan"]["head_sha"],
+          "diff_sha256": record["plan"]["diff_sha256"]},
+  )
+  assert response.status_code == 422, response.text
+  assert response.json()["detail"]["code"] == "autopilot_public_text"
+  assert not github_routes.contribution_runtime.personal_attempt_path(
+    app_id, record["id"],
+  ).exists()
+
+
 @pytest.mark.parametrize("observe_between", [False, True])
 def test_autopilot_update_reconciles_exact_ambiguous_push_after_source_moves(
   client, owner_token, monkeypatch, observe_between,
@@ -6754,10 +6833,10 @@ def test_push_topic_branch_does_not_retry_deterministic_rejections(
   )
   monkeypatch.setattr("app.github_contributions.time.sleep", sleeps.append)
 
-  error = _push_topic_branch(tmp_path, "fix/demo")
+  error = _push_topic_branch(tmp_path, "fix/demo", "a" * 40, fork_slug="octocat/app-demo")
 
   assert "Protected branch" in error
-  assert len(calls) == 1
+  assert sum(call[:1] == ("push",) for call in calls) == 1
   assert sleeps == []
 
 
@@ -6778,10 +6857,10 @@ def test_rate_limited_transport_is_surfaced_instead_of_retried(
   )
   monkeypatch.setattr("app.github_contributions.time.sleep", sleeps.append)
 
-  error = _push_topic_branch(tmp_path, "fix/demo")
+  error = _push_topic_branch(tmp_path, "fix/demo", "a" * 40, fork_slug="octocat/app-demo")
 
   assert "429" in error
-  assert len(calls) == 1
+  assert sum(call[:1] == ("push",) for call in calls) == 1
   assert sleeps == []
 
 
@@ -6796,11 +6875,11 @@ def test_push_topic_branch_uses_the_exact_authoritative_remote_lease(
   old = "b" * 40
 
   assert github_contributions._push_topic_branch(
-    tmp_path, "fix/demo", "HEAD", old,
+    tmp_path, "fix/demo", "a" * 40, old, fork_slug="octocat/app-demo",
   ) is None
-  assert calls == [(
+  assert [call for call in calls if call[:1] == ("push",)] == [(
     "push", f"--force-with-lease=refs/heads/fix/demo:{old}",
-    "fork", "HEAD:refs/heads/fix/demo",
+    "https://github.com/octocat/app-demo.git", f"{'a' * 40}:refs/heads/fix/demo",
   )]
 
 
@@ -6809,21 +6888,41 @@ def test_git_push_timeout_outlives_the_mandatory_pre_push_gate(
 ):
   from app import github_contribution_git as contribution_git
 
+  hook = tmp_path / "hooks" / "pre-push"
+  hook.parent.mkdir()
+  hook.write_text("#!/bin/sh\nexit 0\n")
+  hook.chmod(0o755)
   calls = []
-  monkeypatch.setattr(
-    contribution_git,
-    "_run_cmd",
-    lambda argv, **kwargs: calls.append((argv, kwargs)) or _cp(""),
-  )
+
+  def run(argv, **kwargs):
+    calls.append((argv, kwargs))
+    return _cp(f"{tmp_path}\n" if "--git-common-dir" in argv else "")
+
+  waits = []
+  real_popen = subprocess.Popen
+
+  class Popen(real_popen):
+    def wait(self, timeout=None):
+      waits.append(timeout)
+      return super().wait(timeout)
+
+  monkeypatch.setattr(contribution_git, "_run_cmd", run)
+  monkeypatch.setattr(contribution_git.subprocess, "Popen", Popen)
 
   contribution_git._git(tmp_path, "status", "--porcelain")
-  contribution_git._git(tmp_path, "push", "origin", "HEAD:refs/heads/demo")
+  url = "https://github.com/owner/repo.git"
+  contribution_git.push(tmp_path, url, "a" * 40, "refs/heads/demo", lease="")
 
   ordinary = calls[0][1]["timeout"]
-  push = calls[1][1]["timeout"]
+  push = calls[-1]
+  # The gate runs as its own local step, before and apart from the push, and
+  # both keep the long deadline the gate needs.
+  assert push[0][3:] == [
+    "push", "--force-with-lease=refs/heads/demo:", url, f"{'a' * 40}:refs/heads/demo",
+  ]
+  assert waits[0] == contribution_git._PUSH_TIMEOUT > ordinary
+  assert push[1]["timeout"] == contribution_git._PUSH_TIMEOUT
   assert ordinary == contribution_git._SUBMIT_TIMEOUT
-  assert push == contribution_git._PUSH_TIMEOUT
-  assert push > ordinary
 
 
 def test_push_topic_branch_surfaces_transient_result_for_authoritative_recovery(
@@ -6837,11 +6936,11 @@ def test_push_topic_branch_surfaces_transient_result_for_authoritative_recovery(
   sleeps = []
   monkeypatch.setattr(
     "app.github_contribution_git._git",
-    lambda _repo, *args, **kwargs: next(outcomes),
+    lambda _repo, *args, **kwargs: next(outcomes) if args[:1] == ("push",) else _cp(""),
   )
   monkeypatch.setattr("app.github_contributions.time.sleep", sleeps.append)
 
-  assert "HTTP 503" in _push_topic_branch(tmp_path, "fix/demo")
+  assert "HTTP 503" in _push_topic_branch(tmp_path, "fix/demo", "a" * 40, fork_slug="octocat/app-demo")
   assert sleeps == []
 
 
@@ -7191,8 +7290,8 @@ def test_contribution_lifecycle_persists_equivalence_in_standalone_source():
   assert app_git.primary_worktree_path(review) == source.resolve()
 
 
-def test_cleanup_terminal_staging_checkout_only_removes_disposable_clone():
-  from app.routes.github import _cleanup_terminal_staging_checkout
+def test_terminal_checkout_cleanup_only_removes_disposable_clone():
+  from app.routes.github import terminal_checkout_cleanup
 
   data_dir = Path(get_settings().data_dir)
   disposable = data_dir / "contrib" / "terminal-cleanup" / "repo"
@@ -7202,7 +7301,7 @@ def test_cleanup_terminal_staging_checkout_only_removes_disposable_clone():
     "status": "open",
     "plan": {"repo_path": str(disposable)},
   }
-  assert _cleanup_terminal_staging_checkout(record) is False
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is False
   assert disposable.exists()
 
   for status in ("merged", "closed", "superseded", "commented", "abandoned"):
@@ -7213,7 +7312,7 @@ def test_cleanup_terminal_staging_checkout_only_removes_disposable_clone():
       "status": status,
       "plan": {"repo_path": str(candidate)},
     }
-    assert _cleanup_terminal_staging_checkout(record) is True
+    assert terminal_checkout_cleanup(record, app_id=1)[0] is True
     assert not candidate.exists()
     # The emptied per-record folder goes with its checkout.
     assert not candidate.parent.exists()
@@ -7223,14 +7322,14 @@ def test_cleanup_terminal_staging_checkout_only_removes_disposable_clone():
   (kept / ".git").mkdir(parents=True)
   (kept.parent / "notes.md").write_text("owner notes")
   record = {"status": "merged", "plan": {"repo_path": str(kept)}}
-  assert _cleanup_terminal_staging_checkout(record) is True
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is True
   assert not kept.exists()
   assert (kept.parent / "notes.md").read_text() == "owner notes"
 
   live_repo = data_dir / "apps" / "terminal-cleanup-live"
   (live_repo / ".git").mkdir(parents=True)
   record["plan"]["repo_path"] = str(live_repo)
-  assert _cleanup_terminal_staging_checkout(record) is False
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is False
   assert live_repo.exists()
 
 
@@ -7238,7 +7337,7 @@ def test_contribution_lifecycle_persists_equivalence_in_live_linked_repo():
   """Send records the local witness; merged cleanup promotes it before delete."""
   from app import app_git
   from app.routes.github import (
-    _cleanup_terminal_staging_checkout,
+    terminal_checkout_cleanup,
     _record_pending_equivalence,
     _settle_equivalence,
   )
@@ -7301,7 +7400,7 @@ def test_contribution_lifecycle_persists_equivalence_in_live_linked_repo():
   assert landed and app_git.ref_exists(live, landed)
   assert not app_git.ref_exists(live, pending)
 
-  assert _cleanup_terminal_staging_checkout(record) is True
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is True
   assert not review.exists()
   assert app_git.ref_exists(live, landed)
 
@@ -7382,7 +7481,7 @@ def test_standalone_app_review_persists_equivalence_in_installed_repo():
   """A no-origin app's disposable review clone cannot own the only witness."""
   from app import app_git
   from app.routes.github import (
-    _cleanup_terminal_staging_checkout,
+    terminal_checkout_cleanup,
     _record_pending_equivalence,
     _settle_equivalence,
   )
@@ -7477,14 +7576,14 @@ def test_standalone_app_review_persists_equivalence_in_installed_repo():
   record["status"] = "merged"
   landed = _settle_equivalence(record)
   assert landed and app_git.ref_exists(live, landed)
-  assert _cleanup_terminal_staging_checkout(record) is True
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is True
   assert not review.exists()
   assert app_git.ref_exists(live, landed)
 
 
 @pytest.mark.parametrize("owner_root", ["contrib", "worktrees"])
-def test_cleanup_terminal_staging_checkout_unlocks_and_unregisters_linked_worktree(owner_root):
-  from app.routes.github import _cleanup_terminal_staging_checkout
+def test_terminal_checkout_cleanup_unlocks_and_unregisters_linked_worktree(owner_root):
+  from app.routes.github import terminal_checkout_cleanup
 
   data_dir = Path(get_settings().data_dir)
   # "worktrees" is the GitHub adapter's working source for ordinary projects.
@@ -7517,7 +7616,7 @@ def test_cleanup_terminal_staging_checkout_unlocks_and_unregisters_linked_worktr
     "status": "merged",
     "plan": {"repo_path": str(checkout)},
   }
-  assert _cleanup_terminal_staging_checkout(record) is True
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is True
   assert not checkout.exists()
   listed = subprocess.run(
     ["git", "-C", str(owner), "worktree", "list", "--porcelain"],
@@ -7528,8 +7627,8 @@ def test_cleanup_terminal_staging_checkout_unlocks_and_unregisters_linked_worktr
   assert str(checkout) not in listed
 
 
-def test_cleanup_terminal_staging_checkout_removes_stale_missing_admin():
-  from app.routes.github import _cleanup_terminal_staging_checkout
+def test_terminal_checkout_cleanup_removes_stale_missing_admin():
+  from app.routes.github import terminal_checkout_cleanup
 
   data_dir = Path(get_settings().data_dir)
   checkout = data_dir / "contrib" / "terminal-cleanup-missing-admin" / "worktree"
@@ -7542,12 +7641,12 @@ def test_cleanup_terminal_staging_checkout_removes_stale_missing_admin():
     "status": "closed",
     "plan": {"repo_path": str(checkout)},
   }
-  assert _cleanup_terminal_staging_checkout(record) is True
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is True
   assert not checkout.exists()
 
 
-def test_cleanup_terminal_staging_checkout_preserves_recycled_worktree_slot():
-  from app.routes.github import _cleanup_terminal_staging_checkout
+def test_terminal_checkout_cleanup_preserves_recycled_worktree_slot():
+  from app.routes.github import terminal_checkout_cleanup
 
   data_dir = Path(get_settings().data_dir)
   owner = data_dir / "contrib" / "terminal-cleanup-recycled-owner"
@@ -7583,7 +7682,7 @@ def test_cleanup_terminal_staging_checkout_preserves_recycled_worktree_slot():
     "status": "merged",
     "plan": {"repo_path": str(stale)},
   }
-  assert _cleanup_terminal_staging_checkout(record) is True
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is True
   assert not stale.exists()
   assert current.exists()
   assert (admin_dir / "gitdir").read_text().strip() == str(current / ".git")
@@ -7596,8 +7695,8 @@ def test_cleanup_terminal_staging_checkout_preserves_recycled_worktree_slot():
   assert str(current) in listed
 
 
-def test_cleanup_terminal_staging_checkout_preserves_reciprocal_outside_owner():
-  from app.routes.github import _cleanup_terminal_staging_checkout
+def test_terminal_checkout_cleanup_preserves_reciprocal_outside_owner():
+  from app.routes.github import terminal_checkout_cleanup
 
   data_dir = Path(get_settings().data_dir)
   checkout = data_dir / "contrib" / "terminal-cleanup-outside-owner" / "worktree"
@@ -7615,13 +7714,13 @@ def test_cleanup_terminal_staging_checkout_preserves_reciprocal_outside_owner():
     "status": "closed",
     "plan": {"repo_path": str(checkout)},
   }
-  assert _cleanup_terminal_staging_checkout(record) is False
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is False
   assert checkout.exists()
   assert (outside_owner / "sentinel").read_text() == "keep\n"
 
 
-def test_cleanup_terminal_staging_checkout_rejects_repo_symlink_alias():
-  from app.routes.github import _cleanup_terminal_staging_checkout
+def test_terminal_checkout_cleanup_rejects_repo_symlink_alias():
+  from app.routes.github import terminal_checkout_cleanup
 
   data_dir = Path(get_settings().data_dir)
   target = data_dir / "contrib" / "terminal-cleanup-alias-target" / "repo"
@@ -7634,13 +7733,13 @@ def test_cleanup_terminal_staging_checkout_rejects_repo_symlink_alias():
     "status": "closed",
     "plan": {"repo_path": str(alias)},
   }
-  assert _cleanup_terminal_staging_checkout(record) is False
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is False
   assert alias.is_symlink()
   assert (target / "sentinel").read_text() == "keep\n"
 
 
-def test_cleanup_terminal_staging_checkout_is_idempotent_after_removal():
-  from app.routes.github import _cleanup_terminal_staging_checkout
+def test_terminal_checkout_cleanup_is_idempotent_after_removal():
+  from app.routes.github import terminal_checkout_cleanup
 
   data_dir = Path(get_settings().data_dir)
   checkout = data_dir / "contrib" / "terminal-cleanup-idempotent" / "repo"
@@ -7650,14 +7749,14 @@ def test_cleanup_terminal_staging_checkout_is_idempotent_after_removal():
     "plan": {"repo_path": str(checkout)},
   }
 
-  assert _cleanup_terminal_staging_checkout(record) is True
-  assert _cleanup_terminal_staging_checkout(record) is True
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is True
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is True
 
 
-def test_cleanup_terminal_staging_checkout_retries_separate_git_dir_partial_failure(
+def test_terminal_checkout_cleanup_retries_separate_git_dir_partial_failure(
   monkeypatch,
 ):
-  from app.routes.github import _cleanup_terminal_staging_checkout
+  from app.routes.github import terminal_checkout_cleanup
 
   data_dir = Path(get_settings().data_dir)
   root = data_dir / "contrib" / "terminal-cleanup-separated"
@@ -7685,16 +7784,16 @@ def test_cleanup_terminal_staging_checkout_retries_separate_git_dir_partial_fail
 
   monkeypatch.setattr(shutil, "rmtree", fail_checkout_once)
   with pytest.raises(OSError, match="simulated checkout removal failure"):
-    _cleanup_terminal_staging_checkout(record)
+    terminal_checkout_cleanup(record, app_id=1)[0]
   assert checkout.exists()
   assert not git_dir.exists()
 
-  assert _cleanup_terminal_staging_checkout(record) is True
+  assert terminal_checkout_cleanup(record, app_id=1)[0] is True
   assert not checkout.exists()
   assert not git_dir.exists()
 
 
-def test_ensure_owner_fork_remote_runs_in_repo_after_pinning_origin(
+def test_ensure_owner_fork_remote_runs_in_a_scratch_whose_origin_is_upstream(
   tmp_path, monkeypatch,
 ):
   from app.routes.github import _ensure_owner_fork_remote
@@ -7735,10 +7834,10 @@ def test_ensure_owner_fork_remote_runs_in_repo_after_pinning_origin(
   fork_slug = _ensure_owner_fork_remote(repo, "mobius-os/app-demo", "octocat")
 
   assert fork_slug == "octocat/app-demo-1"
-  assert (
-    "remote", "set-url", "origin",
-    "https://github.com/mobius-os/app-demo.git",
-  ) in git_calls
+  # gh forks from a server scratch whose origin is upstream; the checkout's
+  # own remotes are never read or rewritten.
+  assert ("remote", "add", "origin", "https://github.com/mobius-os/app-demo.git") in git_calls
+  assert not any(call[:2] in {("remote", "set-url"), ("remote", "remove")} for call in git_calls)
   assert ("repo", "fork", "--remote", "--remote-name", "fork") in gh_calls
   assert all("mobius-os/app-demo" not in call for call in gh_calls)
 
@@ -7780,9 +7879,9 @@ def test_ensure_owner_fork_remote_never_trusts_a_cached_remote(
   fork_slug = _ensure_owner_fork_remote(repo, "mobius-os/mobius", "octocat")
 
   assert fork_slug == "octocat/mobius"
-  # The cached remote is dropped and re-resolved through gh, never returned
-  # directly — so a deleted fork heals instead of failing the push.
-  assert ("remote", "remove", "fork") in git_calls
+  # The fork is always re-resolved through gh, never read from a cached
+  # remote, so a deleted fork heals instead of failing the push.
+  assert ("remote", "remove", "fork") not in git_calls
   assert ("repo", "fork", "--remote", "--remote-name", "fork") in gh_calls
 
 
@@ -7947,7 +8046,7 @@ def test_submit_contribution_keeps_accepted_ready_pr_on_label_transport_failure(
   assert create_call[-2:] == ("--base", "main")
   assert (
     "push", "--force-with-lease=refs/heads/fix/demo-polish:",
-    "fork", "HEAD:refs/heads/fix/demo-polish",
+    "https://github.com/octocat/app-demo-1.git", f"{head}:refs/heads/fix/demo-polish",
   ) in git_calls
   assert sum(call[:1] == ("fetch",) for call in git_calls) == 1
   # Exactly one pre-publication truth check (`--state all`), and no
@@ -8559,7 +8658,7 @@ def test_submit_contribution_normalizes_fallback_author_before_push(
   assert body["record"]["plan"]["attribution_normalized_from"] == old_head
   assert (
     "push", "--force-with-lease=refs/heads/fix/demo-polish:",
-    "fork", "HEAD:refs/heads/fix/demo-polish",
+    "https://github.com/octocat/app-demo.git", f"{new_head}:refs/heads/fix/demo-polish",
   ) in git_calls
   assert not github_routes.contribution_runtime.personal_attempt_path(
     app_id, record_id,
@@ -8890,12 +8989,12 @@ def test_submit_contribution_replaces_stale_fork_remote_before_push(
     headers={"Authorization": f"Bearer {owner_token}"},
   )
   assert r.status_code == 200, r.text
-  assert ("remote", "remove", "fork") in git_calls
+  assert ("remote", "remove", "fork") not in git_calls
   assert ("repo", "fork", "--remote", "--remote-name", "fork") in gh_calls
   assert not any(call[:2] == ("remote", "set-url") for call in git_calls)
   assert (
     "push", "--force-with-lease=refs/heads/fix/demo-polish:",
-    "fork", "HEAD:refs/heads/fix/demo-polish",
+    "https://github.com/octocat/app-demo-1.git", f"{head}:refs/heads/fix/demo-polish",
   ) in git_calls
 
 
@@ -9588,7 +9687,7 @@ def test_direct_stack_layer_pushes_upstream_and_uses_reviewed_base(
   assert (
     "push", f"--force-with-lease=refs/heads/{branch}:",
     "https://github.com/mobius-os/app-demo.git",
-    f"HEAD:refs/heads/{branch}",
+    f"{head}:refs/heads/{branch}",
   ) in git_calls
   create = next(call for call in gh_calls if call[:2] == ("pr", "create"))
   assert create[create.index("-H") + 1] == branch
@@ -9718,7 +9817,7 @@ def test_push_permission_uses_same_repo_branch_without_fork(
   assert url.endswith("/pull/74")
   assert number == 74
   assert pushes == [
-    (f"https://github.com/{upstream_repo}.git", branch, "HEAD"),
+    (f"https://github.com/{upstream_repo}.git", branch, head),
   ]
   assert patch["head_repository"] == upstream_repo
   assert patch["last_submit_mode"] == "upstream-repo"
@@ -9774,24 +9873,22 @@ def test_personal_pr_title_rejects_text_github_would_normalize():
     })
 
 
-def test_existing_pr_metadata_requires_exact_reviewed_desired_text():
+def test_existing_pr_metadata_requires_exact_reviewed_old_text():
   record = _reviewed_metadata_update()
   assert github_contributions._assert_reviewed_existing_pr_metadata(
     record,
     live_title="Reviewed title",
     live_body="Reviewed body.\n",
-  ) == "desired"
+  ) == "old"
 
 
-@pytest.mark.parametrize("witness", [None, "mismatch", "missing_plan_title"])
+@pytest.mark.parametrize("witness", [None, "missing_plan_title"])
 def test_existing_pr_metadata_requires_one_exact_reviewed_witness(witness):
   record = _reviewed_metadata_update()
   if witness is None:
     record["plan"].pop("pr_metadata")
   elif witness == "missing_plan_title":
     record["title"] = record["plan"].pop("title")
-  else:
-    record["plan"]["pr_metadata"]["old_body"] = "Earlier reviewed body.\n"
 
   with pytest.raises(ContributionSubmitError) as caught:
     github_contributions._assert_reviewed_existing_pr_metadata(
@@ -9812,7 +9909,7 @@ def test_existing_pr_metadata_requires_one_exact_reviewed_witness(witness):
   ],
 )
 def test_existing_pr_metadata_mismatch_blocks_without_edit(title, body):
-  """Neither a reviewed old witness nor later drift authorizes a text edit."""
+  """A later drift cannot authorize a text edit."""
   record = _reviewed_metadata_update()
 
   with pytest.raises(ContributionSubmitError) as caught:
@@ -9950,7 +10047,7 @@ def test_existing_pr_update_uses_verified_fork_even_with_upstream_permission(
   pushes = []
   monkeypatch.setattr(
     "app.github_contributions._push_topic_branch",
-    lambda _repo, pushed_branch, source, _expected_remote_sha: (
+    lambda _repo, pushed_branch, source, _expected_remote_sha, **_k: (
       pushes.append((pushed_branch, source)) or None
     ),
   )
@@ -9968,6 +10065,7 @@ def test_existing_pr_update_uses_verified_fork_even_with_upstream_permission(
     expected_base_sha,
     expected_title,
     expected_body,
+    reviewed_text=None,
   ):
     confirmations.append((
       upstream,
@@ -9997,7 +10095,7 @@ def test_existing_pr_update_uses_verified_fork_even_with_upstream_permission(
   assert url.endswith("/pull/58")
   assert number == 58
   assert fork_calls == [("mobius-os/app-demo", "octocat")]
-  assert pushes == [(branch, "HEAD")]
+  assert pushes == [(branch, head)]
   assert confirmations == [
     (
       "mobius-os/app-demo", 58, "octocat/app-demo", branch, head, "main",
@@ -10012,6 +10110,131 @@ def test_existing_pr_update_uses_verified_fork_even_with_upstream_permission(
   assert patch["last_submit_push_sha"] == head
   assert patch["last_pushed_branch"] == f"octocat:{branch}"
   assert patch["publication_stage"] == "draft"
+
+
+def _existing_description_edit(tmp_path, monkeypatch, *, timeouts=0, lost=0):
+  """An open fork PR whose reviewed update also edits its description.
+
+  GitHub's text starts as the reviewed old text and becomes the new text only
+  when a PATCH lands; the first ``timeouts`` PATCHes time out unsent, and the
+  next ``lost`` land but lose their response.
+  """
+  record, diff_path, branch, head = _existing_fork_submission(tmp_path, monkeypatch)
+  record["plan"]["body_draft"] = "Reviewed new description."
+  monkeypatch.setattr(
+    "app.github_contributions._ensure_owner_fork_remote",
+    lambda *_a, **_k: "octocat/app-demo",
+  )
+  monkeypatch.setattr(
+    "app.github_contributions._push_topic_branch", lambda *_a, **_k: None,
+  )
+  monkeypatch.setattr(
+    "app.github_contribution_git._authoritative_upstream_branch_sha",
+    lambda *_a, **_k: head,
+  )
+  metadata = record["plan"]["pr_metadata"]
+  github = SimpleNamespace(
+    text=(metadata["old_title"], metadata["old_body"]), edits=[], timeouts=timeouts,
+    lost=lost,
+  )
+  def confirm(_repo, _upstream, _number, **kwargs):
+    expected = (kwargs["expected_title"], kwargs["expected_body"])
+    accepted = {expected, kwargs.get("reviewed_text")}
+    if expected != (None, None) and github.text not in accepted:
+      return None
+    return "https://github.com/mobius-os/app-demo/pull/58", "draft"
+  monkeypatch.setattr(github_contributions, "_confirm_existing_pr_update", confirm)
+  def gh(_repo, *args, **_kwargs):
+    assert args[:4] == (
+      "api", "--method", "PATCH", "repos/mobius-os/app-demo/pulls/58",
+    )
+    github.edits.append(args)
+    if github.timeouts:
+      github.timeouts -= 1
+      raise subprocess.TimeoutExpired("gh", 30)
+    github.text = (args[5].removeprefix("title="), args[7].removeprefix("body="))
+    if github.lost:
+      github.lost -= 1
+      raise subprocess.TimeoutExpired("gh", 30)
+    return _cp("{}")
+  monkeypatch.setattr("app.github_contribution_git._gh", gh)
+  events = []
+  def send(current=record, **kwargs):
+    return github_contributions._submit_prepared_pr(
+      current, diff_path, expected_existing_pr_number=58,
+      expected_existing_head_repository="octocat/app-demo",
+      expected_existing_head_sha=head,
+      attempt_event=lambda phase, request, _patch: events.append((phase, request)),
+      **kwargs,
+    )
+  edit = {
+    "action": "update_pr", "repo": "mobius-os/app-demo", "number": 58,
+    "url": "https://github.com/mobius-os/app-demo/pull/58",
+    "head_repository": "octocat/app-demo", "branch": branch,
+    "head_sha": head, "base_branch": "main",
+    "title": record["plan"]["title"], "body": "Reviewed new description.",
+  }
+  return SimpleNamespace(
+    record=record, github=github, events=events, send=send, edit=edit,
+  )
+
+
+def test_existing_pr_description_edit_is_receipted_after_push(tmp_path, monkeypatch):
+  update = _existing_description_edit(tmp_path, monkeypatch)
+  update.send()
+  assert update.github.text == (
+    update.record["plan"]["title"], "Reviewed new description.",
+  )
+  assert len(update.github.edits) == 1
+  assert ("pr_ambiguous", update.edit) in update.events
+  assert update.events[-1] == ("complete", update.edit)
+
+
+def test_a_timed_out_description_edit_is_sent_again_while_the_old_text_shows(
+  tmp_path, monkeypatch,
+):
+  """The PATCH is idempotent: a retry behind the old-text check is safe."""
+  update = _existing_description_edit(tmp_path, monkeypatch, timeouts=1)
+  with pytest.raises(ContributionSubmitError) as raised:
+    update.send()
+  assert raised.value.code == "update_unconfirmed"
+  assert update.events[-1] == ("pr_ambiguous", update.edit)
+  old = update.record["plan"]["pr_metadata"]
+  assert update.github.text == (old["old_title"], old["old_body"])
+  # The retry resumes from the signed receipt and the persisted push journal.
+  update.send(
+    {**update.record, **raised.value.record_patch},
+    prior_attempt_phase="pr_ambiguous",
+    prior_attempt_receipt={"effective_request": update.edit},
+  )
+  assert len(update.github.edits) == 2
+  assert update.github.text == (
+    update.record["plan"]["title"], "Reviewed new description.",
+  )
+  assert update.events[-1] == ("complete", update.edit)
+
+
+def test_a_landed_edit_whose_response_was_lost_completes_on_retry(
+  tmp_path, monkeypatch,
+):
+  """GitHub already shows the reviewed text: Update PR accepts it, not refresh."""
+  update = _existing_description_edit(tmp_path, monkeypatch, lost=1)
+  with pytest.raises(ContributionSubmitError) as raised:
+    update.send()
+  assert raised.value.code == "update_unconfirmed"
+  reviewed = (update.record["plan"]["title"], "Reviewed new description.")
+  assert update.github.text == reviewed
+  assert github_contributions._assert_reviewed_existing_pr_metadata(
+    update.record, live_title=reviewed[0], live_body=reviewed[1],
+  ) == "desired"
+  update.send(
+    {**update.record, **raised.value.record_patch},
+    prior_attempt_phase="pr_ambiguous",
+    prior_attempt_receipt={"effective_request": update.edit},
+  )
+  # The resend is the same idempotent edit, a no-op on GitHub's text.
+  assert len(update.github.edits) == 2 and update.github.text == reviewed
+  assert update.events[-1] == ("complete", update.edit)
 
 
 def test_push_pending_receipt_recovers_accepted_push_after_crash(
@@ -10036,9 +10259,9 @@ def test_push_pending_receipt_recovers_accepted_push_after_crash(
       publication_stage="draft",
     )
 
-  def push(_repo, pushed_branch, source, expected_remote_sha):
+  def push(_repo, pushed_branch, source, expected_remote_sha, **_k):
     assert pushed_branch == branch
-    assert source == "HEAD"
+    assert source == head
     assert expected_remote_sha is None
     pushes.append(head)
     remote["published"] = True
@@ -10148,7 +10371,7 @@ def test_push_pending_no_effect_replays_once_behind_its_exact_remote_lease(
       die["now"] = False
       raise RuntimeError("hard death before git push")
 
-  def pushed(*args):
+  def pushed(*args, **_kwargs):
     pushes.append(args)
     return None
 
@@ -10351,7 +10574,7 @@ def test_definite_pr_create_rejection_keeps_branch_retryable(
     lambda *_a, **_k: "octocat/app-demo",
   )
 
-  def push(_repo, pushed_branch, source, _expected_remote_sha):
+  def push(_repo, pushed_branch, source, _expected_remote_sha, **_k):
     pushes.append((pushed_branch, source))
     remote["published"] = True
     return None
@@ -10395,7 +10618,7 @@ def test_definite_pr_create_rejection_keeps_branch_retryable(
 
   assert url.endswith("/pull/92")
   assert number == 92
-  assert pushes == [(branch, "HEAD")]
+  assert pushes == [(branch, head)]
   assert len(creates) == 2
   assert head == branch_patch["last_submit_push_sha"]
 
@@ -10443,6 +10666,66 @@ def test_definite_push_rejection_rearms_signed_attempt(
   assert events[0][1]["branch"] == branch
   assert events[0][2]["last_submit_push_sha"] == head
   assert events[1][1]["action"] == "push_rejected"
+  assert "last_submit_stage" not in events[1][2]
+
+
+@pytest.mark.parametrize("transcript, code, says", [
+  ("fatal: unable to access: HTTP 503\n"
+   "[pre-push] verdict=blocked cause=checks checks=frontend-unit\n",
+   None, "frontend-unit"),
+  ("fatal: unable to access: HTTP 503\n"
+   "The pre-push checks did not finish within 900 seconds.\n",
+   "push_gate_refused", "checks Möbius runs before publishing did not pass"),
+])
+def test_a_refusing_pre_push_gate_is_a_rejection_never_ambiguous(
+  tmp_path, monkeypatch, transcript, code, says,
+):
+  """The gate ran locally, so even transport words in its transcript prove nothing left."""
+  record, diff_path, branch, head = _existing_fork_submission(
+    tmp_path, monkeypatch,
+  )
+  record["plan"]["action"] = "pr"
+  events = []
+
+  def refuse(*_a, **_k):
+    raise github_contributions._git_ops.PushGateRefused(transcript)
+  monkeypatch.setattr(
+    github_contributions,
+    "_authoritative_public_reconciliation",
+    lambda *_a, **_k: None,
+  )
+  monkeypatch.setattr(
+    github_contributions, "_existing_branch_pr", lambda *_a, **_k: None,
+  )
+  monkeypatch.setattr(
+    github_contributions,
+    "_ensure_owner_fork_remote",
+    lambda *_a, **_k: "octocat/app-demo",
+  )
+  monkeypatch.setattr(
+    github_contributions,
+    "_push_topic_branch",
+    refuse,
+  )
+
+  with pytest.raises(ContributionSubmitError) as caught:
+    github_contributions._submit_prepared_pr(
+      record,
+      diff_path,
+      attempt_event=lambda phase, request, patch: events.append(
+        (phase, request, dict(patch or {}))
+      ),
+    )
+
+  assert [phase for phase, _request, _patch in events] == [
+    "push_pending", "armed",
+  ]
+  assert events[0][1]["branch"] == branch
+  assert events[0][2]["last_submit_push_sha"] == head
+  assert events[1][1]["action"] == "push_gate_refused"
+  assert caught.value.code == code
+  assert says in caught.value.message
+  assert "GitHub would not accept" not in caught.value.message
   assert "last_submit_stage" not in events[1][2]
 
 
@@ -10811,7 +11094,7 @@ def test_existing_pr_update_uses_its_verified_fork_destination(
   )
   monkeypatch.setattr(
     "app.github_contributions._push_topic_branch",
-    lambda _repo, pushed_branch, source, _expected_remote_sha: (
+    lambda _repo, pushed_branch, source, _expected_remote_sha, **_k: (
       pushes.append((pushed_branch, source)) or None
     ),
   )
@@ -10829,6 +11112,7 @@ def test_existing_pr_update_uses_its_verified_fork_destination(
     expected_base_sha,
     expected_title,
     expected_body,
+    reviewed_text=None,
   ):
     confirmations.append((
       upstream,
@@ -10859,7 +11143,7 @@ def test_existing_pr_update_uses_its_verified_fork_destination(
   assert url.endswith("/pull/58")
   assert number == 58
   assert fork_calls == [("mobius-os/app-demo", "octocat")]
-  assert pushes == [(branch, "HEAD")]
+  assert pushes == [(branch, head)]
   assert confirmations == [
     (
       "mobius-os/app-demo", 58, "octocat/app-demo", branch, head, "release",
@@ -11496,12 +11780,48 @@ def test_stack_tip_push_uses_exact_base_lease(monkeypatch, tmp_path):
     expected_base="b" * 40,
     landed_sha="c" * 40,
   )
-  assert calls == [(
+  assert [call for call in calls if call[:1] == ("push",)] == [(
     "push",
     f"--force-with-lease=refs/heads/main:{'b' * 40}",
     "https://github.com/mobius-os/app-demo.git",
     f"{'c' * 40}:refs/heads/main",
   )]
+
+
+def test_stack_tip_retry_never_reruns_the_gate_after_an_unknown_attempt(
+  monkeypatch, tmp_path,
+):
+  """A timed-out first push stays unconfirmed: the gate ran once, before it."""
+  from app import github_contribution_git as contribution_git
+  from app.routes.github import ContributionSubmitError, _push_stack_tip_with_lease
+
+  gates = []
+  sends = iter((
+    subprocess.TimeoutExpired("git push", 900),
+    _cp("", returncode=1, stderr="[pre-push] verdict=blocked cause=checks checks=x"),
+  ))
+
+  def send(*_args):
+    outcome = next(sends)
+    if isinstance(outcome, BaseException):
+      raise outcome
+    return outcome
+
+  def unreadable(*_args, **_kwargs):
+    raise OSError("GitHub unreachable")
+
+  monkeypatch.setattr(contribution_git, "_pre_push_gate", lambda *a: gates.append(a))
+  monkeypatch.setattr(contribution_git, "_send_push", send)
+  monkeypatch.setattr(contribution_git, "_upstream_branch_sha", unreadable)
+  monkeypatch.setattr("app.github_contributions.time.sleep", lambda _s: None)
+
+  with pytest.raises(ContributionSubmitError) as caught:
+    _push_stack_tip_with_lease(
+      tmp_path, upstream_repo="mobius-os/app-demo", target_branch="main",
+      expected_base="b" * 40, landed_sha="c" * 40,
+    )
+  assert caught.value.code == "landing_unconfirmed"
+  assert len(gates) == 1
 
 
 def test_stack_tip_push_reconciles_a_lost_success_response(monkeypatch, tmp_path):
@@ -11529,7 +11849,7 @@ def test_stack_tip_push_reconciles_a_lost_success_response(monkeypatch, tmp_path
     landed_sha=landed_sha,
   )
 
-  assert len(git_calls) == 1
+  assert sum(call[:1] == ("push",) for call in git_calls) == 1
   assert gh_calls == [(
     "api", "repos/mobius-os/app-demo/git/ref/heads/main",
     "--jq", ".object.sha",
@@ -11572,6 +11892,8 @@ def test_stack_tip_push_keeps_journal_when_transport_and_probe_raise(
   """Raised transport errors remain an ambiguous public outcome."""
   from app.routes.github import ContributionSubmitError, _push_stack_tip_with_lease
 
+  # The transport step alone: the gate ran, and passed, before it.
+  monkeypatch.setattr("app.github_contribution_git._pre_push_gate", lambda *_a: None)
   monkeypatch.setattr("app.github_contributions._PUSH_RETRIES", 1)
   monkeypatch.setattr(
     "app.github_contribution_git._git",
@@ -11605,6 +11927,8 @@ def test_stack_tip_push_timeout_stays_ambiguous_when_probe_is_still_old(
   """An early old-tip read cannot prove a timed-out push will not land later."""
   from app.routes.github import ContributionSubmitError, _push_stack_tip_with_lease
 
+  # The transport step alone: the gate ran, and passed, before it.
+  monkeypatch.setattr("app.github_contribution_git._pre_push_gate", lambda *_a: None)
   monkeypatch.setattr("app.github_contributions._PUSH_RETRIES", 1)
   monkeypatch.setattr(
     "app.github_contribution_git._git",
@@ -13380,7 +13704,7 @@ def test_existing_pr_successor_preserves_claim_after_unexpected_failure(
     json={},
   )
 
-  assert response.status_code == 500, response.text
+  assert response.status_code == 503, response.text
   assert response.json()["detail"]["message"] == (
     "GitHub did not confirm whether this reviewed successor update completed."
   )
@@ -14595,6 +14919,82 @@ def _successor_submission(tmp_path, monkeypatch, *, stack=None):
 
   monkeypatch.setattr("app.github_contribution_git._git", fake_git)
   return record, diff_path
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_successor_description_edit_uses_signed_exact_once_patch(
+  tmp_path, monkeypatch, confirmed,
+):
+  """Once the head and base are settled, the text edit follows them."""
+  record, diff_path = _successor_submission(tmp_path, monkeypatch)
+  record["plan"]["body_draft"] = "Reviewed successor description update."
+  url = "https://github.com/mobius-os/app-demo/pull/967"
+  checks = []
+  def confirm(_repo, _upstream, _number, **kwargs):
+    checks.append((kwargs["expected_body"], kwargs["base_branch"]))
+    return (url, "ready") if confirmed or len(checks) < 3 else None
+  monkeypatch.setattr(github_contributions, "_confirm_existing_pr_update", confirm)
+  edits = []
+  def gh(_repo, *args, **_kwargs):
+    edits.append(args)
+    return _cp("{}")
+  monkeypatch.setattr("app.github_contribution_git._gh", gh)
+  events = []
+  send = lambda: github_contributions._advance_merged_parent_successor(
+    record, diff_path, expected_number=967,
+    expected_head_repository="mobius-os/app-demo",
+    live_head_sha=_SUCCESSOR_NEW_HEAD,
+    live_base_branch=_SUCCESSOR_TARGET_BASE_BRANCH,
+    attempt_event=lambda phase, request, _patch: events.append((phase, request)),
+  )
+  if confirmed:
+    assert send()[0] == url
+  else:
+    with pytest.raises(ContributionSubmitError) as raised:
+      send()
+    assert raised.value.code == "update_unconfirmed"
+  # The settled head and base, the old text before the edit, then the new text.
+  assert [body for body, _base in checks] == [
+    "Reviewed merged-parent successor.",
+    "Reviewed merged-parent successor.",
+    "Reviewed successor description update.",
+  ]
+  assert all(base == _SUCCESSOR_TARGET_BASE_BRANCH for _body, base in checks)
+  assert len(edits) == 1
+  assert events[-1][0] == "pr_ambiguous"
+  assert events[-1][1]["body"] == "Reviewed successor description update."
+
+
+def test_successor_screenshot_failure_leaves_branch_and_base_untouched(
+  tmp_path, monkeypatch,
+):
+  record, diff_path = _successor_submission(tmp_path, monkeypatch)
+  record["plan"]["screenshots"] = [{"name": "header"}]
+  def refuse(*_a, record_patch, **_k):
+    raise ContributionSubmitError(
+      "Refused.", code="screenshot_private_fork", record_patch=record_patch,
+    )
+  monkeypatch.setattr(github_contributions, "_publish_reviewed_screenshots", refuse)
+  touched = []
+  for name in ("_push_stack_tip_with_lease", "_retarget_pr_base",
+               "_confirm_existing_pr_update"):
+    monkeypatch.setattr(
+      github_contributions, name,
+      lambda *_a, _name=name, **_k: touched.append(_name),
+    )
+  events = []
+  with pytest.raises(ContributionSubmitError) as raised:
+    github_contributions._advance_merged_parent_successor(
+      record, diff_path, expected_number=967,
+      expected_head_repository="mobius-os/app-demo",
+      live_head_sha=_SUCCESSOR_OLD_HEAD,
+      live_base_branch=_SUCCESSOR_OLD_BASE_BRANCH,
+      attempt_event=lambda *event: events.append(event),
+    )
+  assert raised.value.code == "screenshot_private_fork"
+  # Nothing was pushed, so no pushed-branch witness reaches the ledger.
+  assert raised.value.record_patch == {}
+  assert touched == [] and events == []
 
 
 def _capture_successor_confirmations(

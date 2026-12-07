@@ -6,21 +6,25 @@ import { rebuildIsActive, rebuildAwaitingHostHelper, rebuildStatusLine } from '.
 import { containerVersionIdentity, platformVersionIdentity } from '../../lib/platformVersionIdentity.js'
 import { formatUpstreamCommitDate } from '../../lib/platformProvenance.js'
 import usePlatformUpdates from './usePlatformUpdates.js'
+import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import UpdateReviewModal from './UpdateReviewModal.jsx'
 import UpdateRepairAction from './UpdateRepairAction.jsx'
+import AutomaticUpdatesRow from './AutomaticUpdatesRow.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import './PlatformUpdates.css'
 
 const RESTART_CONFIRM_MIN_MS = 500
 
 export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
-  const update = usePlatformUpdates({ active, refreshToken, onOpenChat })
-  return <PlatformUpdatesView update={update} onOpenChat={onOpenChat} inertBoundaryRef={inertBoundaryRef} />
+  const { chooseAgent, agentPicker } = useUpdateAgentChoice()
+  const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
+  const automatic = <AutomaticUpdatesRow active={active} chooseAgent={chooseAgent} />
+  return <><PlatformUpdatesView update={update} onOpenChat={onOpenChat} inertBoundaryRef={inertBoundaryRef} automatic={automatic} />{agentPicker}</>
 }
 
 // Rendered with the real controller hook in Settings; an injected snapshot lets
 // isolated tests exercise recovery presentation without mutating owner state.
-export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
+export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, automatic = null }) {
   const { platform, cachedPlatform, rebuild, version, phase, busy } = update
   const [review, setReview] = useState(null)
   const [confirmRestart, setConfirmRestart] = useState(null)
@@ -39,7 +43,10 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
   const settling = platform?.unfinished_update?.stage === 'settling'
   const stall = platformUpdateStall(platform, rebuild)
   const packageWarning = platformPackageWarning(platform, rebuild)
-  const available = platform?.available || platform?.newer_updates_available
+  const available = platform?.available
+  // A newer release waits behind the update in flight. Only a suggestion:
+  // finishing this update stays the primary action.
+  const newerBehind = platform?.newer_updates_available ? platform.unfinished_update : null
   const unavailable = !platform || platform.status_unavailable
   const activeRebuild = rebuildIsActive(rebuild)
   const recoveryRequired = rebuild?.state === 'needs_recovery'
@@ -73,7 +80,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
-  // Retry drops the stalled update, then reviews the release again from scratch.
+  // Drops the in-flight update, then reviews the latest release from scratch.
   async function retry() {
     if (await update.cancel()) openReview()
   }
@@ -146,6 +153,16 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
           <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.cancel}>Cancel update</button>
         )}
       </div>
+      {newerBehind && !stall && !repairReason && !busy && !recoveryRequired && (
+        <div className="platform-updates__description">
+          <p role="status">A version newer than the update in progress is available.{newerBehind.cancellable
+            ? ' You can finish this one, or cancel it and update straight to the latest instead.'
+            : ' It will be offered once this update finishes.'}</p>
+          {newerBehind.cancellable && (
+            <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={retry}>Cancel and update to latest</button>
+          )}
+        </div>
+      )}
       {stall && !repairReason && !busy && (
         <div className="platform-updates__description">
           <p role="status">{stall.message}</p>
@@ -212,15 +229,17 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef }) {
           : 'The page will refresh when Möbius is ready.'}</p>
       )}
       {update.checkResult && <p className="platform-updates__description" role="status">{update.checkResult}</p>}
+      {!review && update.notice && <p className="platform-updates__description" role="status">{update.notice}</p>}
       {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
       {review && (
         <UpdateReviewModal intent={review} platform={platform} rebuild={rebuild} onClose={closeReview}
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
-          onResolve={update.resolve} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
-          resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} applyProgress={update.progress} />
+          onResolve={update.resolve} onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
+          resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} applyNotice={update.notice} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
+      {automatic}
       </div>
     </section>
   )

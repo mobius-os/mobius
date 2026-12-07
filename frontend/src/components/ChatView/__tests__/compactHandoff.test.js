@@ -4,6 +4,7 @@ import { createElement as h } from 'react'
 import { renderToStaticMarkup as render } from 'react-dom/server'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 import { goalContinuationHandoff } from '../chatHandoffPresentation.js'
+import { renderWithModels } from './modelRegistryRender.js'
 
 const vite = await createSsrRenderServer()
 after(() => vite.close())
@@ -112,25 +113,52 @@ test('legacy receipt without a result or plan keeps the complete objective acces
   assert.doesNotMatch(html, /objective--preview|<details/)
 })
 
-test('collapsed cancellable Wait exposes Stop while blocked delivery reveals its existing recovery', () => {
+test('an expanded command Wait offers its exact command behind a collapsed Command row', () => {
+  const command = "curl -fsS https://preview.test/healthz | grep -q ok"
+  const wait = { id: 'wait-c', kind: 'command', description: 'Preview responds', command, interval_secs: 300 }
+  const props = { onToggle: () => {}, onCancel: () => {} }
+  const collapsed = render(h(WaitCard, { ...props, expanded: false, wait }))
+  assert.doesNotMatch(collapsed, /Command|chat__wait-command/)
+  const expanded = render(h(WaitCard, { ...props, expanded: true, wait }))
+  assert.match(expanded, /<dt>Command<\/dt><dd><div class="chat__wait-command"><button type="button" class="chat__wait-command-toggle" aria-expanded="false">Show<\/button><\/div><\/dd>/)
+  // Hidden until asked for: the command text is not in the page yet.
+  assert.doesNotMatch(expanded, /preview\.test|<pre/)
+  for (const empty of [{ kind: 'timer' }, { kind: 'command', command: '   ' }]) {
+    const html = render(h(WaitCard, { ...props, expanded: true, wait: { ...wait, ...empty, command: empty.command ?? null } }))
+    assert.doesNotMatch(html, /<dt>Command/)
+  }
+})
+
+test('a Wait row is one line that stops from its own two-tap ×, while blocked delivery keeps recovery visible', () => {
   const wait = { id: 'wait-a', kind: 'timer', description: 'Deployment ready' }
   const props = { expanded: false, onToggle: () => {}, onCancel: () => {}, onRevealRecovery: () => {} }
   const html = render(h(WaitCard, { ...props, wait }))
-  assert.match(html, /Stop waiting/)
-  assert.doesNotMatch(html, /<dl/)
+  // Beside the composer a wait stays one line: the summary, then a compact ×
+  // like the Goal's that acts only on a second tap. No labelled Stop button.
+  assert.match(html, /<div class="chat__wait-line"><button[^>]+chat__wait-summary[\s\S]*?<\/button><button type="button" class="chat__row-dismiss" aria-label="Stop waiting: Deployment ready"/)
+  assert.doesNotMatch(html, /chat__wait-action|chat__wait-cancel|<dl/)
+  const expanded = render(h(WaitCard, { ...props, expanded: true, wait }))
+  assert.equal((expanded.match(/Stop waiting/g) || []).length, 2, 'the × label and its title, no second Stop in the details')
+  assert.doesNotMatch(expanded, /chat__wait-cancel/)
   for (const resume_blocker of ['manual_resume', 'resume_failed', 'restart']) {
     const blocked = render(h(WaitCard, { ...props, wait: { ...wait, delivery_pending: true, resume_blocker } }))
     assert.match(blocked, /View recovery/)
+    assert.match(blocked, /aria-label="Stop follow-up: /)
     assert.doesNotMatch(blocked, /Stop waiting/)
   }
-  const activation = render(h(WaitCard, { ...props, wait: { ...wait, kind: 'platform_activation' } }))
-  assert.doesNotMatch(activation, /Stop waiting/)
+  const activation = render(h(WaitCard, { ...props, expanded: true, wait: { ...wait, kind: 'platform_activation' } }))
+  assert.doesNotMatch(activation, /chat__row-dismiss|Stop waiting/)
+  // A Stop in flight and a refused Stop both stay visible on the row.
+  const pending = render(h(WaitCard, { ...props, wait, stop: { pending: true, error: null } }))
+  assert.match(pending, /class="chat__row-dismiss"[^>]*disabled=""[^>]*aria-busy="true"[^>]*aria-label="Stopping…"/)
+  const refused = render(h(WaitCard, { ...props, wait: { ...wait, can_withdraw: false }, stop: { pending: false, error: 'Already delivered.' } }))
+  assert.match(refused, /class="chat__row-dismiss"[^>]*disabled=""/)
+  assert.match(refused, /role="alert">Already delivered\.<\/p>/)
 })
 
 test('helper, condition and resource handoffs all use the established bordered Waiting card', async () => {
   const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
   for (const props of [
-    { backgroundHelpers: { count: 1, items: [{ task_key: 'review' }] } },
     { waits: [{ id: 'timer', kind: 'timer', description: 'Deployment ready' }] },
     { resourcePause: { pause: { kind: 'memory' } }, handoff: { kind: 'automatic', reason: 'memory' } },
     { resourcePause: { pause: { kind: 'model_capacity' } }, handoff: { kind: 'recovery' }, onRevealRecovery: () => {} },
@@ -141,29 +169,83 @@ test('helper, condition and resource handoffs all use the established bordered W
     assert.match(html, /aria-expanded="false"/)
     assert.doesNotMatch(html, /class="chat__handoff|Next move and details/)
   }
-  const helper = render(h(WaitingChip, {
-    backgroundHelpers: { count: 1, items: [] },
-    handoff: { kind: 'automatic', reason: 'helpers' },
-  }))
-  assert.match(helper, /Waiting on 1 helper/)
-  assert.doesNotMatch(helper, /Waiting · Waiting/)
-  assert.match(helper, /aria-label="Expand helper waiting details: Waiting on 1 helper — resumes automatically"/)
-  const unowned = render(h(WaitingChip, { backgroundHelpers: { count: 1, items: [] } }))
-  assert.doesNotMatch(unowned, /resumes automatically/)
 })
 
-test('Waiting panel preserves expanded evidence, action errors and disabled state', () => {
+test('helpers are one openable row each, never a "Waiting on N helpers" count', async () => {
+  const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
+  const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
+  // Rows open only under a chat's preview owner (HelperPanelHost).
+  const html = renderWithModels(h(HelperPanelContext.Provider, { value: { open() {}, sync() {} } }, h(WaitingChip, {
+    chatId: 'parent-chat',
+    helpers: [
+      { delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' },
+      { delegation_id: 'del-b', task_key: 'verify-build', provider: 'codex', status: 'needs_input' },
+    ],
+    handoff: { kind: 'automatic', reason: 'helpers' },
+  })))
+  assert.match(html, /class="chat__wait-card chat__helper-list"/)
+  assert.equal((html.match(/chat__helper-row/g) || []).length, 2)
+  // Status only: the projection has no live step or start time to tick from.
+  assert.match(html, /aria-label="review-copy: Claude · Working\. Open its conversation"/)
+  assert.match(html, /aria-label="verify-build: Codex · Waiting for coordinating agent\. Open its conversation"/)
+  assert.doesNotMatch(html, /chat__subagent-elapsed|Waiting on \d helper|Usage unknown/)
+  const capped = renderWithModels(h(WaitingChip, {
+    chatId: 'parent-chat',
+    helpers: [{ delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' }],
+    unlistedHelpers: 3,
+  }))
+  // A server-capped list is already more than a few rows: it folds into the summary.
+  assert.match(capped, /1 helper working · 3 more helpers/)
+  // Only a server-owned automatic handoff may promise the chat resumes.
+  assert.match(html, /This chat resumes when they finish/)
+  assert.doesNotMatch(capped, /resumes/)
+})
+
+test('dozens of helpers fold into one summary line that opens into groups', async () => {
+  const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
+  const helpers = Array.from({ length: 12 }, (_, i) => ({ delegation_id: `del-${i}`, task_key: `helper-${i}`, provider: 'claude', status: 'running' }))
+  helpers.push({ delegation_id: 'ask', task_key: 'asks-parent', provider: 'codex', status: 'needs_input' })
+  const waits = [1, 2, 3].map(i => ({ id: `w${i}`, kind: 'timer', description: `Deployment ${i}` }))
+  const props = { chatId: 'summary-chat', helpers, waits, onCancel: () => {} }
+  const collapsed = renderWithModels(h(WaitingChip, props))
+  assert.match(collapsed, /class="chat__wait-card chat__handoff-summary"/)
+  assert.match(collapsed, /aria-expanded="false"/)
+  assert.match(collapsed, /12 helpers working · 1 waiting on coordinator · 3 waits/)
+  // Collapsed means one line: no rows, no wait cards, no countdown clocks.
+  assert.doesNotMatch(collapsed, /chat__helper-row|Deployment 1|chat__handoff-group/)
+
+  const { persistDisclosureOpen } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
+  persistDisclosureOpen('summary-chat', 'foot-handoffs', true)
+  const open = renderWithModels(h(WaitingChip, props))
+  assert.match(open, /chat__handoffs--open/)
+  assert.match(open, /aria-expanded="true"/)
+  assert.equal((open.match(/chat__helper-row/g) || []).length, 13)
+  const order = ['>Working</p>', '>Waiting</p>'].map(label => open.indexOf(label))
+  assert.ok(order.every(index => index > 0) && order[0] < order[1], 'working is listed before waiting')
+  assert.ok(open.indexOf('asks-parent') > open.indexOf('>Waiting</p>'), 'a helper asking its coordinator waits with the waits')
+  // The choice belongs to that chat only.
+  assert.doesNotMatch(renderWithModels(h(WaitingChip, { ...props, chatId: 'other-chat' })), /chat__helper-row/)
+})
+
+test('Waiting panel preserves expanded evidence, action and Stop errors and disabled state', () => {
   const html = render(h(WaitingCard, { expanded: true, text: 'Deployment ready', meta: 'checks every minute',
     ariaLabel: 'handoff details', onToggle: () => {}, rows: [{ label: 'Handled by', value: 'Deployment service' }],
-    action: { label: 'Stop waiting', onClick: () => {}, disabled: true, error: 'Please try again.' },
+    action: { label: 'View recovery', onClick: () => {}, disabled: true, error: 'Please try again.' },
   }))
   assert.match(html, /chat__wait-card--expanded/)
   assert.match(html, /aria-expanded="true"/)
   assert.match(html, /Deployment service/)
-  assert.match(html, /disabled=""/)
+  assert.match(html, /class="chat__wait-cancel" disabled=""/)
   assert.match(html, /role="alert"/)
   assert.match(html, /Please try again/)
   assert.match(html, /<\/button>[\s\S]*<button[^>]+class="chat__wait-cancel"/)
+  const stop = render(h(WaitingCard, { expanded: true, text: 'Follow-up pending', ariaLabel: 'handoff details',
+    onToggle: () => {}, rows: [], action: { label: 'View recovery', onClick: () => {} },
+    dismiss: { label: 'Stop follow-up', confirmLabel: 'Confirm stop follow-up', onConfirm: () => {}, disabled: true, error: 'Could not stop this follow-up.' },
+  }))
+  assert.match(stop, /class="chat__row-dismiss"[^>]*disabled=""/)
+  // The Stop error sits under the row, visible whether or not the details are open.
+  assert.match(stop, /aria-label="Stop follow-up"[\s\S]*View recovery[\s\S]*role="alert">Could not stop this follow-up\.[\s\S]*chat__wait-details/)
 })
 
 test('settled waits remain read-only transcript records after the active Waiting block is gone', async () => {
@@ -176,4 +258,17 @@ test('settled waits remain read-only transcript records after the active Waiting
     assert.match(html, /3 checks · 2m 5s/)
     assert.doesNotMatch(html, /<button|Stop waiting|View recovery/)
   }
+})
+
+
+test('a single helper group does not repeat the summary heading or count', async () => {
+  const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
+  const { persistDisclosureOpen } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
+  persistDisclosureOpen('single-helper-group', 'foot-handoffs', true)
+  const helpers = Array.from({ length: 4 }, (_, i) => ({ delegation_id: `solo-${i}`, task_key: `helper-${i}`, provider: 'claude', status: 'running' }))
+  const html = renderWithModels(h(WaitingChip, { chatId: 'single-helper-group', helpers }))
+  assert.match(html, /4 helpers working/)
+  assert.equal((html.match(/chat__helper-row/g) || []).length, 4)
+  assert.doesNotMatch(html, /chat__handoff-group-label|Working · 4/)
+  assert.match(html, /aria-label="Working: 4"/)
 })

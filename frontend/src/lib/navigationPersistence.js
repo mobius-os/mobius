@@ -1,3 +1,4 @@
+import { isShellLinkId } from './notificationTarget.js'
 import { isSharedBrowserRoute } from './sharedBrowserWorkspace.js'
 import { settingsSectionOrNull } from './settingsSections.js'
 import { localStore, sessionStore } from './workspaceStorage.js'
@@ -8,7 +9,10 @@ const ACTIVE_APP_KEY = 'moebius_active_app'
 const RETURN_VIEW_KEY = 'mobius:return-view'
 
 export function readStoredChatId(storage = localStore()) {
-  try { return storage?.getItem(ACTIVE_CHAT_KEY) ?? null } catch { return null }
+  try {
+    const chatId = storage?.getItem(ACTIVE_CHAT_KEY) ?? null
+    return isShellLinkId(chatId) ? chatId : null
+  } catch { return null }
 }
 
 export function readRestoredCanvas(storage = localStore()) {
@@ -19,6 +23,34 @@ export function readRestoredCanvas(storage = localStore()) {
     const appId = Number.parseInt(app, 10)
     return Number.isFinite(appId) ? { view: 'canvas', appId } : null
   } catch { return null }
+}
+
+const PAGE_LIVE_KEY = 'mobius:page-live'
+
+/**
+ * Whether this tab's previous page died while on screen, and arm the same
+ * check for this page. A page that ends normally (reload, navigation, going to
+ * the background) clears the mark on pagehide/hidden/freeze; a page the browser
+ * kills (iOS Safari's out-of-memory crash, which then reloads the tab) leaves it,
+ * and sessionStorage survives into the reload.
+ */
+export function previousPageDied(
+  session = sessionStore(), win = globalThis.window, doc = globalThis.document,
+) {
+  let died = false
+  try { died = session?.getItem(PAGE_LIVE_KEY) === '1' } catch { /* storage disabled */ }
+  const mark = (live) => {
+    try {
+      if (live) session?.setItem(PAGE_LIVE_KEY, '1')
+      else session?.removeItem(PAGE_LIVE_KEY)
+    } catch { /* storage disabled: no crash detection */ }
+  }
+  mark(doc?.visibilityState !== 'hidden')
+  win?.addEventListener?.('pagehide', () => mark(false))
+  win?.addEventListener?.('pageshow', () => mark(true))
+  doc?.addEventListener?.('freeze', () => mark(false))
+  doc?.addEventListener?.('visibilitychange', () => mark(doc.visibilityState !== 'hidden'))
+  return died
 }
 
 export function consumeReturnView(storage = sessionStore()) {
@@ -45,6 +77,8 @@ export function parseShellDeepLink(location = globalThis.location) {
         const appId = /^\d+$/.test(app) ? Number.parseInt(app, 10) : null
         return { view: 'canvas', app, appId, intent }
       }
+      // A chat id is one path segment; anything else fails closed.
+      if (chat && !isShellLinkId(chat)) return null
       if (chat) return { view: 'chat', chatId: chat, intent, focusQuestion,
         ...(focusQuestion && params.get('question') ? { questionId: params.get('question') } : {}) }
       if (project && result && /^[A-Za-z0-9_-]{1,128}$/.test(project)
@@ -71,6 +105,7 @@ export function parseShellDeepLink(location = globalThis.location) {
     return { view: 'canvas', app, appId, intent: null }
   }
   const chatMatch = path.match(/^\/chat\/([^/]+)\/?$/)
+  if (chatMatch && !isShellLinkId(chatMatch[1])) return null
   if (chatMatch) return { view: 'chat', chatId: chatMatch[1], intent: null, focusQuestion: false }
   if (/^\/settings\/?$/.test(path)) {
     // The OAuth callback needs this one section after a cold navigation. Do

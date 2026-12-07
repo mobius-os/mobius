@@ -17,6 +17,51 @@ export function isSideQuestionMessage(message) {
   return message?.kind === 'side_question'
 }
 
+/** True when a failed chat activation never reached a working server: the
+ * device or proxy could not connect, the read timed out, or the server
+ * answered as a restarting or failing service does (408 or 5xx). */
+export function activationServerUnreachable(error) {
+  const message = String(error?.message || '')
+  return (error?.name === 'TypeError'
+      && /failed to fetch|networkerror|load failed|fetch failed/i.test(message))
+    || error?.name === 'TimeoutError'
+    || /^(?:CHAT_RUNTIME_FAILED|CHAT_LOAD_FAILED)_(?:408|5\d\d)$/.test(message)
+}
+
+const READABLE_CACHE_STATES = new Set(['paintable', 'stream-catchup'])
+
+/** Whether a failed activation opens the chat's cached latest messages,
+ * read-only, in place of a saved reading position the cache cannot resolve.
+ * Only an unreachable server allows it: a server that answered could have
+ * resolved the position, and a search or decision reveal must land on its
+ * own row. `latestCacheState` classifies the cache with no reading anchor. */
+export function opensOfflineLatestFrame({ error, searchActivation, latestCacheState }) {
+  return !searchActivation
+    && activationServerUnreachable(error)
+    && READABLE_CACHE_STATES.has(latestCacheState)
+}
+
+/** Whether an activation keeps the offline latest frame on screen while it
+ * asks the server again. The saved position leaves the cache unable to open at
+ * that position on its own — `missing` (the row is absent) or `validating` (the
+ * row is cached but its nested coordinate is still unproven) — and hiding the
+ * frame on every quiet retry would blank a readable chat for the whole restart.
+ * This only preserves the already-shown frame: it never grants reuse. Verified
+ * reuse stays gated on the classifier's complete-window proof
+ * (`READABLE_CACHE_STATES`), so a kept frame still re-reads and re-validates,
+ * and the nested anchor is resolved by that proof, never by the fallback.
+ * A search or decision reveal is a different reading intent, not the quiet
+ * retry this frame belongs to: it must wait for its own row, never inherit the
+ * unrelated latest tail, so a reveal never keeps the frame. */
+export function activationKeepsOfflineFrame({
+  offlineFrameShown, searchActivation, cacheState, latestCacheState,
+}) {
+  return offlineFrameShown
+    && !searchActivation
+    && !READABLE_CACHE_STATES.has(cacheState)
+    && READABLE_CACHE_STATES.has(latestCacheState)
+}
+
 const ACTIVATION_RETRY_DELAYS_MS = [1000, 3000, 8000, 15000, 30000]
 
 /** Delay before quietly retrying a failed chat activation, or null to stop.
@@ -26,11 +71,8 @@ const ACTIVATION_RETRY_DELAYS_MS = [1000, 3000, 8000, 15000, 30000]
  * least as long as the read timeout: one load in flight at a time. */
 export function activationRetryDelay(error, attempt, readTimeoutMs) {
   const message = String(error?.message || '')
-  const transientNetworkError = error?.name === 'TypeError'
-    && /failed to fetch|networkerror|load failed|fetch failed/i.test(message)
-  const transient = transientNetworkError
-    || error?.name === 'TimeoutError'
-    || /^(?:CHAT_RUNTIME_FAILED|CHAT_LOAD_FAILED)_(?:408|425|429|5\d\d)$/.test(message)
+  const transient = activationServerUnreachable(error)
+    || /^(?:CHAT_RUNTIME_FAILED|CHAT_LOAD_FAILED)_(?:425|429)$/.test(message)
     || message === 'CHAT_RUNTIME_OUT_OF_ORDER'
   const delay = transient ? ACTIVATION_RETRY_DELAYS_MS[attempt] : undefined
   if (delay === undefined) return null
@@ -104,6 +146,15 @@ export const PAUSE_RECORD_BLOCK = 'pause_record'
 // when the work paused again immediately.
 const DELIBERATE_CONTINUATIONS = new Set(['manual', 'question_answer', 'helper_answer'])
 
+// A continuation marker, or a recovery run's answer carrying its projected
+// continuation reason, resumes whatever the previous visible row paused.
+const resumesPreviousRow = message => isContinuationMessage(message)
+  || (message?.role === 'assistant' && !!message.continuation_reason)
+
+// Nothing but lifecycle history would remain once the pause block is gone.
+const onlyLifecycle = (row, remainingBlocks) => remainingBlocks.length === 0
+  && !row.goal_summaries?.length && !row.wait_summaries?.length
+
 const samePause = (a, b) => (a?.pause?.kind ?? null) === (b?.pause?.kind ?? null)
   && (a?.code ?? null) === (b?.code ?? null)
 
@@ -138,9 +189,8 @@ export function supersedeResumedPauseBlocks(messages, {
     if (projected === messages) projected = [...messages]
     const remainingBlocks = blocks.slice(0, -1)
     const repeated = pauseResumedBy.get(index)
-    if (repeated && samePause(repeated, tail) && remainingBlocks.length === 0
-        && !DELIBERATE_CONTINUATIONS.has(previous.continuation_reason)
-        && !previous.goal_summaries?.length && !previous.wait_summaries?.length) {
+    if (repeated && samePause(repeated, tail) && onlyLifecycle(previous, remainingBlocks)
+        && !DELIBERATE_CONTINUATIONS.has(previous.continuation_reason)) {
       projected[index] = { ...previous, blocks: [], hidden: true }
       return repeated
     }
@@ -157,10 +207,7 @@ export function supersedeResumedPauseBlocks(messages, {
     }
     if (message?.hidden) continue
 
-    // A recovery run's answer carries its projected continuation reason.
-    const resumes = isContinuationMessage(message)
-      || (message?.role === 'assistant' && !!message.continuation_reason)
-    if (resumes && previousVisibleIndex >= 0) {
+    if (resumesPreviousRow(message) && previousVisibleIndex >= 0) {
       const settled = supersedePause(previousVisibleIndex)
       if (settled) pauseResumedBy.set(index, settled)
     }
@@ -175,6 +222,76 @@ export function supersedeResumedPauseBlocks(messages, {
     supersedePause(previousVisibleIndex)
   }
   return projected
+}
+
+const EMPTY_TIMELINE = new Map()
+const combinedRecoveryRows = new WeakMap()
+const sameRecoveryEvent = (a, b) => a.type === b.type && a.source === b.source
+  && a.ts === b.ts && a.reason === b.reason
+
+// The same resumed row and events reuse one display copy, so the reply
+// projection's identity check keeps the rendered answer across recomputes.
+function withRecoveryEvents(row, events) {
+  const cached = combinedRecoveryRows.get(row)
+  if (cached?.recovery_events.length === events.length
+      && cached.recovery_events.every((event, index) => sameRecoveryEvent(event, events[index]))) {
+    return cached
+  }
+  const combined = { ...row, recovery_events: events }
+  combinedRecoveryRows.set(row, combined)
+  return combined
+}
+
+/** Fold a settled pause record into the notice of the row that resumed it, for
+ * display only. Runs on the peer-timeline projection: a peer note or helper
+ * result drawn between the two rows (in a slot, or positioned on the pause row
+ * or a hidden carrier between them) is a boundary like prose, questions and
+ * Goal/Wait outcomes, so the timeline keeps its order. A row left with nothing
+ * but lifecycle history is hidden and its earlier events carried forward.
+ * Source rows and timestamps stay untouched for recovery and search. */
+export function combineRecoveryHistory(messages, { slots = EMPTY_TIMELINE, positions = EMPTY_TIMELINE } = {}) {
+  if (!Array.isArray(messages)) return messages
+  let result = messages
+  let previousIndex = -1
+  const write = (index, row) => {
+    if (result === messages) result = [...messages]
+    result[index] = row
+  }
+  const positioned = row => row?.id != null && !!positions.get(row.id)?.length
+  const timelineBetween = (from, to) => {
+    if (positioned(messages[from])) return true
+    for (let index = from + 1; index <= to; index += 1) {
+      if (slots.get(index)?.length || (index < to && positioned(messages[index]))) return true
+    }
+    return false
+  }
+  for (let index = 0; index < messages.length; index += 1) {
+    const row = messages[index]
+    if (row?.hidden) continue
+    const previous = result[previousIndex]
+    const pause = previous?.blocks?.at(-1)
+    if (resumesPreviousRow(row) && pause?.type === PAUSE_RECORD_BLOCK
+        && !timelineBetween(previousIndex, index)) {
+      const remaining = previous.blocks.slice(0, -1)
+      // A resumed row that paused again folds only when its own resume is
+      // already recorded; otherwise its notice would disappear.
+      const folds = onlyLifecycle(previous, remaining)
+        && (!previous.continuation_reason || !!previous.recovery_events)
+      if (folds || remaining.length) {
+        write(previousIndex, folds
+          ? { ...previous, blocks: [], hidden: true }
+          : { ...previous, blocks: remaining })
+        write(index, withRecoveryEvents(row, [
+          ...(folds ? previous.recovery_events || [] : []),
+          // The paused run's end; the row's own ts is when its answer began.
+          { type: 'pause', source: pause.source, ts: previous.run_ended_ts },
+          { type: 'resume', reason: row.continuation_reason, ts: row.ts },
+        ]))
+      }
+    }
+    previousIndex = index
+  }
+  return result
 }
 
 /** A visible transcript row authored by the owner, excluding product events

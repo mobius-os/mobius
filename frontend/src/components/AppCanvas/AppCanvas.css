@@ -112,7 +112,7 @@
   font-weight: 700;
 }
 
-.canvas-file-export__card .canvas-file-export__error { color: #df695f; }
+.canvas-file-export__card .canvas-file-export__error { color: var(--danger-text); }
 
 .canvas-file-export__actions { display: flex; justify-content: center; gap: 10px; margin-top: 28px; }
 .canvas-file-export__actions button {
@@ -130,6 +130,60 @@
 .canvas-file-export__actions button:focus-visible { outline: 3px solid var(--file-export-accent); outline-offset: 2px; }
 .canvas-file-export__actions button:disabled { opacity: .6; cursor: wait; }
 .canvas-file-export__actions .canvas-file-export__primary { background: var(--file-export-accent); color: var(--file-export-ink); border-color: var(--file-export-accent); }
+
+/* The owner confirm sheet (OwnerConfirmSheet) is drawn on the file-export card
+   above; these rules add only its server-built fact list and caution verb. */
+.canvas-owner-confirm .canvas-file-export__eyebrow { text-transform: uppercase; overflow-wrap: anywhere; }
+
+.canvas-owner-confirm__facts {
+  margin: 0;
+  padding: 4px 15px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  text-align: left;
+  /* A verdict shows its review text whole: the list scrolls so the buttons stay on screen. */
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.canvas-owner-confirm__fact {
+  display: grid;
+  grid-template-columns: minmax(5.5rem, 30%) minmax(0, 1fr);
+  gap: 2px 12px;
+  padding: 11px 0;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.canvas-owner-confirm__fact + .canvas-owner-confirm__fact { border-top: 1px solid var(--border); }
+.canvas-owner-confirm__fact dt { color: var(--muted); }
+.canvas-owner-confirm__fact dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text); font-weight: 600; }
+
+.canvas-file-export__card .canvas-owner-confirm__notice {
+  margin: 0 0 12px;
+  color: var(--warning-text, var(--warning));
+  font-weight: 700;
+}
+
+.canvas-file-export__card .canvas-owner-confirm__error { color: var(--danger-text, var(--danger)); }
+
+/* A server-written verb can be long: let the buttons stack when they cannot share a row. */
+.canvas-owner-confirm .canvas-file-export__actions { flex-wrap: wrap; }
+.canvas-owner-confirm .canvas-file-export__actions button { flex: 1 1 9.5rem; }
+.canvas-owner-confirm .canvas-file-export__actions .canvas-file-export__primary { flex-basis: 11rem; }
+/* Asleep until the answer guard wakes it; it stays clickable so a held press keeps its click. */
+.canvas-owner-confirm .canvas-file-export__actions button[aria-disabled="true"] { opacity: .6; }
+
+.canvas-file-export__actions .canvas-file-export__primary.canvas-owner-confirm__caution {
+  border-color: var(--danger-fill, var(--danger));
+  background: var(--danger-fill, var(--danger));
+  color: var(--accent-fg);
+}
+
+@media (max-width: 480px) {
+  .canvas-owner-confirm__fact { grid-template-columns: minmax(0, 1fr); }
+}
 
 /* Camera frames remain top-level shell resources. The opaque app sends only
    bounded viewfinder geometry; this non-interactive layer paints the stream in
@@ -172,7 +226,7 @@
   inset: 0;
   z-index: 2;
   pointer-events: none;
-  background: var(--accent, #8b6cf7);
+  background: var(--accent);
   opacity: 0;
   animation: canvas-swap-flash 460ms ease-out;
 }
@@ -232,27 +286,12 @@
   to { opacity: 1; }
 }
 
-.canvas-loading__spinner {
-  width: 30px;
-  height: 30px;
-  /* Accent-forward: a thick accent arc on a faint accent-tinted track, so the
-     spinner reads as the app's own color rather than a generic gray ring. */
-  border: 3px solid color-mix(in srgb, var(--accent, #8b6cf7) 20%, transparent);
-  border-top-color: var(--accent, #8b6cf7);
-  border-radius: 50%;
-  animation: canvas-loading-spin 0.8s linear infinite;
-}
-
-@keyframes canvas-loading-spin {
-  to { transform: rotate(360deg); }
-}
-
 .canvas-loading__name {
   /* More present than the old muted 13px label — this is the app announcing
      itself at the peak of the build. */
   font-size: 15px;
   font-weight: 500;
-  color: var(--text, #e5e5e5);
+  color: var(--text);
   font-family: var(--font, inherit);
   letter-spacing: 0.02em;
 }
@@ -276,9 +315,9 @@
   border-radius: 6px;
   background: linear-gradient(
     90deg,
-    color-mix(in srgb, var(--accent, #8b6cf7) 6%, var(--surface, #1a1a1a)) 25%,
-    color-mix(in srgb, var(--accent, #8b6cf7) 18%, var(--surface, #1a1a1a)) 50%,
-    color-mix(in srgb, var(--accent, #8b6cf7) 6%, var(--surface, #1a1a1a)) 75%
+    color-mix(in srgb, var(--accent) 6%, var(--surface)) 25%,
+    color-mix(in srgb, var(--accent) 18%, var(--surface)) 50%,
+    color-mix(in srgb, var(--accent) 6%, var(--surface)) 75%
   );
   background-size: 200% 100%;
   animation: canvas-loading-shimmer 1.4s ease-in-out infinite;
@@ -309,21 +348,21 @@
 .canvas-loading__offline-icon {
   width: 32px;
   height: 32px;
-  color: var(--muted, #999);
+  color: var(--muted);
   opacity: 0.85;
 }
 
 .canvas-loading__offline-title {
   font-size: 15px;
   font-weight: 600;
-  color: var(--text, #e5e5e5);
+  color: var(--text);
   font-family: var(--font, inherit);
 }
 
 .canvas-loading__offline-detail {
   font-size: 13px;
   line-height: 1.5;
-  color: var(--muted, #999);
+  color: var(--muted);
   font-family: var(--font, inherit);
 }
 
@@ -339,10 +378,10 @@
 .canvas-loading__offline-button {
   min-height: 44px;
   padding: 10px 16px;
-  border: 1px solid var(--border, #333);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--surface, #1a1a1a);
-  color: var(--text, #e5e5e5);
+  background: var(--surface);
+  color: var(--text);
   font-family: var(--font, inherit);
   font-size: 14px;
   font-weight: 600;
@@ -352,9 +391,9 @@
 }
 
 .canvas-loading__offline-button--primary {
-  border-color: var(--accent-fill, var(--accent, #8b6cf7));
-  background: var(--accent-fill, var(--accent, #8b6cf7));
-  color: var(--accent-fg, #fff);
+  border-color: var(--accent-fill, var(--accent));
+  background: var(--accent-fill, var(--accent));
+  color: var(--accent-fg);
 }
 
 .canvas-loading__offline-button--secondary {
@@ -366,6 +405,35 @@
 }
 
 .canvas-loading__offline-button:focus-visible {
-  outline: 2px solid var(--accent, #8b6cf7);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* A credits charge waiting for the owner's Pay over the running app
+   (AppCreditsPaymentDialog). It reuses the permission panel's sheet. */
+.canvas-credits {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, .6);
+  backdrop-filter: blur(6px);
+}
+.canvas-credits__sheet { gap: 14px; }
+.canvas-credits__amount { display: flex; align-items: baseline; gap: 8px; padding: 2px 2px 0; }
+.canvas-credits__figure { font-size: 34px; font-weight: 800; line-height: 1; letter-spacing: -.02em; }
+.canvas-credits__unit { color: var(--muted); font-size: 14px; font-weight: 600; }
+.canvas-credits .app-consent__actions .app-consent__btn { flex: 1 1 0; }
+.canvas-credits .app-consent__btn[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+@media (max-width: 560px) {
+  .canvas-credits { place-items: end stretch; padding: 0; }
+  .canvas-credits__sheet {
+    width: 100%;
+    max-height: 92%;
+    margin: 0;
+    border-radius: 20px 20px 0 0;
+    padding: 20px 18px calc(18px + env(safe-area-inset-bottom, 0px));
+  }
 }

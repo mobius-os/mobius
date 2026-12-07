@@ -1,0 +1,456 @@
+/** Native browser contracts for the real Markdown composer, isolated from owner data and providers. */
+import { test, expect } from '@playwright/test'
+import { build } from '../frontend/node_modules/vite/dist/node/index.js'
+import react from '../frontend/node_modules/@vitejs/plugin-react/dist/index.js'
+import { composerValue, composerSelection, setComposerSelection } from './_composer.mjs'
+import { fileURLToPath } from 'node:url'
+const root = fileURLToPath(new URL('../frontend/', import.meta.url))
+let assets
+
+test.beforeAll(async () => {
+  const result = await build({
+    configFile: false, root, plugins: [react()], logLevel: 'silent', define: { 'process.env.NODE_ENV': JSON.stringify('production') },
+    build: { write: false, minify: false, lib: {
+      entry: `${root}/src/components/ChatView/__tests__/markdownComposer.fixture.jsx`,
+      name: 'ComposerFixture', formats: ['es'],
+    } },
+  })
+  const output = Array.isArray(result) ? result.flatMap(item => item.output) : result.output
+  assets = {
+    entry: output.find(item => item.type === 'chunk' && item.isEntry).fileName,
+    files: new Map(output.map(item => ['/' + item.fileName, item.type === 'chunk' ? item.code : item.source])),
+    css: output.filter(item => item.type === 'asset' && item.fileName.endsWith('.css')).map(item => item.source).join('\n'),
+  }
+})
+
+async function open(page, { touch = false } = {}) {
+  if (touch) await page.addInitScript(() => {
+    const original = window.matchMedia.bind(window)
+    window.matchMedia = query => {
+      const result = original(query)
+      if (query.includes('pointer: coarse')) Object.defineProperty(result, 'matches', { value: true })
+      return result
+    }
+  })
+  await page.route('**/*', route => {
+    const path = new URL(route.request().url()).pathname
+    if (assets.files.has(path)) return route.fulfill({ contentType: path.endsWith('.css') ? 'text/css' : 'text/javascript', body: assets.files.get(path) })
+    if (path === '/fixture.css') return route.fulfill({ contentType: 'text/css', body: assets.css })
+    if (path !== '/') return route.abort()
+    return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><style>
+      :root { --text:#eee; --bg:#161616; --surface:#222; --muted:#aaa; --accent:#9274f5; --border:#444; --border-light:#444; --mono:monospace; --font:Arial; }
+      body { margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:var(--font); }
+      * { box-sizing:border-box; }
+      </style><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div><script type="module" src="/${assets.entry}"></script></body></html>` })
+  })
+  await page.goto('http://composer-fixture.test/')
+  const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
+  await expect(editor).toBeVisible()
+  await editor.focus()
+  return editor
+}
+const text = page => page.evaluate(() => window.composerFixture.text())
+const select = (page, from, to = from) => page.evaluate(([a,b])=>window.composerFixture.select(a,b), [from,to])
+const paste = (page, values) => page.evaluate(values => {
+  const data = new DataTransfer()
+  for (const [type, value] of Object.entries(values)) data.setData(type, value)
+  document.querySelector('.cm-content').dispatchEvent(new ClipboardEvent('paste', { bubbles:true, cancelable:true, clipboardData:data }))
+}, values)
+
+test('selection keeps readable theme text instead of inheriting the shell accent foreground', async ({ page }) => {
+  const editor = await open(page)
+  // Reproduce the global shell highlight competing with composer styling.
+  await page.addStyleTag({ content: '::selection { background: #efebfe; color: #6c54c1; }' })
+  const source = 'Plain **bold** text\nsecond line'
+  await page.keyboard.insertText(source)
+  for (const [theme, foreground, surface, mix] of [
+    ['dark', '#ececec', '#171717', '40%'],
+    ['light', '#202126', '#ffffff', '24%'],
+  ]) {
+    await page.evaluate(({ theme, foreground, surface }) => {
+      document.documentElement.dataset.theme = theme
+      document.documentElement.style.setProperty('--text', foreground)
+      document.documentElement.style.setProperty('--surface', surface)
+    }, { theme, foreground, surface })
+    await select(page, 0, source.length)
+    const colors = await editor.evaluate((element, mix) => {
+      const expected = document.createElement('span')
+      expected.style.cssText = `color:var(--text);background:color-mix(in srgb,var(--accent) ${mix},var(--surface))`
+      element.append(expected)
+      const target = getComputedStyle(expected)
+      const want = { color: target.color, background: target.backgroundColor }
+      expected.remove()
+      return { want, actual: [element, ...element.querySelectorAll('.cm-line, .cm-md-strong, .cm-md-syntax')].map(node => {
+        const style = getComputedStyle(node, '::selection')
+        return { color: style.color, background: style.backgroundColor }
+      }) }
+    }, mix)
+    for (const actual of colors.actual) expect(actual).toEqual(colors.want)
+    expect(await text(page)).toBe(source)
+    expect(await page.evaluate(() => window.composerFixture.selection())).toEqual({ start: 0, end: source.length })
+  }
+})
+
+test('renders inline while preserving exact source, source selection and copy', async ({ page }) => {
+  const editor = await open(page)
+  const source = '# Heading\n**bold** _italic_ `code` [link](https://example.com)\n\nnext'
+  await page.keyboard.insertText(source)
+  await expect(editor.locator('.cm-md-strong')).toHaveText('bold')
+  await expect(editor.locator('.cm-md-link')).toHaveText('link')
+  expect(await text(page)).toBe(source)
+  expect(await composerValue(editor)).toBe(source)
+  await setComposerSelection(editor, 1, 2)
+  expect(await composerSelection(editor)).toEqual({ start: 1, end: 2 })
+  await select(page, 13)
+  await expect(editor.locator('.cm-md-syntax').first()).toHaveText('**')
+  await select(page, 0, source.length)
+  const copied = await editor.evaluate(element => {
+    const data = new DataTransfer()
+    element.dispatchEvent(new ClipboardEvent('copy', { bubbles:true, cancelable:true, clipboardData:data }))
+    return data.getData('text/plain')
+  })
+  expect(copied).toBe(source)
+})
+
+test('formatting, converted Markdown paste, undo and redo retain their exact edits', async ({ page }) => {
+  await open(page)
+  await page.keyboard.insertText('hello')
+  await select(page, 0, 5)
+  await page.keyboard.press('Control+b')
+  await expect.poll(() => text(page)).toBe('**hello**')
+  expect(await page.evaluate(()=>window.composerFixture.selection())).toEqual({ start:2, end:7 })
+  await page.keyboard.press('Control+z')
+  await expect.poll(() => text(page)).toBe('hello')
+  await page.keyboard.press('Control+Shift+Z')
+  await expect.poll(() => text(page)).toBe('**hello**')
+  await select(page, 0, 9)
+  await paste(page, { 'text/plain':'rich paste', 'text/markdown':'**rich paste**' })
+  await expect.poll(() => text(page)).toBe('**rich paste**')
+  await page.keyboard.press('Control+z')
+  await expect.poll(() => text(page)).toBe('**hello**')
+  expect(await page.evaluate(()=>window.composerFixture.intents.includes('input'))).toBe(true)
+})
+
+test('link paste wraps selected text, plain paste is literal, caret taps are respected', async ({ page }) => {
+  const editor = await open(page)
+  await page.keyboard.insertText('Review lesssons carefully')
+  await select(page, 7, 15)
+  await editor.evaluate(e => { e.blur(); e.focus() })
+  expect(await page.evaluate(()=>window.composerFixture.selection())).toEqual({ start:7, end:15 })
+  await page.keyboard.insertText('lessons')
+  await expect.poll(() => text(page)).toBe('Review lessons carefully')
+  await select(page, 7, 14)
+  await paste(page, {'text/plain':'https://example.com'})
+  await expect.poll(() => text(page)).toBe('Review [lessons](https://example.com) carefully')
+  await page.keyboard.press('Control+z')
+  await expect.poll(() => text(page)).toBe('Review lessons carefully')
+  await select(page, 7, 14)
+  await page.keyboard.down('Control')
+  await page.keyboard.down('Shift')
+  await page.keyboard.down('V')
+  await paste(page, {'text/plain':'https://example.com'})
+  await page.keyboard.up('V')
+  await page.keyboard.up('Shift')
+  await page.keyboard.up('Control')
+  await expect.poll(() => text(page)).toBe('Review https://example.com carefully')
+})
+
+test('Enter sends exact Markdown, Shift+Enter inserts a line, sent text cannot return through undo', async ({ page }) => {
+  await open(page)
+  await page.keyboard.insertText('**message**')
+  await page.keyboard.press('Shift+Enter')
+  await page.keyboard.insertText('second line')
+  await expect.poll(() => text(page)).toBe('**message**\nsecond line')
+  await page.keyboard.press('Enter')
+  await expect.poll(() => text(page)).toBe('')
+  expect(await page.evaluate(()=>window.composerFixture.submissions)).toEqual(['**message**\nsecond line'])
+  await page.keyboard.press('Control+z')
+  expect(await text(page)).toBe('')
+})
+
+test.describe('Android Chrome', () => {
+  test.use({ userAgent: 'Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36' })
+
+  test('typing after a send or history recall reaches the box through EditContext', async ({ page }) => {
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    await open(page, { touch:true })
+    const keyboardText = () => page.evaluate(() => document.querySelector('.cm-content').editContext?.text ?? null)
+    await page.keyboard.type('first message')
+    await expect(page.getByRole('button', { name:'Send' })).toBeVisible()
+    expect(await keyboardText()).toBe('first message')
+    await page.evaluate(() => window.composerFixture.replace(''))
+    await expect.poll(() => text(page)).toBe('')
+    await page.keyboard.type('next')
+    await expect.poll(() => text(page)).toBe('next')
+    expect(await keyboardText()).toBe('next')
+    await page.evaluate(() => window.composerFixture.replace('older **message**'))
+    await expect.poll(() => text(page)).toBe('older **message**')
+    await page.keyboard.type('!')
+    await expect.poll(() => text(page)).toBe('older **message**!')
+    expect(await keyboardText()).toBe('older **message**!')
+    await page.keyboard.press('Control+z')
+    await page.keyboard.press('Control+z')
+    expect(await text(page)).toBe('older **message**')
+    expect(errors).toEqual([])
+  })
+
+  test('a word still being composed when the box is cleared does not corrupt the next word', async ({ page }) => {
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    await open(page, { touch:true })
+    const ime = await page.context().newCDPSession(page)
+    const compose = async word => {
+      for (let i = 1; i <= word.length; i++) await ime.send('Input.imeSetComposition', { text: word.slice(0, i), selectionStart: i, selectionEnd: i })
+    }
+    await compose('hello')
+    await ime.send('Input.insertText', { text: 'hello ' })
+    await compose('world')
+    await expect(page.getByRole('button', { name:'Send' })).toBeVisible()
+    await expect.poll(() => text(page)).toBe('hello world')
+    await page.evaluate(() => window.composerFixture.replace(''))
+    await expect.poll(() => text(page)).toBe('')
+    await compose('next')
+    await ime.send('Input.insertText', { text: 'next' })
+    await expect.poll(() => text(page)).toBe('next')
+    expect(await page.evaluate(() => document.querySelector('.cm-content').editContext.text)).toBe('next')
+    expect(errors).toEqual([])
+  })
+})
+
+test('composition confirmation cannot send a desktop draft', async ({ page }) => {
+  const editor = await open(page)
+  await page.keyboard.insertText('draft')
+  await editor.dispatchEvent('compositionstart', { data: '' })
+  await page.keyboard.insertText('漢')
+  await editor.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 229, isComposing: true })
+  expect(await page.evaluate(() => window.composerFixture.submissions)).toEqual([])
+  await editor.dispatchEvent('compositionend', { data: '漢' })
+  await expect.poll(() => text(page)).toBe('draft漢')
+})
+
+test('touch Enter and composition do not submit; mobile spellcheck remains disabled', async ({ page }) => {
+  const editor = await open(page, { touch:true })
+  await expect(editor).toHaveAttribute('spellcheck','false')
+  await page.keyboard.insertText('**mobile**')
+  await page.keyboard.press('Enter')
+  await expect.poll(() => text(page)).toBe('**mobile**\n')
+  await editor.dispatchEvent('keydown', { key:'Enter', code:'Enter', isComposing:true })
+  expect(await page.evaluate(()=>window.composerFixture.submissions)).toEqual([])
+})
+
+test('history at the visual edge restores the draft; in-text arrows move the caret', async ({ page }) => {
+  await open(page)
+  await page.keyboard.insertText('first\nsecond\nthird')
+  await select(page, 10)
+  await page.keyboard.press('ArrowUp')
+  expect(await text(page)).toBe('first\nsecond\nthird')
+  await select(page, 3)
+  await page.keyboard.press('ArrowUp')
+  await expect.poll(() => text(page)).toBe('older **message**')
+  await page.keyboard.press('Escape')
+  await expect.poll(() => text(page)).toBe('first\nsecond\nthird')
+})
+
+test('long input scrolls inside the capped composer and a controlled clear collapses it', async ({ page }) => {
+  await open(page)
+  await page.keyboard.insertText('a long line of text '.repeat(500))
+  const geometry = await page.locator('.chat__markdown-input').evaluate(e=>({ height:e.getBoundingClientRect().height, max:parseFloat(getComputedStyle(e).maxHeight), scroller:e.querySelector('.cm-scroller').scrollHeight, client:e.querySelector('.cm-scroller').clientHeight }))
+  expect(geometry.height).toBeLessThanOrEqual(geometry.max+1)
+  expect(geometry.scroller).toBeGreaterThan(geometry.client)
+  await page.evaluate(()=>window.composerFixture.replace(''))
+  await expect.poll(async()=>page.locator('.chat__markdown-input').evaluate(e=>e.getBoundingClientRect().height)).toBeLessThan(50)
+})
+
+
+test('foreground reconciliation collapses stale empty-editor geometry', async ({ page }) => {
+  await open(page)
+  const host = page.locator('.chat__markdown-input')
+  await host.evaluate(element => {
+    element.style.height = '280px'
+    element.closest('.chat__pill').setAttribute('data-composer-tall', '')
+  })
+  await expect(host).toHaveCSS('height', '280px')
+  await page.evaluate(() => window.composerFixture.reconcile())
+  await expect.poll(() => host.evaluate(element => ({
+    collapsed: element.getBoundingClientRect().height < 60,
+    tall: element.closest('.chat__pill').hasAttribute('data-composer-tall'),
+  }))).toEqual({ collapsed: true, tall: false })
+})
+
+// Controls retain their own column; text rows never wrap around the action button.
+for (const width of [390, 900]) {
+  test(`original single-row composer keeps controls beside the text at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 })
+    const editor = await open(page)
+    const pill = page.locator('.chat__pill')
+    await expect(editor).toHaveCSS('font-size', '16px')
+    await expect(pill).toHaveCSS('height', '50px')
+    await expect(pill).toHaveCSS('padding-top', '4px')
+    await expect(pill).toHaveCSS('padding-bottom', '4px')
+    await expect(page.locator('.chat__action')).toHaveCSS('width', '40px')
+    await expect(page.locator('.chat__brain-usage')).toHaveCSS('width', '48px')
+    await expect(page.locator('.chat__brain-usage > svg')).toHaveCSS('width', '38px')
+    await page.keyboard.insertText('A longer draft that wraps beside the action button. '.repeat(8))
+    const layout = await editor.evaluate(element => {
+      const action = element.closest('.chat__input-line').querySelector('.chat__action').getBoundingClientRect()
+      const bounds = element.getBoundingClientRect()
+      const tops = new Set()
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+      let right = bounds.left
+      for (let node; (node = walker.nextNode());) {
+        for (let i = 0; i < node.length; i++) {
+          const range = document.createRange()
+          range.setStart(node, i); range.setEnd(node, i + 1)
+          const rect = range.getBoundingClientRect()
+          if (rect.width) { tops.add(rect.top); right = Math.max(right, rect.right) }
+        }
+      }
+      return { right, editorRight: bounds.right, actionLeft: action.left, tops: [...tops].sort((a,b) => a-b) }
+    })
+    expect(layout.tops.length).toBeGreaterThan(2)
+    expect(layout.editorRight).toBeLessThan(layout.actionLeft)
+    expect(layout.right).toBeLessThan(layout.actionLeft)
+    for (let i = 1; i < layout.tops.length; i++) expect(layout.tops[i] - layout.tops[i-1]).toBeCloseTo(23.2, 1)
+    await page.evaluate(() => window.composerFixture.replace(''))
+    await expect(pill).toHaveCSS('height', '50px')
+  })
+}
+
+
+test('attachments preserve the text column and height budget in a short viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 360 })
+  const editor = await open(page)
+  await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '360px'))
+  for (const source of ['', 'A short draft', 'A longer draft with wrapped text. '.repeat(100)]) {
+    await page.evaluate(value => window.composerFixture.replace(value), source)
+    await expect.poll(() => text(page)).toBe(source)
+    const width = await editor.evaluate(element => element.getBoundingClientRect().width)
+    await page.evaluate(() => window.composerFixture.attachments([{ id: 'sample', name: 'sample.txt', status: 'ready', mime_type: 'text/plain' }]))
+    await expect(page.getByRole('button', { name: 'Remove sample.txt' })).toBeVisible()
+    await expect.poll(() => editor.evaluate(element => element.getBoundingClientRect().width)).toBe(width)
+    const layout = await page.locator('.chat__pill').evaluate(pill => {
+      const box = selector => pill.querySelector(selector).getBoundingClientRect()
+      return { height: pill.getBoundingClientRect().height, textRight: box('.chat__markdown-input').right,
+        actionLeft: box('.chat__action').left, trayBottom: box('.chat__attach-tray').bottom,
+        textTop: box('.chat__input-line').top }
+    })
+    expect(layout.height).toBeLessThanOrEqual(181)
+    expect(layout.textRight).toBeLessThan(layout.actionLeft)
+    expect(layout.trayBottom).toBeLessThanOrEqual(layout.textTop)
+    expect(await text(page)).toBe(source)
+    await page.getByRole('button', { name: 'Remove sample.txt' }).click()
+    await expect(page.locator('.chat__attach-tray')).toHaveCount(0)
+    expect(await text(page)).toBe(source)
+  }
+})
+
+// The caret sits at the end of the text, so it is in view exactly when the
+// editor's own scroller is at its bottom.
+const caretInView = page => page.locator('.chat__markdown-input .cm-scroller').evaluate(scroller => (
+  scroller.scrollHeight > scroller.clientHeight
+  && scroller.scrollTop >= scroller.scrollHeight - scroller.clientHeight - 6
+))
+
+test('the caret at the end stays in view when the box shrinks or a draft is restored', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  await page.keyboard.insertText('One line of a long draft.\n'.repeat(30))
+  await expect.poll(() => caretInView(page)).toBe(true)
+  // The keyboard opening halves the room under the caret.
+  await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '300px'))
+  await expect.poll(() => caretInView(page)).toBe(true)
+
+  // A draft restored from outside (returning to the chat) shows its end,
+  // where the caret is, not the top of the text.
+  await page.locator('.chat__markdown-input .cm-content').evaluate(element => element.blur())
+  await page.evaluate(() => window.composerFixture.replace('A restored line of the draft.\n'.repeat(40) + 'the end'))
+  await expect.poll(() => text(page)).toMatch(/the end$/)
+  await expect.poll(() => caretInView(page)).toBe(true)
+
+  // A scroll the owner made to reread earlier text is not undone by a resize.
+  const scroller = page.locator('.chat__markdown-input .cm-scroller')
+  const height = await scroller.evaluate(element => element.clientHeight)
+  // Both changes happen before the browser delivers scroll/resize callbacks.
+  await page.evaluate(() => {
+    document.querySelector('.cm-scroller').scrollTop = 0
+    document.querySelector('.chat').style.setProperty('--composer-room', '400px')
+  })
+  await expect.poll(() => scroller.evaluate(element => element.clientHeight)).not.toBe(height)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
+})
+
+test('a reader scroll down past a near-top caret survives a same-frame shrink', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  await page.keyboard.insertText('One line of a long draft.\n'.repeat(100))
+  // Move the caret to the first line the way a reader does. A keyboard jump
+  // to the document start carries CodeMirror's own scrollIntoView, computed
+  // from its height map, so the scroller reliably lands at the top with line
+  // one in view. (A bare programmatic select to an off-screen position has no
+  // rendered coordinates for the reveal to act on; that path is covered by the
+  // far-from-view test below, which stays within the measured render margin.)
+  await page.keyboard.press('Control+Home')
+  const scroller = page.locator('.chat__markdown-input .cm-scroller')
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeLessThan(10)
+  const height = await scroller.evaluate(element => element.clientHeight)
+  // The reader scrolls down past that caret to reread later lines while the
+  // keyboard opens, both before the browser delivers scroll/resize callbacks.
+  await page.evaluate(() => {
+    document.querySelector('.cm-scroller').scrollTop = 450
+    document.querySelector('.chat').style.setProperty('--composer-room', '300px')
+  })
+  await expect.poll(() => scroller.evaluate(element => element.clientHeight)).not.toBe(height)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  // The resize must not yank the reader back up to the caret at the top.
+  expect(await scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+})
+
+test('a caret placed far from the lines in view is scrolled into view', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  const lines = Array.from({ length: 400 }, (_, index) => `Line ${index + 1} of a very long draft.`)
+  await page.evaluate(value => window.composerFixture.replace(value), lines.join('\n'))
+  await expect.poll(() => caretInView(page)).toBe(true)
+  // Initial CodeMirror coordinates can precede its long-document geometry.
+  // The caret must remain at the bottom after that measurement settles.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await caretInView(page)).toBe(true)
+  // A caret placed from outside, far above the lines in view.
+  await page.locator('.chat__markdown-input .cm-content').evaluate(element => element.blur())
+  const offset = lines.slice(0, 199).join('\n').length + 1
+  await select(page, offset)
+  await expect.poll(() => page.locator('.chat__markdown-input .cm-scroller').evaluate(scroller => {
+    const line = [...scroller.querySelectorAll('.cm-line')].find(element => element.textContent === 'Line 200 of a very long draft.')
+    if (!line) return false
+    const box = scroller.getBoundingClientRect(), rect = line.getBoundingClientRect()
+    const middle = (rect.top + rect.bottom) / 2
+    return middle > box.top && middle < box.bottom
+  })).toBe(true)
+})
+
+// A phone with the keyboard up leaves the chat ~470px. Half of that, minus a
+// full 96px card, used to leave the owner ~4 lines of their own message.
+test('attachments compact before the text drops below six lines when the keyboard halves the room', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 520 })
+  const editor = await open(page)
+  await page.evaluate(() => document.querySelector('.chat').style.setProperty('--composer-room', '474px'))
+  await page.evaluate(() => window.composerFixture.replace('A long draft that the owner is still writing. '.repeat(30)))
+  await page.evaluate(() => window.composerFixture.attachments([
+    { id: 'one', name: 'one.txt', status: 'ready', mime_type: 'text/plain' },
+    { id: 'two', name: 'two.txt', status: 'ready', mime_type: 'text/plain' },
+  ]))
+  await expect(page.getByRole('button', { name: 'Remove two.txt' })).toBeVisible()
+  const layout = await page.locator('.chat__pill').evaluate(pill => ({
+    pill: pill.getBoundingClientRect().height,
+    text: pill.querySelector('.chat__markdown-input').getBoundingClientRect().height,
+    card: pill.querySelector('.chat__attach-card').getBoundingClientRect().height,
+  }))
+  expect(layout.text).toBeGreaterThanOrEqual(6 * 23.2 + 8 - 1)
+  expect(layout.card).toBeLessThan(96)
+  expect(layout.card).toBeGreaterThanOrEqual(24)
+  // The conversation still keeps the larger half of what the reader can see.
+  expect(layout.pill).toBeLessThanOrEqual(474 / 2 + 1)
+  await expect(editor).toBeVisible()
+})

@@ -6,8 +6,9 @@ dies with the turn's process group with no record anyone is waiting. This file
 is the mechanics for the observable/timed owner — `declare_wait`, which runs a
 read-only check on an interval and resumes this exact Goal, when one owns it,
 or otherwise this chat when the condition is met,
-surviving server restarts. Owner actions belong to saved cards, including
-`wait_for_decision` for an existing card in another chat; recurring work is a cron app.
+surviving server restarts. Owner actions belong to owner requests
+(`owner_input`), and `wait_for_decision` follows an existing card in another
+chat; recurring work is a cron app.
 
 ## When to declare a wait
 
@@ -28,9 +29,9 @@ When NOT to use it:
   deadline. Do not poll the peer chat, add a timer, or ask for an interrupt.
 - **Something finishing within the current turn** — poll it inline.
 - **Polling the partner** — never monitor whether the owner has acted. If the
-  decision already has a saved card elsewhere, use `wait_for_decision` below.
-  Otherwise ask through the real clarifying-question tool;
-  an owner question already parks the turn durably and keeps the action visible.
+  decision already has a card elsewhere, use `wait_for_decision` below.
+  Otherwise record an owner request with `owner_input`: it is durable, shown
+  when your turn ends, and its answer starts the next turn, so it needs no Wait.
   For an outside-chat action, use concrete choices such as **Done**, **Need
   help**, and **Not now**, adapted to the task. Do not end with only “tell me
   when…”. Don't monitor state nobody has been asked to change. Open-ended or
@@ -42,17 +43,20 @@ When NOT to use it:
 
 Do independent work first. If your remaining next step is another chat's
 saved Q&A or approval, call `wait_for_decision(chat_id: "SOURCE_CHAT",
-question_id: "EXACT_CARD")`. The source chat's open card id is its
-`pending_question_id` (`mapi "/api/chats/SOURCE_CHAT?limit=1"`); a peer may
-also name it. Only an open top-level Goal can subscribe;
+question_id: "EXACT_ID")`. The id is the open request's `id` from that chat's
+`owner_requests` (a question or approval the owner has been shown), or its
+`pending_question_id` for a barring card an older chat still shows
+(`mapi "/api/chats/SOURCE_CHAT?limit=1"`); a peer may also name it. A request
+resolves when it is answered or withdrawn. Only an open top-level Goal can subscribe;
 helpers return the condition to their parent. Use the existing card: never
 copy it, poll its answer, or ask a peer to interrupt you later. Claim-owned
 work uses the confirmed claim dependency instead; approval is not completion.
 
 A successful subscription gives this exact Goal a visible **Waiting** handoff
 and **Open decision** link. End normally; no deadline applies to human choices.
-Already-settled cards return their saved outcome immediately. Restart cards and
-sealed secure-input cards cannot be followed; use their own owning workflows.
+Already-settled cards return their saved outcome immediately. A barring Restart
+or sealed secure-input card saved by an earlier release cannot be followed; use
+its own owning workflow.
 
 Results are facts, never permission. An approval authorizes only its own
 executor. Interpret the actual **Not now** answer within your own Goal's
@@ -108,14 +112,24 @@ This uses the existing GitHub connection, follows the checks GitHub shows on
 the pull request at that exact published head (manual workflow dispatches on
 the same commit are not included), and records a bounded progress summary
 that the wake-up result carries. **Finished does not mean passed**: failed,
-cancelled, or skipped checks still wake the chat for review. A replaced head or unreadable result is
+cancelled, or skipped checks still wake the chat for review, so on waking read
+each check's conclusion (`gh pr checks 123 --repo owner/repo`) before
+reporting success. A replaced head or unreadable result is
 a failed monitor, not an ordinary pending check. No checks yet stays pending.
 The existing `/data/platform/scripts/pr-checks.sh owner/repo PR SHA` entry point uses the same
 checker while preserving its 0/1/error contract for previously saved commands.
 
+To wait for a merge, use
+`/data/platform/scripts/pr-merged.sh --queued owner/repo PR [SHA]` as the
+command. It exits 0 once merged, directly or through the merge queue, and stays
+silently pending while the pull request is queued or set to auto-merge. It
+fails with a reason when the pull request closes unmerged, leaves the merge
+queue without merging (for example after a failed check), or merges at a head
+other than SHA, instead of waiting silently until the deadline (`gh pr view`
+has no merge-queue field). Drop `--queued` when someone will merge it by hand.
+
 A custom command remains the escape hatch for other observable conditions.
-For example, `gh pr view 123 --repo owner/repo --json state -q .state |
-grep -qx MERGED` observes a merge. It cannot report normal pending progress
+It cannot report normal pending progress
 through stdout: the silent-unmet/error contract below remains unchanged.
 
 - The check command must be **read-only** and exit **0 exactly when the
@@ -160,7 +174,14 @@ python3 /data/platform/backend/scripts/mobius_control_mcp.py call declare_wait -
 JSON
 ```
 
-`call cancel_wait --args-json '{"wait_id":"..."}'` disarms one.
+`call cancel_wait --args-json '{"wait_id":"..."}'` withdraws an armed monitor or
+its fired-but-undelivered follow-up. Inspect the returned `disposition`:
+`withdrawn` (before an attempt), `withdrawn_after_attempt` (future delivery only),
+`already_delivered`, or `not_withdrawable`. A live or unresolved admitting turn
+must end before future delivery can be withdrawn. Provider input and tool
+effects from earlier attempts are never undone. Use Stop to interrupt a current
+turn; delivered history stays.
+Restart-activation Waits remain owned by the card that shows their restart.
 
 ## What happens on resume
 
@@ -172,8 +193,10 @@ instructions: verify the real current state through its owning source (the
 check may be stale by minutes), then do what you promised and report to the
 owner. If the turn was mid-run when the condition fired, the result queues and
 arrives after the live turn settles and any open owner-input or recovery
-barrier is resolved. Saved Q&A and sealed-input cards are never answered or
-bypassed by a Wait. A manual restart-recovery hold still requires owner Resume.
+barrier is resolved. A Wait never answers an owner request. The request-list
+card never delays the result; only a barring approval, Restart or secure-input
+card saved by an earlier release holds it until settled. A manual restart-recovery hold still
+requires owner Resume.
 A wait declared inside a Goal is delivered only to that same Goal; an unrelated
 turn in the chat cannot consume its result. A stopped or dismissed Goal does not
 automatically resume from it.
@@ -182,7 +205,11 @@ automatically resume from it.
 
 - Declare the wait BEFORE the closing words of the turn, and confirm the
   declare succeeded (it returns the armed wait). Only then is "I'll continue
-  when X lands" an honest sentence.
+  when X lands" an honest sentence. A declare that got no reply may still have
+  armed the wait: retry the identical declaration in the same turn. It returns
+  that same wait, keeping its original deadline, instead of a second one. If
+  it has already fired, its status says so and its result still resumes the
+  chat after this turn.
 - In your closing message, say the chat will resume on its own and roughly
   when checks happen — the partner should never have to babysit.
 - Never declare a wait whose check has side effects (posting, merging,
@@ -193,7 +220,9 @@ automatically resume from it.
 - A wait is not a lock: the partner can keep chatting while it's armed, and
   it stays armed until met, failed, expired, or cancelled. The chat's Stop
   action stops its turn, not independent monitors; use `cancel <id>` or the
-  card's **Stop waiting** action to cancel an armed monitor.
+  card's **Stop waiting** action to cancel an armed monitor. Once the check
+  finishes, **Stop follow-up** withdraws future delivery before provider admission
+  or after every earlier attempt has ended without a successful receipt.
 
 ## Reading outcomes
 

@@ -22,6 +22,8 @@ import {
   standaloneHistoryState,
 } from '../../lib/standaloneHistory.js'
 import { retireAppEntries } from '../../lib/navHistory.js'
+import { settingsDeepLink } from '../../lib/settingsSections.js'
+import { hostEdgeSwipeBack } from '../../utils/installPlatform.js'
 import StandaloneInstallCard from './StandaloneInstallCard.jsx'
 import './StandaloneApp.css'
 
@@ -192,8 +194,9 @@ export default function StandaloneApp({ initialApp }) {
       }
       if (request.type === 'moebius:open-settings') {
         // Settings focus is a workspace concern. Leave this PWA scope and open
-        // the trusted workspace rather than growing a second settings router.
-        window.location.href = shellUrl()
+        // the trusted workspace's Settings deep link rather than growing a
+        // second settings router.
+        window.location.href = settingsDeepLink(request.section)
         return
       }
       if (request.type === 'moebius:open-chat') {
@@ -260,6 +263,7 @@ export default function StandaloneApp({ initialApp }) {
         visible
         interactive={!crash}
         immersive={immersive}
+        edgeSwipeBack={hostEdgeSwipeBack()}
         onImmersive={(_id, value) => setImmersive(value)}
         onNavPush={onNavPush}
         onNavPop={onNavPop}

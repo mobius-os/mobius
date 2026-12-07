@@ -374,7 +374,8 @@ def test_completed_retry_with_failed_receipt_exposes_recovery_and_manual_resume_
   with monkeypatch.context() as patch:
     patch.setattr(ChatWriterActor, "_acknowledge_provider_success", fail_receipt)
     asyncio.run(chat_mod._acknowledge_provider_success(chat_id=chat.id,
-      run_token=retry_id, delivered_through=None, wait_results=(wait.id,)))
+      run_token=retry_id, delivered_through=None, provider_responded=True,
+      wait_results=(wait.id,)))
   get_writer().submit(FinishRun(chat_id=chat.id, run_token=retry_id,
     terminal_status="completed")).result(timeout=5)
   db.expire_all()
@@ -400,7 +401,7 @@ def test_completed_retry_with_failed_receipt_exposes_recovery_and_manual_resume_
   assert wait.result_disposition == "delivered" and wait.received_run_id == resumed.id
 
 
-@pytest.mark.parametrize("outcome", ["completed", "cancelled", "withdrawn"])
+@pytest.mark.parametrize("outcome", ["completed", "cancelled", "withdrawn", "withdrawn_after_attempt"])
 def test_non_receipt_history_stays_with_owning_answer_not_unrelated_next_answer(db, chat, outcome):
   from datetime import timedelta, UTC
   source = _run(db, chat, "declaring", "goal")
@@ -409,8 +410,8 @@ def test_non_receipt_history_stays_with_owning_answer_not_unrelated_next_answer(
   base = now_naive_utc()
   wait.created_at = base - timedelta(seconds=10)
   wait.met_at = base
-  if outcome == "withdrawn":
-    wait.result_disposition = "withdrawn"
+  if outcome in {"withdrawn", "withdrawn_after_attempt"}:
+    wait.result_disposition = outcome
     wait.result_disposed_at = base + timedelta(seconds=10)
   else:
     chat_waits.stage_retire_fired_goal_waits(db, chat.id, source.goal_id)

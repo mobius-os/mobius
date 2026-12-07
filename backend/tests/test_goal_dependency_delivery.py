@@ -143,6 +143,105 @@ def test_two_goals_following_one_acquisition_and_goalless_turn_have_exact_receip
   assert deps.owed_dependency_results(db, chat.id, "", run_id=a.id) == ("", ())
 
 
+@pytest.mark.parametrize("goal_status,deleted,selected", [
+  ("open", False, True),
+  ("stopped", False, False),
+  ("completed", False, True),
+  ("stopped", True, True),
+])
+def test_delivery_selection_leaves_held_goals_owed_without_repolling(
+  db, chat, goal_status, deleted, selected,
+):
+  run = _run(db, chat, "held-selection", "held-selection-goal")
+  row = _dependency(db, chat, run, "held-selection-result")
+  goal = db.get(models.ChatGoal, run.goal_id)
+  goal.status = goal_status
+  if deleted:
+    chat.deleted_at = now_naive_utc()
+  db.commit()
+
+  ids, chats = deps._select_dependency_deliveries()
+  assert (row.id in ids) is selected
+  assert (chat.id in chats) is selected
+  db.refresh(row)
+  assert row.result_disposition is None  # selection never consumes an owed result
+  if not selected:
+    goal.status = "open"
+    db.commit()
+    assert row.id in deps._select_dependency_deliveries()[0]
+
+
+def test_held_goal_does_not_hide_another_goals_result_in_the_same_chat(db, chat):
+  held = _run(db, chat, "held-run", "held-goal")
+  open_run = _run(db, chat, "open-run", "open-goal")
+  held_result = _dependency(db, chat, held, "held-result")
+  open_result = _dependency(db, chat, open_run, "open-result")
+  db.get(models.ChatGoal, held.goal_id).status = "stopped"
+  db.commit()
+
+  ids, chats = deps._select_dependency_deliveries()
+  assert held_result.id not in ids
+  assert open_result.id in ids
+  assert chat.id in chats
+
+
+@pytest.mark.parametrize("goal_state", [
+  "open", "stopped", "completed", "missing", "other_chat", "deleted_chat",
+])
+def test_delivery_selection_skips_exactly_what_delivery_reports_held(db, chat, goal_state):
+  """Selection must leave out only results delivery would refuse as ``goal_held``."""
+  from app.chat_writer import create_chat
+  run = _run(db, chat, "exact-run", "exact-goal")
+  row = _dependency(db, chat, run, "exact-result")
+  goal = db.get(models.ChatGoal, run.goal_id)
+  if goal_state == "missing":
+    db.delete(goal)
+  elif goal_state == "other_chat":
+    other = create_chat(id="exact-other-chat", title="Other", messages=[])
+    db.add(other)
+    db.flush()
+    goal.chat_id, goal.status = other.id, "stopped"
+  elif goal_state == "deleted_chat":
+    goal.status = "stopped"
+    chat.deleted_at = now_naive_utc()
+  else:
+    goal.status = goal_state
+  db.commit()
+
+  held = deps.dependency_delivery_blocker(db, db.get(models.GoalDependency, row.id)) == "goal_held"
+  assert (row.id in deps._select_dependency_deliveries()[0]) is not held
+  assert held is (goal_state == "stopped")
+
+
+def test_repeated_sweeps_never_revisit_a_held_goals_result(db, chat, monkeypatch):
+  """The efficiency claim: a held result costs no per-row delivery attempt."""
+  held_runs = [_run(db, chat, f"sweep-held-run-{i}", f"sweep-held-goal-{i}") for i in range(25)]
+  held = [_dependency(db, chat, run, f"sweep-held-{i}") for i, run in enumerate(held_runs)]
+  owed = _dependency(db, chat, _run(db, chat, "sweep-open-run", "sweep-open-goal"), "sweep-open")
+  for run in held_runs:
+    db.get(models.ChatGoal, run.goal_id).status = "stopped"
+  db.commit()
+  attempts = []
+  async def deliver(row_id):
+    attempts.append(row_id)
+    return False
+  async def cleanup(_chat_id):
+    return 0
+  monkeypatch.setattr(deps, "deliver_dependency", deliver)
+  monkeypatch.setattr(deps, "withdraw_disposed_dependency_notices", cleanup)
+
+  for _ in range(3):
+    asyncio.run(deps.deliver_pending_dependencies())
+  assert attempts == [owed.id] * 3
+
+  for run in held_runs:
+    db.get(models.ChatGoal, run.goal_id).status = "open"
+  db.commit()
+  attempts.clear()
+  asyncio.run(deps.deliver_pending_dependencies())
+  assert set(attempts) == {owed.id} | {row.id for row in held}
+
+
 def test_delivery_sweep_skips_writer_without_pending_claim_sources(db, chat, monkeypatch):
   from app import chat_writer
   a = _run(db, chat, "a", "goal-a")
@@ -586,3 +685,24 @@ def test_a_dependency_result_starts_while_a_stop_holds_the_owner_queue(db, chat,
   assert [(m["cid"], m.get("held")) for m in db.get(models.Chat, chat.id).pending_messages] == [
     ("held", True),
   ]
+
+
+def test_a_saved_owner_question_notice_is_rebuilt_byte_for_byte():
+  """A notice saved with a long owner question and answers keeps matching."""
+  from types import SimpleNamespace
+  from app.prompt_blocks import json_block_data
+
+  outcome = {"kind": "answered", "summary": "Which <release> & branch? " * 80,
+             "answers": [{"question": "Q " * 400, "answer": "Use main & tag <v2>"}],
+             "source_chat_title": "Release & <ops>", "source_diagnostics": {"x": 1}}
+  row = SimpleNamespace(id="dep-q", waiting_goal_id="goal-1", target_kind="owner_card",
+                        target_key="card-1", outcome_json=outcome)
+  shared = {key: value for key, value in outcome.items() if key != "source_diagnostics"}
+  saved = ("A dependency of this exact Goal has resolved. This is factual evidence, "
+    "not permission to perform another chat's action or take over its work. "
+    "Verify the result and continue or re-plan your own Goal.\n"
+    "<goal_dependency_result>" + json_block_data({
+      "dependency_id": row.id, "goal_id": row.waiting_goal_id,
+      "target_kind": row.target_kind, "target_key": row.target_key,
+      "outcome": shared}, separators=(", ", ": ")) + "</goal_dependency_result>")
+  assert deps.dependency_notice(row) == saved

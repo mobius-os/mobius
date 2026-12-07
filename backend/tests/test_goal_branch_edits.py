@@ -186,7 +186,8 @@ async def test_helper_write_waits_for_its_inflight_stop_before_rechecking_run(db
 
   _, row, _ = branch
   principal = SimpleNamespace(chat_id=row.child_chat_id, delegation_id=row.id,
-                              run_id="builder-run", scope="owner", app_id=None)
+                              run_id="builder-run", scope="owner", app_id=None,
+                              app_agent=None)
   child_lock = chat_queue.get_transition_lock(row.child_chat_id)
   async with child_lock:
     pending = asyncio.create_task(update_helper_goal_tasks(
@@ -250,3 +251,23 @@ def test_unfiled_helper_cannot_file_a_child_under_another_branch(
 
   unfiled = _spawn(client, headers, scout.child_chat_id, "worker")
   assert unfiled.status_code == 201, unfiled.text
+
+
+def test_helper_edits_its_branch_of_a_large_plan_with_long_text(client, db, branch):
+  goal = db.get(models.ChatGoal, "release-goal")
+  tasks = [dict(task) for task in goal.plan_json["tasks"]]
+  backend = next(task for task in tasks if task["id"] == "backend")
+  backend["note"] = "N" * 2000
+  tasks += [{"id": f"extra{i}", "title": "Saved later", "status": "pending",
+             "depends_on": []} for i in range(70)]
+  goal.plan_json = {**goal.plan_json, "tasks": tasks}
+  db.commit()
+  response = patch(client, branch, [{"id": "backend-api", "note": "Progressing"}])
+  assert response.status_code == 200, response.text
+  added = patch(client, branch, [
+    {"id": "backend-new", "title": "New", "parent_id": "backend", "note": "M" * 2000},
+  ])
+  assert added.status_code == 200, added.text
+  db.expire_all()
+  saved = {task["id"]: task for task in db.get(models.ChatGoal, "release-goal").plan_json["tasks"]}
+  assert saved["backend"]["note"] == "N" * 2000 and saved["backend-new"]["note"] == "M" * 2000

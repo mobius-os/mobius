@@ -53,7 +53,21 @@ def get_active_chat_for_principal(
     if load_fields is not None
     else None
   )
-  chat = get_active_chat_or_404(db, chat_id, load_fields=required_fields)
+  # A project member's own chat (``project_guest_chats``) is reachable either
+  # through that member's embedded session or through the chat's own confined
+  # project agent run: that run saves the member's question and approval cards
+  # and settles its deletions in their chat, all of which pass through here.
+  # The owner and her agents are bound to their own chats, so they never match
+  # this chat id and still find a member's chat is not there.
+  member_run = (
+    principal.app_agent is not None
+    and bool(principal.app_agent.project)
+    and principal.chat_id == chat_id
+  )
+  chat = get_active_chat_or_404(
+    db, chat_id, load_fields=required_fields,
+    member_session=principal.scope == "chat_embed" or member_run,
+  )
   if principal.scope == "chat_embed" and principal.chat_id != chat_id:
     raise HTTPException(
       status_code=403,
@@ -90,8 +104,13 @@ def get_active_chat_or_404(
   chat_id: str,
   *,
   load_fields: tuple | None = None,
+  member_session: bool = False,
 ) -> models.Chat:
   """Fetches a non-soft-deleted Chat by id, raising 404 otherwise.
+
+  A project member's own chat (``project_guest_chats``) is reached only
+  through that member's embedded session (``member_session``): to everyone
+  else, the owner and her agents included, it does not exist.
 
   Sync (not async) because the underlying SQLAlchemy `Session` is
   sync — there is no I/O await to surface here, and a sync helper
@@ -122,7 +141,9 @@ def get_active_chat_or_404(
     models.Chat.id == chat_id,
     models.Chat.deleted_at.is_(None),
   ).first()
-  if chat is None:
+  if chat is None or (
+    not member_session and db.get(models.ProjectGuestChat, chat_id) is not None
+  ):
     raise HTTPException(status_code=404, detail="Chat not found.")
   return chat
 
@@ -194,3 +215,20 @@ def recheck_app_identity(db: Session, app_id: int, expected_nonce) -> None:
   )
   if row is None or row.token_nonce != expected_nonce:
     raise HTTPException(status_code=404, detail="App not found.")
+
+
+def authorized_app_nonce(principal: Principal, app: models.App) -> str:
+  """The installation of ``app`` a request was authorized for: the
+  ``expected_nonce`` its locked recheck compares.
+
+  An app token names its own installation, checked when it was authenticated.
+  Never take that from a row read afterwards: by then the id may belong to an
+  app that reused it, and the recheck would pass for the wrong app. An app
+  token without that binding fails closed. The owner names no installation, so
+  it acts on the one ``app`` is: the row the route just selected.
+  """
+  if principal.app_id is None:
+    return app.token_nonce
+  if principal.app_instance_id is None:
+    raise HTTPException(status_code=401, detail="App token is not bound to an installation.")
+  return principal.app_instance_id

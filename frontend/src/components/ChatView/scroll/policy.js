@@ -10,6 +10,7 @@ import {
   isQuestionSubmissionMode,
   physicalBottomAnchorModeFromScroll,
 } from './geometry.js'
+import { dpx, dpxTolerance } from '../../../lib/desktopDensity.js'
 
 const PHYSICAL_BOTTOM_EPSILON_PX = 4
 const NESTED_SCROLL_EPSILON_PX = 0.5
@@ -17,6 +18,10 @@ const NESTED_SCROLL_EPSILON_PX = 0.5
 const AUTOSCROLL_POSITION_EPSILON_PX = 0.5
 const NESTED_SCROLL_SELECTOR = '[data-chat-scroll-region], .chat__scroll'
 export const FOLLOW_STICK_BAND_PX = 70
+// Scroll distances were tuned against scroll positions in the old zoomed
+// layout space, where they measured 0.9 on screen; read them through dpx() so
+// the dense desktop shell keeps the same feel.
+export const followStickBand = () => dpxTolerance(FOLLOW_STICK_BAND_PX)
 export const HISTORY_PREFETCH_MIN_PX = 240
 export const HISTORY_PREFETCH_VIEWPORTS = 4
 
@@ -34,7 +39,7 @@ export function olderHistoryShouldLoad(scrollEl, { userDriven = false } = {}) {
   if (!scrollEl) return false
   const viewportHeight = Number(scrollEl.clientHeight) || 0
   const prefetchDistance = Math.max(
-    HISTORY_PREFETCH_MIN_PX,
+    dpx(HISTORY_PREFETCH_MIN_PX),
     viewportHeight * HISTORY_PREFETCH_VIEWPORTS,
   )
   return scrollEl.scrollHeight <= viewportHeight + 1
@@ -107,7 +112,7 @@ export function delayedSendWillPin({
  * autoscroll, not a second kind of bottom. */
 export function isNearPhysicalBottom(
   scrollEl,
-  threshold = PHYSICAL_BOTTOM_EPSILON_PX,
+  threshold = dpxTolerance(PHYSICAL_BOTTOM_EPSILON_PX),
 ) {
   if (!scrollEl) return false
   const gap = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight
@@ -123,15 +128,6 @@ export function modeAfterSpacerResize(mode, spacerH) {
   return spacerH <= 1 ? { kind: 'FOLLOW_BOTTOM' } : mode
 }
 
-
-/** Whether a content resize re-applies a tracking mode. A FOLLOW_BOTTOM resize
- * driven by the focused inline answer editor is the reader typing, not the live
- * tail advancing: following it scrolls the card being written in by a line per
- * Shift+Enter. Tail growth in the same batch is followed on the next firing the
- * editor does not drive. */
-export function resizeReappliesMode(kind, { editorResized = false } = {}) {
-  return !(kind === 'FOLLOW_BOTTOM' && editorResized)
-}
 
 /** A short stream ended before filling its reservation: retain the pin
  * identity but retire its live-only automatic-follow handoff. */
@@ -205,7 +201,7 @@ export function readerInputClaimsPhysicalTail(
 ) {
   return escapeDirection === 'down'
     && Number.isFinite(distanceToBottom)
-    && distanceToBottom < PHYSICAL_BOTTOM_EPSILON_PX
+    && distanceToBottom < dpxTolerance(PHYSICAL_BOTTOM_EPSILON_PX)
 }
 
 
@@ -237,8 +233,10 @@ export function readerScrollEscapeDirection(
 export function composerTailIntentRequestsFollow(event, scrollEl) {
   const primaryPress = event?.type === 'pointerdown' && event?.button === 0
   const directEdit = event?.type === 'input'
+  const inComposer = event?.target?.matches?.('textarea.chat__input, .chat__editor-content')
+    || event?.target?.closest?.('.chat__editor-content')
   if ((!primaryPress && !directEdit)
-      || !event?.target?.matches?.('textarea.chat__input')
+      || !inComposer
       || !scrollEl) return false
   return isNearPhysicalBottom(scrollEl)
 }
@@ -247,6 +245,9 @@ export function composerTailIntentRequestsFollow(event, scrollEl) {
 const FOLLOW_ENTRY_EVENTS = new Set([
   'reader:scroll-bottom',
   'reader:composer-bottom',
+  // An answer typed in the owner-requests block hands back the following its
+  // entry hold replaced (followAfterEntryAnswer).
+  'reader:answer-follows-reply',
   'layout:reservation-filled',
   'terminal:reservation-filled',
 ])

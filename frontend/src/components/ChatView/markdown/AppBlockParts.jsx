@@ -8,6 +8,7 @@ import { sharedBrowserShellHref } from '../../../lib/sharedBrowserWorkspace.js'
 import { openInternalLink } from '../internalLink.js'
 import { openExistingChat } from '../../../lib/appChatNavigation.js'
 import { appBlockHref, transcriptHostRequest } from './appBlock.js'
+import Spinner from '../../ui/Spinner.jsx'
 import './AppBlock.css'
 
 export const AppCanvas = lazy(() => import('../../AppCanvas/AppCanvas.jsx'))
@@ -38,19 +39,35 @@ export function Badges({ badges }) {
     <span key={i} className={`md-app-block__badge is-${badge.tone}`}>{badge.label}</span>)}</span>
 }
 
+/** A change size: "+a −r" in the theme's addition and deletion colours. The
+ *  signs stay, so colour is never the only cue, and assistive technology
+ *  hears "64 lines added, 12 removed". */
+export function LineCounts({ lines }) {
+  return <span className="md-app-block__lines">
+    <span className="md-app-block__sr-only">{`${lines.added} ${lines.added === 1 ? 'line' : 'lines'} added, ${lines.removed} removed`}</span>
+    <span aria-hidden="true"><span className="is-added">+{lines.added}</span>{'\u00a0'}<span className="is-removed">−{lines.removed}</span></span>
+  </span>
+}
+
 export function Facts({ facts }) {
   if (!facts.length) return null
-  return <dl className="md-app-block__facts">{facts.map((fact, i) => <div key={i}>
-    <dt>{fact.label}</dt>
-    <dd>{fact.href ? <a href={fact.href} target="_blank" rel="noopener noreferrer">{fact.value}</a> : fact.value}</dd>
-  </div>)}</dl>
+  return <dl className="md-app-block__facts">{facts.map((fact, i) => {
+    // The value (plain, or a coloured change size), then its source link.
+    const value = fact.lines ? <LineCounts lines={fact.lines} /> : fact.value
+    return <div key={i}>
+      <dt>{fact.label}</dt>
+      <dd>{fact.href ? <a href={fact.href} target="_blank" rel="noopener noreferrer">{value}</a> : value}</dd>
+    </div>
+  })}</dl>
 }
 
 /** App-reported links open outside Möbius, marked by an arrow. */
-export function ExternalLinks({ links }) {
+export function ExternalLinks({ links, context = '' }) {
   if (!links.length) return null
+  // A short label such as "#42" names its row for assistive technology.
   return <span className="md-app-block__links">{links.map(link =>
-    <a key={link.url} className="md-app-block__link" href={link.url} target="_blank" rel="noopener noreferrer">
+    <a key={link.url} className="md-app-block__link" href={link.url} target="_blank" rel="noopener noreferrer"
+      aria-label={`${link.label}${context ? `, ${context}` : ''}, opens in a new tab`}>
       {link.label}<ArrowUpRight width={14} height={14} aria-hidden="true" /></a>)}</span>
 }
 
@@ -58,15 +75,15 @@ export function ExternalLinks({ links }) {
 export function StatusPill({ status, tone = 'neutral', busy = false }) {
   if (!status && !busy) return null
   return <span className={`md-app-block__pill is-${tone}`}>
-    {busy ? <span className="md-app-block__spinner" aria-hidden="true" /> : null}
+    {busy ? <Spinner size={12} /> : null}
     {status || <span className="md-app-block__sr-only">Working</span>}</span>
 }
 
 /** A row's live state from a passive session (appBlockSession.js sessionItems). */
-function ItemState({ live }) {
+function ItemState({ live, title = '', linksInFooter = false }) {
   if (!live) return null
   return <span className="md-app-block__item-state">
-    <ExternalLinks links={live.links} />
+    {linksInFooter ? null : <ExternalLinks links={live.links} context={title} />}
     <StatusPill status={live.status} tone={live.statusTone} busy={live.busy} />
   </span>
 }
@@ -77,8 +94,8 @@ function ItemState({ live }) {
  *  it. */
 export function TitleMark({ tone = 'neutral', busy = false }) {
   if (!busy && !['success', 'accent', 'attention', 'danger'].includes(tone)) return null
-  return <span className={`md-app-block__title-mark is-${busy ? 'neutral' : tone}`} aria-hidden="true">
-    {busy ? <span className="md-app-block__spinner" />
+  return <span className={`md-app-block__title-mark is-${busy ? 'neutral is-busy' : tone}`} aria-hidden="true">
+    {busy ? <Spinner size={14} />
       : tone === 'success' || tone === 'accent' ? <Check width={14} height={14} />
         : <span className="md-app-block__title-mark-alert">!</span>}</span>
 }
@@ -86,13 +103,13 @@ export function TitleMark({ tone = 'neutral', busy = false }) {
 /** Every shape says why it offers no app view when its app is missing. */
 export function UnavailableNotice({ slug, loading }) {
   return <p className="md-app-block__notice" role="status">
-    {loading ? 'Checking installed apps…' : `${slug} is not installed. The saved snapshot remains here.`}</p>
+    {loading ? 'Checking installed apps…' : `The ${slug} app is not installed. The saved snapshot remains here.`}</p>
 }
 
 /** The block's rows. A passive session's confirmation rows (sessionSnapshot)
  *  come from the app and link nowhere; `listEdgeRefs` marks their first and
  *  last row so Confirm can require both ends to have been on screen. */
-export function BlockItems({ items, onInternalNav, actionFor, listEdgeRefs = null }) {
+export function BlockItems({ items, onInternalNav, actionFor, listEdgeRefs = null, linksInFooter = false }) {
   if (!items.length) return null
   const first = items.findIndex(item => item.confirmation)
   const last = items.findLastIndex(item => item.confirmation)
@@ -104,10 +121,12 @@ export function BlockItems({ items, onInternalNav, actionFor, listEdgeRefs = nul
         : <AppLink className="md-app-block__item-title" href={item.href} onInternalNav={onInternalNav}>{item.title}</AppLink>}
       <Badges badges={item.badges} />
       <Facts facts={item.facts} />
-      {item.appRow && item.meta ? <p className="md-app-block__item-meta">{item.meta}</p> : null}
+      {item.appRow && (item.meta || item.lines) ? <p className="md-app-block__item-meta">
+        {item.meta}{item.meta && item.lines ? <span className="md-app-block__item-meta-divider" aria-hidden="true">·</span> : null}
+        {item.lines ? <LineCounts lines={item.lines} /> : null}</p> : null}
       {item.live?.note ? <p className="md-app-block__item-note">{item.live.note}</p> : null}
     </div>
-    <ItemState live={item.live} />
+    <ItemState live={item.live} title={item.title} linksInFooter={linksInFooter} />
     {actionFor(item.action)}
     {i === last ? <span ref={listEdgeRefs?.end} className="md-app-block__list-edge is-end" aria-hidden="true" /> : null}
   </li>)}</ul>
@@ -136,30 +155,54 @@ export function AppBlockLayout({ block, app, appsLoading, onInternalNav, actionF
   // A host-drawn ask (PassiveAppBlock.jsx) takes the place of the block's own
   // action, so the block still offers one action.
   const action = ask || actionFor(block.action)
-  const valueFacts = block.itemFacts === 'values' ? ' md-app-block--value-facts' : ''
+  const valueFacts = (block.itemFacts === 'values' ? ' md-app-block--value-facts' : '')
+    + (block.confirmFacts === 'values' ? ' md-app-block--confirm-values' : '')
   // An app that reports no rows and shows no control folds its block to one
   // quiet line (for example "Continued below" on an earlier card).
   const folded = block.appRows && !block.items.length && !action && !toggle && !summary
-  return <section ref={sectionRef} className={`md-app-block${valueFacts}${folded ? ' md-app-block--folded' : ''}`} aria-label={block.title}>
-    <header>
+  // `status_placement: footer` is the block's own opt-in (appBlock.js), never
+  // an app report, and applies only to an inline session block with an action
+  // and no inline view (building-apps.md). Such a compact block keeps one
+  // action lane throughout its lifecycle: hiding a control must not collapse
+  // it, and row results take the same place.
+  const footerStatus = block.statusPlacement === 'footer' && block.session && !block.expand && Boolean(block.action)
+  const actionLane = footerStatus && !folded
+  const linksInFooter = actionLane && block.appRows
+  const results = linksInFooter ? block.items.filter(item => item.live?.links.length) : []
+  const status = <>
       <TitleMark tone={block.titleTone} busy={block.titleBusy} />
       <strong>{block.title}</strong>
       <Badges badges={block.badges} />
-      {folded && onJump ? <button type="button" className="md-app-block__jump" onClick={onJump}>
-        Jump to latest<ArrowDown width={14} height={14} aria-hidden="true" /></button> : null}
+    </>
+  const jump = folded && onJump ? <button type="button" className="md-app-block__jump" onClick={onJump}>
+    Jump to latest<ArrowDown width={14} height={14} aria-hidden="true" /></button> : null
+  return <section ref={sectionRef} className={`md-app-block${valueFacts}${folded ? ' md-app-block--folded' : ''}${actionLane ? ' md-app-block--action-lane' : ''}${footerStatus ? ' md-app-block--footer-status' : ''}`} aria-label={block.title}>
+    {footerStatus ? null : <header>
+      {status}{jump}
       {/* A folded line that jumps to its newest sibling needs no second link. */}
       {folded && onJump ? null : <AppLink className="md-app-block__open" href={block.href} onInternalNav={onInternalNav}>
-        Open{app ? ` in ${app.name}` : ''}<ChevronRight width={16} height={16} aria-hidden="true" /></AppLink>}
-    </header>
+        {app ? <><span className="md-app-block__sr-only">Open in </span>{app.name}</> : 'Open'}
+        <ChevronRight width={16} height={16} aria-hidden="true" /></AppLink>}
+    </header>}
     {/* While the rows are the app's confirmation or its own rows, nothing is
         added around them. A live title is the app's; saved rows are still the
         conversation's. */}
     {block.confirmation || block.appRows ? null
-      : <p className="md-app-block__source">{block.liveTitle ? 'Rows from this conversation' : 'From this conversation'}</p>}
+      : <p className={`md-app-block__source${actionLane ? ' md-app-block__sr-only' : ''}`}>{block.liveTitle ? 'Rows from this conversation' : 'From this conversation'}</p>}
     {summary ? <p className="md-app-block__summary" role="status">{summary}</p> : null}
     <Facts facts={block.facts} />
-    <BlockItems items={block.items} onInternalNav={onInternalNav} actionFor={actionFor} listEdgeRefs={listEdgeRefs} />
-    {action || toggle ? <footer>{toggle}{action}</footer> : null}
+    <BlockItems items={block.items} onInternalNav={onInternalNav} actionFor={actionFor} listEdgeRefs={listEdgeRefs} linksInFooter={linksInFooter} />
+    {footerStatus || actionLane || action || toggle ? <footer>
+      {/* With no header, the host still names the app beside the app's own
+          title, so Confirm is never labelled only by app-chosen text. */}
+      {footerStatus ? <div className="md-app-block__footer-status">
+        <span className="md-app-block__footer-app">{app ? app.name : block.app}</span>
+        <span className="md-app-block__footer-line">{status}</span></div> : null}
+      {footerStatus ? jump : null}
+      {results.length ? <div className="md-app-block__results">{results.map((item, i) =>
+        <ExternalLinks key={i} links={item.live.links} context={item.title} />)}</div> : null}
+      {toggle}{action}
+    </footer> : null}
     {app ? null : <UnavailableNotice slug={block.app} loading={appsLoading} />}
     {children}
   </section>

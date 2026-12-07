@@ -7,12 +7,16 @@ import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mj
 const vite = await createSsrRenderServer()
 const { default: SubagentChips } = await vite.ssrLoadModule('/src/components/ChatView/SubagentChips.jsx')
 const { default: HelperResultCard, HelperResultGroupCard } = await vite.ssrLoadModule('/src/components/ChatView/HelperResultCard.jsx')
+const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
 const priorWindow = globalThis.window
 globalThis.window = { location: new URL('https://mobius.test/shell') }
 after(() => { globalThis.window = priorWindow; return vite.close() })
 
+// Rows open only under a chat's preview owner (HelperPanelHost).
+const panel = { open() {}, sync() {} }
+const inChat = node => React.createElement(HelperPanelContext.Provider, { value: panel }, node)
 const chips = (subagent, props = {}) => renderWithModels(
-  React.createElement(SubagentChips, { subagent, chatId: 'chat', ...props }),
+  inChat(React.createElement(SubagentChips, { subagent, chatId: 'chat', ...props })),
 )
 
 test('an agent helper row is a button that opens its conversation', () => {
@@ -46,6 +50,12 @@ test('without a parent chat a row stays plain status', () => {
   assert.doesNotMatch(chips({ a1: { description: 'x', status: 'done' } }, { chatId: undefined }), /<button/)
 })
 
+test('without a chat preview owner a row stays plain status rather than a dead button', () => {
+  const html = renderWithModels(React.createElement(SubagentChips,
+    { subagent: { a1: { description: 'x', status: 'done' } }, chatId: 'chat' }))
+  assert.doesNotMatch(html, /<button/)
+})
+
 const working = {
   id: 'delegation:d1:running', status: 'running', task_key: 'audit-login',
   child_chat_id: 'child-1', created_at: 1000, body: '', consumption: 'unknown',
@@ -53,19 +63,19 @@ const working = {
 
 test('a working helper row shows its name, engine, current step, and clock', () => {
   const started = new Date(Date.now() - 75_000).toISOString()
-  const html = renderWithModels(React.createElement(HelperResultCard, {
+  const html = renderWithModels(inChat(React.createElement(HelperResultCard, {
     chatId: 'chat',
     event: {
       ...working, delegation_id: 'd1', provider: 'codex', model: 'gpt-6-luna',
       started_at: started, activity: { tool: 'shell', summary: 'npm test' },
     },
-  }))
+  })))
   assert.match(html, /audit-login/)
   assert.match(html, /GPT-6-Luna · Running npm test/)
   assert.match(html, /chat__subagent-elapsed">1m 1[45]s</)
   assert.match(html, /<button[^>]*aria-haspopup="dialog"/)
   assert.match(html, /chat__subagent--running/)
-  assert.doesNotMatch(html, /Helper finished/)
+  assert.doesNotMatch(html, /Finished/)
 })
 
 test('the clock reads the server start time as UTC, whatever the viewer\'s time zone', () => {
@@ -75,10 +85,10 @@ test('the clock reads the server start time as UTC, whatever the viewer\'s time 
   process.env.TZ = 'Asia/Kolkata'
   try {
     const started = new Date(Date.now() - 75_000).toISOString().replace('Z', '')
-    const html = renderWithModels(React.createElement(HelperResultCard, {
+    const html = renderWithModels(inChat(React.createElement(HelperResultCard, {
       chatId: 'chat',
       event: { ...working, delegation_id: 'd1', provider: 'claude', model: 'claude-opus-4-8', started_at: started },
-    }))
+    })))
     assert.match(html, /chat__subagent-elapsed">1m 1[45]s</)
   } finally {
     if (priorTz === undefined) delete process.env.TZ
@@ -87,53 +97,53 @@ test('the clock reads the server start time as UTC, whatever the viewer\'s time 
 })
 
 test('a working helper without a known step says it is working', () => {
-  const html = renderWithModels(React.createElement(HelperResultCard, {
+  const html = renderWithModels(inChat(React.createElement(HelperResultCard, {
     chatId: 'chat', event: { ...working, delegation_id: 'd1', provider: 'claude', model: 'claude-opus-4-8' },
-  }))
+  })))
   assert.match(html, /Opus 4.8 · Working/)
 })
 
 test('a finished helper keeps its row with its engine and how long it took', () => {
-  const html = renderWithModels(React.createElement(HelperResultCard, {
+  const html = renderWithModels(inChat(React.createElement(HelperResultCard, {
     chatId: 'chat',
     event: { ...working, id: 'delegation:d1:completed', status: 'completed', delegation_id: 'd1',
              provider: 'claude', model: 'claude-opus-4-8', duration_ms: 12_000, body: 'Done.' },
-  }))
+  })))
   assert.match(html, /audit-login/)
-  assert.match(html, /Opus 4.8 · Helper finished/)
+  assert.match(html, /Opus 4.8 · Finished/)
   assert.match(html, /12s/)
 })
 
 test('a cutover-interrupted helper visibly keeps its conversation', () => {
-  const html = renderWithModels(React.createElement(HelperResultCard, {
+  const html = renderWithModels(inChat(React.createElement(HelperResultCard, {
     chatId: 'chat',
     event: { ...working, id: 'delegation:d1:interrupted', status: 'interrupted',
              delegation_id: 'd1', provider: 'codex', model: 'gpt-6-luna' },
-  }))
+  })))
   assert.match(html, /GPT-6-Luna · Interrupted/)
   assert.match(html, /aria-label="audit-login: [^"]*Open its conversation"/)
   assert.doesNotMatch(html, /chat__subagent--running/)
 })
 
 test('a group with working helpers says so instead of claiming they need attention', () => {
-  const html = renderWithModels(React.createElement(HelperResultGroupCard, {
+  const html = renderWithModels(inChat(React.createElement(HelperResultGroupCard, {
     chatId: 'chat',
     events: [working, { ...working, id: 'delegation:d2:completed', status: 'completed' }],
-  }))
+  })))
   assert.match(html, /2 helpers · 1 working · 1 finished/)
   assert.doesNotMatch(html, /need attention/)
 })
 
 test('a working Subagents-app helper inside a collapsed activity group counts as running', async () => {
   const { default: ActivityStretch } = await vite.ssrLoadModule('/src/components/ChatView/ActivityStretch.jsx')
-  const html = renderWithModels(React.createElement(ActivityStretch, {
+  const html = renderWithModels(inChat(React.createElement(ActivityStretch, {
     chatId: 'chat',
     surfaceKey: 'm1',
     entries: [
       { idx: 0, item: { type: 'tool', tool: 'Bash', input: 'subagents.py run', status: 'done', tool_use_id: 't1' } },
       { idx: 'h', item: { ...working, delegation_id: 'd1', type: 'helper_result', activityId: working.id } },
     ],
-  }))
+  })))
   assert.match(html, /1 running/)
 })
 
@@ -142,7 +152,7 @@ test('an open group draws each helper once, as its launch step, in order', async
   const { persistDisclosureOpen, _resetDisclosureStateForTests } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
   _resetDisclosureStateForTests()
   persistDisclosureOpen('chat', 'm2:activity:t0', true)
-  const html = renderWithModels(React.createElement(ActivityStretch, {
+  const html = renderWithModels(inChat(React.createElement(ActivityStretch, {
     chatId: 'chat',
     surfaceKey: 'm2',
     entries: [
@@ -151,7 +161,7 @@ test('an open group draws each helper once, as its launch step, in order', async
       { idx: 'h', item: { ...working, delegation_id: 'd1', type: 'helper_result', activityId: working.id } },
       { idx: 2, item: { type: 'tool', tool: 'Bash', input: 'npm test', status: 'done', tool_use_id: 't2' } },
     ],
-  }))
+  })))
   assert.equal(html.match(/chat__helper-working/g)?.length, 1, 'one row per helper')
   assert.doesNotMatch(html, /Started helper audit-login/, 'the launch step is the row')
   const row = html.indexOf('chat__helper-working')
@@ -166,7 +176,7 @@ test('a finished helper stays its launch step: one settled row, counted as done'
   const { persistDisclosureOpen, _resetDisclosureStateForTests } = await vite.ssrLoadModule('/src/components/ChatView/disclosureState.js')
   _resetDisclosureStateForTests()
   persistDisclosureOpen('chat', 'm3:activity:t0', true)
-  const html = renderWithModels(React.createElement(ActivityStretch, {
+  const html = renderWithModels(inChat(React.createElement(ActivityStretch, {
     chatId: 'chat',
     surfaceKey: 'm3',
     entries: [
@@ -174,11 +184,11 @@ test('a finished helper stays its launch step: one settled row, counted as done'
       { idx: 1, item: { type: 'tool', tool: 'mcp__mobius_control__spawn_agent', input: 'audit-login', status: 'done', tool_use_id: 't1' } },
       { idx: 'h', item: { ...working, status: 'completed', duration_ms: 98_000, delegation_id: 'd1', type: 'helper_result', activityId: working.id } },
     ],
-  }))
+  })))
   assert.match(html, /1 done/)
   assert.equal(html.match(/chat__helper-row/g)?.length, 1, 'one row per helper')
   assert.doesNotMatch(html, /Started helper audit-login/)
-  assert.match(html, /Helper finished/)
+  assert.match(html, /Finished/)
   _resetDisclosureStateForTests()
 })
 
@@ -188,7 +198,7 @@ test('a failed launch stays a failed step; only the retry that started the helpe
   _resetDisclosureStateForTests()
   persistDisclosureOpen('chat', 'm4:activity:t0', true)
   const spawn = (id, extra) => ({ type: 'tool', tool: 'mcp__mobius_control__spawn_agent', input: 'audit-login', status: 'done', tool_use_id: id, ...extra })
-  const html = renderWithModels(React.createElement(ActivityStretch, {
+  const html = renderWithModels(inChat(React.createElement(ActivityStretch, {
     chatId: 'chat',
     surfaceKey: 'm4',
     entries: [
@@ -197,7 +207,7 @@ test('a failed launch stays a failed step; only the retry that started the helpe
       { idx: 2, item: spawn('t2', { output: '{"helper":"audit-login","helper_id":"d1","status":"running"}' }) },
       { idx: 'h', item: { ...working, delegation_id: 'd1', type: 'helper_result', activityId: working.id } },
     ],
-  }))
+  })))
   assert.equal(html.match(/chat__helper-row/g)?.length, 1, 'one row per helper')
   assert.match(html, /1 running/)
   _resetDisclosureStateForTests()

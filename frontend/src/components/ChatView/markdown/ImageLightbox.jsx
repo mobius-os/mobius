@@ -6,6 +6,7 @@ import {
   clampImageTransform,
   hasPanRoom,
   imageScaleCeiling,
+  MIN_IMAGE_SCALE,
   readingZoomScale,
   wheelScrollPans,
   zoomImageAround,
@@ -59,6 +60,7 @@ export default function ImageLightbox({
   const pinchRef = useRef(null)
   const panRef = useRef(null)
   const pointerPanRef = useRef(null)
+  const wheelZoomingRef = useRef(false)
   const swipeRef = useRef(null)
   const tapStartRef = useRef(null)
   const lastTapRef = useRef(null)
@@ -126,6 +128,7 @@ export default function ImageLightbox({
   }, [baseCenter, capturePreviewLayoutSpace, metrics])
 
   const reset = useCallback(() => {
+    wheelZoomingRef.current = false
     setTransform({ scale: 1, x: 0, y: 0 })
   }, [])
 
@@ -167,15 +170,9 @@ export default function ImageLightbox({
     return () => document.removeEventListener('keydown', onKeyDown, true)
   }, [canNext, canPrevious, goToIndex, hasGallery, index])
 
-  // Plain scrolling pans an enlarged image (a long screenshot reads
-  // top-to-bottom); pinch — delivered as ctrl/cmd+wheel — always zooms; a
-  // wheel with nothing to pan (fitted image, or a wide one scrolled
-  // vertically) zooms so wheel input is never dead. A zoom begun that way
-  // stays a zoom while the wheel keeps moving, so crossing 1× mid-gesture
-  // cannot flip it into a pan; pinch never latches, so the scroll right
-  // after a pinch pans immediately.
-  const WHEEL_ZOOM_CONTINUES_MS = 400
-  const wheelZoomUntilRef = useRef(0)
+  // Keep a vertical wheel zoom reversible until the image is fitted again,
+  // even after a pause. A deliberate pinch hands the wheel back to reading
+  // scroll, as does resetting and entering the double-click reading zoom.
   const handleWheel = useCallback((event) => {
     event.preventDefault()
     const space = capturePreviewLayoutSpace()
@@ -185,11 +182,9 @@ export default function ImageLightbox({
     const deltaY = event.deltaY * unitY
     const m = metrics(space)
     const pinching = event.ctrlKey || event.metaKey
-    const zooms = pinching
-      || event.timeStamp < wheelZoomUntilRef.current
-      || !wheelScrollPans(transformRef.current, deltaX, deltaY, m)
-
-    if (!zooms) {
+    if (!pinching && wheelScrollPans(transformRef.current, deltaX, deltaY, m, {
+      wheelZooming: wheelZoomingRef.current,
+    })) {
       const dx = clientLengthToLayout(deltaX, space)
       const dy = clientLengthToLayout(deltaY, space)
       setTransform((current) => clampImageTransform({
@@ -199,8 +194,9 @@ export default function ImageLightbox({
       }, m))
       return
     }
-    if (!pinching) wheelZoomUntilRef.current = event.timeStamp + WHEEL_ZOOM_CONTINUES_MS
+    if (deltaY === 0) return
     const nextScale = transformRef.current.scale * Math.exp(-deltaY * 0.0015)
+    wheelZoomingRef.current = !pinching && nextScale > MIN_IMAGE_SCALE
     const point = layoutPoint(event.clientX, event.clientY, space)
     zoomAt(nextScale, point.x, point.y, space, m)
   }, [capturePreviewLayoutSpace, metrics, zoomAt])
@@ -286,6 +282,7 @@ export default function ImageLightbox({
       const current = transformRef.current
       const space = capturePreviewLayoutSpace()
       if (event.touches.length === 2) {
+        wheelZoomingRef.current = false
         const mid = midpoint(event.touches[0], event.touches[1], space)
         const center = baseCenter(current, space)
         pinchRef.current = {
@@ -488,7 +485,7 @@ export default function ImageLightbox({
           onPointerUp={endPointerPan}
           onPointerCancel={endPointerPan}
           style={{
-            transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
+            transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
             cursor: dragging ? 'grabbing' : transform.scale > 1 ? 'grab' : 'zoom-in',
           }}
           draggable={false}

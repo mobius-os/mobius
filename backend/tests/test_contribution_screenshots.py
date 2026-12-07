@@ -6,6 +6,7 @@ owner's fork; only the anonymous raw-URL read is faked.
 """
 
 import hashlib
+import json
 import subprocess
 import zlib
 from pathlib import Path
@@ -21,6 +22,19 @@ from app.github_contributions import (
 )
 from app.routes import contribution_relay
 from tests.test_contribution_staging import staging  # noqa: F401  (fixture)
+
+pytestmark = pytest.mark.usefixtures("allow_local_test_remotes")
+
+
+@pytest.fixture(autouse=True)
+def public_target(monkeypatch):
+  """GitHub says the target is public unless a test says otherwise."""
+  visibility = {"private": False}
+  monkeypatch.setattr(
+    "app.github_contribution_git.repository_private",
+    lambda _repo, _slug: visibility["private"],
+  )
+  return visibility
 
 
 def _png(seed: int) -> bytes:
@@ -275,16 +289,46 @@ def test_send_stops_when_github_does_not_serve_the_images_publicly(fork):
   assert raised.value.code == "screenshot_not_public"
 
 
-def test_an_open_pr_update_cannot_carry_screenshots(fork):
+def test_a_failed_public_readback_follows_a_real_image_push(fork):
+  """The known screenshot error is raised after the images are already public."""
   with pytest.raises(ContributionSubmitError) as raised:
-    _publish_reviewed_screenshots(
-      {}, fork["record_path"].with_suffix(".diff"), Path("/nonexistent"),
-      fork["entries"], BODY, upstream_repo="octo/project", login="octocat",
-      branch="fix/header", author=("octocat", "e"), is_update=True,
-      record_patch={"head_repository": "octocat/project"},
-    )
-  assert raised.value.code == "screenshot_update_unsupported"
-  assert raised.value.record_patch == {"head_repository": "octocat/project"}
+    fork["publish"](read_public=lambda _url: None)
+  assert raised.value.code == "screenshot_not_public"
+  pushed = subprocess.run(
+    ["git", "rev-parse", "--verify", f"refs/heads/{shots.ASSETS_BRANCH}"],
+    cwd=fork["remote"], capture_output=True, text=True,
+  )
+  assert pushed.returncode == 0  # the upload landed before the error
+
+
+def test_an_open_pr_update_can_host_reviewed_screenshots(fork, monkeypatch):
+  from app import github_contributions
+  monkeypatch.setattr(
+    github_contributions, "_ensure_owner_fork_remote",
+    lambda *_: "octocat/project",
+  )
+  original_publish = shots.publish
+  monkeypatch.setattr(
+    shots, "publish",
+    lambda *_a, **_k: original_publish(
+      fork["record_path"], fork["entries"], assets_repo="octocat/project",
+      branch="fix/header", author=("octocat", "e"),
+      remote_url=str(fork["remote"]),
+      read_public=lambda url: subprocess.run(
+        ["git", "show", url.split("/octocat/project/", 1)[1].replace("/", ":", 1)],
+        cwd=fork["remote"], capture_output=True,
+      ).stdout,
+    ),
+  )
+  body, patch, repo = _publish_reviewed_screenshots(
+    {}, fork["record_path"].with_suffix(".diff"), fork["remote"],
+    fork["entries"], BODY, upstream_repo="octo/project", login="octocat",
+    branch="fix/header", author=("octocat", "e"),
+    record_patch={"head_repository": "octocat/project"},
+  )
+  assert repo == "octocat/project"
+  assert "screenshot:" not in body
+  assert patch["last_submit_screenshots"]["repo"] == repo
 
 
 # --- Record fields are re-checked at Send -------------------------------------
@@ -376,7 +420,7 @@ def _send_screenshots(fork, **overrides):
     record={}, diff_path=fork["record_path"].with_suffix(".diff"),
     repo=Path("/nonexistent"), screenshots=fork["entries"], body=BODY,
     upstream_repo="octo/project", login="octocat", branch="fix/header",
-    author=("octocat", "e"), is_update=False, record_patch={"k": "v"},
+    author=("octocat", "e"), record_patch={"k": "v"},
   )
   args.update(overrides)
   return _publish_reviewed_screenshots(
@@ -455,7 +499,7 @@ def test_the_image_route_is_never_cached(staging, tmp_path, client, owner_token)
   assert missing.status_code == 404
 
 
-def test_an_open_pr_update_cannot_stage_screenshots(staging, tmp_path, monkeypatch):
+def test_an_open_pr_update_stages_screenshots_with_explicit_desired_body(staging, tmp_path, monkeypatch):
   import json
   from app.routes import github as github_routes
   record = staging["new_record"]().json()["record"]
@@ -471,9 +515,12 @@ def test_an_open_pr_update_cannot_stage_screenshots(staging, tmp_path, monkeypat
     "error": None, "head_sha": record["plan"]["head_sha"], "base_branch": "main",
     "base_sha": staging["base"], "title": "T", "body": "B",
   })
-  refused = staging["stage"](screenshots=_items(tmp_path))
-  assert refused.status_code == 422
-  assert refused.json()["detail"]["code"] == "stage_public_text"
+  staged = staging["stage"](body_draft=BODY, screenshots=_items(tmp_path))
+  assert staged.status_code == 200, staged.text
+  plan = staged.json()["record"]["plan"]
+  assert plan["body_draft"] == BODY
+  assert plan["pr_metadata"] == {"old_title": "T", "old_body": "B"}
+  assert len(plan["screenshots"]) == 2
 
 
 def test_a_failed_stage_stores_no_images(staging, tmp_path):
@@ -600,8 +647,8 @@ def submit(tmp_path, monkeypatch):
   monkeypatch.setattr(git_ops + "_git", fake_git)
   monkeypatch.setattr(git_ops + "_gh", fake_gh)
 
-  def send(upstream_repo):
-    return github_contributions._submit_prepared_pr(record(upstream_repo), diff_path)
+  def send(upstream_repo, **kwargs):
+    return github_contributions._submit_prepared_pr(record(upstream_repo), diff_path, **kwargs)
 
   return {"send": send, "events": events, "push": push}
 
@@ -635,6 +682,23 @@ def test_a_failed_push_after_the_upload_keeps_the_upload_for_the_retry(submit):
   assert raised.value.record_patch["last_submit_screenshots"] == {
     "repo": "octocat/project", "commit": "c" * 40,
   }
+
+
+def test_an_upload_before_the_first_signed_push_phase_leaves_the_attempt_armed(submit, monkeypatch):
+  """The images can be public while the receipt still says armed.
+
+  Send's failure mapping therefore never treats an armed attempt with
+  screenshots as certainly unpublished.
+  """
+  phases = []
+  def unreadable_tip(*_a, **_k):
+    raise RuntimeError("remote tip read failed after the image push")
+  monkeypatch.setattr("app.github_contribution_git._authoritative_upstream_branch_sha", unreadable_tip)
+  with pytest.raises(RuntimeError):
+    submit["send"]("octocat/project", attempt_event=lambda phase, *_a: phases.append(phase))
+  assert ("upload", "octocat/project") in submit["events"]
+  assert not any(event[0] == "push" for event in submit["events"] if isinstance(event, tuple))
+  assert set(phases) <= {"armed"}
 
 
 # --- Stacks ---------------------------------------------------------------------
@@ -723,7 +787,7 @@ def test_a_fork_send_resolves_the_fork_once(submit, monkeypatch):
   monkeypatch.setattr(git_ops + "_normalize_head_attribution", lambda *_a, **_k: {})
   monkeypatch.setattr(
     github_contributions, "_push_topic_branch",
-    lambda *_a: submit["events"].append(("push", "fork")),
+    lambda *_a, **_k: submit["events"].append(("push", "fork")),
   )
   submit["send"]("octo-org/project")
   assert submit["events"].count("fork") == 1
@@ -851,3 +915,178 @@ def test_a_stored_image_replaced_by_a_link_is_refused(fork, tmp_path):
   with pytest.raises(ContributionSubmitError) as raised:
     shots.verify(fork["record_path"], fork["entries"][:1])
   assert raised.value.code == "screenshot_changed"
+
+
+# --- Private repositories -------------------------------------------------------
+
+
+def _tree_reader(remote: Path, calls: list | None = None):
+  """GitHub's recursive tree read at one commit: every file's Git blob id."""
+
+  def read_tree(assets_repo: str, commit: str) -> dict[str, str] | None:
+    assert assets_repo == "octocat/project"
+    if calls is not None:
+      calls.append(commit)
+    found = subprocess.run(
+      ["git", "ls-tree", "-r", commit], cwd=remote, capture_output=True, text=True,
+    )
+    if found.returncode != 0:
+      return None
+    return {
+      path: meta.split()[2]
+      for meta, path in (line.split("\t", 1) for line in found.stdout.splitlines())
+    }
+
+  return read_tree
+
+
+def _no_public_read(url):
+  pytest.fail(f"a private repository serves no anonymous address: {url}")
+
+
+def _no_tree_read(*_a):
+  pytest.fail("a fresh upload is pinned by its push, not read back")
+
+
+def test_a_fresh_private_upload_is_linked_for_its_readers_without_a_read_back(fork):
+  commit = fork["publish"](
+    private=True, read_public=_no_public_read, read_tree=_no_tree_read,
+  )
+  assert shots.git_blob_id(_png(2)) == _git(fork["remote"], "rev-parse", f"{commit}:screenshots/fix/header/after.png")
+
+  body = shots.resolve_body(
+    BODY, fork["entries"], assets_repo="octocat/project", commit=commit,
+    branch="fix/header", private=True,
+  )
+  assert "screenshot:" not in body and "raw.githubusercontent.com" not in body
+  assert (
+    f"(https://github.com/octocat/project/blob/{commit}"
+    "/screenshots/fix/header/after.png?raw=true)"
+  ) in body
+  # The review-time length bound uses raw links; blob links never exceed it.
+  assert len(shots.blob_url("o/r", commit, "b", "a.png")) < len(shots.raw_url("o/r", commit, "b", "a.png"))
+
+
+def test_a_private_retry_reuses_its_upload_after_one_tree_read(fork):
+  first = fork["publish"](private=True, read_tree=_no_tree_read)
+  calls: list = []
+  again = fork["publish"](
+    private=True, reuse_commit=first, read_tree=_tree_reader(fork["remote"], calls),
+  )
+  assert again == first and calls == [first]  # one read, no new upload
+  assert _git(fork["remote"], "rev-list", "--count", "refs/heads/mobius-screenshots") == "1"
+
+
+def test_a_private_retry_uploads_again_when_the_recorded_commit_holds_other_bytes(fork, tmp_path):
+  other = _push_to_assets_branch(fork, tmp_path, "screenshots/fix/header/after.png", "other\n")
+  commit = fork["publish"](
+    private=True, reuse_commit=other, read_tree=_tree_reader(fork["remote"]),
+  )
+  assert commit != other and _git(fork["remote"], "rev-parse", f"{commit}^") == other
+
+
+def test_a_private_screenshot_over_one_megabyte_is_reused_by_its_tree_entry(fork, tmp_path, monkeypatch):
+  # GitHub's contents API serves files over 1 MB only with a custom media
+  # type; the tree read reports every blob id whatever its size.
+  large = _png(3) + b"\0" * (1024 * 1024 + 1)
+  items = [{"name": "after.png", "path": _write(tmp_path, "large.png", large), "alt": "Big"}]
+  entries = _stage(fork["record_path"], items, "![Big](screenshot:after.png)")
+  first = fork["publish"](entries, private=True, read_tree=_no_tree_read)
+  held = _tree_reader(fork["remote"])("octocat/project", first)
+  tree = [{"path": path, "type": "blob", "sha": sha} for path, sha in held.items()]
+  calls = []
+
+  def gh(_cwd, *args, **_kwargs):
+    calls.append(args)
+    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"tree": tree}), stderr="")
+
+  monkeypatch.setattr(shots, "_gh", gh)
+  assert fork["publish"](entries, private=True, reuse_commit=first, read_tree=shots._read_tree) == first
+  assert calls == [("api", f"repos/octocat/project/git/trees/{first}?recursive=1")]
+
+
+def test_send_links_the_owners_private_repository_screenshots_for_its_readers(fork, monkeypatch, public_target):
+  from app import github_contributions
+  public_target["private"] = True
+  monkeypatch.setattr(github_contributions, "_ensure_owner_fork_remote", lambda *_: pytest.fail("forked"))
+  published = {}
+
+  def upload(*_a, **kwargs):
+    published.update(kwargs)
+    return "b" * 40
+
+  monkeypatch.setattr(shots, "publish", upload)
+  body, patch, assets_repo = _send_screenshots(fork, upstream_repo="octocat/project")
+  assert assets_repo == "octocat/project" and published["private"] is True
+  assert shots.blob_url("octocat/project", "b" * 40, "fix/header", "after.png") in body
+  assert "raw.githubusercontent.com" not in body
+  witness = {"repo": "octocat/project", "commit": "b" * 40, "private": True}
+  assert patch == {"k": "v", "last_submit_screenshots": witness}
+  plan = {"screenshots": fork["entries"]}
+  assert github_contributions._published_pr_body(plan, BODY, patch, "fix/header") == body
+
+
+@pytest.mark.parametrize("upstream_repo", ["octo-org/project", "someone/project"])
+def test_a_private_target_the_owner_does_not_own_is_refused_before_any_write(
+  fork, monkeypatch, public_target, upstream_repo,
+):
+  from app import github_contributions
+  public_target["private"] = True
+  monkeypatch.setattr(github_contributions, "_ensure_owner_fork_remote", lambda *_: pytest.fail("forked"))
+  monkeypatch.setattr(shots, "publish", lambda *_a, **_k: pytest.fail("uploaded"))
+  with pytest.raises(ContributionSubmitError) as raised:
+    _send_screenshots(fork, upstream_repo=upstream_repo)
+  assert raised.value.code == "screenshot_private_fork"
+  assert "without screenshots" in raised.value.message
+  assert raised.value.record_patch == {"k": "v"}
+
+
+def test_a_whole_send_from_a_private_fork_forks_uploads_and_pushes_nothing(submit, public_target):
+  public_target["private"] = True
+  with pytest.raises(ContributionSubmitError) as raised:
+    submit["send"]("octo-org/project")
+  assert raised.value.code == "screenshot_private_fork"
+  assert submit["events"] == []
+
+
+def test_unreadable_visibility_stops_send_before_any_write(fork, monkeypatch, public_target):
+  from app import github_contributions
+  public_target["private"] = None
+  monkeypatch.setattr(github_contributions, "_ensure_owner_fork_remote", lambda *_: pytest.fail("forked"))
+  monkeypatch.setattr(shots, "publish", lambda *_a, **_k: pytest.fail("uploaded"))
+  with pytest.raises(ContributionSubmitError) as raised:
+    _send_screenshots(fork)
+  assert raised.value.code == "screenshot_upload_failed"
+
+
+def test_a_public_target_keeps_raw_links_and_the_anonymous_proof(fork, monkeypatch):
+  from app import github_contributions
+  monkeypatch.setattr(github_contributions, "_ensure_owner_fork_remote", lambda *_: "octocat/project")
+  original_publish = shots.publish
+  monkeypatch.setattr(
+    shots, "publish",
+    lambda *_a, **k: original_publish(
+      fork["record_path"], fork["entries"], assets_repo=k["assets_repo"],
+      branch=k["branch"], author=k["author"], remote_url=str(fork["remote"]),
+      private=k["private"],
+      read_public=lambda url: subprocess.run(
+        ["git", "show", url.split("/octocat/project/", 1)[1].replace("/", ":", 1)],
+        cwd=fork["remote"], capture_output=True,
+      ).stdout,
+      read_tree=lambda *_a: pytest.fail("a public repository is proved anonymously"),
+    ),
+  )
+  body, patch, _ = _send_screenshots(fork)
+  commit = patch["last_submit_screenshots"]["commit"]
+  assert patch["last_submit_screenshots"] == {"repo": "octocat/project", "commit": commit}
+  assert shots.raw_url("octocat/project", commit, "fix/header", "after.png") in body
+  assert "?raw=true" not in body
+
+
+def test_the_visibility_read_believes_only_an_explicit_answer(monkeypatch):
+  from app import github_contribution_git as git_ops
+  from tests.test_github_routes import _cp
+  monkeypatch.undo()
+  for answer, expected in (("true\n", True), ("false\n", False), ("null\n", None), ("", None)):
+    monkeypatch.setattr(git_ops, "_gh", lambda *_a, answer=answer, **_k: _cp(answer))
+    assert git_ops.repository_private(Path("/nonexistent"), "o/r") is expected

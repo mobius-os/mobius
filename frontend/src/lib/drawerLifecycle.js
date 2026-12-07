@@ -46,6 +46,24 @@ export function shouldRestoreDrawerFocus({
 }
 
 /**
+ * Return focus to what held it before the modal drawer opened, without
+ * scrolling: the reader may have scrolled away from a tapped transcript control
+ * (a Q&A option, a tool group) before opening the drawer, and a plain focus()
+ * would drag the chat back to it. Returns whether focus was restored.
+ */
+export function restoreDrawerFocus({
+  target,
+  drawer,
+  activeElement,
+  body,
+} = {}) {
+  if (typeof target?.focus !== 'function') return false
+  if (!shouldRestoreDrawerFocus({ drawer, activeElement, body })) return false
+  target.focus({ preventScroll: true })
+  return true
+}
+
+/**
  * Suspend a touch composer's keyboard before the modal makes its workspace inert.
  * Remember identity, not draft text: the real composer remains the draft owner.
  * A rapid reopen may catch the temporary chat-handoff field instead.
@@ -59,7 +77,7 @@ export function suspendDrawerComposer({
   if (!touchPrimary || !activeElement) return null
   const chatId = activeElement === leaseElement
     ? leaseChatId
-    : activeElement.matches?.('textarea.chat__input')
+    : activeElement.matches?.('.chat__editor-content')
       ? activeElement.closest('[data-chat-id]')?.getAttribute('data-chat-id')
       : null
   if (chatId == null) return null

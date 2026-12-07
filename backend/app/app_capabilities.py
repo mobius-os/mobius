@@ -166,7 +166,7 @@ def _normalize_public_storage(raw: Any) -> dict[str, Any]:
       or normalized == _PUBLIC_STORAGE_ROOT
       or normalized.startswith("/")
       or "//" in normalized
-      or ".." in normalized.split("/")
+      or {".", ".."} & set(normalized.split("/"))
       or len(normalized) > 256
       or not _PUBLIC_WRITE_PREFIX_RE.match(normalized)
     ):
@@ -293,6 +293,9 @@ def public_access_declaration_from_contract(
 # Capability ids are stable names. Each capability evolves independently via
 # its own integer version, so adding (say) camera v2 never forces every storage
 # or microphone consumer onto a new global runtime version.
+NETWORK_DIRECT_CAPABILITY = "network.direct"
+_DIRECT_ORIGIN_LIMIT = 8
+
 RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
   # Runs accepted app code in a hidden frame while one of its chat blocks is
   # near the viewport. See CAPABILITIES.md "Passive transcript sessions".
@@ -439,6 +442,25 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
       "max_bytes": (64 * 1024, 256 * 1024 * 1024),
     },
   },
+  # Adds the declared exact HTTPS origins to this app's own frame policy, so
+  # its screen can load images from and send requests to those sites directly
+  # (a provider whose terms require end-user-client delivery, for example).
+  # The origins are the grant: adding one asks the owner again.
+  NETWORK_DIRECT_CAPABILITY: {
+    "version": 1,
+    "kind": "frame_policy",
+    "title": "Connect to outside sites",
+    "description": (
+      "Let this app's screen load images from, and send requests to, the "
+      "sites listed here. Those sites see your device's internet address and "
+      "what the app asks them for."
+    ),
+    "risk": "network",
+    "lifecycle": "active_frame",
+    "default_limits": {},
+    "hard_limits": {},
+    "origins": True,
+  },
   "workspace.screen-control": {
     "version": 1,
     "kind": "session",
@@ -522,7 +544,7 @@ def normalize_runtime_capabilities(manifest: dict[str, Any]) -> dict[str, Any]:
         )
       limits[key] = int(value)
 
-    normalized[capability_id] = {
+    entry = {
       "version": definition["version"],
       "kind": definition["kind"],
       "title": definition["title"],
@@ -532,7 +554,47 @@ def normalize_runtime_capabilities(manifest: dict[str, Any]) -> dict[str, Any]:
       "reason": reason.strip() if isinstance(reason, str) else None,
       "limits": limits,
     }
+    if definition.get("origins"):
+      entry["origins"] = _normalize_direct_origins(capability_id, raw.get("origins"))
+    elif "origins" in raw:
+      raise ValueError(f"Capability `{capability_id}` does not take origins.")
+    normalized[capability_id] = entry
   return normalized
+
+
+def _normalize_direct_origins(capability_id: str, raw: Any) -> list[str]:
+  """Exact, distinct HTTPS origins: no wildcard, path, credential or port games."""
+  if not isinstance(raw, list) or not raw or len(raw) > _DIRECT_ORIGIN_LIMIT:
+    raise ValueError(
+      f"Capability `{capability_id}` origins must list 1-{_DIRECT_ORIGIN_LIMIT} "
+      "HTTPS origins."
+    )
+  origins: list[str] = []
+  for value in raw:
+    try:
+      parsed = urlsplit(value.strip()) if isinstance(value, str) else None
+      port = parsed.port if parsed else None
+    except ValueError:
+      parsed = None
+    host = (parsed.hostname or "").lower() if parsed else ""
+    if (
+      parsed is None
+      or parsed.scheme != "https"
+      or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
+      or parsed.username is not None
+      or parsed.password is not None
+      or parsed.path not in ("", "/")
+      or parsed.query
+      or parsed.fragment
+    ):
+      raise ValueError(
+        f"Capability `{capability_id}` origin `{value}` must be an exact "
+        "HTTPS origin such as https://media.example.com."
+      )
+    origins.append(f"https://{host}" if port in (None, 443) else f"https://{host}:{port}")
+  if len(set(origins)) != len(origins):
+    raise ValueError(f"Capability `{capability_id}` origins contain duplicates.")
+  return sorted(origins)
 
 
 def local_manifest_runtime_fields(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -616,7 +678,9 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
       "connections_manage": bool(perms.get("connections_manage", False)),
       "connect_manage": bool(perms.get("connect_manage", False)),
       "identity_manage": bool(perms.get("identity_manage", False)),
+      "credits_manage": bool(perms.get("credits_manage", False)),
       "railway_manage": bool(perms.get("railway_manage", False)),
+      "channels_manage": bool(perms.get("channels_manage", False)),
       "helper_activity_read": bool(perms.get("helper_activity_read", False)),
       "location_history_read": bool(perms.get("location_history_read", False)),
     },
@@ -637,8 +701,15 @@ def contract_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     "runtime": normalize_runtime_capabilities(manifest),
     "public": normalize_public_access(manifest),
   }
-  if perms.get("job_secret_read"):
-    contract["data"]["job_secret_read"] = sorted(perms["job_secret_read"])
+  if perms.get("spend_credits"):
+    contract["data"]["spend_credits"] = sorted(perms["spend_credits"])
+  if perms.get("check_credits_charges"):
+    contract["data"]["check_credits_charges"] = sorted(perms["check_credits_charges"])
+  if manifest.get("agent") is not None:
+    # Present only when declared, so the contracts (and digests) of apps that
+    # declare no access scope are unchanged. See app.agent_roles.
+    from app.agent_roles import normalize_declaration
+    contract["agent"]["access"] = normalize_declaration(manifest["agent"])
   service = manifest.get("service")
   if isinstance(manifest.get("model_provider"), dict):
     # Freeze the reviewed declaration; editable source is never consulted by
@@ -701,7 +772,25 @@ def runtime_declaration_from_contract(
       "reason": value.get("reason"),
       "limits": dict(value.get("limits") or {}),
     }
+    if isinstance(value.get("origins"), list):
+      declaration[capability_id]["origins"] = list(value["origins"])
   return declaration
+
+
+def direct_network_origins(contract: dict[str, Any] | None) -> list[str]:
+  """The outside origins a contract's ``network.direct`` grant names, if any."""
+  runtime = contract.get("runtime") if isinstance(contract, dict) else None
+  grant = runtime.get(NETWORK_DIRECT_CAPABILITY) if isinstance(runtime, dict) else None
+  if not isinstance(grant, dict) or grant.get("version") != 1:
+    return []
+  origins = grant.get("origins")
+  if not isinstance(origins, list):
+    return []
+  # Re-validate: a stored contract is data, and this feeds a CSP header.
+  try:
+    return _normalize_direct_origins(NETWORK_DIRECT_CAPABILITY, origins)
+  except ValueError:
+    return []
 
 
 def agent_tools_from_contract(contract: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -722,15 +811,16 @@ def contract_from_app_state(
   service: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
   tools: list[dict[str, Any]] | None = None,
   model_provider: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
+  agent_access: dict[str, Any] | None | object = _PRESERVE_ACCEPTED,
 ) -> dict[str, Any]:
   """Build an accurate contract for an owner-authored local app.
 
   Store installs derive their complete contract from the reviewed manifest.
   Local apps are created and edited directly by their owner, so their durable
   database state is authoritative for server permissions while ``mobius.json``
-  is authoritative for host-mediated runtime capabilities — including an
-  app-secret model provider, which reaches no turn until the owner saves its
-  key in the app.
+  is authoritative for host-mediated runtime capabilities — including a
+  vault-key model provider, which reaches no turn until the owner approves its
+  key request in Settings › Keys.
   """
   if capabilities is None:
     capabilities = runtime_declaration_from_contract(
@@ -766,15 +856,18 @@ def contract_from_app_state(
       # Manifest apply passes an explicit mapping: omission revokes. An
       # unrelated row projection (no mapping, e.g. a PATCH of pinned or
       # chat_log_access) retains every contract-only grant the owner accepted.
-      "job_secret_read": contract_grants.get("job_secret_read", []),
       "identity_manage": bool(contract_grants.get("identity_manage", False)),
+      "credits_manage": bool(contract_grants.get("credits_manage", False)),
       "railway_manage": bool(contract_grants.get("railway_manage", False)),
+      "channels_manage": bool(contract_grants.get("channels_manage", False)),
       "helper_activity_read": bool(
         contract_grants.get("helper_activity_read", False)
       ),
       "location_history_read": bool(
         contract_grants.get("location_history_read", False)
       ),
+      "spend_credits": contract_grants.get("spend_credits", []),
+      "check_credits_charges": contract_grants.get("check_credits_charges", []),
     },
     "offline_capable": bool(getattr(app, "offline_capable", False)),
     "offline": getattr(app, "offline_contract", None),
@@ -813,6 +906,14 @@ def contract_from_app_state(
     model_provider = accepted.get("model_provider") if isinstance(accepted, dict) else None
   if isinstance(model_provider, dict):
     manifest["model_provider"] = model_provider
+  if agent_access is _PRESERVE_ACCEPTED:
+    accepted = getattr(app, "capability_contract", None)
+    accepted_agent = accepted.get("agent") if isinstance(accepted, dict) else None
+    agent_access = (
+      accepted_agent.get("access") if isinstance(accepted_agent, dict) else None
+    )
+  if isinstance(agent_access, dict):
+    manifest["agent"] = agent_access
   contract = contract_from_manifest(manifest)
   if accepted_transfer is not None:
     for key in _TRANSFER_LIMIT_FIELDS:
@@ -878,9 +979,25 @@ def capability_digest(contract: dict[str, Any]) -> str:
   return hashlib.sha256(canonical_contract_json(contract).encode("utf-8")).hexdigest()
 
 
+def access_review_digest(contract: dict[str, Any], *, project_builders: bool) -> str:
+  """The digest an install or update review binds to.
+
+  Shipping ``project_templates`` asks for the critical ``project_builders``
+  access row, but templates are not part of the contract, so the contract
+  digest alone would let a manifest gain that row after review. Without
+  templates this is exactly ``capability_digest(contract)``, so reviews of
+  every other manifest keep their digest.
+  """
+  if not project_builders:
+    return capability_digest(contract)
+  return capability_digest({"contract": contract, "project_builders": True})
+
+
 def contract_and_digest(manifest: dict[str, Any]) -> tuple[dict[str, Any], str]:
   contract = contract_from_manifest(manifest)
-  return contract, capability_digest(contract)
+  return contract, access_review_digest(
+    contract, project_builders=bool(manifest.get("project_templates")),
+  )
 
 
 def _semantic_contract(contract: dict[str, Any]) -> dict[str, Any]:
@@ -912,6 +1029,9 @@ def _semantic_contract(contract: dict[str, Any]) -> dict[str, Any]:
       for key in ("base_url", "transport", "secret_name")
       if key in provider
     }
+    if "secret_name" in provider:
+      # An app-secret provider that omits its protocol has always meant Responses.
+      normalized["model_provider"]["protocol"] = provider.get("protocol", "responses")
 
   public = normalized.get("public")
   if isinstance(public, dict) and "storage" in public:
@@ -970,9 +1090,13 @@ def diff_contracts(
       k in _EXACT_CEILING_PATHS and _exact_json(before[k]) != _exact_json(after[k])
     )
   )
+  paths = [*added, *removed, *changed]
   widens = any(
     _widens(path, before.get(path), after.get(path), after)
-    for path in [*added, *removed, *changed]
+    for path in paths if not path.startswith("agent.access.")
+  ) or (
+    any(path.startswith("agent.access.") for path in paths)
+    and _agent_role_widens(installed, candidate)
   ) or (
     # Transfer limits the runtime refuses disable the service, so they cannot
     # be ranked against anything, even when they compare equal or pruning made
@@ -991,6 +1115,15 @@ def diff_contracts(
   }
 
 
+def _agent_role_widens(installed: dict[str, Any], candidate: dict[str, Any]) -> bool:
+  """Whether the app's agents reach more. Dropping the scope is full access; its
+  reason is explanatory copy and grants nothing."""
+  from app.agent_roles import role_from_contract
+
+  old, new = role_from_contract(installed), role_from_contract(candidate)
+  return old is None or new is None or not old.covers(new)
+
+
 # Only these known contract paths have ordered grants. An unfamiliar field is
 # reviewable even if it happens to reuse one of the same string values.
 _ACCESS_RANKS = {
@@ -1005,13 +1138,14 @@ _BOOLEAN_GRANTS = {
   "agent.embeds_agent", "data.filesystem_api", "data.manage_apps",
   "data.manage_skills", "data.github_access", "data.github_connect",
   "data.connections_manage", "data.connect_manage", "data.identity_manage",
-  "data.railway_manage", "data.helper_activity_read",
+  "data.credits_manage", "data.railway_manage", "data.channels_manage",
+  "data.helper_activity_read",
   "data.location_history_read", "public.storage.read",
 }
 
 _LIST_GRANTS = {
-  "agent.skills", "agent.tools", "data.job_secret_read",
-  "public.network",
+  "agent.skills", "agent.tools", "data.spend_credits",
+  "data.check_credits_charges", "public.network",
 }
 
 
@@ -1120,6 +1254,11 @@ def _widens(path: str, before: Any, after: Any, after_leaves: dict) -> bool:
     suffix = path.removeprefix(prefix)
     if suffix == "reason":
       return False  # Explanatory copy grants no additional access.
+    if suffix == "origins":
+      # Dropping a site narrows the grant; any new site widens it.
+      return not isinstance(before, list) or not isinstance(after, list) or any(
+        item not in before for item in after
+      )
     limit_key = suffix.removeprefix("limits.")
     if suffix.startswith("limits.") and limit_key in definition["hard_limits"]:
       if after is None:

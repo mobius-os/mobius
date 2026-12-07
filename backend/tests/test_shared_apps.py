@@ -434,6 +434,33 @@ def test_expired_shared_app_removal_deletes_its_owned_snapshot(client, auth, db)
   assert not snapshot_root.parent.exists()
 
 
+def test_shared_app_snapshot_is_assembled_in_a_marked_folder_the_sweep_finishes(
+  client, auth, db, monkeypatch,
+):
+  project, _output = _built_project(client, auth, db)
+  staged = []
+
+  def interrupted_copy(_source, target):
+    staged.append(Path(target))
+    Path(target).mkdir(parents=True)
+    raise OSError("disk full")
+
+  monkeypatch.setattr(shared_apps.shutil, "copytree", interrupted_copy)
+  with pytest.raises(OSError, match="disk full"):
+    client.post(
+      "/api/shared-apps", headers=auth,
+      json={"project_id": project.id, "artifact_id": "website"},
+    )
+  assert staged[0].parent.name.startswith(".creating-")
+  assert not staged[0].parent.exists()
+  assert db.query(models.SharedAppInstance).count() == 0
+
+  # A killed process runs no cleanup and leaves its half-copied snapshot.
+  staged[0].mkdir(parents=True)
+  purge_expired_shared_apps(db)
+  assert not staged[0].parent.exists()
+
+
 def test_project_removal_recovers_its_shared_app_but_not_old_guest_access(client, auth, db):
   project, _output = _built_project(client, auth, db)
   instance = _create_instance(client, auth, project.id)
@@ -453,6 +480,35 @@ def test_project_removal_recovers_its_shared_app_but_not_old_guest_access(client
   assert client.post(f"/api/projects/{project.id}/recover", headers=auth).status_code == 200
   assert client.get(f"/api/shared-apps/{instance['id']}", headers=auth).status_code == 200
   assert client.get(f"/api/shared-apps/{instance['id']}", headers=guest).status_code == 401
+
+
+def test_shared_app_recovers_only_through_its_deleted_project(client, auth, db):
+  from app.project_retention import purge_expired_project_tombstones
+
+  project, _output = _built_project(client, auth, db)
+  project_id = str(project.id)
+  instance = _create_instance(client, auth, project.id)
+  assert client.delete(f"/api/projects/{project_id}", headers=auth).status_code == 204
+
+  refused = client.post(f"/api/shared-apps/{instance['id']}/recover", headers=auth)
+  assert refused.status_code == 409
+  assert refused.json()["detail"]["code"] == "project_deleted"
+  assert refused.json()["detail"]["project_id"] == project_id
+  # The instance stays part of the project's recovery unit.
+  db.expire_all()
+  assert db.get(models.SharedAppInstance, instance["id"]).deleted_at is not None
+  assert client.post(f"/api/projects/{project_id}/recover", headers=auth).status_code == 200
+  assert client.get(f"/api/shared-apps/{instance['id']}", headers=auth).status_code == 200
+
+  assert client.delete(f"/api/projects/{project_id}", headers=auth).status_code == 204
+  db.expire_all()
+  expired_at = now_naive_utc() - (SOFT_DELETE_TTL * 2)
+  db.get(models.Project, project_id).deleted_at = expired_at
+  db.commit()
+  assert client.post(
+    f"/api/shared-apps/{instance['id']}/recover", headers=auth,
+  ).status_code == 409
+  assert purge_expired_project_tombstones(db) == [project_id]
 
 
 def test_expired_project_removal_purges_its_shared_app_snapshot(client, auth, db):

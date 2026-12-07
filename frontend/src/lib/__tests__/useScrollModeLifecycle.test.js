@@ -1200,11 +1200,13 @@ test('a focused inline editor keeps one current owner across keyboard and growth
       'keyboard resize adopts the focused field’s caret-visible position')
 
     scrollListeners.get('beforeinput')({ target: editor })
-    scroll.scrollTop = 160 // The keyboard completes its caret reveal on first input.
+    scroll.scrollTop = 160 // A native caret nudge on the first letter.
     scrollListeners.get('input')({ target: editor })
     flushFrames()
-    assert.equal(scroll.scrollTop, 160,
-      'a first letter that does not grow the field keeps the visible caret')
+    assert.equal(scroll.scrollTop, 140,
+      'a first letter that does not grow a still-visible field keeps its pre-edit position')
+    assert.equal(editor.getBoundingClientRect().bottom <= 222, true,
+      'the restored position keeps the whole field above the composer')
     assert.equal(editorHeightReads, 0,
       'ordinary text input performs no synchronous field-size reads')
 
@@ -1254,6 +1256,126 @@ test('a focused inline editor keeps one current owner across keyboard and growth
     hook.unmount()
     assert.equal(scrollListeners.has('beforeinput'), false)
     assert.equal(scrollListeners.has('input'), false)
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('a caret nudge in a lower answer holds that answer when a row above it grows', () => {
+  const scrollListeners = new Map()
+  const frames = []
+  const observers = []
+  const restoreBrowser = installBrowserEnvironment({ observers, frames })
+
+  let scroll
+  let aboveHeight = 300
+  const placed = (fields, layoutTop) => fakeElement({
+    ...fields,
+    get offsetTop() { return layoutTop() },
+    getBoundingClientRect() {
+      const top = layoutTop() - scroll.scrollTop
+      return { top, bottom: top + this.offsetHeight, height: this.offsetHeight }
+    },
+  })
+  const list = fakeElement({ offsetHeight: 1000 })
+  // A is the topmost row in view; B below it holds the answer being typed.
+  const rowA = placed({ dataset: { key: 'assistant-a' }, get offsetHeight() { return aboveHeight } }, () => 0)
+  const rowB = placed({ dataset: { key: 'assistant-b' }, offsetHeight: 400 }, () => aboveHeight)
+  const card = placed({
+    dataset: { scrollAnchorKey: 'draft-b', questionId: 'q-b' }, offsetHeight: 200,
+  }, () => aboveHeight + 100)
+  const editor = placed({
+    dataset: { chatInlineEditor: 'question-answer' }, offsetHeight: 38,
+  }, () => aboveHeight + 150)
+  for (const row of [rowA, rowB]) row.parentElement = list
+  rowB.children = [card]
+  card.parentElement = rowB
+  card.children = [editor]
+  editor.parentElement = card
+  rowB.querySelectorAll = selector => (selector === '[data-scroll-anchor-key]' ? [card] : [])
+  const closest = chain => selector => chain.find(([match]) => selector === match)?.[1] ?? null
+  editor.closest = closest([
+    ['[data-scroll-anchor-key]', card], ['[data-question-id]', card], ['.chat__msg[data-key]', rowB],
+  ])
+  card.closest = closest([['[data-scroll-anchor-key]', card], ['.chat__msg[data-key]', rowB]])
+  const lastUser = fakeElement({ dataset: { cid: 'user-1', key: 'user-1' } })
+  scroll = fakeElement({
+    scrollTop: 100,
+    clientHeight: 500,
+    get scrollHeight() { return aboveHeight + 900 },
+    getBoundingClientRect() { return { top: 0, bottom: 500, height: 500 } },
+    addEventListener(type, listener) { scrollListeners.set(type, listener) },
+    removeEventListener(type, listener) {
+      if (scrollListeners.get(type) === listener) scrollListeners.delete(type)
+    },
+    querySelector(selector) {
+      if (selector === '.chat__list') return list
+      if (selector.includes('data-key="assistant-a"')) return rowA
+      if (selector.includes('data-key="assistant-b"')) return rowB
+      if (selector.includes('data-cid="user-1"')) return lastUser
+      return null
+    },
+    querySelectorAll(selector) {
+      if (selector === '.chat__msg[data-key]') return [rowA, rowB]
+      if (selector === '.chat__msg--user[data-cid]') return [lastUser]
+      return []
+    },
+    contains(node) { return [rowA, rowB, card, editor].includes(node) },
+  })
+  scroll.parentElement = fakeElement()
+  const messages = [
+    { role: 'user', cid: 'user-1', content: 'Question' },
+    { role: 'assistant', cid: 'assistant-a', content: 'Earlier' },
+    { role: 'assistant', cid: 'assistant-b', content: '' },
+  ]
+  const flushFrames = () => {
+    while (frames.length) frames.shift()()
+  }
+
+  try {
+    const hook = renderHook(useScrollMode, {
+      chatId: 'caret-nudge-editor-hold',
+      scrollRef: { current: scroll },
+      spacerRef: { current: fakeElement() },
+      lastUserMsgRef: { current: lastUser },
+      chatRef: { current: fakeElement() },
+      footRef: { current: fakeElement({
+        offsetHeight: 70,
+        getBoundingClientRect() { return { top: scroll.clientHeight - 70, bottom: scroll.clientHeight } },
+      }) },
+      messages,
+      messagesRef: { current: messages },
+      initialEntryPhase: 'ready',
+      hasTranscript: true,
+      ownsReadingPosition: true,
+    })
+    // The reader scrolls up from the tail so that A is the topmost row.
+    scrollListeners.get('pointerdown')({
+      type: 'pointerdown', pointerType: 'mouse', button: 0, target: scroll,
+    })
+    scroll.scrollTop = 100
+    scrollListeners.get('scroll')()
+    scrollListeners.get('pointerup')?.({ type: 'pointerup', pointerType: 'mouse', target: scroll })
+    flushFrames()
+    assert.equal(scroll.dataset.scrollMode, 'ANCHOR_AT')
+    assert.equal(scroll.scrollTop, 100)
+
+    globalThis.document.activeElement = editor
+    scrollListeners.get('focusin')({ target: editor })
+    const editorTop = editor.getBoundingClientRect().top
+
+    scrollListeners.get('beforeinput')({ target: editor })
+    scroll.scrollTop = 120 // A native caret nudge on a keystroke.
+    scrollListeners.get('input')({ target: editor })
+    flushFrames()
+    assert.equal(editor.getBoundingClientRect().top, editorTop,
+      'the still-visible field keeps its pre-keystroke place')
+
+    aboveHeight = 400 // Row A grows after the keystroke.
+    observers[0].callback()
+    assert.equal(editor.getBoundingClientRect().top, editorTop,
+      'growth above the field does not push the answer being typed')
+    hook.unmount()
   } finally {
     restoreBrowser()
   }
@@ -1729,4 +1851,64 @@ test('late peer projection repairs the same reading coordinate before an observe
     assert.equal(writes, 0, 'unchanged projection does not write during ordinary render churn')
     hook.unmount()
   } finally { restoreBrowser() }
+})
+
+function mountWithUnreadableSavedRow(chatId) {
+  globalThis.localStorage.setItem('chat-reading-position', JSON.stringify({
+    [chatId]: { kind: 'ANCHOR_AT', key: 'old-row', offset: 96, at: 1 },
+  }))
+  const mounted = mountTailController(chatId)
+  const oldRow = fakeElement({ dataset: { key: 'old-row' }, offsetTop: 60, offsetHeight: 40 })
+  const tailQuery = mounted.scroll.querySelector.bind(mounted.scroll)
+  let oldRowCommitted = false
+  mounted.scroll.querySelector = selector => (
+    oldRowCommitted && selector.includes('data-key="old-row"') ? oldRow : tailQuery(selector)
+  )
+  const commitOldRow = () => {
+    oldRowCommitted = true
+    const messages = [{ role: 'user', cid: 'old-row', content: 'Older' }, ...mounted.args.messages]
+    mounted.args.messagesRef.current = messages
+    mounted.hook.rerender({ ...mounted.args, messages })
+  }
+  return { ...mounted, commitOldRow }
+}
+
+const savedPosition = chatId => JSON.parse(
+  globalThis.localStorage.getItem('chat-reading-position') || '{}',
+)[chatId]
+
+test('after an offline frame showed the latest messages, the next read restores the saved row', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, commitOldRow } = mountWithUnreadableSavedRow('offline-restart')
+    const offline = hook.result.current.capturePaginationRequest().mode
+    assert.notEqual(offline.key, 'old-row', 'offline, the latest cached messages show')
+    assert.equal(savedPosition('offline-restart')?.key, 'old-row',
+      'showing the latest offline keeps the saved position')
+
+    // ChatView commits the server window and this request together.
+    commitOldRow()
+    hook.result.current.reenterSavedLocation()
+    const restored = hook.result.current.capturePaginationRequest().mode
+    assert.equal(restored.kind, 'ANCHOR_AT')
+    assert.equal(restored.key, 'old-row', 'the server window restores the saved row')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
+})
+
+test('a reader who moved while offline keeps their place when the server returns', () => {
+  const restoreBrowser = installBrowserEnvironment()
+  try {
+    const { hook, commitOldRow } = mountWithUnreadableSavedRow('offline-moved')
+    hook.result.current.followLatest()
+    commitOldRow()
+    hook.result.current.reenterSavedLocation()
+    assert.notEqual(hook.result.current.capturePaginationRequest().mode.key, 'old-row',
+      'an explicit reader choice made offline is never overridden')
+    hook.unmount()
+  } finally {
+    restoreBrowser()
+  }
 })

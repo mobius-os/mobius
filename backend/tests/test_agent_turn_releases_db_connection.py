@@ -68,6 +68,9 @@ class _Provider:
   def build_env(self, **_kwargs):
     return {}
 
+  def resolve_selection(self, model, effort):
+    return model, effort
+
 
 @pytest.mark.asyncio
 async def test_agent_turn_closes_preflight_session_before_provider_wait(
@@ -117,7 +120,7 @@ async def test_agent_turn_closes_preflight_session_before_provider_wait(
 
   def fake_connector_plan(
     turn_db, *, include_owner_connectors, owner_id, owner_epoch,
-    browser_grant_id,
+    browser_grant_id, chat_id=None, only_urls=None,
   ):
     assert turn_db is turn_sessions[0]
     assert turn_db.close_calls == 0

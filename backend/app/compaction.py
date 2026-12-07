@@ -1,15 +1,15 @@
-"""Incoming-provider synthesis for portable cross-provider chat context.
+"""Model-written synthesis of a chat's context for manual compaction.
 
-Native SDK sessions are provider-specific. A Claude session id cannot seed a
-Codex thread, or vice versa, so the provider selected by the owner runs one
-fresh, tool-free synthesis turn over the chat's full ``## Digest``.
-Only that provider-neutral result is stored and replayed into the selected
-provider's first real turn; the disposable synthesis session is never attached
-to the chat.
+When the owner compacts a chat, its provider runs fresh, tool-free synthesis
+turns over the chat's full ``## Digest`` and writes one portable briefing.
+Only that result is stored and replayed into the next fresh session; the
+disposable synthesis session is never attached to the chat. A provider switch
+does not use this module: it hands over saved state without a model call
+(``direct_handover``).
 
 Callers include the visible transcript as a freshness backstop, or its uncovered
 tail when a verified note replaces the prefix. Legacy chats without a note use
-the transcript alone. The route and writer actor own the atomic switch; this
+the transcript alone. The route and writer actor own the atomic commit; this
 module only reads the selected source and produces compacted text.
 """
 
@@ -229,7 +229,7 @@ async def summarize_chat(
   effort: str | None = None,
   custom_instructions: str | None = None,
 ) -> str:
-  """Let the incoming provider synthesize its portable starting context.
+  """Let the chat's provider synthesize a portable starting context.
 
   ``source_digest`` is the preferred, complete ``## Digest`` from the
   per-chat note. The caller supplies the complete visible transcript unless it
@@ -376,7 +376,7 @@ async def _run_provider_summarize_turn(
 
   if provider_runtime_kind(provider_id) == "claude_sdk":
     return await _run_claude_summarize_turn(
-      prompt, data_dir=data_dir, model=model, effort=effort,
+      prompt, data_dir=data_dir, provider_id=provider_id, model=model, effort=effort,
     )
   # Every Codex-runtime provider (the Möbius subscription and any future
   # adapter on that CLI) synthesizes through the same Codex turn,
@@ -398,6 +398,7 @@ async def _run_claude_summarize_turn(
   prompt: str,
   *,
   data_dir: str,
+  provider_id: str,
   model: str | None,
   effort: str | None,
 ) -> str:
@@ -413,7 +414,9 @@ async def _run_claude_summarize_turn(
 
   from app.providers import get_provider
 
-  env = get_provider("claude").build_env(base_env={}, data_dir=data_dir)
+  # The chat's own provider owns credentials: an app connection on the Claude
+  # engine must summarize through its relay, never the owner's Claude login.
+  env = get_provider(provider_id).build_env(base_env={}, data_dir=data_dir)
   claude_effort = "xhigh" if effort == "ultracode" else effort
   options = ClaudeAgentOptions(
     env=env,
@@ -517,8 +520,8 @@ def _provider_compaction_failure(
 ) -> str:
   """Return only fixed, actionable messages for known synthesis refusals.
 
-  The summarizer serves both provider switches and manual /compact, so the
-  wording must hold for either caller.
+  The summarizer serves /compact and manual recovery, so the wording must
+  hold for either caller.
   """
   unchanged = " Your existing conversation is unchanged."
   kind = classify_provider_error(text, status=status, error_type=error_type)
@@ -585,6 +588,29 @@ async def _run_codex_summarize_turn(
   effort: str | None,
 ) -> str:
   """Run an ephemeral, read-only Codex turn and return its final message."""
+  if provider_id == "mobius":
+    from app.providers import mobius_runtime_snapshot
+    async with mobius_runtime_snapshot(data_dir, model, effort) as snapshot:
+      if not snapshot.model:
+        raise CompactionError(
+          "This Möbius model is unavailable. Refresh models and choose a current model."
+        )
+      return await _run_codex_summarize_prepared(
+        prompt, data_dir=data_dir, provider_id=provider_id,
+        model=snapshot.model, effort=snapshot.effort,
+        provider_config_overrides=snapshot.config_overrides,
+      )
+  return await _run_codex_summarize_prepared(
+    prompt, data_dir=data_dir, provider_id=provider_id,
+    model=model, effort=effort,
+  )
+
+
+async def _run_codex_summarize_prepared(
+  prompt: str, *, data_dir: str, provider_id: str,
+  model: str | None, effort: str | None,
+  provider_config_overrides: list[str] | None = None,
+) -> str:
   from app.providers import CODEX_NATIVE_HELPERS_OFF, CODEX_TOOLS_OFF, get_provider
 
   provider = get_provider(provider_id)
@@ -609,12 +635,19 @@ async def _run_codex_summarize_turn(
   # The read-only sandbox remains defense in depth for any future built-in
   # that ignores a feature gate.
   for override in (
-    *CODEX_NATIVE_HELPERS_OFF, *provider.codex_config_overrides(), *CODEX_TOOLS_OFF,
+    *CODEX_NATIVE_HELPERS_OFF,
+    *(provider_config_overrides if provider_config_overrides is not None else provider.codex_config_overrides()),
+    *CODEX_TOOLS_OFF,
   ):
     cmd.extend(("--config", override))
   if model:
     cmd.extend(("--model", model))
-  if effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
+  if (
+    (provider_id == "mobius" and effort and effort != "none")
+    or (provider_id != "mobius" and effort in (
+      "none", "minimal", "low", "medium", "high", "xhigh",
+    ))
+  ):
     cmd.extend(("--config", f"model_reasoning_effort={json.dumps(effort)}"))
   cmd.append("-")
   env = provider.build_env(

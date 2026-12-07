@@ -197,10 +197,26 @@ test('provider usage is read for connected providers on the overview and only th
 })
 
 test('the Möbius account lives in Settings, with no hand-off to an app', () => {
-  assert.match(view, /<MobiusAccountPage active=\{active\} onOpenModels=\{\(\) => openDetailPage\('mobius'\)\} \/>/)
+  assert.match(view, /<MobiusAccountPage\s+active=\{active\}\s+creditsSummary=\{wallet\.summary\}\s+onOpenCredits=\{showOwnerAccounts \? \(\) => openDetailPage\(CREDITS_PAGE\) : null\}\s+onOpenModels=\{\(\) => openDetailPage\('mobius'\)\}\s+\/>/)
   assert.match(view, /onClick=\{\(\) => openDetailPage\(MOBIUS_ACCOUNT_PAGE\)\}/)
   assert.match(view, /useMobiusAccountSummary\(\)/)
   assert.doesNotMatch(view, /onOpenApp\?\.\('identity'\)|openMobiusYou|Möbius · You|Möbius account<\/strong>/)
+})
+
+test('credits open as their own page from a row between Profile and Möbius models', () => {
+  const accountPage = readFileSync(new URL('../../components/SettingsView/MobiusAccountPage.jsx', import.meta.url), 'utf8')
+  const credits = readFileSync(new URL('../../components/SettingsView/AccountCredits.jsx', import.meta.url), 'utf8')
+  // The Settings overview no longer carries the wallet itself.
+  assert.doesNotMatch(view, /<WalletSection|<WalletConnect/)
+  assert.match(accountPage, /\{editable && <ProfileSection identity=\{identity\} \/>\}\s*<CreditsLink summary=\{creditsSummary\} onOpen=\{onOpenCredits\} \/>\s*<ModelsLink/)
+  assert.match(view, /creditsOpen\) \{[\s\S]*?title="Credits"[\s\S]*?backLabel="Back to Möbius"\s+onBack=\{\(\) => openDetailPage\(MOBIUS_ACCOUNT_PAGE\)\}[\s\S]*?detailBody = <AccountCredits wallet=\{wallet\} \/>/)
+  // Settings owns the one wallet both pages share, read only while one is
+  // open; the Credits page does not, so stepping back mid-checkout keeps it.
+  assert.match(view, /const wallet = useWallet\(\{ active: active && showOwnerAccounts && \(mobiusAccountOpen \|\| creditsOpen\) \}\)/)
+  assert.doesNotMatch(credits, /useWallet\(/)
+  assert.doesNotMatch(accountPage, /\/identity\/credits/)
+  // Recent activity can run long, so it comes last on the Credits page.
+  assert.match(credits, /<WalletSection[\s\S]*\/>[\s\S]*<RecentActivity>[\s\S]*<ActivityWindow[\s\S]*<\/RecentActivity>/)
 })
 
 test('provider-dependent model controls stay unavailable until connected', () => {
@@ -227,14 +243,17 @@ test('new provider connections use the curated unattended defaults', () => {
   assert.match(view, /codex: 'gpt-5\.6-terra'/)
   assert.match(view, /authProvidersAtStartRef\.current = new Set\(configuredProvidersRef\.current\)/)
   assert.match(view, /const newlyConnected = !providersBefore\.has\(provider\)/)
-  assert.match(view, /providersBefore\.size === 0[\s\S]*connectedRow[\s\S]*enabled: false/)
+  // The first-connection rule (it alone stays enabled) is rowsAfterConnect's, tested with it.
+  assert.match(view, /rowsAfterConnect\(current, \{[\s\S]*\}, \{ first: providersBefore\.size === 0 \}\)/)
   assert.match(view, /const onProviderConnected = useCallback\(async \(provider\)/)
   assert.match(view, /await persistBackgroundAgents\([\s\S]*providersBefore\.size === 0 \? \{ provider \} : \{\}/)
   assert.match(view, /api\.settings\.save\(\{[\s\S]*\.\.\.companionSettings,[\s\S]*background_agents: payload/)
   assert.match(view, /await settleBackgroundAgentSave\([\s\S]*if \(stale\) return true/)
   assert.match(view, /if \(!saved\) return[\s\S]*setConnectionEpoch\(epoch => epoch \+ 1\)/)
   assert.doesNotMatch(view, /api\.settings\.save\(\{ provider \}\)/)
-  assert.match(view, /effort: defaultEffort\(provider\)/)
+  // A connected provider's effort follows its default model's declared default,
+  // not a synthetic provider "medium".
+  assert.match(view, /effort: defaultBackgroundEffort\(provider, connectedCatalog, connectedModel\)/)
 })
 
 test('appearance indicator waits for the same seeded theme repaint as the palette', () => {
@@ -245,7 +264,7 @@ test('appearance indicator waits for the same seeded theme repaint as the palett
 
 
 test('Settings keeps spacious grouped lists and full model summaries', () => {
-  assert.match(css, /\.settings\s*\{[^}]*padding:\s*28px 22px 20px;/s)
+  assert.match(css, /\.settings\s*\{[^}]*padding:\s*28px 22px calc\(20px \+ /s)
   assert.match(pageCss, /\.settings-list\s*\{[^}]*border-radius:\s*12px;/s)
   assert.match(pageCss, /\.settings-item\s*\{[^}]*min-height:\s*56px;/s)
   assert.match(css, /\.settings-bg-row\s*\{[^}]*min-height:\s*64px;/s)
@@ -300,7 +319,25 @@ test('external update instructions come from the activation owner, not a second 
 
 test('only top provider actions are pills; Updates inherits standard Settings corners', () => {
   const providerCss = readFileSync(new URL('../../components/ProviderAuth/ProviderAuth.css', import.meta.url), 'utf8')
-  assert.match(css, /\.settings__btn\s*\{[^}]*border-radius:\s*8px;/s)
+  const buttonCss = readFileSync(new URL('../../components/SettingsView/settingsButtons.css', import.meta.url), 'utf8')
+  assert.match(buttonCss, /\.settings__btn\s*\{[^}]*border-radius:\s*8px;/s)
   assert.doesNotMatch(updateCss, /border-radius:\s*999px/)
   assert.match(providerCss, /\.provider-row__action\s*\{[^}]*border-radius:\s*999px;/s)
+})
+
+test('every Settings layout scrolls its last rows clear of the device bottom bar', () => {
+  // The shell draws edge-to-edge, so a fixed end gap leaves the last rows
+  // under the navigation bar / home indicator. The narrow-pane container
+  // query restates the padding, so check every `.settings` rule.
+  const paddings = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/(?:^|\n)\s*\.settings\s*\{([^}]*)\}/g)]
+    .map(([, body]) => body.match(/padding:[^;]*;/)?.[0])
+    .filter(Boolean)
+  assert.ok(paddings.length >= 2, 'expected the base and narrow-pane .settings paddings')
+  for (const padding of paddings) {
+    assert.match(padding, /var\(\s*--shell-bottom-inset,\s*env\(safe-area-inset-bottom,\s*0px\)\s*\)/)
+  }
+})
+
+test('AI providers shows the Möbius logo through the shared colour mark, not a Settings-only override', () => {
+  assert.doesNotMatch(css, /\.csp__mobius-logo/)
 })

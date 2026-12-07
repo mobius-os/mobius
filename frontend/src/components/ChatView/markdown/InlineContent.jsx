@@ -241,6 +241,26 @@ function resolveStaticImageSrc(href) {
   return src
 }
 
+function chatMediaSrc(rawSrc, param) {
+  const src = `${BASE}${new URL(rawSrc, location.origin).pathname}${param}`
+  // Generated files have no display derivative (preview only selects
+  // inline delivery), so the viewer reuses the transcript's URL rather
+  // than downloading the original a second time.
+  return src.includes('/generated-files/') ? previewSrcForChatMedia(src) : src
+}
+
+// A rendered image keeps the media token it resolved with, which lives 15
+// minutes. Showing the original later, or retrying a late (lazy) preview, asks
+// the token cache again; it mints a new token once the old one nears expiry.
+// Anything that is not chat media keeps `src`.
+export async function refreshedImageSrc(href, src) {
+  const rawSrc = safeImageHref(href)
+  const chatId = rawSrc ? getMediaChatId(rawSrc) : null
+  if (!chatId) return src
+  const param = await mediaTokenParam(chatId)
+  return param ? chatMediaSrc(rawSrc, param) : src
+}
+
 export function ExpandableImage({
   href,
   alt,
@@ -253,13 +273,21 @@ export function ExpandableImage({
   const [open, setOpen] = useState(false)
   const buttonRef = useRef(null)
   const [resolvedSrc, setResolvedSrc] = useState(null)
+  const [viewerSrc, setViewerSrc] = useState(null)
+  const [previewResult, setPreviewResult] = useState(null)
   const historyDismiss = useHistoryDismiss(() => setOpen(false))
 
   const rawSrc = safeImageHref(href)
   const mediaChatId = rawSrc ? getMediaChatId(rawSrc) : null
+  const rawSrcRef = useRef(rawSrc)
+  rawSrcRef.current = rawSrc
   const previewSrc = resolvedSrc
     ? previewSrcForChatMedia(resolvedSrc)
     : null
+  // Key decode state to the URL: an older image finishing after a source
+  // change cannot hide the new preview's loading or failure treatment.
+  const previewState = previewResult?.src === previewSrc
+    ? previewResult.state : 'pending'
 
   // Local chat images get their intrinsic size from the owning media path,
   // projected into the message response. The URL remains a resource identity,
@@ -285,17 +313,14 @@ export function ExpandableImage({
     && imageUnreadableForHref(rawSrc, mediaDimensions)
 
   useEffect(() => {
-    if (!rawSrc || dimensionError) { setResolvedSrc(null); return }
+    setResolvedSrc(null)
+    if (!rawSrc || dimensionError) return
     let cancelled = false
     if (mediaChatId) {
       // Media path: fetch a short-lived media token, never the owner JWT in URL.
       mediaTokenParam(mediaChatId).then(param => {
         if (cancelled) return
-        const src = `${BASE}${new URL(rawSrc, location.origin).pathname}${param}`
-        // Generated files have no display derivative (preview only selects
-        // inline delivery), so the viewer reuses the transcript's URL rather
-        // than downloading the original a second time.
-        setResolvedSrc(src.includes('/generated-files/') ? previewSrcForChatMedia(src) : src)
+        setResolvedSrc(chatMediaSrc(rawSrc, param))
       })
     } else {
       // Non-media API path or external URL: use owner token (or no token for external).
@@ -303,6 +328,31 @@ export function ExpandableImage({
     }
     return () => { cancelled = true }
   }, [rawSrc, mediaChatId, dimensionError])
+
+  // Only a failed preview takes the refreshed URL into resolvedSrc: a new
+  // preview URL is the point of the retry. The same URL failing is final.
+  function retryFailedPreview() {
+    const failed = previewSrc
+    refreshedImageSrc(href, resolvedSrc).then(src => {
+      if (rawSrcRef.current !== rawSrc) return
+      if (previewSrcForChatMedia(src) === failed) {
+        setPreviewResult({ src: failed, state: 'failed' })
+      } else {
+        setResolvedSrc(src)
+      }
+    })
+  }
+
+  // Opening shows the original under a fresh token without touching the
+  // preview's URL, which would download it again behind the viewer.
+  function openInlineViewer() {
+    historyDismiss.open()
+    setOpen(true)
+    setViewerSrc(null)
+    refreshedImageSrc(href, resolvedSrc).then(src => {
+      if (rawSrcRef.current === rawSrc) setViewerSrc(src)
+    })
+  }
 
   useEffect(() => {
     if (resolvedSrc && onResolved) {
@@ -329,17 +379,22 @@ export function ExpandableImage({
         type="button"
         className="md-image-frame"
         style={imageVars || undefined}
+        data-preview-state={previewState}
+        aria-busy={previewState === 'pending' || undefined}
         aria-label={`Open ${alt || 'image'} preview`}
         disabled={!resolvedSrc}
         onClick={() => {
           if (!resolvedSrc) return
+          // A gallery refreshes the token of whichever image its viewer shows.
           if (onOpen) onOpen(imageIndex, { href, src: resolvedSrc, alt })
-          else {
-            historyDismiss.open()
-            setOpen(true)
-          }
+          else openInlineViewer()
         }}
       >
+        {previewState !== 'loaded' && (
+          <span className="md-image-placeholder" role={previewState === 'pending' ? 'status' : undefined}>
+            {previewState === 'failed' ? 'Preview unavailable' : 'Loading image…'}
+          </span>
+        )}
         {previewSrc && (
           <img
             src={previewSrc}
@@ -347,11 +402,13 @@ export function ExpandableImage({
             className="md-image"
             loading={loading || 'lazy'}
             decoding="async"
+            onLoad={() => setPreviewResult({ src: previewSrc, state: 'loaded' })}
+            onError={retryFailedPreview}
           />
         )}
       </button>
-      {!onOpen && open && resolvedSrc && <ChatPanePortal anchorRef={buttonRef}>
-        <ImageLightbox src={resolvedSrc} alt={alt} onClose={historyDismiss.close} />
+      {!onOpen && open && viewerSrc && <ChatPanePortal anchorRef={buttonRef}>
+        <ImageLightbox src={viewerSrc} alt={alt} onClose={historyDismiss.close} />
       </ChatPanePortal>}
     </>
   )

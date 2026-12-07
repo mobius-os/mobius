@@ -9,6 +9,7 @@ import {
   isGeneratedTouchClick,
   isHorizontalDrawerSwipe,
   suspendDrawerComposer,
+  restoreDrawerFocus,
   shouldRestoreDrawerFocus,
   shouldSuppressDrawerSwipeClick,
   shouldAutoRevealActiveChat,
@@ -28,6 +29,39 @@ test('drawer close restores only while the drawer still owns focus', () => {
   assert.equal(shouldRestoreDrawerFocus({ drawer, activeElement: body, body }), true)
   assert.equal(shouldRestoreDrawerFocus({ drawer, activeElement: null, body }), true)
   assert.equal(shouldRestoreDrawerFocus({ drawer, activeElement: outside, body }), false)
+})
+
+function focusTarget() {
+  const calls = []
+  return { calls, focus: options => calls.push(options) }
+}
+
+test('drawer close returns focus without scrolling the chat back to it', () => {
+  // A tapped transcript control keeps focus while the reader scrolls away;
+  // a scrolling focus() on close would jump the chat back to that control.
+  const inside = { id: 'inside' }
+  const target = focusTarget()
+  const drawer = { contains: element => element === inside }
+
+  assert.equal(restoreDrawerFocus({ target, drawer, activeElement: inside, body: {} }), true)
+  assert.deepEqual(target.calls, [{ preventScroll: true }])
+})
+
+test('drawer close leaves focus with a destination that already took it', () => {
+  const composer = { id: 'composer' }
+  const target = focusTarget()
+  const drawer = { contains: () => false }
+
+  assert.equal(restoreDrawerFocus({ target, drawer, activeElement: composer, body: {} }), false)
+  assert.deepEqual(target.calls, [])
+})
+
+test('drawer close tolerates a missing or non-focusable previous target', () => {
+  const body = { id: 'body' }
+  const drawer = { contains: () => false }
+
+  assert.equal(restoreDrawerFocus({ target: null, drawer, activeElement: body, body }), false)
+  assert.equal(restoreDrawerFocus({ target: { id: 'detached' }, drawer, activeElement: body, body }), false)
 })
 
 test('only the persistent sidebar follows active chat selections', () => {
@@ -284,7 +318,7 @@ test('opening the drawer suspends an active touch composer without changing its 
   let blurred = 0
   const composer = {
     value: 'unfinished message',
-    matches: selector => selector === 'textarea.chat__input',
+    matches: selector => selector === '.chat__editor-content',
     closest: () => ({ getAttribute: () => 'chat-42' }),
     blur: () => { blurred += 1 },
   }

@@ -1,7 +1,7 @@
 /* Hidden cuts preserve continuous prose, source identity, and one reference footer. */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { assistantReplyGroups, presentAssistantReply, replyQuestionSuppression } from '../assistantReplies.js'
+import { assistantReplyGroups, presentAssistantReply, replyOpening, replyQuestionSuppression } from '../assistantReplies.js'
 import { messageSources } from '../messageSources.js'
 import { assistantReplyRoot, projectSettledSteerContinuations, projectSteerContinuationMessage } from '../steerContinuity.js'
 const assistant = (content, n = 0, extras = {}) => ({ role: 'assistant', id: n ? `run:assistant:${n}` : 'run', content, blocks: [{ type: 'text', content }], ...extras })
@@ -142,10 +142,9 @@ test('suffix-only and settled short messages stay lossless, never guessed into p
  }
 })
 
-test('fused prose keeps its Markdown surface but no cursor while later activity runs', () => {
+test('fused prose shows no cursor while later activity runs', () => {
  const current = assistant('Prefix suffix', 1, { blocks: [{ type: 'text', content: 'Prefix suffix' }, { type: 'tool', tool: 'Bash', status: 'running' }] })
  const shown = presentAssistantReply(rows([assistant('Prefix'), carrier(), current]), { activeIndex: 1 })
- assert.equal(shown[0].message.blocks[0].reply_text_owner, true)
  assert.equal(shown[0].message.blocks[0].reply_live_text, false)
  assert.equal(shown[1].message.blocks[1].status, 'running')
 })
@@ -227,4 +226,26 @@ test('the single selected reply source never suppresses its own question card', 
    'a parallel durable row still deduplicates the active live card')
  assert.equal(replyQuestionSuppression(null, -1, 0), null,
    'settled history is never hidden after the live surface retires')
+})
+
+test('a reply is opening while it has shown only activity and compaction notices, until its first text or other block', () => {
+  const row = (...blocks) => ({ role: 'assistant', blocks })
+  const thinking = { type: 'thinking', content: 'Reading the answers.' }
+  const tool = { type: 'tool', tool: 'Bash', status: 'running', input: { command: 'ls' } }
+  const compaction = { type: 'context_compaction', provider: 'claude' }
+  // The opening rows a turn can show before it says anything.
+  assert.equal(replyOpening([row(thinking)]), true)
+  assert.equal(replyOpening([row(tool)]), true)
+  assert.equal(replyOpening([row(compaction, thinking, tool)]), true)
+  assert.equal(replyOpening([row(thinking, { type: 'text', content: '' }, tool)]), true, 'an empty separator is not text')
+  assert.equal(replyOpening([row(thinking), { role: 'user', hidden: true, content: 'steer' }, row(tool)]), true, 'hidden carriers are not shown')
+  assert.equal(replyOpening([{ role: 'assistant', content: '' }]), true, 'a live reply with nothing yet')
+  // Its first text, or any other block, ends the opening.
+  assert.equal(replyOpening([row(thinking, { type: 'text', content: 'Publishing now.' })]), false)
+  assert.equal(replyOpening([row(thinking), row({ type: 'text', content: 'Done.' })]), false)
+  assert.equal(replyOpening([{ role: 'assistant', content: 'Done.' }]), false)
+  assert.equal(replyOpening([row(tool, { type: 'question', question: 'Which?' })]), false)
+  assert.equal(replyOpening([row(tool, { type: 'error', message: 'Failed' })]), false)
+  assert.equal(replyOpening([row(tool, { type: 'generated_file', path: 'a.png' })]), false)
+  assert.equal(replyOpening([]), false, 'no rows shown is not a reply')
 })

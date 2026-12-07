@@ -7,7 +7,9 @@ import {
   mergeAdjacentPeerActivityEntries,
   mergePositionedActivityEntries,
 } from './activityPosition.js'
-import { ProgressiveMarkdown, StandardMarkdown, markdownImageHrefs } from './markdown/BlockRenderer.jsx'
+import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
+import { TailMessageContext } from './markdown/appBlockChat.js'
+import { markdownImageHrefs } from './markdown/markdownParser.js'
 import { safeImageHref } from './markdown/InlineContent.jsx'
 import ActivityStretch from './ActivityStretch.jsx'
 import {
@@ -17,7 +19,9 @@ import {
 } from './groupBlocks.js'
 import { foldAppActivityOperations, joinRoutineToActivity } from './activityGrouping.js'
 import QuestionCard from './QuestionCard.jsx'
-import { isDurableRestartOffer } from './restartCard.js'
+import KeyQuestionCard from './KeyQuestionCard.jsx'
+import { permissionSignIn, withPermissionSignIn } from '../../lib/connectorConfirmations.js'
+import { questionCardOpen } from './questionOpen.js'
 import SecureInputCard from './SecureInputCard.jsx'
 import Attachments, { attachmentIsGalleryImage, generatedImageHref } from './Attachments.jsx'
 import CompactionCard from './CompactionCard.jsx'
@@ -35,7 +39,13 @@ import {
 } from './streamReducers.js'
 import { stripAugmentation } from './msgText.js'
 import ErrorCard, { errorCardViewModel } from './ErrorCard.jsx'
-import { ownsRecoveryAction } from './recoveryCard.js'
+import { ownsRecoveryAction, ownsSwitchResume } from './recoveryCard.js'
+import ResumeButton from './ResumeButton.jsx'
+import RecoveryActions from './RecoveryActions.jsx'
+import { helperCanRetry } from './helperRecovery.js'
+import { ParentChatLink } from './HelperChatSendNotice.jsx'
+import { HELPER_CHAT_SEND_LINK_TEXT } from './sendFailure.js'
+import { RESOURCE_PAUSE_LABELS } from './waitingPresentation.js'
 import ContextCompactionMarker from './ContextCompactionMarker.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
 import { copyMarkdownSelection } from './markdownClipboard.js'
@@ -60,24 +70,21 @@ function blockAnswerable(block, { msg, isLastMsg, liveQuestionId, onQuestionAnsw
   // not by block position, so a card trailed by parallel output or a terminal
   // error stays answerable. liveQuestionId clears when the question is answered
   // or the turn ends, so nothing is answerable once it's null.
-  const durableRestart = isDurableRestartOffer(block?.platform_action)
   return !!(
     onQuestionAnswer
     && msg.role === 'assistant'
-    && block?.type === 'question'
-    && !block.answers
-    && (
-      durableRestart
-      || (isLastMsg && liveQuestionId && block.question_id === liveQuestionId)
-    )
+    && questionCardOpen(block, isLastMsg ? liveQuestionId : null)
   )
 }
 
 /** Prose rendered through the markdown formatter (replies and owner messages)
  * copies back as Markdown, so a selection pasted into the composer keeps its
  * formatting. Each rendered text block carries `data-markdown-block`. */
-function MarkdownCopySurface({ msg, markdownByIndex, children }) {
-  if (msg.role !== 'assistant' && msg.role !== 'user') return children
+function MarkdownCopySurface({ msg, markdownByIndex, tail = false, children }) {
+  // The one wrapper every message body shares also tells its app blocks
+  // whether this is the chat's last message (appBlockChat.js).
+  const body = <TailMessageContext.Provider value={tail === true}>{children}</TailMessageContext.Provider>
+  if (msg.role !== 'assistant' && msg.role !== 'user') return body
 
   function markdownForBlock(element) {
     const index = element.dataset.markdownBlock
@@ -94,14 +101,14 @@ function MarkdownCopySurface({ msg, markdownByIndex, children }) {
       className="chat__markdown-copy-surface"
       onCopy={(event) => copyMarkdownSelection(event, markdownForBlock)}
     >
-      {children}
+      {body}
     </div>
   )
 }
 
 /** Owner text renders through the same formatter as replies, with the
  * owner-text rules (typed line breaks and tag-like text stay as typed; see
- * BlockRenderer's `configuredMarked`). A `/goal` command keeps its Goal tag. */
+ * markdownParser.js). A `/goal` command keeps its Goal tag. */
 function UserMessageText({ text, onInternalNav, mediaDimensions }) {
   const goalObjective = goalMessageObjectiveFromText(text)
   if (!goalObjective) {
@@ -228,15 +235,20 @@ function MsgContentInner({
   // interrupt note (a resumable error block on the last message) shows the
   // button. Compared in the memo below, so pass a stable reference.
   onResume,
-  // A provider refusal changes the request instead of retrying it: open the
-  // model picker, or compact into a fresh provider session. Stable references.
-  onRefusalModelChoice,
+  // Open the composer's model picker, for a card whose way out is another
+  // model or provider (a refusal, a usage limit, a credits pause). Absent when
+  // the picker is hidden. A stable reference; compared in the memo below.
+  onChooseModel,
+  // A provider refusal can also start a fresh provider session. Stable reference.
   onRefusalFreshSession,
-  // Only the installation owner may bypass the storage floor; the server
-  // refuses Continue anyway from anyone else, who keeps the plain Resume.
-  canOverrideStorage = false,
+  // Only the installation owner may bypass the storage or process floor; the
+  // server refuses Continue anyway from anyone else, who keeps plain Resume.
+  canContinueAnyway = false,
+  // A helper's chat retries only its own usage-limit park through its
+  // delegation; every other recovery action is the parent chat's.
+  helperChat = false,
+  helperParentChatId = null,
   resumeState,
-  continuationWait = null,
   handoff = null,
   onInternalNav,
   autoResumeEnabled,
@@ -252,6 +264,9 @@ function MsgContentInner({
   // fresh function reference every render and defeat it.
   isLastMsg,
   liveQuestionId,
+  // The visible row before the transcript tail, given only to the tail row. A
+  // provider switch card needs it to see whether it follows a paused turn.
+  previousMsg = null,
   // Callback refs (ChatView's useNudgeTargetRef) that publish the DOM node of
   // the card each footer nudge watches. This renderer serves BOTH surfaces of
   // the active answer — the durable message row and the live streaming <li> —
@@ -296,9 +311,31 @@ function MsgContentInner({
     // Render the compaction as its own labeled card rather than the generic
     // ToolBlock — see CompactionCard. The stored `content` is untouched, so
     // chat.py's `_latest_compaction_brief` still replays the same text.
+    const continuesPausedWork = ownsSwitchResume({
+      msg,
+      previousMsg,
+      isLastMessage: isLastMsg,
+      canResume: !!onResume,
+    })
     return (
       <div className="chat__tools">
         <CompactionCard msg={msg} />
+        {continuesPausedWork && (
+          <div className="chat__recovery-actions">
+            <ResumeButton
+              label="Continue"
+              pendingLabel="Continuing…"
+              onClick={() => onResume()}
+              resumeState={resumeState}
+              submissionBlocked={submissionBlocked}
+            />
+            {resumeState?.error && (
+              <span className="chat__recovery-action-error" role="alert">
+                {resumeState.error}
+              </span>
+            )}
+          </div>
+        )}
       </div>
     )
   }
@@ -358,8 +395,12 @@ function MsgContentInner({
     )
     // A live turn keeps stream order; a settled reply folds its routine saves
     // into its earlier activity line (joinRoutineToActivity).
+    // Folding paged app receipts removes separators between compact runs.
+    // Merge only afterward so newly adjacent work shares one disclosure.
     const finalEntries = mergeAdjacentCompactActivityEntries(
-      isStreaming ? coalescedEntries : joinRoutineToActivity(coalescedEntries),
+      foldAppActivityOperations(
+        isStreaming ? coalescedEntries : joinRoutineToActivity(coalescedEntries),
+      ),
     )
     // The rendered tail's entry idx — the anchor for "is this block the tail"
     // checks below. msg.blocks.length would be wrong here: a skipped twin means
@@ -462,7 +503,6 @@ function MsgContentInner({
             <HelperResultCard
               event={block}
               chatId={chatId}
-              onInternalNav={onInternalNav}
             />
           </div>
         )
@@ -481,23 +521,15 @@ function MsgContentInner({
             data-markdown-block={msg.role === 'assistant' || msg.role === 'user' ? i : undefined}
           >
             {msg.role === 'assistant'
-              ? (isActiveAnswer || block.reply_text_owner
-                  ? <ProgressiveMarkdown
-                      text={text}
-                      markdownRange={block.markdown_range}
-                      isStreaming={block.reply_live_text || (isStreaming && i === lastEntryIdx)}
-                      onInternalNav={onInternalNav}
-                      mediaDimensions={msg.media_dimensions}
-                      allowAppBlocks
-                    />
-                  : <StandardMarkdown
-                      text={text}
-                      markdownRange={block.markdown_range}
-                      renderFraction={block._coldRenderFraction}
-                      onInternalNav={onInternalNav}
-                      mediaDimensions={msg.media_dimensions}
-                      allowAppBlocks
-                    />)
+              ? <StandardMarkdown
+                  text={text}
+                  markdownRange={block.markdown_range}
+                  isStreaming={block.reply_live_text || (isStreaming && i === lastEntryIdx)}
+                  renderFraction={block._coldRenderFraction}
+                  onInternalNav={onInternalNav}
+                  mediaDimensions={msg.media_dimensions}
+                  allowAppBlocks
+                />
               : msg.role === 'user'
                 ? <UserMessageText
                     text={text}
@@ -539,7 +571,7 @@ function MsgContentInner({
         )
         if (block.secure_input) {
           return (
-            <div key={assistantBlockKey(block, i)} ref={answerable ? pendingQuestionRef : undefined}>
+            <div key={assistantBlockKey(block, i)} className="chat__owner-card" ref={answerable ? pendingQuestionRef : undefined}>
               <SecureInputCard
                 chatId={chatId}
                 interactive={answerable}
@@ -554,9 +586,14 @@ function MsgContentInner({
             </div>
           )
         }
+        const Card = block.key_request ? KeyQuestionCard : QuestionCard
+        const signInId = permissionSignIn(block.questions)
+        const answerHandler = answerable && signInId
+          ? withPermissionSignIn(onQuestionAnswer, signInId, block.questions)
+          : onQuestionAnswer
         return (
-          <div key={assistantBlockKey(block, i)}>
-            <QuestionCard
+          <div key={assistantBlockKey(block, i)} className="chat__owner-card">
+            <Card
               chatId={chatId}
               questions={block.questions || []}
               questionId={block.question_id}
@@ -564,9 +601,12 @@ function MsgContentInner({
               neededBy={block.needed_by}
               onInternalNav={onInternalNav}
               platformAction={block.platform_action}
+              {...(block.key_request ? { keyRequest: block.key_request } : {})}
               submittedOptions={block.selected_options}
               attachments={block.attachments}
-              onAnswer={answerable ? onQuestionAnswer : undefined}
+              // A connected service's card takes only its listed choices.
+              choicesOnly={Boolean(block.questions?.[0]?.owner_only)}
+              onAnswer={answerable ? answerHandler : undefined}
               onPrepareAnswer={answerable ? onQuestionSubmitIntent : undefined}
               onCancelAnswer={answerable ? onQuestionSubmitCancel : undefined}
               disabled={!answerable && !answers}
@@ -616,67 +656,52 @@ function MsgContentInner({
           canResume: !!onResume,
           questionOwnsTurn,
         })
-        const { parked, resourceWait, modelCapacity, providerRefusal } = errorCardViewModel(block)
+        const { parked, credits, resourceWait, modelCapacity, providerRefusal } = errorCardViewModel(block)
         const automaticContinuation = recoveryOwner && parked
           && handoff?.kind === 'automatic' && !!autoResumeEnabled
-        // Resource waits retain automatic retry. A warned storage-only action
-        // can admit one cleanup turn even while that measured pressure remains.
-        // Not while an update restores edits or awaits a restart: the server
-        // reports those for a storage wait as the handoff's reason.
-        const storageOverrideAvailable = recoveryOwner && canOverrideStorage
-          && block.pause?.kind === 'storage'
+        // Resource waits retain automatic retry. A warned storage or process
+        // action can admit one cleanup turn even while that measured pressure
+        // remains.
+        const continueAnywayCopy = RESOURCE_PAUSE_LABELS[block.pause?.kind]?.continueAnyway
+        const continueAnywayAvailable = recoveryOwner && canContinueAnyway && !helperChat
+          && !!continueAnywayCopy
           && ['automatic', 'recovery'].includes(handoff?.kind)
-          && !['restart_required', 'restoring_edits'].includes(handoff?.reason)
         // Auto-continue schedules the next attempt; it does not remove the
         // owner's explicit retry after adding credits or changing providers.
         const manualResumeAvailable = recoveryOwner
-          && !storageOverrideAvailable
+          && !continueAnywayAvailable
           && ((!resourceWait && !modelCapacity) || handoff?.kind === 'recovery')
+          && (!helperChat || helperCanRetry(block))
+        // The server would refuse these actions here, so name where they live.
+        const parentOwnsRecovery = recoveryOwner && helperChat && !manualResumeAvailable
+        const autoResumeToggleAvailable = recoveryOwner && parked && !modelCapacity
+          && autoResumeAvailable && !!onAutoResumeChange
+        // A provider limit or credits pause can be answered by moving the chat
+        // to a provider that still has allowance. Model-busy and resource waits
+        // are not about the provider's allowance, so they never offer it.
+        const switchProviderAvailable = recoveryOwner && !!onChooseModel
+          && ((parked && !modelCapacity && !resourceWait) || credits)
         return (
           <ErrorCard
             key={assistantBlockKey(block, i)}
             block={block}
-            continuationWait={recoveryOwner ? continuationWait : null}
             manualRecovery={recoveryOwner && handoff?.kind === 'recovery'}
             autoResume={automaticContinuation}
             resetElapsed={!!limitResetElapsed}
             recoveryCredit={recoveryCredit}
             refusalActions={recoveryOwner && providerRefusal ? {
-              switchModel: !!onRefusalModelChoice,
+              switchModel: !!onChooseModel,
               freshSession: !!onRefusalFreshSession,
             } : null}
             cardRef={recoveryOwner ? resumeCardRef : undefined}
           >
-            {recoveryOwner && parked && !modelCapacity && autoResumeAvailable && onAutoResumeChange && (
+            {recoveryOwner && providerRefusal && (onChooseModel || onRefusalFreshSession) && (
               <div className="chat__recovery-actions">
-                <button
-                  type="button"
-                  className={`chat__recovery-action${autoResumeEnabled
-                    ? ' chat__recovery-action--quiet'
-                    : ''}`}
-                  onClick={() => onAutoResumeChange(!autoResumeEnabled)}
-                  disabled={!!autoResumeSaving || submissionBlocked}
-                >
-                  {autoResumeSaving
-                    ? 'Saving…'
-                    : autoResumeEnabled
-                      ? 'Turn off auto-continue'
-                      : 'Auto-continue this chat'}
-                </button>
-                {autoResumeError && (
-                  <span className="chat__recovery-action-error" role="alert">
-                    {autoResumeError}
-                  </span>
-                )}
-              </div>
-            )}
-            {recoveryOwner && providerRefusal && (onRefusalModelChoice || onRefusalFreshSession) && (
-              <div className="chat__recovery-actions">
-                {onRefusalModelChoice && (
+                {onChooseModel && (
                   <button
                     type="button"
                     className="chat__recovery-action"
-                    onClick={onRefusalModelChoice}
+                    onClick={onChooseModel}
                     disabled={submissionBlocked}
                   >
                     Switch model
@@ -694,34 +719,36 @@ function MsgContentInner({
                 )}
               </div>
             )}
-            {storageOverrideAvailable && (
+            {continueAnywayAvailable && (
+              <span className="chat__recovery-copy">{continueAnywayCopy}</span>
+            )}
+            {parentOwnsRecovery && (
               <span className="chat__recovery-copy">
-                Continue this turn despite low storage—for example, to free space.
-                If the disk fills completely, saving may fail.
+                This helper continues from its {helperParentChatId
+                  ? <ParentChatLink parentChatId={helperParentChatId} onInternalNav={onInternalNav} />
+                  : HELPER_CHAT_SEND_LINK_TEXT}.
               </span>
             )}
-            {(manualResumeAvailable || storageOverrideAvailable) && (
-              <button
-                type="button"
-                className="chat__resume chat__recovery-action"
-                onClick={() => onResume({ allowLowStorage: storageOverrideAvailable })}
-                disabled={submissionBlocked || resumeState?.pending || resumeState?.unavailable}
-                aria-busy={resumeState?.pending || undefined}
-                title={submissionBlocked
-                  ? 'Wait for the provider switch to finish.'
-                  : resumeState?.unavailable
-                    ? 'Möbius is reconnecting this paused turn.'
-                  : undefined}
-              >
-                {resumeState?.pending
-                  ? storageOverrideAvailable ? 'Continuing…' : 'Resuming…'
-                  : resumeState?.unavailable ? 'Reconnecting…'
-                  : storageOverrideAvailable ? 'Continue anyway'
+            <RecoveryActions
+              resume={(manualResumeAvailable || continueAnywayAvailable) ? {
+                label: continueAnywayAvailable
+                  ? 'Continue anyway'
                   : parked
                   ? limitResetElapsed ? 'Try now' : (recoveryCredit?.actionLabel || 'Try now')
-                  : 'Resume'}
-              </button>
-            )}
+                  : 'Resume',
+                pendingLabel: continueAnywayAvailable ? 'Continuing…' : 'Resuming…',
+                onClick: () => onResume({ allowLowStorage: continueAnywayAvailable }),
+              } : null}
+              onSwitchProvider={switchProviderAvailable ? onChooseModel : null}
+              autoResume={autoResumeToggleAvailable ? {
+                enabled: !!autoResumeEnabled,
+                saving: !!autoResumeSaving,
+                error: autoResumeError,
+                onToggle: () => onAutoResumeChange(!autoResumeEnabled),
+              } : null}
+              resumeState={resumeState}
+              submissionBlocked={submissionBlocked}
+            />
             {recoveryOwner && resumeState?.error && (
               <span className="chat__recovery-action-error" role="alert">
                 {resumeState.error}
@@ -737,7 +764,7 @@ function MsgContentInner({
     // stretch, after the pages of one app operation become one row. Live items
     // arrive here after conversion to the same block shape, so the transcript
     // doesn't reshuffle on promote.
-    const nodes = groupActivityRuns(foldAppActivityOperations(finalEntries))
+    const nodes = groupActivityRuns(finalEntries)
     // A picture follows the step that made it. If that step is not on screen
     // (an older or reduced transcript), it joins the files after the answer.
     const shownSteps = new Set(nodes.flatMap(node => (
@@ -773,7 +800,7 @@ function MsgContentInner({
       : null
 
     return (
-      <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex}>
+      <MarkdownCopySurface msg={msg} markdownByIndex={markdownByIndex} tail={isLastMsg}>
         <AnswerCause msg={msg} onInternalNav={onInternalNav} />
         {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} />}
         {nodes.flatMap((node, nodeIdx) => {
@@ -826,32 +853,23 @@ function MsgContentInner({
     ? stripAugmentation(msg.content) : msg.content
 
   return (
-    <MarkdownCopySurface msg={msg}>
+    <MarkdownCopySurface msg={msg} tail={isLastMsg}>
       <AnswerCause msg={msg} onInternalNav={onInternalNav} />
       {msg.role === 'user' && <Attachments attachments={msg.attachments} chatId={chatId} />}
       {text ? (
         <div
-          key={isActiveAnswer ? 0 : undefined}
           className={`chat__text chat__text--${msg.role}`}
           data-markdown-block={msg.role === 'assistant' || msg.role === 'user' ? 0 : undefined}
         >
           {msg.role === 'assistant'
-            ? (isActiveAnswer
-                ? <ProgressiveMarkdown
-                    text={text}
-                    markdownRange={msg.markdown_range}
-                    isStreaming={isStreaming}
-                    onInternalNav={onInternalNav}
-                    mediaDimensions={msg.media_dimensions}
-                    allowAppBlocks
-                  />
-                : <StandardMarkdown
-                    text={text}
-                    markdownRange={msg.markdown_range}
-                    onInternalNav={onInternalNav}
-                    mediaDimensions={msg.media_dimensions}
-                    allowAppBlocks
-                  />)
+            ? <StandardMarkdown
+                text={text}
+                markdownRange={msg.markdown_range}
+                isStreaming={isStreaming}
+                onInternalNav={onInternalNav}
+                mediaDimensions={msg.media_dimensions}
+                allowAppBlocks
+              />
             : msg.role === 'user'
               ? (msg.segments?.length > 1
                   ? <UserMessageSegments
@@ -892,11 +910,12 @@ export default memo(MsgContentInner, (prev, next) => {
     && prev.onQuestionSubmitIntent === next.onQuestionSubmitIntent
     && prev.onQuestionSubmitCancel === next.onQuestionSubmitCancel
     && prev.onResume === next.onResume
-    && prev.onRefusalModelChoice === next.onRefusalModelChoice
+    && prev.onChooseModel === next.onChooseModel
     && prev.onRefusalFreshSession === next.onRefusalFreshSession
-    && prev.canOverrideStorage === next.canOverrideStorage
+    && prev.canContinueAnyway === next.canContinueAnyway
+    && prev.helperChat === next.helperChat
+    && prev.helperParentChatId === next.helperParentChatId
     && prev.resumeState === next.resumeState
-    && prev.continuationWait === next.continuationWait
     && prev.handoff === next.handoff
     && prev.onInternalNav === next.onInternalNav
     && prev.autoResumeEnabled === next.autoResumeEnabled
@@ -908,6 +927,7 @@ export default memo(MsgContentInner, (prev, next) => {
     && prev.recoveryCredit === next.recoveryCredit
     && prev.submissionBlocked === next.submissionBlocked
     && prev.isLastMsg === next.isLastMsg
+    && prev.previousMsg === next.previousMsg
     && prev.liveQuestionId === next.liveQuestionId
     // The nudge refs are props, so an exhaustive comparator has to include
     // them: a ref whose identity changed must reach the DOM node, or React

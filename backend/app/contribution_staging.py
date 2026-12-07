@@ -17,7 +17,7 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from app import app_git
+from app import app_git, git_checkout
 from app.config import get_settings
 from app.contribution_errors import ContributionSubmitError
 from app.contribution_records import now_iso
@@ -57,8 +57,20 @@ def _git(repo: Path, *args: str) -> str:
   return proc.stdout.strip()
 
 
+def require_checkout_ownership(repo: Path) -> None:
+  """Refuse stale linked state before reading or mutating a review candidate."""
+  problem = git_checkout.checkout_ownership_error(repo)
+  if problem:
+    raise ContributionSubmitError(
+      "This review folder no longer owns its Git state. Preserve it and "
+      "prepare a fresh review checkout before continuing. Nothing was published.",
+      code="checkout_ownership_mismatch", detail=problem,
+    )
+
+
 def checkout_branch(repo: Path) -> str:
   """The branch a review checkout has checked out; a detached HEAD is refused."""
+  require_checkout_ownership(repo)
   proc = app_git._run(
     repo, "symbolic-ref", "-q", "--short", "HEAD", check=False, read_only=True,
   )
@@ -79,7 +91,11 @@ def derive_candidate(repo: Path, branch: str, base_ref: str) -> StagedCandidate:
   merge base with upstream, so a branch that merged upstream in (to clear a
   merge-queue conflict) still shows only its own change.
   """
-  if app_git.worktree_dirty(repo):
+  require_checkout_ownership(repo)
+  # Checkout config (diff.ignoreSubmodules) must not hide a changed gitlink.
+  if app_git._run(
+    repo, "status", "--porcelain", "--ignore-submodules=none", read_only=True,
+  ).stdout.strip():
     raise ContributionSubmitError(
       "The review checkout has uncommitted changes. Commit or discard them "
       "before staging.",
@@ -114,7 +130,9 @@ def derive_candidate(repo: Path, branch: str, base_ref: str) -> StagedCandidate:
     head_sha=head,
     diff=diff,
     diff_sha256=hashlib.sha256(diff).hexdigest(),
-    diff_stat=_git(repo, "diff", "--shortstat", f"{base}..{head}"),
+    diff_stat=_git(
+      repo, "diff", "--shortstat", "--ignore-submodules=none", f"{base}..{head}",
+    ),
     files=tuple(sorted(files)),
   )
 

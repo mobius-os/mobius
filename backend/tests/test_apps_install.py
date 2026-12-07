@@ -654,7 +654,8 @@ def test_register_cron_passes_job_name_to_scaffold(tmp_path):
   fake_scaffold.write_text("#!/bin/bash\n")
 
   with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
-       patch("app.app_cron.subprocess.run") as mock_run:
+       patch("app.app_cron.subprocess.run") as mock_run, \
+       patch("app.app_cron._install_declared_entry") as install_live:
     mock_run.return_value = MagicMock(returncode=0, stderr="")
     app_cron.register_cron(
       "reflection", "0 6 * * *", job_path, 42, scaffold=fake_scaffold,
@@ -672,6 +673,11 @@ def test_register_cron_passes_job_name_to_scaffold(tmp_path):
   assert mock_run.call_args.kwargs["env"]["MOBIUS_APP_JOB_RUNNER"].endswith(
     "scripts/app-job-runner.py"
   )
+  # The scaffold only declares; the backend then installs that declaration.
+  assert mock_run.call_args.kwargs["env"]["MOBIUS_CRON_DECLARE_ONLY"] == "1"
+  install_live.assert_called_once_with(
+    app_cron.schedule_state_dir(42) / "init-cron.sh",
+  )
 
 
 def test_cron_scaffold_prefers_the_served_checkout():
@@ -685,7 +691,7 @@ def test_cron_scaffold_prefers_the_served_checkout():
 
 
 def test_register_cron_gives_scaffold_the_complete_zone_identity(tmp_path):
-  """The scaffold owns durable declaration + live update as one ordered unit."""
+  """The scaffold's durable declaration carries the whole zone identity."""
   from app import app_cron
 
   app_dir = tmp_path / "reflection"
@@ -695,7 +701,8 @@ def test_register_cron_gives_scaffold_the_complete_zone_identity(tmp_path):
   fake_scaffold.write_text("#!/bin/bash\n")
 
   with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
-       patch("app.app_cron.subprocess.run") as mock_run:
+       patch("app.app_cron.subprocess.run") as mock_run, \
+       patch("app.app_cron._install_declared_entry"):
     mock_run.return_value = MagicMock(returncode=0, stderr="")
     app_cron.register_cron(
       "reflection", "* * * * *", job_path, 42,
@@ -754,6 +761,8 @@ def test_register_cron_omits_app_id_when_none(tmp_path):
   assert mock_run.call_args.args[0] == [
     str(fake_scaffold), "selfcontained", "0 6 * * *", "job.sh",
   ]
+  # With no app identity the scaffold still installs its own live entry.
+  assert "MOBIUS_CRON_DECLARE_ONLY" not in mock_run.call_args.kwargs["env"]
 
 
 def test_register_cron_refuses_real_subprocess_in_test_runtime(
@@ -4005,6 +4014,8 @@ def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
   apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
   app_ids = [app_id for app_id, _path, _name in apps]
 
+  from app import providers
+  monkeypatch.setattr(providers.CodexProvider, "check_auth", lambda self, data_dir: None)
   starts = []
 
   async def fake_start_turn(db, chat_id, title, content, provider):
@@ -4027,7 +4038,8 @@ def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
   response = client.post(
     "/api/apps/conflict-resolver-batch",
     headers=auth,
-    json={"app_ids": app_ids, "resolution_policy": "preserve_local"},
+    json={"app_ids": app_ids, "resolution_policy": "preserve_local",
+          "agent": {"provider": "codex", "model": "gpt-5.5", "effort": "high"}},
   )
   assert response.status_code == 200, response.text
   body = response.json()
@@ -4055,13 +4067,16 @@ def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
     }
     resolver = db.get(models.Chat, body["chat_id"])
     assert resolver.provider == "codex"
+    assert resolver.agent_settings_json["model"] == "gpt-5.5"
+    assert resolver.agent_settings_json["effort"] == "high"
   finally:
     db.close()
 
   repeated = client.post(
     "/api/apps/conflict-resolver-batch",
     headers=auth,
-    json={"app_ids": [*reversed(app_ids), app_ids[0]]},
+    json={"app_ids": [*reversed(app_ids), app_ids[0]],
+          "agent": {"provider": "codex", "model": "gpt-5.4", "effort": "low"}},
   )
   assert repeated.status_code == 200, repeated.text
   assert repeated.json() == {
@@ -4305,13 +4320,13 @@ def test_successful_install_is_not_failed_by_pending_cleanup(
   assert opened.status_code == 200, opened.text
   clear_pending = install.clear_pending_conflict_update
 
-  async def fail_cleanup(db, app):
+  async def fail_cleanup(db, app, *, completed=False):
     if failure == "commit":
       with patch.object(db, "commit", side_effect=SQLAlchemyError("cleanup commit failed")):
-        await clear_pending(db, app)
+        await clear_pending(db, app, completed=completed)
     else:
       with patch.object(pending_update, "_drop_pending_update_worktree", side_effect=OSError("cleanup failed")):
-        await clear_pending(db, app)
+        await clear_pending(db, app, completed=completed)
 
   monkeypatch.setattr(install, "clear_pending_conflict_update", fail_cleanup)
   updated = _update_v2(
@@ -4466,6 +4481,8 @@ def test_conflict_resolver_reuses_remaining_batch_after_app_leaves(
       app = db.get(models.App, app_ids[0])
       assert app.conflict_resolver_chat_id is None
       assert app.conflict_resolver_upstream_commit is None
+      # The other app still owns this batch: one successful finish cannot file it.
+      assert db.get(models.Chat, opened.json()["chat_id"]).archived_at is None
 
   retry = client.post(
     "/api/apps/conflict-resolver-batch", headers=auth,
@@ -4475,6 +4492,26 @@ def test_conflict_resolver_reuses_remaining_batch_after_app_leaves(
   assert retry.json() == {
     "chat_id": opened.json()["chat_id"], "created": False, "started": False,
   }
+  if completion == "finish":
+    second_dir = apps[1][1]
+    _resolve_in(pending_update.pending_update_worktree(second_dir), {
+      "index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED SECOND"),
+    })
+    base = "https://batch-conflict-two.test/repo/"
+    replay = {
+      base + "index.jsx": (200, JSX_MULTI.replace(
+        "ORIGINAL TITLE", "UPSTREAM TWO",
+      ).encode()),
+      base + "icon.png": (200, _png_bytes()),
+      base + "prompt.md": (200, b"v2 prompt"),
+      base + "fetch.sh": (200, b""),
+    }
+    finished = _finish(client, auth, second_dir, replay)
+    assert finished.status_code == 200, finished.text
+    with SessionLocal() as db:
+      archived = db.get(models.Chat, opened.json()["chat_id"])
+      assert archived.archived_at is not None
+      assert archived.deleted_at is None
 
 
 @pytest.mark.parametrize("selection", ["overlap", "subset"])
@@ -9556,6 +9593,29 @@ def test_update_check_changed_file_is_true(
   assert res.json()["update_available"] is True
 
 
+def test_update_check_highlights_widening_without_applying_the_release(
+  client, auth, bypass_url_validation,
+):
+  base = "https://uc-access-change.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "uc-access-change"}
+  installed = _install_v1(client, auth, base, manifest, JSX)
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+
+  proposed = {
+    **manifest, "version": "2.0.0",
+    "permissions": {**manifest.get("permissions", {}), "chat_log_access": "summary"},
+  }
+  response = _update_check(client, auth, base, app_id, proposed, JSX)
+  assert response.status_code == 200, response.text
+  assert response.json()["update_available"] is True
+  assert response.json()["access_change"] == "widens"
+
+  current = client.get(f"/api/apps/{app_id}", headers=auth).json()
+  assert current["version"] == manifest["version"]
+  assert current["chat_log_access"] != "summary"
+
+
 def test_update_check_version_unchanged_content_changed_is_true(
   client, auth, bypass_url_validation,
 ):
@@ -9574,6 +9634,7 @@ def test_update_check_version_unchanged_content_changed_is_true(
   payload = res.json()
   assert payload["update_available"] is True
   assert payload["upstream_version"] == payload["local_version"] == "1.0.0"
+  assert payload["access_change"] == "unchanged"
 
 
 def test_update_check_added_file_is_true(

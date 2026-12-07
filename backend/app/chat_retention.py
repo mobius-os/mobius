@@ -30,6 +30,9 @@ def _purge_chat_storage(chat_id: str) -> None:
     data_dir / "shared" / "memory" / "chats" / chat_id,
     ignore_errors=True,
   )
+  # Its own copy of a shared project (agent_workspaces).
+  from app.agent_workspaces import WORKSPACES_DIRNAME
+  shutil.rmtree(data_dir / WORKSPACES_DIRNAME / chat_id, ignore_errors=True)
 
 
 def purge_expired_chat_tombstones(db: Session) -> list[str]:
@@ -67,6 +70,22 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
   if not chat_ids:
     return []
 
+  # Delegated child chats are part of their parent's durable lifecycle.
+  # Purging either side reclaims the complete parent/child graph, nested
+  # helpers included: walk down until no new child chat appears.
+  graphs = {}
+  for chat_id in chat_ids:
+    graph = frontier = {chat_id}
+    while frontier:
+      frontier = {
+        row[0] for row in db.query(models.Delegation.child_chat_id).filter(
+          models.Delegation.parent_chat_id.in_(frontier),
+        ).all()
+      } - graph
+      graph = graph | frontier
+    graphs[chat_id] = graph
+  graph_ids = set().union(*graphs.values())
+
   # Delegations share the same physical ChatRun supervision as their chats.
   # The soft-delete boundary normally cancels them, but a
   # timed-out provider (or an older tombstone from before that rule) must keep
@@ -74,7 +93,7 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
   from app.delegations import active_delegation_ids_for_chat
   blocked_ids = {
     chat_id
-    for chat_id in chat_ids
+    for chat_id in graph_ids
     if active_delegation_ids_for_chat(db, chat_id)
   }
   # Defensive: never hard-purge a tombstoned chat that still owns a NONTERMINAL
@@ -86,30 +105,22 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
   # terminal. Idempotent: a still-blocked chat is simply reconsidered later.
   blocked_ids.update(
     row[0] for row in db.query(models.ChatRun.chat_id).filter(
-      models.ChatRun.chat_id.in_(chat_ids),
+      models.ChatRun.chat_id.in_(graph_ids),
       models.ChatRun.status.in_(models.NONTERMINAL_RUN_STATUSES),
     ).all()
   )
-  chat_ids = [chat_id for chat_id in chat_ids if chat_id not in blocked_ids]
+  chat_ids = [
+    chat_id for chat_id in chat_ids if not graphs[chat_id] & blocked_ids
+  ]
   if not chat_ids:
     return []
 
-  # Delegated child chats are part of their parent's durable lifecycle.
-  # Purging either side reclaims the complete parent/child graph.
-  chat_id_set = set(chat_ids)
-  delegation_rows = db.query(
-    models.Delegation.id, models.Delegation.child_chat_id,
-  ).filter(
+  chat_id_set = set().union(*(graphs[chat_id] for chat_id in chat_ids))
+  delegation_rows = db.query(models.Delegation.id).filter(
     (models.Delegation.parent_chat_id.in_(chat_id_set))
     | (models.Delegation.child_chat_id.in_(chat_id_set))
   ).all()
   delegation_ids = {row[0] for row in delegation_rows}
-  chat_id_set.update(row[1] for row in delegation_rows)
-  if delegation_ids:
-    child_rows = db.query(models.Delegation.child_chat_id).filter(
-      models.Delegation.id.in_(delegation_ids),
-    ).all()
-    chat_id_set.update(row[0] for row in child_rows)
   chat_ids = sorted(chat_id_set)
 
   if delegation_ids:
@@ -138,6 +149,7 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
     models.ChatActivityPosition,
     models.ChatLiveAssistant,
     models.ChatEmbedGrant,
+    models.ProjectGuestChat,
     models.AgentLifecycleEvent,
     models.ChatRunUpdate,
     models.ChatRun,
@@ -159,6 +171,8 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
     (models.AgentCoordinationMessage.from_chat_id.in_(chat_ids))
     | (models.AgentCoordinationMessage.to_chat_id.in_(chat_ids))
   ).delete(synchronize_session=False)
+  from app.agent_coordination import delete_unreferenced_bodies
+  delete_unreferenced_bodies(db)
   db.query(models.ProjectAgentMessage).filter(
     (models.ProjectAgentMessage.from_chat_id.in_(chat_ids))
     | (models.ProjectAgentMessage.to_chat_id.in_(chat_ids))

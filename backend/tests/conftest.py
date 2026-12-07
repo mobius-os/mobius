@@ -43,6 +43,8 @@ os.environ["MOEBIUS_SKIP_BOOTSTRAP"] = "1"
 # A test started in a managed container must neither adopt its live account
 # nor call its root-owned broker. Managed-login tests opt in with local fakes.
 os.environ["MOBIUS_SSO_ISSUER"] = ""
+# A server on a developer's staging side exports this to its children.
+os.environ["MOBIUS_IDENTITY_ISSUER"] = ""
 os.environ["MOBIUS_SSO_INSTANCE_ID"] = ""
 os.environ["MOBIUS_IDENTITY_BROKER_SOCKET"] = f"{_tmp}/no-identity-broker.sock"
 # Restart admission asks the image's baked checkout for its package verdict;
@@ -161,6 +163,36 @@ def real_end_orphaned_hosts(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def idle_storage_guard(monkeypatch):
+  """Keep the app lifespan's storage guard from acting on the real machine.
+
+  A real guard would allocate a 256 MiB recovery reserve in each test's data
+  directory and, on a low volume, stop agent commands outside the test. The
+  supervisor still owns a live task, so readiness is unchanged; the guard's
+  own tests drive ``tick`` directly.
+  """
+  import asyncio
+  from app import storage_guard
+
+  async def idle(self):
+    await asyncio.Event().wait()
+
+  monkeypatch.setattr(storage_guard.StorageGuard, "run", idle)
+
+
+@pytest.fixture
+def allow_local_test_remotes(monkeypatch):
+  """For tests that stand in for GitHub with local bare repositories.
+
+  Production contribution Git allows only https. Only the test modules that
+  need local remotes opt in, so the rest of the suite would catch production
+  code that relied on local transport.
+  """
+  from app import github_contribution_git
+  monkeypatch.setattr(github_contribution_git, "_ALLOWED_PROTOCOLS", "https:file")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_git_env(monkeypatch, tmp_path, tmp_path_factory):
   """Keep the per-app-git tests' `git` subprocesses hermetic.
 
@@ -229,6 +261,10 @@ _ALL_UNCONVERTED_PAUSED = [False]
 def pytest_configure(config):
   config.addinivalue_line(
     "markers", "converted_chats: keep chats converted in all-unconverted mode",
+  )
+  config.addinivalue_line(
+    "markers",
+    "real_in_process_restart: run the real restart_this_worker (its signals stubbed)",
   )
 
 
@@ -365,7 +401,7 @@ def fresh_db():
   restart_util_mod._RESTART_ADMITTED = False
   chat_mod._clear_after_terminal_generation.clear()
   chat_mod._clear_after_terminal_status.clear()
-  chat_mod._restart_draining_chats.clear()
+  chat_mod._park_handoffs.clear()
   chat_mod._next_limit_auto_resume_at = 0.0
   bc_mod._broadcasts.clear() if hasattr(bc_mod, "_broadcasts") else None
   # Activity log: clear the per-process debounce cache and delete any
@@ -433,7 +469,7 @@ def fresh_db():
   # Content-addressed app bundles no longer overwrite app-<id>.js between
   # tests. Clear compiled too, otherwise the per-test id reset leaves the next
   # test seeing an earlier test's immutable artifact for the same numeric id.
-  for _sub in ("apps", "app-secrets", "app-runtime", "app-envs", "shared", "compiled", "cli-auth"):
+  for _sub in ("apps", "app-schedules", "app-secrets", "app-runtime", "app-envs", "shared", "compiled", "cli-auth"):
     _shutil.rmtree(_os.path.join(_data_dir, _sub), ignore_errors=True)
   # The shared Möbius provider holds broker identity/balance reads briefly;
   # one test's linked account must not answer the next test's auth check.
@@ -554,6 +590,38 @@ def healthy_data_disk(monkeypatch):
                       lambda _dir=None, **_kw: {"pressure": {"disk": {"state": "normal"}}})
 
 
+@pytest.fixture(autouse=True)
+def no_real_in_process_restart(request, monkeypatch):
+  """A test never restarts its own process.
+
+  A real in-process restart arms a SIGKILL backstop for this pid; in a test it
+  kills the worker tens of seconds later, failing whichever unrelated test is
+  running then. A test that means to dispatch a restart replaces
+  ``restart_util.restart_this_worker`` itself (which overrides this guard);
+  test_restart_util.py and tests marked ``real_in_process_restart`` exercise
+  the real one with its signals stubbed. Any other dispatch fails the test
+  that made it.
+  """
+  if (request.node.path.name == "test_restart_util.py"
+      or request.node.get_closest_marker("real_in_process_restart")):
+    yield
+    return
+  from app import restart_util
+
+  dispatched = []
+
+  async def refuse(*_args, **_kwargs):
+    dispatched.append(True)
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", refuse)
+  yield
+  if dispatched and restart_util.restart_this_worker is refuse:
+    pytest.fail(
+      "this test dispatched a real in-process restart; replace "
+      "app.restart_util.restart_this_worker in the test"
+    )
+
+
 # ── Parallel shards ──────────────────────────────────────────────────────
 # MOBIUS_TEST_SHARD=k/n runs one of n slices of the suite; CI runs the slices
 # as parallel jobs and combines their coverage. Whole files are assigned,
@@ -617,3 +685,25 @@ def pytest_sessionfinish(session):
     return
   record = {path: round(seconds, 1) for path, seconds in sorted(_recorded_weights.items())}
   _SHARD_WEIGHTS.write_text(_json.dumps(record, indent=2) + "\n")
+
+
+@pytest.fixture(autouse=True)
+def service_catalogue_snapshot(monkeypatch):
+  """Tests start with known service metadata, never a real broker request.
+
+  Discovery tests instantiate a fresh provider to exercise cold/offline paths.
+  The fixture replaces the removed production static catalogue, not discovery.
+  """
+  import json
+  from app import providers
+  from app.mobius_catalogue import parse_catalogue
+  provider = providers.MobiusProvider()
+  declaration = parse_catalogue(json.loads(
+    (Path(__file__).parent / "fixtures" / "mobius_catalogue.json").read_text()
+  ))
+  monkeypatch.setitem(providers.PROVIDERS, "mobius", provider)
+  monkeypatch.setitem(providers.DEFAULT_MODELS, "mobius", declaration["default_model"])
+  monkeypatch.setitem(providers.DEFAULT_BACKGROUND_MODELS, "mobius", declaration["default_model"])
+  provider._publish_catalogue(declaration)
+  yield
+  providers._model_registry_cache.pop("mobius", None)

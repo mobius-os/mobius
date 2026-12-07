@@ -1,3 +1,11 @@
+import { cacheOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from './ownerProjectionEnvelope.js'
+
+/** A return-to-latest fetch may finish after a newer stream/runtime projection.
+ * Publish its transcript window while retaining the newest complete owner
+ * envelope, then hand the accepted cache value to the mounted view. */
+export function acceptReturnToLatestDetail(queryClient, key, latest) {
+  return queryClient.setQueryData(key, existing => retainNewerOwnerEnvelope(existing, latest)) ?? latest
+}
 // Canonical cache projection for GET /api/chats/{id}: the shape ChatView mounts
 // from on activation, kept as one cache convention rather than a second,
 // parallel one.
@@ -178,7 +186,7 @@ export function chatDetailCacheValue(data = {}) {
   const total = Number.isInteger(data.total) && data.total >= 0
     ? data.total
     : null
-  return {
+  return cacheOwnerEnvelope({
     // Reject persisted legacy/poisoned cache shapes on first paint. This marker
     // is minted only by a canonical window that reaches the current tail and
     // survives later local/stream updates through existing spread paths.
@@ -189,7 +197,6 @@ export function chatDetailCacheValue(data = {}) {
       ? data.lifecycle_projection_key : null,
     activeAssistantMessageId: data.active_assistant_message_id || null,
     recoveryRunId: data.recovery_run_id || null,
-    continuationWait: data.continuation_wait || null,
     handoff: data.handoff || null,
     runId: data.run_id || null,
     runStatus: data.run_status || null,
@@ -204,7 +211,13 @@ export function chatDetailCacheValue(data = {}) {
     pending_messages: Array.isArray(data.pending_messages)
       ? data.pending_messages
       : [],
+    pending_revision: Number.isSafeInteger(data.pending_revision)
+      ? data.pending_revision
+      : 0,
     pending_question_id: data.pending_question_id || null,
+    // Legacy fixtures without a version still carry the list; production
+    // projections include the complete envelope below.
+    owner_requests: Array.isArray(data.owner_requests) ? data.owner_requests : [],
     waits: Array.isArray(data.waits) ? data.waits : [],
     background_helpers: data.background_helpers
       && typeof data.background_helpers === 'object'
@@ -225,8 +238,10 @@ export function chatDetailCacheValue(data = {}) {
       // {chat_id, title, through_count, available} for a branch: where its
       // copied history ends and which chat it came from (BranchOrigin).
       branch_origin: data.branch_origin || null,
+      helper_delegation_id: data.helper_delegation_id || null,
+      helper_parent_chat_id: data.helper_parent_chat_id || null,
     },
-  }
+  }, ownerEnvelope(data))
 }
 
 /** A bounded historical reveal is not the conversation tail. */

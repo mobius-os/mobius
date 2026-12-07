@@ -10,14 +10,26 @@ review-verdict reset already cover. The reviewed description refers to each
 image as ``(screenshot:NAME)``.
 
 Send uploads the exact approved bytes before anything else becomes public,
-proves each anonymous raw URL serves those bytes, and only then replaces each
-reference with its commit-pinned URL. A failed upload or proof stops Send
-before the branch is pushed.
+and only then replaces each reference with its commit-pinned URL. A failed
+upload stops Send before the branch is pushed.
+
+A public repository's images are linked by their anonymous raw URLs, proved
+with an anonymous read. GitHub shows a private repository's images only to
+viewers who can read that repository
+(https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#images),
+so a private repository hosts a PR's images only when it is the PR's base
+repository, whose readers are the PR's readers. They are linked as
+``github.com/<repo>/blob/<commit>/<path>?raw=true``. A private fork cannot
+host them: it inherits only team access, so the PR's other readers would see
+broken images
+(https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/about-permissions-and-visibility-of-forks).
+The caller refuses that case before any write.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -32,7 +44,7 @@ import httpx
 
 from app.config import get_settings
 from app.contribution_errors import ContributionSubmitError
-from app.github_contribution_git import _git, _git_env, _run_cmd
+from app.github_contribution_git import _gh, _git, _git_env, _run_cmd, _server_scratch
 from app.manifest_identity import RAW_GITHUB_HOST
 from app.storage_io import atomic_write
 
@@ -67,6 +79,8 @@ _PROOF_ATTEMPTS = 6
 _PROOF_BACKOFF_SECONDS = 1.0
 
 PublicReader = Callable[[str], "bytes | None"]
+# (repository, commit) -> each file's Git blob id GitHub reports there, or None.
+TreeReader = Callable[[str, str], "dict[str, str] | None"]
 
 
 def blob_dir(record_path: Path) -> Path:
@@ -288,11 +302,22 @@ def raw_url(assets_repo: str, commit: str, branch: str, name: str) -> str:
   return f"https://{RAW_GITHUB_HOST}/{assets_repo}/{commit}/{path}"
 
 
+def blob_url(assets_repo: str, commit: str, branch: str, name: str) -> str:
+  """The link GitHub documents for an image in a private repository: shown
+  to everyone who can read that repository. One character shorter than
+  ``raw_url``, so a body bounded with raw links fits with these too."""
+  path = quote(_asset_path(branch, name), safe="/")
+  return f"https://github.com/{assets_repo}/blob/{commit}/{path}?raw=true"
+
+
 def resolve_body(
   body: str, entries: list[dict], *, assets_repo: str, commit: str, branch: str,
+  private: bool = False,
 ) -> str:
-  """The reviewed description with each reference pinned to its upload."""
+  """The reviewed description with each reference pinned to its upload:
+  its public raw URL, or for a private hosting repository its blob link."""
   names = {entry["name"] for entry in entries}
+  url = blob_url if private else raw_url
 
   def pin(match: re.Match) -> str:
     name = match.group(1)
@@ -302,7 +327,7 @@ def resolve_body(
         "Nothing was sent.",
         code="screenshot_changed",
       )
-    return f"]({raw_url(assets_repo, commit, branch, name)})"
+    return f"]({url(assets_repo, commit, branch, name)})"
 
   return _outside_code(body, lambda text: _REFERENCE.sub(pin, text))
 
@@ -321,6 +346,35 @@ def _read_public(url: str) -> bytes | None:
   return response.content if response.status_code == 200 else None
 
 
+def git_blob_id(data: bytes) -> str:
+  """The id Git (and GitHub's tree API) gives a file with these bytes."""
+  return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _read_tree(assets_repo: str, commit: str) -> dict[str, str] | None:
+  """Each file's blob id at ``commit``, read with the owner's own access in
+  one call with no file-size limit; None when unreadable. A tree too large
+  for one read comes back truncated, so a missing path only refuses reuse."""
+  try:
+    found = _gh(
+      Path(tempfile.gettempdir()),
+      "api", f"repos/{assets_repo}/git/trees/{commit}?recursive=1", check=False,
+    )
+  except (subprocess.TimeoutExpired, OSError):
+    return None
+  try:
+    tree = json.loads(found.stdout or "").get("tree") if found.returncode == 0 else None
+  except (ValueError, AttributeError):
+    return None
+  if not isinstance(tree, list):
+    return None
+  return {
+    item["path"]: item["sha"] for item in tree
+    if isinstance(item, dict) and item.get("type") == "blob"
+    and isinstance(item.get("path"), str) and isinstance(item.get("sha"), str)
+  }
+
+
 def publish(
   record_path: Path,
   entries: list[dict],
@@ -330,28 +384,36 @@ def publish(
   author: tuple[str, str],
   reuse_commit: str | None = None,
   remote_url: str | None = None,
+  private: bool = False,
   read_public: PublicReader = _read_public,
+  read_tree: TreeReader = _read_tree,
 ) -> str:
   """Upload the approved images to ``assets_repo`` and return the commit
-  whose raw URLs serve them.
+  that holds them, proved for a public repository by its anonymous raw URLs.
 
-  ``reuse_commit`` is the commit an earlier attempt for this record already
-  proved; it is used again when it still serves the same bytes, so a retried
-  Send links the same URLs. Otherwise the images are added on top of the
-  current ``ASSETS_BRANCH`` tip (a commit is made only when a file is new or
+  ``reuse_commit`` is the commit an earlier attempt for this record recorded;
+  it is used again when it still holds the same bytes, so a retried Send
+  links the same URLs. Otherwise the images are added on top of the current
+  ``ASSETS_BRANCH`` tip (a commit is made only when a file is new or
   different) and pushed behind that tip.
   """
   payloads = [(entry, approved_bytes(record_path, entry)) for entry in entries]
   # The reused commit comes from the app-writable record: only a bare commit
   # id may reach a public link.
   reuse_commit = reuse_commit if _COMMIT.fullmatch(str(reuse_commit or "")) else None
+  if reuse_commit and (
+    _tree_holds(read_tree(assets_repo, reuse_commit), branch, payloads) if private
+    else _served(read_public, assets_repo, reuse_commit, branch, payloads, attempts=1)
+  ):
+    return reuse_commit
   try:
-    with tempfile.TemporaryDirectory() as scratch:
-      return _publish(
-        Path(scratch), payloads, assets_repo=assets_repo, branch=branch,
-        author=author, reuse_commit=reuse_commit,
-        remote=remote_url or f"https://github.com/{assets_repo}.git",
-        read_public=read_public,
+    # A throwaway repository, so the review checkout never collects the
+    # branch's history or other PRs' images.
+    # It is server-owned, so its network Git runs in place.
+    with tempfile.TemporaryDirectory() as scratch, _server_scratch() as repo:
+      commit = _publish_from(
+        repo, Path(scratch), payloads, assets_repo=assets_repo, branch=branch,
+        author=author, remote=remote_url or f"https://github.com/{assets_repo}.git",
       )
   except (subprocess.TimeoutExpired, OSError) as exc:
     raise ContributionSubmitError(
@@ -359,25 +421,26 @@ def publish(
       "start. Nothing else was sent; try Send again.",
       code="screenshot_upload_failed",
     ) from exc
+  # The commit holds the blob ids Git computed here, pinned by the push (or
+  # read from the tip that already held them), so reading them back proves
+  # nothing. A public repository must also serve them anonymously.
+  if not private and not _served(
+    read_public, assets_repo, commit, branch, payloads, attempts=_PROOF_ATTEMPTS,
+  ):
+    raise ContributionSubmitError(
+      f"The screenshots were uploaded to {assets_repo}, but GitHub does not "
+      "serve them publicly. If the repository was just made private, try Send "
+      "again; otherwise ask the agent to prepare this PR without them. The "
+      "code was not sent.",
+      code="screenshot_not_public",
+    )
+  return commit
 
 
-def _publish(
-  scratch: Path,
-  payloads: list[tuple[dict, bytes]],
-  *,
-  assets_repo: str,
-  branch: str,
-  author: tuple[str, str],
-  reuse_commit: str | None,
-  remote: str,
-  read_public: PublicReader,
+def _publish_from(
+  repo: Path, scratch: Path, payloads: list[tuple[dict, bytes]], *,
+  assets_repo: str, branch: str, author: tuple[str, str], remote: str,
 ) -> str:
-  if reuse_commit and _serves(assets_repo, reuse_commit, branch, payloads, read_public, attempts=1):
-    return reuse_commit
-  # A throwaway repository, so the review checkout never collects the
-  # branch's history or other PRs' images.
-  repo = scratch / "assets.git"
-  _run_cmd(["git", "init", "-q", "--bare", str(repo)], cwd=scratch)
   for _ in range(2):
     tip = _remote_tip(repo, remote, assets_repo)
     commit = _assets_commit(
@@ -385,36 +448,24 @@ def _publish(
       assets_repo=assets_repo, branch=branch, author=author,
     )
     if commit == tip:
-      break
-    pushed = _git(
-      repo, "push", f"--force-with-lease=refs/heads/{ASSETS_BRANCH}:{tip or ''}",
-      remote, f"{commit}:refs/heads/{ASSETS_BRANCH}", check=False,
-    )
+      return commit
+    ref = f"refs/heads/{ASSETS_BRANCH}"
+    pushed = _git(repo, "push", f"--force-with-lease={ref}:{tip or ''}", remote,
+                  f"{commit}:{ref}", check=False)
     if pushed.returncode == 0:
-      break
+      return commit
     # Another Send moved the branch between our read and push: rebuild on it.
-  else:
-    raise ContributionSubmitError(
-      f"Could not upload the screenshots to {assets_repo}. Nothing else was "
-      "sent; try Send again.",
-      code="screenshot_upload_failed",
-      detail=(pushed.stderr or pushed.stdout or "").strip()[:400],
-    )
-  if not _serves(assets_repo, commit, branch, payloads, read_public):
-    raise ContributionSubmitError(
-      f"The screenshots were uploaded to {assets_repo}, but GitHub does not "
-      "serve them publicly, which happens when the repository is private. "
-      "Screenshots can only be linked from a public repository: ask the agent "
-      "to prepare this PR without them. The code was not sent.",
-      code="screenshot_not_public",
-    )
-  return commit
+  raise ContributionSubmitError(
+    f"Could not upload the screenshots to {assets_repo}. Nothing else was "
+    "sent; try Send again.",
+    code="screenshot_upload_failed",
+    detail=(pushed.stderr or pushed.stdout or "").strip()[:400],
+  )
 
 
-def _serves(
-  assets_repo: str, commit: str, branch: str,
-  payloads: list[tuple[dict, bytes]], read_public: PublicReader, *,
-  attempts: int = _PROOF_ATTEMPTS,
+def _served(
+  read_public: PublicReader, assets_repo: str, commit: str, branch: str,
+  payloads: list[tuple[dict, bytes]], *, attempts: int,
 ) -> bool:
   for entry, data in payloads:
     url = raw_url(assets_repo, commit, branch, entry["name"])
@@ -426,6 +477,15 @@ def _serves(
     else:
       return False
   return True
+
+
+def _tree_holds(held: dict[str, str] | None, branch: str,
+                payloads: list[tuple[dict, bytes]]) -> bool:
+  # Git names a file by its content, so a matching blob id is these bytes.
+  return held is not None and all(
+    held.get(_asset_path(branch, entry["name"])) == git_blob_id(data)
+    for entry, data in payloads
+  )
 
 
 def _remote_tip(repo: Path, remote: str, assets_repo: str) -> str | None:

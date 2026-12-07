@@ -42,6 +42,7 @@ from app.chat_writer import (
   ParkRun,
   PostponeResourcePark,
   PrepareAutoResume,
+  PrepareRestartIntents,
   PromotePending,
   ResolvePark,
   StartTurn,
@@ -226,6 +227,16 @@ def test_park_fields_text_dated_clock_without_year_rolls_forward():
   assert timing.check_at == datetime(2031, 3, 7, 9, 15)
 
 
+@pytest.mark.parametrize("text", [
+  "You've hit your 5-hour limit · resets 2:30pm (UTC)",
+  "You've hit your Opus limit · resets 3pm",
+  "You've hit your limit · resets 5pm",
+])
+def test_park_fields_label_every_hit_your_limit_wording_a_usage_limit(text):
+  # Only a usage-limit park can be retried after a manual reset.
+  assert chat_mod._limit_park_fields({}, text, now=NOW).reason == "usage_limit"
+
+
 def test_park_fields_text_relative_duration():
   timing = chat_mod._limit_park_fields(
     {}, "Server is temporarily limiting requests. Try again in 30 minutes.",
@@ -339,6 +350,13 @@ def test_park_exit_publishes_enriched_event_and_kwargs():
   # Explicit-UTC ISO so the client's Date() renders the right local time.
   assert event["pause"]["resets_at"].endswith("+00:00")
   assert event["pause"]["kind"] == kwargs["park_reason"]
+
+
+def test_park_exit_saves_a_five_hour_limit_as_a_usage_limit_park():
+  sink = _Sink()
+  text = "You've hit your 5-hour limit · resets 2:30pm (UTC)"
+  kwargs = chat_mod._park_exit(sink, {"api_error_status": 429}, text)
+  assert kwargs["park_reason"] == "usage_limit"
 
 
 def test_park_exit_non_limit_error_stays_plain():
@@ -855,6 +873,52 @@ def test_an_empty_send_waits_behind_a_future_limit_park_like_a_message(
   assert [(row["cid"], row.get("held")) for row in _chat_row(cid)["pending"]] == [
     ("held-owner", None),
   ]
+
+
+def test_an_embedded_owners_empty_send_waits_and_keeps_the_park_resuming(
+  db, monkeypatch,
+):
+  """An embedded chat's principal carries its app's id. Its empty Send only
+  releases the owner's own held rows, which carry no app stamp, so it waits
+  for the park and the park still resumes by itself afterwards."""
+  from app.chat import _future_auto_resuming_limit_park_for_chat
+  from app.deps import Principal
+  from app.routes import chats_stream
+  cid = "park-embedded-owner-empty"
+  _seed_chat(cid, auto_resume=True)
+  with SessionLocal() as setup_db:
+    chat = setup_db.get(models.Chat, cid)
+    chat.agent_settings_json = {"model": "claude-opus-4-8"}
+    chat.pending_messages = [{
+      "role": "user", "content": "held", "cid": "held-owner", "ts": 1, "held": True,
+      "_owner_input_at": "2026-11-06T10:00:00+00:00",
+    }]
+    setup_db.commit()
+  _seed_run(
+    cid, "rt-park-embedded-empty", status="parked",
+    parked_until=datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1),
+    park_reason="usage_limit",
+  )
+  scheduled = []
+  monkeypatch.setattr(
+    "app.routes.chats_stream._schedule_continuation",
+    lambda **kwargs: scheduled.append(kwargs),
+  )
+  owner = db.query(models.Owner).first()
+  embedded = Principal(
+    owner=owner, app_id=42, scope="chat_embed", chat_id=cid,
+    embed_instance_id="frame", operations=("chat:send",),
+  )
+
+  response = asyncio.run(chats_stream._send_queue(cid, db, embedded, False))
+
+  assert response.status_code == 202
+  assert scheduled == []
+  assert _run_row("rt-park-embedded-empty")["status"] == "parked"
+  db.expire_all()
+  assert _future_auto_resuming_limit_park_for_chat(db, cid) is not None, (
+    "the released rows must not switch off the park's automatic resume"
+  )
 
 
 def test_owner_message_also_waits_behind_a_transient_rate_limit(
@@ -1810,11 +1874,10 @@ def test_restart_park_auto_continues_with_product_marker(
     chat_mod.discard_starting(cid)
 
 
-def test_restart_parks_wait_until_late_platform_edits_are_back(
+def test_restart_parks_resume_while_late_platform_edits_are_pending(
   owner_token, monkeypatch,
 ):
-  # After a platform update swap, chats resume only once edits made on the
-  # previous source are merged back; then the next sweep resumes them.
+  # Update merge-back does not bypass the restart nonce, but does not hold it.
   del owner_token
   monkeypatch.setattr(
     "app.push.notify_owner_async", _async_notify(lambda *args, **kwargs: "notif-id"),
@@ -1829,19 +1892,53 @@ def test_restart_parks_wait_until_late_platform_edits_are_back(
   nonce = "restart-nonce-held"
   monkeypatch.setattr("app.restart_ledger.authorized_restart_nonce", lambda: nonce)
   _due_park(cid, token, auto_restart=True, park_reason="restart", restart_nonce=nonce)
-  pending = {"late": True}
-  monkeypatch.setattr(
-    "app.platform_update.late_edits_pending", lambda: pending["late"],
-  )
+  monkeypatch.setattr("app.platform_update.late_edits_pending", lambda: True)
 
   try:
-    assert _run_sweep() == []
-    assert scheduled == []
-    pending["late"] = False
     assert _run_sweep() == [cid]
     assert len(scheduled) == 1
   finally:
     chat_mod.discard_starting(cid)
+
+
+@pytest.mark.parametrize("park_status", ["parked", "resume_pending"])
+def test_second_planned_restart_carries_acknowledged_park_without_live_runner(
+  owner_token, monkeypatch, park_status,
+):
+  del owner_token
+  cid, token = "restart-chain", "rt-restart-chain"
+  _due_park(cid, token, park_reason="restart", restart_nonce="boot-one")
+  with SessionLocal() as db:
+    db.get(models.ChatRun, token).status = park_status
+    db.commit()
+  monkeypatch.setattr("app.restart_ledger.authorized_restart_nonce", lambda: "boot-one")
+  accepted = asyncio.run(chat_mod.prepare_restart_intents("boot-two"))
+  assert accepted == [{"chat_id": cid, "run_token": token}]
+  assert _run_row(token)["restart_nonce"] == "boot-two"
+  assert _run_row(token)["status"] == park_status
+  assert asyncio.run(chat_mod.prepare_restart_intents("boot-two")) == accepted
+
+
+@pytest.mark.parametrize("case", [
+  "missing_ack", "wrong_nonce", "missing_nonce", "limit", "deleted", "superseded", "terminal",
+])
+def test_second_restart_never_adopts_unauthorized_or_superseded_park(case):
+  cid, token = "carry-reject", "rt-carry-reject"
+  old_nonce = None if case == "missing_nonce" else "wrong" if case == "wrong_nonce" else "boot-one"
+  _due_park(cid, token, park_reason="usage_limit" if case == "limit" else "restart",
+            restart_nonce=old_nonce, deleted=case == "deleted")
+  if case == "superseded":
+    _seed_run(cid, "fresh-carry-run", status="completed", started_offset=1)
+  if case == "terminal":
+    with SessionLocal() as db:
+      db.get(models.ChatRun, token).status = "interrupted"
+      db.commit()
+  before = _run_row(token)
+  accepted = get_writer().submit(PrepareRestartIntents(
+    restart_nonce="boot-two", previous_restart_nonce="" if case == "missing_ack" else "boot-one",
+  )).result(timeout=5)
+  assert accepted == []
+  assert _run_row(token) == before
 
 
 def test_restart_preserves_a_hidden_owner_group_without_queueing_continue(
@@ -2755,7 +2852,7 @@ def test_auto_resume_spawn_failure_reattaches_deterministic_successor_once(
     chat_mod.discard_starting(cid)
 
 
-@pytest.mark.parametrize("park_reason", ["storage", "memory"])
+@pytest.mark.parametrize("park_reason", ["storage", "memory", "processes"])
 def test_app_resource_spawn_failure_reattaches_with_original_attribution(
   owner_token, monkeypatch, park_reason,
 ):
@@ -3283,6 +3380,56 @@ def test_park_exit_uses_runner_correlated_oom_evidence_for_memory_recovery():
   }
 
 
+@pytest.mark.parametrize("runner_result, message", [
+  (None, "can't start new thread"),
+  ({"error": "spawn EAGAIN"}, "spawn EAGAIN"),
+])
+def test_turn_that_failed_while_the_task_cap_refused_forks_waits_for_processes(
+  monkeypatch, runner_result, message,
+):
+  """A turn the cap stopped mid-run resumes once processes free up."""
+  monkeypatch.setattr("app.memory_observability.cgroup_process_cap_hits", lambda: 7)
+  sink = _Sink()
+  kwargs = chat_mod._park_exit(
+    sink, runner_result, message, process_cap_hits_before=5,
+  )
+  assert kwargs["parked"] is True
+  assert kwargs["park_reason"] == "processes"
+  assert kwargs["parked_until"] - datetime.now(UTC).replace(tzinfo=None) <= (
+    chat_mod._PARK_MIN_DELAY
+  )
+  event = sink.events[-1]
+  assert event["pause"]["kind"] == "processes"
+  assert event["message"] == chat_mod.PROCESS_CAP_MESSAGE
+
+
+@pytest.mark.parametrize("before, after, result, message", [
+  (7, 7, None, "can't start new thread"),
+  (None, 7, None, "can't start new thread"),
+  (5, None, None, "can't start new thread"),
+  (5, 7, {}, None),
+])
+def test_process_cap_park_needs_a_failure_and_a_counter_rise_during_this_turn(
+  monkeypatch, before, after, result, message,
+):
+  monkeypatch.setattr("app.memory_observability.cgroup_process_cap_hits", lambda: after)
+  sink = _Sink()
+  kwargs = chat_mod._park_exit(sink, result, message, process_cap_hits_before=before)
+  assert kwargs == {"parked": False}
+  assert all("pause" not in event for event in sink.events)
+
+
+def test_provider_limit_keeps_its_own_park_while_the_task_cap_refused_forks(monkeypatch):
+  monkeypatch.setattr("app.memory_observability.cgroup_process_cap_hits", lambda: 9)
+  sink = _Sink()
+  kwargs = chat_mod._park_exit(
+    sink, {"api_error_status": 429}, "You've hit your usage limit",
+    process_cap_hits_before=1,
+  )
+  assert kwargs["parked"] is True
+  assert kwargs["park_reason"] != "processes"
+
+
 @pytest.mark.parametrize("message", [
   '{"error":"request body is too large"}',
   "Invalid authentication credentials",
@@ -3481,16 +3628,10 @@ def test_model_capacity_sweep_continues_and_preserves_retry_lineage(
   _due_park(
     cid, root_token, auto_resume=False, park_reason="model_capacity",
   )
-  held = {"value": True}
-  monkeypatch.setattr("app.platform_update.late_edits_pending", lambda: held["value"])
+  monkeypatch.setattr("app.platform_update.late_edits_pending", lambda: True)
 
   try:
-    # The saved retry deadline does not bypass update recovery. Waiting must
-    # neither launch nor spend an attempt; loading the restored work releases it.
-    assert _run_sweep() == []
-    assert scheduled == []
-    assert _run_row(root_token)["status"] == "parked"
-    held["value"] = False
+    # Late edits do not spend an attempt or hold the saved retry deadline.
     assert _run_sweep() == [cid]
     assert len(scheduled) == 1
     resumed_token = scheduled[0]["run_token"]
@@ -3704,7 +3845,7 @@ async def test_setup_failure_is_saved_as_a_resumable_error_in_the_transcript(
   _seed_chat(cid)
   _seed_run(cid, "rt-setup-failure")
 
-  async def admitted(_data_dir):
+  async def admitted(_data_dir, **_kwargs):
     pass
 
   setup_started = False
@@ -3733,7 +3874,7 @@ async def test_setup_failure_is_saved_as_a_resumable_error_in_the_transcript(
   assert error["resumable"] is True
 
 
-@pytest.mark.parametrize("park_reason", ["storage", "memory"])
+@pytest.mark.parametrize("park_reason", ["storage", "memory", "processes"])
 def test_still_short_resource_park_waits_without_a_new_turn_or_card(
   owner_token, monkeypatch, park_reason,
 ):

@@ -1,6 +1,6 @@
 import { questionAnswerPatch } from './questionSubmission.js'
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { getAuthHeaders, getToken, BASE } from '../../api/client.js'
+import { getAuthHeaders, getToken, BASE, chatPath } from '../../api/client.js'
 import {
   isChatStreamSystemEvent,
   shouldForwardChatStreamSystemEvent,
@@ -209,12 +209,15 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   Fired when the backend is about to promote queued follow-ups; `ts`
  *   identifies the first pending entry in the promoted group and `message`
  *   is the backend-authoritative combined user message when available.
- * @param {(info: {ts: number|null, content: string}) => void} [callbacks.onSteeredIntoTurn]
+ * @param {(info: {ts: number|null, content: string, pendingRevision?: number}) => void} [callbacks.onSteeredIntoTurn]
  *   Fired when the steer's transcript split has COMMITTED. The caller seals the
  *   live stream into its own message, drops the queued-tray entry, and renders
  *   the steered message inline.
  * @param {(questionId: string|null) => void} [callbacks.onLiveQuestion]
  *   Fired when the stream shows the currently-live AskUserQuestion card.
+ * @param {(requests: Array<object>) => void} [callbacks.onOwnerRequests]
+ *   Fired with the chat's whole current `owner_requests` projection
+ *   (`owner_requests_changed`), once the reply text above it has revealed.
  * @param {(questionKey: string) => void} [callbacks.onQuestionResponseStart]
  *   Fired in the same React commit as the first renderable assistant activity
  *   after an answer. The answer patch itself is not response activity.
@@ -265,8 +268,10 @@ export default function useStreamConnection(chatId, {
   onSteeredIntoTurn,
   onSteerDeliveryFailed,
   onLiveQuestion,
+  onOwnerRequests,
   onQuestionResponseStart,
   onContextUsage,
+  onOwnerSendAccepted,
 }) {
   // sessionStorage reads and JSON parsing are synchronous. Lazy initialization
   // keeps them off every frame-paced render while a reply is revealing.
@@ -758,10 +763,14 @@ export default function useStreamConnection(chatId, {
   onQueuedTurnStartingRef.current = onQueuedTurnStarting
   const onSteeredIntoTurnRef = useRef(onSteeredIntoTurn)
   onSteeredIntoTurnRef.current = onSteeredIntoTurn
+  const onOwnerSendAcceptedRef = useRef(onOwnerSendAccepted)
+  onOwnerSendAcceptedRef.current = onOwnerSendAccepted
   const onSteerDeliveryFailedRef = useRef(onSteerDeliveryFailed)
   onSteerDeliveryFailedRef.current = onSteerDeliveryFailed
   const onLiveQuestionRef = useRef(onLiveQuestion)
   onLiveQuestionRef.current = onLiveQuestion
+  const onOwnerRequestsRef = useRef(onOwnerRequests)
+  onOwnerRequestsRef.current = onOwnerRequests
   const onContextUsageRef = useRef(onContextUsage)
   onContextUsageRef.current = onContextUsage
   const queuedContinuationRef = useRef(false)
@@ -834,7 +843,7 @@ export default function useStreamConnection(chatId, {
 
     try {
       const res = await fetch(
-        `${BASE}/api/chats/${chatIdRef.current}/stream`,
+        `${BASE}/api${chatPath(chatIdRef.current)}/stream`,
         {
           headers: {
             ...getAuthHeaders(),
@@ -1278,6 +1287,7 @@ export default function useStreamConnection(chatId, {
               if (event.response_mode) incoming.response_mode = event.response_mode
               if (event.secure_input) incoming.secure_input = event.secure_input
               if (event.platform_action) incoming.platform_action = event.platform_action
+              if (event.key_request) incoming.key_request = event.key_request
               if (event.message) incoming.message = event.message
               if (event.question_id) incoming.question_id = event.question_id
               // Re-arm the replayed event with any answer the user already
@@ -1333,6 +1343,16 @@ export default function useStreamConnection(chatId, {
                   ? { ...item, secure_input: { ...item.secure_input, status } }
                   : item
             )))
+          } else if (event.type === 'owner_requests_changed') {
+            // The panel under the reply appears only once the text above it
+            // has finished revealing; later events wait behind it in order,
+            // as they do behind done.
+            if (!isCatchUp) {
+              await finishTextReveal()
+              if (!isCurrent()) return
+            }
+            onOwnerRequestsRef.current?.(Array.isArray(event.requests) ? event.requests : [],
+              Boolean(event.hidden), event.block_run_id ?? null, event.requests_version)
           } else if (event.type === 'answers_applied') {
             // The question was answered (by this tab, another tab, or the
             // in-process answer delivery). Patch the in-flight card to
@@ -1371,6 +1391,10 @@ export default function useStreamConnection(chatId, {
               message: event.message || null,
             })
           } else if (event.type === 'steered_into_turn') {
+            // The writer committed the selected durable rows and their model
+            // use together. HTTP steer acceptance alone can still fail at
+            // provider delivery, so refresh only at this exact cut.
+            onOwnerSendAcceptedRef.current?.()
             // THE CUT. The backend has committed the split — the pre-steer
             // assistant segment is sealed and the user message is in the
             // transcript — so the caller drops the queued-tray entry and
@@ -1438,6 +1462,7 @@ export default function useStreamConnection(chatId, {
                 items: Array.isArray(event.items)
                   ? event.items.filter(Boolean)
                   : [],
+                pendingRevision: event.pending_revision,
               })
               // The callback seals A1 synchronously. Re-base the hook onto the
               // server's A2 snapshot before any later deltas are reduced.
@@ -1494,7 +1519,9 @@ export default function useStreamConnection(chatId, {
             // synchronous, so the old rAF delay was unnecessary and created a
             // visible terminal flash: React could paint the stream shutdown
             // before ChatView copied streamItems into the final assistant row.
-            onStreamEndRef.current?.({ continues, promotedTs, promotedMessage })
+            // `run_ended_ts`: when the turn's run ended, for the promoted
+            // reply's footer (chat detail reads carry the same time).
+            onStreamEndRef.current?.({ continues, promotedTs, promotedMessage, runEndedTs: event.run_ended_ts })
             setIsStreaming(false)
             if (continues) {
               scheduleReconnect(() => connectRef.current?.(true), 150)
@@ -1639,6 +1666,29 @@ export default function useStreamConnection(chatId, {
     disconnect()
     connectRef.current?.(true)
   }, [disconnect])
+
+  // An accepted answer started a new turn: its stream starts from nothing.
+  const resetForStartedTurn = useCallback(() => {
+    wantsReconnectRef.current = true
+    justSentAtRef.current = Date.now()
+    clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+    lastGoodItemsRef.current = []
+    setStreamItems([])
+    setStreamAssistantMessageId(null)
+    textBufferRef.current = ''
+    textBufferItemIdRef.current = null
+    forceNewTextBlockRef.current = false
+    setIsStreaming(true)
+    setConnectionError(null)
+  }, [setStreamAssistantMessageId, setStreamItems])
+
+  // Owner answers sent through their own endpoint (OwnerRequestsPanel) that
+  // started a turn attach to it as a recovered card answer's send does.
+  const attachStartedTurn = useCallback(() => {
+    resetForStartedTurn()
+    disconnect()
+    connectRef.current?.(true)
+  }, [disconnect, resetForStartedTurn])
 
   const sendMessage = useCallback(async (
     text,
@@ -1863,6 +1913,11 @@ export default function useStreamConnection(chatId, {
       }
       const data = await res.json()
       responseData = data
+      if (!hidden && !forceSteer && !answers && !selected_options
+        && continuation !== 'manual' && continuation !== 'queue'
+        && (data.status === 'started' || data.started === true)) {
+        onOwnerSendAccepted?.()
+      }
       // Any parsed 2xx response is authoritative acceptance (including
       // duplicate/queued/answer-delivered). A lost response instead leaves the
       // record in place for the shell-wide reconnect drain.
@@ -1927,19 +1982,7 @@ export default function useStreamConnection(chatId, {
       // That is a NEW stream, unlike the in-process answer_delivered path
       // above, so initialize the same reconnect state a visible fresh send
       // would use.
-      if (isAnswerSubmission && data.status === 'started') {
-        wantsReconnectRef.current = true
-        justSentAtRef.current = Date.now()
-        clearStoredStreamSnapshot(activeStreamChatIdRef.current)
-        lastGoodItemsRef.current = []
-        setStreamItems([])
-        setStreamAssistantMessageId(null)
-        textBufferRef.current = ''
-        textBufferItemIdRef.current = null
-        forceNewTextBlockRef.current = false
-        setIsStreaming(true)
-        setConnectionError(null)
-      }
+      if (isAnswerSubmission && data.status === 'started') resetForStartedTurn()
       // Resume acknowledges an existing interrupted turn, not a new message.
       // Retain its visible answer until the successor catch-up can replace it.
       if (startsOnAcceptance && data.status === 'started') {
@@ -2025,6 +2068,8 @@ export default function useStreamConnection(chatId, {
   }, [
     clearQuestionResponseTracking,
     disconnect,
+    onOwnerSendAccepted,
+    resetForStartedTurn,
     setStreamAssistantMessageId,
     setStreamItems,
   ])
@@ -2189,6 +2234,7 @@ export default function useStreamConnection(chatId, {
     disconnect,
     clearStreamItems,
     patchQuestionAnswers,
+    attachStartedTurn,
     lastReadAtRef,
   }
 }

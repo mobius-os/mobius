@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState, memo } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, memo } from 'react'
 import DOMPurify from 'dompurify'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import InlineContent from './InlineContent.jsx'
 import { copyPlainText } from '../messageCopy.js'
 import { useMathHtml } from './math.js'
-import { highlightSync, highlightCode } from './highlight.js'
+import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight.js'
+import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
+import { followTableScrollbarPointer, tableScrollbarThumb } from './tableScrollbar.js'
 
 /**
  * Block-level markdown components.
@@ -39,29 +41,73 @@ export function Heading({ token, onInternalNav, mediaDimensions }) {
   )
 }
 
+// A block still being written changes on every streamed frame. It shows its
+// latest highlight, refreshed at most this often, followed by the text written
+// since as plain text; once its fence closes it is highlighted once more,
+// through the shared cache, exactly as a saved block renders.
+export const LIVE_HIGHLIGHT_INTERVAL_MS = 250
+
+/** A fenced block whose closing fence has not arrived: text still being
+ *  written. The closing rule is marked's: the opening fence, then any more
+ *  fence characters, then spaces. */
+export function fencedCodeIsOpen(token) {
+  if (token.codeBlockStyle === 'indented') return false
+  const raw = token.raw || ''
+  const fence = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1]
+  if (!fence) return false
+  let end = raw.length
+  while (end > 0 && raw[end - 1] === '\n') end -= 1
+  const lastBreak = raw.lastIndexOf('\n', end - 1)
+  if (lastBreak < 0) return true
+  return !new RegExp(`^ {0,3}${fence}[~\`]* *$`).test(raw.slice(lastBreak + 1, end))
+}
+
+/** The sanitised highlighted HTML a code block shows. A finished block reads
+ *  the shared cache during render; an open one is highlighted off the render
+ *  path at most every LIVE_HIGHLIGHT_INTERVAL_MS, and `rest` is the text
+ *  written after that highlight. Null until the highlighter has loaded. */
+function useCodeHtml(code, lang, open) {
+  const settled = open ? null : settledCodeHtml(code, lang)
+  const [latest, setLatest] = useState(null)
+  const lastLiveRunRef = useRef(-Infinity)
+  const pending = settled == null
+    && !(latest?.code === code && latest.lang === lang && latest.open === open)
+
+  useEffect(() => {
+    if (!pending) return undefined
+    let active = true
+    const delay = open
+      ? Math.max(0, lastLiveRunRef.current + LIVE_HIGHLIGHT_INTERVAL_MS - Date.now())
+      : 0
+    const timer = setTimeout(() => {
+      whenHighlighterReady().then(ready => {
+        if (!active || !ready) return
+        if (open) lastLiveRunRef.current = Date.now()
+        const html = open ? liveCodeHtml(code, lang) : settledCodeHtml(code, lang)
+        if (html != null) setLatest({ code, lang, open, html })
+      })
+    }, delay)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [pending, code, lang, open])
+
+  if (settled != null) return { html: settled, rest: null }
+  if (!latest || latest.lang !== lang) return null
+  if (!open) return latest.code === code ? { html: latest.html, rest: null } : null
+  return code.startsWith(latest.code) ? { html: latest.html, rest: code.slice(latest.code.length) } : null
+}
+
 export function CodeBlock({ token }) {
   const lang = token.lang || ''
   const code = token.text || ''
-
-  // Try synchronous highlight first (no reflow).
-  // The first code block falls back to plain text briefly while the lazy
-  // highlighter loads; later blocks usually highlight synchronously.
-  const syncHtml = highlightSync(code, lang)
-  const [asyncHtml, setAsyncHtml] = useState(null)
+  const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
 
   // Copy affordance: the raw token text goes to the clipboard (never the
   // highlighted HTML), with a brief check-icon acknowledgement.
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef(null)
-
-  useEffect(() => {
-    if (syncHtml) return  // already highlighted synchronously
-    let cancelled = false
-    highlightCode(code, lang).then(html => {
-      if (!cancelled && html) setAsyncHtml(html)
-    })
-    return () => { cancelled = true }
-  }, [code, lang, syncHtml])
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), [])
 
@@ -72,22 +118,24 @@ export function CodeBlock({ token }) {
     copyTimerRef.current = setTimeout(() => setCopied(false), 1600)
   }
 
-  const html = syncHtml || asyncHtml
+  const codeClass = `md-code language-${lang}`
+  let codeElement = <code className={codeClass}>{code}</code>
+  if (highlighted?.rest != null) {
+    codeElement = (
+      <code className={codeClass}>
+        <span dangerouslySetInnerHTML={{ __html: highlighted.html }} />
+        {highlighted.rest}
+      </code>
+    )
+  } else if (highlighted) {
+    codeElement = <code className={codeClass} dangerouslySetInnerHTML={{ __html: highlighted.html }} />
+  }
 
   return (
     <div className="md-code-wrap">
       <pre className="md-code-block">
         {lang && <span className="md-code-lang">{lang}</span>}
-        {html ? (
-          <code
-            className={`md-code language-${lang}`}
-            dangerouslySetInnerHTML={{
-              __html: DOMPurify.sanitize(html),
-            }}
-          />
-        ) : (
-          <code className={`md-code language-${lang}`}>{code}</code>
-        )}
+        {codeElement}
       </pre>
       <button
         type="button"
@@ -104,39 +152,99 @@ export function CodeBlock({ token }) {
   )
 }
 
+/** A table that cannot fit even with wrapped cells scrolls sideways behind a
+ * drawn bar. Native scrollbars cannot carry it: the shell hides them, and
+ * iOS WebKit never paints styled ones in a page (WebKit bug 198858). */
+function useTableScrollbar() {
+  const scrollRef = useRef(null)
+  const thumbRef = useRef(null)
+  const dragRef = useRef(null)
+  const [overflowing, setOverflowing] = useState(false)
+
+  const sync = () => {
+    const scroller = scrollRef.current
+    const thumb = thumbRef.current
+    if (!scroller || !thumb) return
+    const { widthPercent, offsetPercent } = tableScrollbarThumb(scroller)
+    thumb.style.width = `${widthPercent}%`
+    thumb.style.transform = `translateX(${offsetPercent}%)`
+  }
+
+  useEffect(() => {
+    const scroller = scrollRef.current
+    if (!scroller || typeof ResizeObserver === 'undefined') return undefined
+    const measure = () => {
+      setOverflowing(scroller.scrollWidth > scroller.clientWidth + 1)
+      sync()
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(scroller)
+    if (scroller.firstElementChild) observer.observe(scroller.firstElementChild)
+    measure()
+    return () => observer.disconnect()
+  }, [])
+
+  // Before paint, so a newly shown bar never flashes a full-width thumb.
+  useLayoutEffect(sync, [overflowing])
+  useEffect(() => () => dragRef.current?.abort(), [])
+
+  const onPointerDown = (event) => {
+    const scroller = scrollRef.current
+    const thumb = thumbRef.current
+    if (!scroller || !thumb || event.button !== 0) return
+    event.preventDefault()
+    dragRef.current?.abort()
+    dragRef.current = followTableScrollbarPointer(event, scroller, thumb)
+  }
+
+  return { scrollRef, thumbRef, overflowing, sync, onPointerDown }
+}
+
 export function Table({ token, onInternalNav, mediaDimensions }) {
+  const bar = useTableScrollbar()
   return (
-    <div className="md-table-wrap">
-      <table className="md-table">
-        <thead>
-          <tr>
-            {token.header.map((cell, i) => (
-              <th key={i} style={token.align?.[i] ? { textAlign: token.align[i] } : undefined}>
-                <InlineContent
-                  tokens={cell.tokens}
-                  onInternalNav={onInternalNav}
-                  mediaDimensions={mediaDimensions}
-                />
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {token.rows.map((row, i) => (
-            <tr key={i}>
-              {row.map((cell, j) => (
-                <td key={j} style={token.align?.[j] ? { textAlign: token.align[j] } : undefined}>
-                  <InlineContent
-                    tokens={cell.tokens}
-                    onInternalNav={onInternalNav}
-                    mediaDimensions={mediaDimensions}
-                  />
-                </td>
+    <div className="md-table-frame">
+      <div className="md-table-wrap" ref={bar.scrollRef} onScroll={bar.sync}>
+        <table className="md-table">
+          <thead>
+            <tr>
+              {token.header.map((cell, i) => (
+                <th key={i} style={token.align?.[i] ? { textAlign: token.align[i] } : undefined}>
+                  <div className="md-table-cell">
+                    <InlineContent
+                      tokens={cell.tokens}
+                      onInternalNav={onInternalNav}
+                      mediaDimensions={mediaDimensions}
+                    />
+                  </div>
+                </th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {token.rows.map((row, i) => (
+              <tr key={i}>
+                {row.map((cell, j) => (
+                  <td key={j} style={token.align?.[j] ? { textAlign: token.align[j] } : undefined}>
+                    <div className="md-table-cell">
+                      <InlineContent
+                        tokens={cell.tokens}
+                        onInternalNav={onInternalNav}
+                        mediaDimensions={mediaDimensions}
+                      />
+                    </div>
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {bar.overflowing && (
+        <div className="md-table-scrollbar" aria-hidden="true" onPointerDown={bar.onPointerDown}>
+          <div className="md-table-scrollbar__thumb" ref={bar.thumbRef} />
+        </div>
+      )}
     </div>
   )
 }
@@ -208,13 +316,20 @@ const KATEX_PURIFY_CONFIG = {
   FORCE_BODY: true,
 }
 
-export function MathBlock({ tex }) {
+// Sanitised display math by KaTeX output: remounting a saved answer, or the
+// renderer re-rendering around a streaming reply, reuses the clean HTML.
+const safeMathHtml = createRenderCache({ maxEntries: 256, maxChars: 1_000_000 })
+
+/** Display math. Memoised on its TeX, so a streaming reply's frames never
+ *  re-render (or re-sanitise) the formulas above its growing tail. */
+export const MathBlock = memo(function MathBlock({ tex }) {
   const html = useMathHtml(tex, true)
   if (html) {
-    return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html, KATEX_PURIFY_CONFIG) }} />
+    const clean = safeMathHtml.read(html, () => DOMPurify.sanitize(html, KATEX_PURIFY_CONFIG))
+    return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: clean }} />
   }
   return <div className="md-math-block">{tex}</div>
-}
+})
 
 export function HorizontalRule() {
   return <hr className="md-hr" />

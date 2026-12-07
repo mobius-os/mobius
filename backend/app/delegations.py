@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
@@ -25,7 +26,7 @@ from sqlalchemy.orm import Session, aliased, load_only
 
 from app import chat_writer
 from app import transcript_rows
-from app import auth, models
+from app import auth, models, prompt_blocks
 from app.settled import run_settled
 from app.browser_access import BrowserLineage, require_live
 from app.continuations import (
@@ -45,6 +46,83 @@ TERMINAL_DELEGATION_STATUSES = frozenset({
 AWAITING_INPUT_DELEGATION_STATUSES = frozenset({"needs_input"})
 _HELPER_ANSWER_RUN_PREFIX = "helper-answer-"
 REVIEW_REQUIRED_MARKER = "DELEGATION_WRITE_REVIEW_REQUIRED"
+
+
+def held_helper_may_start_fresh(
+  db: Session, chat: models.Chat, run_token: str | None,
+) -> bool:
+  """Whether a sessionless helper's history is only one turn held at admission.
+
+  The write-replay review gate exists because a helper with history but no
+  resumable session may already have changed state. A helper whose every
+  earlier turn was deferred at admission (for memory, storage or processes)
+  never reached a provider, so it did no work and its resource-park
+  continuation is its first real start. Proof is the run ledger, never
+  transcript text: every earlier run must be recorded as not admitted, and
+  every assistant row must belong to one of those runs. A row without a run
+  identity, or a run upgraded with unknown admission (NULL), counts as work.
+
+  The earlier runs must also be one logical turn (one root): the fresh
+  provider learns its task only from ``continuations.undelivered_input``,
+  which re-sends the input of that turn's own held attempts and stops at
+  another root's row. Held turns of several roots keep the review gate.
+
+  The current run must itself be the held turn's own resource-park
+  continuation, not an unrelated follow-up. A plain follow-up (an owner send
+  or a parent ``message_agent``) opens an ordinary run with no continuation
+  control, so it would reach a fresh provider carrying its own new input
+  instead of the helper's original task and constraints. Require durable
+  continuation identity from the run ledger: ``run_token`` must carry a
+  resource-park continuation control bound by ``supersedes_run_token`` to a
+  held run, and that continuation must actually re-deliver the original task
+  (``undelivered_input`` is non-empty). Identity comes from
+  ``ChatRun.continuation_json``, never transcript text, so a fabricated or
+  owner-typed row cannot forge it.
+  """
+  from app.chat_message_identity import assistant_message_run_id
+  from app.continuations import undelivered_input
+
+  # The current turn must be the held run's own durable resource-park
+  # continuation. Its identity is the writer-committed control, never a
+  # transcript row an unrelated follow-up could supply.
+  current = db.get(models.ChatRun, run_token) if run_token else None
+  control = current.continuation_json if current is not None else None
+  if not isinstance(control, dict):
+    return False
+  if control.get("reason") not in models.RESOURCE_PARK_REASONS:
+    return False
+  superseded_id = control.get("supersedes_run_token")
+  if not isinstance(superseded_id, str) or not superseded_id:
+    return False
+  superseded = db.get(models.ChatRun, superseded_id)
+  if (
+    superseded is None
+    or superseded.chat_id != chat.id
+    or superseded.provider_execution_admitted is not False
+  ):
+    return False
+  # The continuation must carry the helper's original task forward; otherwise
+  # the fresh provider would start without its assignment and constraints.
+  if not undelivered_input(db, chat, superseded):
+    return False
+
+  earlier = models.ChatRun.chat_id == chat.id
+  if run_token:
+    earlier = and_(earlier, models.ChatRun.id != run_token)
+  runs = db.query(
+    models.ChatRun.id, models.ChatRun.root_run_id,
+    models.ChatRun.provider_execution_admitted,
+  ).filter(earlier).all()
+  if any(admitted is not False for _id, _root, admitted in runs):
+    return False
+  if len({root or run_id for run_id, root, _admitted in runs}) > 1:
+    return False
+  held = {run_id for run_id, _root, _admitted in runs}
+  return all(
+    assistant_message_run_id(row.get("id")) in held
+    for row in transcript_rows.history(chat)
+    if row.get("role") == "assistant"
+  )
 
 
 @dataclass(frozen=True)
@@ -122,6 +200,133 @@ class DelegationIntent:
   # name never re-files the helper.
   goal_task_id: str | None = None
   browser_grant_id: str | None = None
+  # What the owner reads for this helper, never its identity: see helper_titles.
+  title: str | None = None
+
+
+def _parent_agent_access(db, intent: DelegationIntent):
+  """The parent app chat's narrower access, which its helpers inherit."""
+  if intent.app_id is None:
+    return None
+  parent = db.get(models.Chat, intent.parent_chat_id)
+  return getattr(parent, "agent_access", None)
+
+
+# Helper chats created before helpers had titles carry this generated name.
+_UNTITLED_HELPER_CHAT_PREFIX = "Delegation · "
+
+
+def humanize_task_key(task_key: str | None) -> str:
+  """``fix-chat-ui-glitches`` -> ``Fix chat ui glitches`` for untitled helpers."""
+  words = " ".join(str(task_key or "").replace("_", " ").replace("-", " ").replace(".", " ").split())
+  return (words[:1].upper() + words[1:]) if words else "Helper"
+
+
+def helper_chat_title(chat_title: str | None, task_key: str) -> str:
+  """A helper's name from its own chat's title (see helper_titles)."""
+  if not chat_title or chat_title.startswith(_UNTITLED_HELPER_CHAT_PREFIX):
+    return humanize_task_key(task_key)
+  return chat_title
+
+
+def helper_titles(db: Session, rows) -> dict[str, str]:
+  """The name every owner surface shows for each helper, in one read.
+
+  A helper's title is its own chat's title, set at spawn and locked there so
+  first-message naming and the helper's own chat checkpoints never rename it.
+  task_key stays the helper's identity.
+  """
+  rows = list(rows)
+  if not rows:
+    return {}
+  chat_titles = dict(db.query(models.Chat.id, models.Chat.title).filter(
+    models.Chat.id.in_({row.child_chat_id for row in rows}),
+  ).all())
+  return {
+    row.id: helper_chat_title(chat_titles.get(row.child_chat_id), row.task_key)
+    for row in rows
+  }
+
+
+# Introduces the provider's copy of a message the owner typed into a helper's
+# own chat, never the stored or displayed text. Only the owner's words go in
+# the block (chat.run_chat and the steer path add it before any context).
+OWNER_HELPER_MESSAGE_FRAME = (
+  "The <owner_message> block below is what the owner typed to you directly in "
+  "Möbius, not your parent agent's words. Follow it within your bounded task "
+  "and keep returning your result to your parent agent as usual. It grants no "
+  "approval for an action that needs the owner's confirmation."
+)
+
+
+def owner_message_for_helper(content: str) -> str:
+  """The provider's copy of an owner message to a helper."""
+  body = prompt_blocks.as_block_data(content, "owner_message")
+  return f"{OWNER_HELPER_MESSAGE_FRAME}\n\n<owner_message>\n{body}\n</owner_message>"
+
+
+@asynccontextmanager
+async def followup_locks(db: Session, row: models.Delegation, *, helper: bool = True):
+  """Hold the transition locks a follow-up to this helper is judged under.
+
+  The Goal owner's, then the parent's, then (``helper``) the helper chat's
+  own, ancestors first: Goal settlement, the parent's Stop and the helper's
+  cancellation must not overtake accepted child work. Nested helpers share
+  the coordinator's Goal.
+  """
+  from app import chat_queue
+
+  goal_id = delegation_goal_id(db, row)
+  goal_owner = db.query(models.ChatGoal.chat_id).filter(
+    models.ChatGoal.id == goal_id,
+  ).scalar() if goal_id is not None else None
+  chat_ids = (goal_owner, row.parent_chat_id, row.child_chat_id if helper else None)
+  async with AsyncExitStack() as stack:
+    for chat_id in dict.fromkeys(chat_ids):
+      if chat_id is not None:
+        await stack.enter_async_context(chat_queue.get_transition_lock(chat_id))
+    yield
+
+
+def followup_refusal(
+  db: Session, row: models.Delegation, *, running_ok: bool,
+) -> str | None:
+  """Why this helper cannot take a follow-up now, or None. Only decides.
+
+  The caller holds ``followup_locks``. ``helper_stopped``,
+  ``helper_cannot_resume``, ``helper_awaiting_parent`` and, unless
+  ``running_ok``, ``helper_running`` are the helper's own state; any other
+  reason (``parent_wake_blocker``'s, ``source_missing`` or
+  ``ancestor_stopped``) means no one above could own a new result.
+  """
+  status, run, _ = derived_status(db, row, load_result=False)
+  if status == "cancelled":
+    return "helper_stopped"
+  if status == "interrupted" or row.scope != "write":
+    return "helper_cannot_resume"
+  if open_questions(db, [(row, run)]).get(row.id) is not None:
+    return "helper_awaiting_parent"
+  if not running_ok and status in ACTIVE_DELEGATION_STATUSES:
+    return "helper_running"
+  source_work_id = delegation_source_work_id(row)
+  source_root = _parent_wake_continuation_root(db, row.parent_chat_id, source_work_id)
+  blocker, _ = parent_wake_blocker(db, row.parent_chat_id, source_work_id, source_root)
+  if blocker is not None or source_root is None:
+    return blocker or "source_missing"
+  # parent_wake_blocker judges only the parent; a helper further up that was
+  # stopped leaves a settled parent helper with nowhere to send the result.
+  chat_id, seen = row.parent_chat_id, set()
+  while chat_id not in seen:
+    seen.add(chat_id)
+    above = db.query(models.Delegation).filter(
+      models.Delegation.child_chat_id == chat_id,
+    ).first()
+    if above is None:
+      return None
+    if above.cancelled_at is not None or above.interrupted_at is not None or above.scope != "write":
+      return "ancestor_stopped"
+    chat_id = above.parent_chat_id
+  return None
 
 
 def delegation_ownership_match(
@@ -261,7 +466,10 @@ def create_or_attach_delegation(
   )
   child = chat_writer.create_chat(
     id=child_id,
-    title=f"Delegation · {intent.task_key}",
+    # The helper's name, chosen by its parent at spawn: locked like an owner
+    # rename so no generated name replaces it (see helper_titles).
+    title=" ".join((intent.title or "").split()) or humanize_task_key(intent.task_key),
+    title_locked=True,
     messages=[],
     provider=intent.provider,
     agent_settings_json={
@@ -273,6 +481,8 @@ def create_or_attach_delegation(
     auto_resume_on_restart=True,
     auto_resume_on_limit=False,
     created_by_app_id=intent.app_id,
+    # A helper never reaches more than the chat that started it.
+    agent_access=_parent_agent_access(db, intent),
   )
   db.add_all((child, row))
   try:
@@ -363,7 +573,9 @@ async def ensure_delegation_started(
 
     started = await start_turn(
       chat_id=row.child_chat_id,
-      title=f"Delegation · {row.task_key}",
+      # Helper chats are locked at spawn, so this names only an older,
+      # unlocked helper chat's first turn.
+      title=humanize_task_key(row.task_key),
       content=content,
       provider=row.provider,
       initiated_by_app_id=row.app_id,
@@ -591,9 +803,8 @@ def retired_delegation_for_chat(db: Session, chat_id: str) -> bool:
   ).first() is not None
 
 
-def delegation_depth(db: Session, row: models.Delegation) -> int:
-  """Return durable local-ownership depth by following parent child chats."""
-  depth = 1
+def _ancestors(db: Session, row: models.Delegation):
+  """The delegations above ``row``, nearest first, following parent child chats."""
   parent_chat_id = row.parent_chat_id
   seen = {row.id}
   while True:
@@ -601,12 +812,25 @@ def delegation_depth(db: Session, row: models.Delegation) -> int:
       models.Delegation.child_chat_id == parent_chat_id,
     ).first()
     if parent is None:
-      return depth
+      return
     if parent.id in seen:
       raise RuntimeError("delegation parentage contains a cycle")
     seen.add(parent.id)
-    depth += 1
+    yield parent
     parent_chat_id = parent.parent_chat_id
+
+
+def delegation_depth(db: Session, row: models.Delegation) -> int:
+  """Return durable local-ownership depth by following parent child chats."""
+  return 1 + sum(1 for _ in _ancestors(db, row))
+
+
+def top_level_chat_id(db: Session, row: models.Delegation) -> str:
+  """The chat whose agent started this helper's tree (no helper itself)."""
+  top = row
+  for top in _ancestors(db, row):
+    pass
+  return top.parent_chat_id
 
 
 def latest_run(db: Session, chat_id: str) -> models.ChatRun | None:
@@ -720,8 +944,8 @@ def _assistant_result_from_newest(messages, *, run_ids: set[str] | None = None) 
       return "\n\n".join([content.strip(), *later_error])
   return "\n\n".join(later_error)
 
-_SAME_ATTEMPT_RESUME_REASONS = frozenset({
-  "restart", "usage_limit", "memory", "storage", "model_capacity", "compaction",
+_SAME_ATTEMPT_RESUME_REASONS = models.RESOURCE_PARK_REASONS | frozenset({
+  "restart", "usage_limit", "model_capacity", "compaction",
 })
 
 
@@ -772,9 +996,9 @@ def derived_status(
 
 
 def delegation_statuses(
-  db: Session, rows: list[models.Delegation],
+  db: Session, rows: list[models.Delegation], *, load_failed_results: bool = False,
 ) -> dict[str, str]:
-  return _delegation_status_batch(db, rows)[0]
+  return _delegation_status_batch(db, rows, load_failed_results=load_failed_results)[0]
 
 
 def _project_delegation_status(
@@ -1299,8 +1523,11 @@ def question_view(question: models.DelegationQuestion) -> dict:
   }
 
 
+# Automatic notices repeat in the parent's provider context, so they carry a
+# bounded preview; the saved question and choices stay whole for explicit reads.
 _AUTOMATIC_QUESTION_MAX = 1000
 _AUTOMATIC_OPTION_MAX = 120
+_AUTOMATIC_OPTIONS_SHOWN = 16
 
 
 def _automatic_question_preview(view: dict, delegation_id: str) -> dict:
@@ -1308,14 +1535,22 @@ def _automatic_question_preview(view: dict, delegation_id: str) -> dict:
   question = view["question"]
   options = view["options"]
   clipped = question[:_AUTOMATIC_QUESTION_MAX]
-  clipped_options = [option[:_AUTOMATIC_OPTION_MAX] for option in options]
+  clipped_options = [
+    option[:_AUTOMATIC_OPTION_MAX] for option in options[:_AUTOMATIC_OPTIONS_SHOWN]
+  ]
   if clipped == question and clipped_options == options:
     return view
-  return {
+  preview = {
     **view, "question": clipped, "options": clipped_options,
     "preview_truncated": True,
     "full_question_url": f"/api/delegations/{delegation_id}",
   }
+  if len(options) > len(clipped_options):
+    preview["options_omitted"] = (
+      f"{len(options) - len(clipped_options)} more choices; "
+      "full_question_url has the whole question and every choice"
+    )
+  return preview
 
 
 def helper_answer_content(question: models.DelegationQuestion, answer: str) -> str:
@@ -1331,9 +1566,9 @@ def helper_answer_continuation_id(question_id: str) -> str:
 
 
 def _delegation_status_batch(
-  db: Session, rows: list[models.Delegation], *, include_lineage: bool = False,
+  db: Session, rows: list[models.Delegation], *, load_failed_results: bool = False,
 ) -> tuple[dict[str, str], dict[str, models.ChatRun]]:
-  """Project a helper collection with one read, without child transcripts.
+  """Project helper statuses, optionally refining failures from saved reports.
 
   Use the same exact latest-run ordering and status rules as result-bearing
   reads. Plans need only statuses, not the runs' provider or activity payloads.
@@ -1345,7 +1580,7 @@ def _delegation_status_batch(
     models.ChatRun.id, models.ChatRun.chat_id, models.ChatRun.status,
     models.ChatRun.root_run_id,
   ]
-  if include_lineage:
+  if load_failed_results:
     run_columns.extend((
       models.ChatRun.continuation_json, models.ChatRun.initiated_by_app_id,
       models.ChatRun.browser_grant_id,
@@ -1362,7 +1597,26 @@ def _delegation_status_batch(
     statuses[row.id] = _project_delegation_status(
       row, run, "", awaiting_answer=_awaits_answer(row, run, question_root),
     )[0]
-  return statuses, {chat_id: run for chat_id, (run, _) in by_chat.items()}
+  latest_runs = {chat_id: run for chat_id, (run, _) in by_chat.items()}
+  if load_failed_results:
+    # Review-required failures predate a structured run outcome: their marker
+    # lives in the report. Read those reports in a batch, never every healthy
+    # child's transcript just to attach its status to the parent's context.
+    failed_rows = [row for row in rows if statuses[row.id] == "failed"]
+    if failed_rows:
+      bodies = transcript_rows.assistant_bodies_by_chat(
+        db, [row.child_chat_id for row in failed_rows],
+      )
+      for row in failed_rows:
+        run = latest_runs.get(row.child_chat_id)
+        attempt_ids = _attempt_run_ids(db, run)
+        result = _assistant_result_from_newest(
+          bodies.get(row.child_chat_id, ()),
+          run_ids=attempt_ids if run is not None else None,
+        )
+        if REVIEW_REQUIRED_MARKER in result:
+          statuses[row.id] = "needs_review"
+  return statuses, latest_runs
 
 
 def helper_answer_run_id(child_chat_id: str, question_id: str) -> str:
@@ -1638,13 +1892,11 @@ def serialize_delegation(
     db, row, load_result=include_result,
   )
   _record_lifecycle(db, row, status)
-  parent_chat_title = (
-    db.query(models.Chat.title)
-    .filter(models.Chat.id == row.parent_chat_id)
-    .scalar()
-  )
+  chat_titles = dict(db.query(models.Chat.id, models.Chat.title).filter(
+    models.Chat.id.in_({row.parent_chat_id, row.child_chat_id}),
+  ).all())
   return _delegation_payload(
-    row, status, run, result, parent_chat_title,
+    row, status, run, result, chat_titles,
     _awaited_question_view(db, row, run, status),
   )
 
@@ -1667,9 +1919,9 @@ def serialize_delegation_list(
   ).all()
   run_by_chat = {run.chat_id: run for run in runs}
   titles = dict(
-    db.query(models.Chat.id, models.Chat.title).filter(
-      models.Chat.id.in_({row.parent_chat_id for row in rows}),
-    ).all()
+    db.query(models.Chat.id, models.Chat.title).filter(models.Chat.id.in_(
+      {row.parent_chat_id for row in rows} | {row.child_chat_id for row in rows},
+    )).all()
   )
   rows_by_id = {row.id: row for row in rows}
   questions = {
@@ -1689,7 +1941,7 @@ def serialize_delegation_list(
     )
     question = questions.get(row.id)
     payloads.append(_delegation_payload(
-      row, status, run, result, titles.get(row.parent_chat_id),
+      row, status, run, result, titles,
       question_view(question) if question is not None else None,
     ))
     values = _lifecycle_values(row, status)
@@ -1705,16 +1957,18 @@ def _delegation_payload(
   status: str,
   run: models.ChatRun | None,
   result: str,
-  parent_chat_title: str | None,
+  chat_titles: dict[str, str],
   question: dict | None,
 ) -> dict:
+  """``chat_titles`` holds at least the parent's and the child's chat titles."""
   return {
     "id": row.id,
     "app_id": row.app_id,
     "parent_chat_id": row.parent_chat_id,
-    "parent_chat_title": parent_chat_title,
+    "parent_chat_title": chat_titles.get(row.parent_chat_id),
     "parent_root_run_id": row.parent_root_run_id,
     "task_key": row.task_key,
+    "title": helper_chat_title(chat_titles.get(row.child_chat_id), row.task_key),
     "child_chat_id": row.child_chat_id,
     "provider": row.provider,
     "model": row.model,
@@ -1796,7 +2050,7 @@ def own_helper_statuses(
     .order_by(models.Delegation.created_at.asc())
     .all()
   )
-  statuses, latest_runs = _delegation_status_batch(db, rows, include_lineage=True)
+  statuses, _ = _delegation_status_batch(db, rows, load_failed_results=True)
   waiting = [row.id for row in rows if statuses[row.id] == "needs_input"]
   questions = {
     question.delegation_id: question_view(question)
@@ -1811,23 +2065,6 @@ def own_helper_statuses(
       ).all() if waiting else []
     )
   }
-  # Review-required failures predate a structured run outcome: their marker
-  # lives in the report. Read those reports in a batch, never every healthy
-  # child's transcript just to attach its status to the parent's context.
-  failed_rows = [row for row in rows if statuses[row.id] == "failed"]
-  if failed_rows:
-    bodies = transcript_rows.assistant_bodies_by_chat(
-      db, [row.child_chat_id for row in failed_rows],
-    )
-    for row in failed_rows:
-      run = latest_runs.get(row.child_chat_id)
-      attempt_ids = _attempt_run_ids(db, run)
-      result = _assistant_result_from_newest(
-        bodies.get(row.child_chat_id, ()),
-        run_ids=attempt_ids if run is not None else None,
-      )
-      if REVIEW_REQUIRED_MARKER in result:
-        statuses[row.id] = "needs_review"
   items = []
   for row in rows:
     status = statuses[row.id]
@@ -1919,8 +2156,15 @@ def delegation_execution_token(
   )
 
 
-def mark_cancelled(db: Session, row: models.Delegation) -> None:
-  """Latch cancellation and its Workflows terminal projection idempotently."""
+def latch_cancelled(db: Session, row: models.Delegation) -> list:
+  """Stage cancellation without committing, for a caller that commits it with other writes.
+
+  A stopped helper never runs again, so its open work claims are released in
+  the same commit; returns them so the caller can nudge their followers.
+  """
+  from app.agent_work_claims import (
+    STOPPED_HELPER_OUTCOME, stage_release_claims_for_chat,
+  )
   child = db.query(models.Chat).filter(
     models.Chat.id == row.child_chat_id,
   ).first()
@@ -1929,11 +2173,20 @@ def mark_cancelled(db: Session, row: models.Delegation) -> None:
     child.auto_resume_on_limit = False
   if row.cancelled_at is None:
     row.cancelled_at = now_naive_utc()
+  return stage_release_claims_for_chat(
+    db, row.child_chat_id, outcome=STOPPED_HELPER_OUTCOME,
+  )
+
+
+def mark_cancelled(db: Session, row: models.Delegation) -> list:
+  """Latch cancellation and its Workflows terminal projection idempotently."""
+  released = latch_cancelled(db, row)
   # Stage cancellation before recording the terminal lifecycle fact.
   # ``record_event`` commits both when the event is new; the explicit commit
   # covers an idempotent replay where that deterministic event already exists.
   _record_lifecycle(db, row, "cancelled")
   db.commit()
+  return released
 
 
 def interrupt_legacy_read_helpers(
@@ -1993,6 +2246,18 @@ def active_delegation_ids_for_chat(db: Session, chat_id: str) -> list[str]:
     | (models.Delegation.child_chat_id == chat_id)
   ).order_by(models.Delegation.created_at.asc()).all()
   return [row.id for row in rows if _delegation_is_active(db, row)]
+
+
+async def cancel_active_delegations_for_chat(db: Session, chat_id: str) -> bool:
+  """Stop every active delegation of a chat being deleted.
+
+  Returns ``False`` when a provider will not stop, so the caller refuses the
+  deletion as retryable rather than tombstoning under live delegated work.
+  """
+  for delegation_id in active_delegation_ids_for_chat(db, chat_id):
+    if not await cancel_delegation_execution(delegation_id):
+      return False
+  return True
 
 
 async def cancel_delegation_execution(
@@ -2092,7 +2357,11 @@ async def _cancel_delegation_execution_locked(
     ).first() is not None
     if durable_active or is_chat_running(row.child_chat_id):
       return False
-    mark_cancelled(db, row)
+    released_claims = mark_cancelled(db, row)
+  if released_claims:
+    # Off this lifecycle lock, like Stop: followers may now reclaim the action.
+    from app.agent_coordination import schedule_claim_settlement
+    schedule_claim_settlement(child_id)
   # Cancellation is a settle transition that bypasses run_chat's finally when
   # the child was not running. The hook's first-observation latch keeps an
   # earlier Stop's frontier; its cancelled guard never wakes the parent.
@@ -2511,22 +2780,51 @@ def background_helper_chat_ids(db: Session, parent_chat_ids) -> set[str]:
   }
 
 
-def serialize_background_helpers(db: Session, parent_chat_id: str) -> dict:
-  """Compact owner-facing helper summary; child transcripts stay private."""
+def serialize_background_helpers(
+  db: Session, parent_chat_id: str, *, goal: dict | None = None,
+) -> dict:
+  """Bounded helper rows with exact totals, before either source is capped.
+
+  Background work alone owns automatic wake eligibility. The optional Goal
+  view unions direct, unsettled Goal helpers for the footer without changing
+  that wake count. Keeping both bounded views lets the reader hide a retained
+  Goal during an unrelated turn without guessing omitted membership.
+  """
   rows = _self_resuming_helper_rows(db, {parent_chat_id})
-  return {
-    "count": len(rows),
-    "items": [
-      {
-        "id": row.id,
-        "task_key": row.task_key,
-        "title": row.task_key,
-        "provider": row.provider,
-        "status": status,
-      }
-      for row, status in rows[:BACKGROUND_HELPER_ITEM_LIMIT]
-    ],
+  # Wake eligibility remains owned by the original projection. Refine only
+  # the bounded visible rows' presentation using the result-aware batch path.
+  visible_statuses, _ = _delegation_status_batch(
+    db, [row for row, status in rows[:BACKGROUND_HELPER_ITEM_LIMIT] if status == "failed"],
+    load_failed_results=True,
+  )
+  titles = helper_titles(db, (row for row, _status in rows))
+  items = {
+    row.id: {
+      "id": row.id, "task_key": row.task_key, "title": titles[row.id],
+      "provider": row.provider, "status": visible_statuses.get(row.id, status),
+      "child_chat_id": row.child_chat_id,
+    }
+    for row, status in rows
   }
+  result = {
+    "count": len(items),
+    "items": list(items.values())[:BACKGROUND_HELPER_ITEM_LIMIT],
+  }
+  if goal and goal.get("status") in {"active", "paused"}:
+    eligible = ACTIVE_DELEGATION_STATUSES | AWAITING_INPUT_DELEGATION_STATUSES
+    for node in (goal.get("plan") or {}).get("delegations", []):
+      if node.get("id") and node.get("status") in eligible:
+        items.setdefault(node["id"], {
+          "id": node["id"], "task_key": node.get("task_key"),
+          "title": node.get("helper_title"), "provider": node.get("provider"),
+          "status": node["status"],
+        })
+    result["with_goal"] = {
+      "goal_id": goal["id"],
+      "count": len(items),
+      "items": list(items.values())[:BACKGROUND_HELPER_ITEM_LIMIT],
+    }
+  return result
 
 
 def publish_parent_waiting_changed(parent_chat_id: str) -> None:

@@ -13,10 +13,10 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from slowapi import Limiter
-from slowapi.util import get_remote_address
 from sqlalchemy.orm import Session
 
 from app import app_services, fs_locks, models
+from app.net_utils import rate_limit_client
 from app.reviewer_automation import REPO as _REVIEWER_REPO
 from app.config import get_settings
 from app.database import get_db
@@ -31,7 +31,7 @@ from app.github_contribution_git import _gh
 from app.github_contributions import _recheck_submit_app, _validate_submit_app
 
 router = APIRouter(prefix="/api/github", tags=["github"])
-_limiter = Limiter(key_func=get_remote_address)
+_limiter = Limiter(key_func=rate_limit_client)
 
 
 class ReviewerGrantBody(BaseModel):
@@ -193,6 +193,7 @@ async def _reviewer_manual_plan(
 
 async def _reviewer_validate_comment(
   db: Session, app_id: int, body: str, head_sha: str,
+  *, principal: Principal,
 ) -> str:
   app = (
     db.query(models.App)
@@ -202,12 +203,14 @@ async def _reviewer_validate_comment(
   owner = db.query(models.Owner).first()
   if app is None or owner is None:
     raise HTTPException(404, "Reviewer app not found.")
+  actor = app_services.request_actor(db, principal, app if principal.app_id is not None else None)
   db.expunge(app)
   db.expunge(owner)
   db.close()
   result = await app_services.invoke_policy(
     app, owner, "reviewer/validate-comment",
     {"body": body, "head_sha": head_sha},
+    actor=actor,
   )
   return _owner_bound_comment(body, head_sha, result)
 
@@ -359,7 +362,9 @@ async def reviewer_comment(
   head_sha = body.head_sha.lower()
   base_sha = body.base_sha.lower()
   guide_hash = body.guide_hash.lower()
-  comment = await _reviewer_validate_comment(db, app_id, body.body, head_sha)
+  comment = await _reviewer_validate_comment(
+    db, app_id, body.body, head_sha, principal=principal,
+  )
   _reviewer_assert_live_revision(
     repository, body.pr_number, head_sha, base_sha,
   )

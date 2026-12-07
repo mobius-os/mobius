@@ -1,12 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ArrowLeft, Folder, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowLeft, Credits, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
+import { catalogDefault, catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.js'
 import { settleBackgroundAgentSave } from '../../lib/backgroundAgentSave.js'
-import { connectedProvidersFirst, disablesLastConnectedProvider, moveConnectedProvider } from '../../lib/backgroundProviderOrder.js'
+import { connectedProvidersFirst, disablesLastConnectedProvider, moveConnectedProvider, rowsAfterConnect } from '../../lib/backgroundProviderOrder.js'
 import { clearExplicitOwnerSession } from '../../lib/explicitLogout.js'
 import { forgetNativePush } from '../../lib/nativePush.js'
 import { stopLocationForSignOut } from '../../lib/nativeLocation.js'
@@ -20,49 +21,79 @@ import {
 import * as themeService from '../../lib/themeService.js'
 import ProviderAuth from '../ProviderAuth/ProviderAuth.jsx'
 import CodexAuth from '../ProviderAuth/CodexAuth.jsx'
+import GeminiConnection, { geminiConnectionDetails } from '../ProviderAuth/GeminiConnection.jsx'
 import ProviderConnection from '../ProviderAuth/ProviderConnection.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
-import ManageModelsModal from '../ChatView/ManageModelsModal.jsx'
 import PlatformUpdates from './PlatformUpdates.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
-import ProviderPage from './ProviderPage.jsx'
+import ProviderPage, { backgroundModelEffort } from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
+import GoogleConnection from './GoogleConnection.jsx'
+import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
+import AccountCredits from './AccountCredits.jsx'
+import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
-import { formatPlanName, rowUsage } from './providerUsage.js'
+import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
 import { PROVIDER_INFO, PROVIDER_ORDER, providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
 import '../ui/StatusDot.css'
 import '../ui/ModelSheet.css'
+import './settingsButtons.css'
 import './SettingsView.css'
 import './SettingsPage.css'
 
 const MobiusLogo = PROVIDER_INFO.mobius?.Logo
 // The detail pages that are not providers; every other detailPage value is a provider id.
 const SHARED_FOLDERS_PAGE = 'shared-folders'
+// The key list; each key's page (`key:<name>`, '' for a new key) returns here.
+const KEYS_PAGE = 'keys'
 const MOBIUS_ACCOUNT_PAGE = 'mobius-account'
+// Opened from the account page; its back arrow returns there.
+const CREDITS_PAGE = 'credits'
 
 const PROVIDER_CHOICES = [
   { id: 'mobius', label: 'Möbius' },
   { id: 'claude', label: 'Claude Code' },
   { id: 'codex', label: 'OpenAI Codex' },
+  { id: 'gemini', label: 'Google Gemini' },
 ]
 const DEFAULT_BACKGROUND_MODELS = {
-  mobius: 'evolve',
   claude: 'claude-opus-4-8',
   codex: 'gpt-5.6-terra',
 }
 
-function defaultEffort(provider) {
-  const efforts = PROVIDER_INFO[provider]?.efforts || []
-  return efforts.find(e => e.value === 'medium')?.value || efforts[0]?.value || ''
+export function modelsForProvider(registry, provider) {
+  if (!provider) return []
+  const providerRows = catalogProviders(registry)?.[provider]
+  const rows = Array.isArray(providerRows) ? providerRows : null
+  if (!rows?.length) return []
+  return rows.map((m) => ({
+    id: m.id,
+    label: m.label || m.id,
+    available: m.available,
+    effort_levels: m.effort_levels,
+    default_effort: m.default_effort,
+  }))
 }
 
-function defaultBackgroundModel(provider) {
-  return DEFAULT_BACKGROUND_MODELS[provider] || ''
+// The effort a freshly selected background model should take: honour the
+// model's own declared default against its effort scale, not a synthetic
+// provider "medium". A model that takes no effort resolves to '' so nothing
+// is persisted, and an unavailable catalogue falls back to the provider scale.
+function defaultBackgroundEffort(provider, catalog, modelId) {
+  const efforts = PROVIDER_INFO[provider]?.efforts || []
+  const model = modelsForProvider(catalog, provider).find((m) => m.id === modelId)
+  return backgroundModelEffort(efforts, model, undefined) || ''
+}
+
+function defaultBackgroundModel(provider, catalog) {
+  return provider === 'mobius'
+    ? catalogDefault(catalog, provider)
+    : (DEFAULT_BACKGROUND_MODELS[provider] || '')
 }
 
 function isKnownProvider(provider) {
@@ -74,7 +105,7 @@ function providerFromSettings(settings) {
 }
 
 
-function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude') {
+export function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude', catalog = null) {
   const rows = []
   const seen = new Set()
   const resolvedDefaultProvider = isKnownProvider(defaultProvider)
@@ -84,10 +115,11 @@ function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'claude')
   const addChoice = (choice, enabledDefault) => {
     const provider = isKnownProvider(choice?.provider) ? choice.provider : null
     if (!provider || seen.has(provider)) return
+    const model = choice?.model || defaultBackgroundModel(provider, catalog)
     rows.push({
       provider,
-      model: choice?.model || defaultBackgroundModel(provider),
-      effort: choice?.effort || defaultEffort(provider),
+      model,
+      effort: choice?.effort || defaultBackgroundEffort(provider, catalog, model),
       enabled: Object.prototype.hasOwnProperty.call(choice || {}, 'enabled')
         ? choice.enabled !== false
         : enabledDefault,
@@ -115,6 +147,7 @@ function providerOffLabel(provider, status) {
 
 function BackgroundProviderRow({
   row,
+  defaultModel,
   status,
   providerInfo,
   index,
@@ -127,6 +160,8 @@ function BackgroundProviderRow({
   onMove,
   onReorderStart,
   configuredProviders,
+  connectPrompt,
+  signInNotice,
   onOpen,
 }) {
   const info = providerInfo || providerInfoFor(row.provider)
@@ -136,7 +171,7 @@ function BackgroundProviderRow({
   const offLabel = configured ? '' : providerOffLabel(row.provider, status)
   const enabled = configured && row.enabled !== false
   const selectedModel = enabled
-    ? (row.model || defaultBackgroundModel(row.provider))
+    ? (row.model || defaultModel)
     : ''
   const selectedRow = models.find((m) => m.id === selectedModel)
   const modelLabel = enabled
@@ -197,21 +232,23 @@ function BackgroundProviderRow({
           <span className="settings-provider-summary__icon">{Logo ? <Logo /> : (row.provider[0] || '?').toUpperCase()}</span>
           <span className="settings-provider-summary__copy">
             <span>{label}</span>
-            <small>{configured ? `Background: ${modelLabel}` : offLabel}</small>
+            {configured && signInNotice
+              ? <small className="settings-provider-summary__notice">{signInNotice.label}</small>
+              : <small>{configured ? `Background: ${modelLabel}` : offLabel}</small>}
           </span>
           {configured
             ? <UsageMeter usage={usage} />
-            : status?.available !== false && <span className="settings-badge settings-badge--accent settings-badge--plain">{row.provider === 'mobius' ? 'Sign in' : 'Connect'}</span>}
+            : status?.available !== false && connectPrompt && <span className="settings-badge settings-badge--accent settings-badge--plain">{connectPrompt}</span>}
         </button>
       </div>
     </div>
   )
 }
 
-function SettingsSubhead({ title, mark, round = false, subtitle, onBack }) {
+function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLabel = 'Back to Settings' }) {
   return (
     <header className="settings-subhead">
-      <button type="button" className="settings-subhead__back" aria-label="Back to Settings" onClick={onBack}>
+      <button type="button" className="settings-subhead__back" aria-label={backLabel} onClick={onBack}>
         <ArrowLeft width={18} height={18} aria-hidden="true" />
       </button>
       {mark && <span className={`settings-subhead__mark${round ? ' settings-subhead__mark--round' : ''}`} aria-hidden="true">{mark}</span>}
@@ -258,12 +295,20 @@ export default function SettingsView({
   const [signOutConfirm, setSignOutConfirm] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
   const [githubAccountOpen, setGithubAccountOpen] = useState(false)
-  // null shows the overview; a provider id shows that provider's page. A page
-  // is one Back-stack entry, so the phone's back gesture returns to Settings.
+  const [googleAccountOpen, setGoogleAccountOpen] = useState(false)
+  // null shows the overview; a provider id shows that provider's page, and
+  // `key:<name>` a vault key's page (`key:` alone adds a key). A page is one
+  // Back-stack entry, so the phone's back gesture returns to Settings.
   const [detailPage, setDetailPage] = useState(null)
+  const keyPage = typeof detailPage === 'string' && detailPage.startsWith('key:') ? detailPage.slice(4) : null
   const sharedFoldersOpen = detailPage === SHARED_FOLDERS_PAGE
   const mobiusAccountOpen = detailPage === MOBIUS_ACCOUNT_PAGE
-  const selectedProvider = sharedFoldersOpen || mobiusAccountOpen ? null : detailPage
+  const creditsOpen = detailPage === CREDITS_PAGE
+  const keysOpen = detailPage === KEYS_PAGE
+  const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
+  // One wallet for the account page's Credits row and the Credits page: read
+  // once per visit, and a checkout keeps being watched across the two pages.
+  const wallet = useWallet({ active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
 
   useEffect(() => {
@@ -279,6 +324,7 @@ export default function SettingsView({
   const providerAvailability = resolveProviderAvailability(providerStatusQuery)
   const configuredProviders = providerAvailability.configuredProviders
   const codexAuthenticated = configuredProviders.has('codex')
+  const geminiAuthenticated = configuredProviders.has('gemini')
   // Live-probed CLI versions (null when the CLI isn't installed or
   // didn't respond). Read-only — updates happen via the agent, not here.
   const claudeVersion = settingsQuery.data?.claude_version
@@ -301,6 +347,12 @@ export default function SettingsView({
   //   LOADING — no data yet and no error: the initial in-flight fetch.
   const providerReady = settingsQuery.data !== undefined
     && providerAvailability.phase === PROVIDER_AVAILABILITY_PHASE.READY
+  // A connected sign-in near its end, for the overview row and the provider page.
+  const signInNoticeFor = provider => (
+    configuredProviders.has(provider)
+      ? signInExpiryNotice(providerStatusQuery.data?.[provider]?.login_expires_at)
+      : null
+  )
   // The overview shows each connected provider's allowance on its row, so
   // usage is read for every connected provider while Settings is open; a
   // provider page reads only its own. The server coalesces these probes.
@@ -397,7 +449,6 @@ export default function SettingsView({
   // pointermove so the held row can follow the pointer 1:1 without a
   // React re-render per frame; render reads it for the same transform.
   const backgroundPointerYRef = useRef(0)
-  const [manageModelsProvider, setManageModelsProvider] = useState(null)
   const setupFocusRefs = useRef({})
   const [attentionSection, setAttentionSection] = useState('')
   const configuredProvidersRef = useRef(configuredProviders)
@@ -413,13 +464,14 @@ export default function SettingsView({
     const next = normalizeBackgroundAgents(
       settingsQuery.data.background_agents,
       providerFromSettings(settingsQuery.data),
+      modelRegistryQuery.data,
     )
     backgroundDraftRef.current = next
     setBackgroundDraft(next)
   }, [settingsQuery.data])
 
   const openDetailPage = useCallback((page) => {
-    if (page === MOBIUS_ACCOUNT_PAGE && !showOwnerAccounts) return
+    if ((page === MOBIUS_ACCOUNT_PAGE || page === CREDITS_PAGE) && !showOwnerAccounts) return
     // Remember who was connected when the page opened, so a provider that
     // connects from its page gets the curated first-connection defaults.
     authProvidersAtStartRef.current = new Set(configuredProvidersRef.current)
@@ -434,26 +486,31 @@ export default function SettingsView({
     else closeDetailPage()
   }, [openDetailPage, closeDetailPage])
 
+  // Display order only: connected providers lead, disconnected ones sit below
+  // outside the reorderable priority. Row indexes below are display positions.
+  const effectiveBackgroundDraft = connectedProvidersFirst(backgroundDraft ||
+    normalizeBackgroundAgents(
+      settingsQuery.data?.background_agents,
+      providerFromSettings(settingsQuery.data),
+      modelRegistryQuery.data,
+    ), configuredProviders)
+
   useSettingsFocus({
-    focusTarget, providerReady, detailPage, setDetailPage: navigateDetail,
-    setManageModelsProvider, setupFocusRefs, setAttentionSection,
+    focusTarget,
+    providerReady,
+    providersFailed: providerError,
+    // Chat models open on the provider that leads background work.
+    modelsProvider: effectiveBackgroundDraft.find(row => configuredProviders.has(row.provider))?.provider || null,
+    detailPage,
+    setDetailPage: navigateDetail,
+    setupFocusRefs,
+    setAttentionSection,
   })
 
-  const modelsForProvider = useCallback((provider) => {
-    if (!provider) return []
-    const rows = Array.isArray(modelRegistryQuery.data?.[provider])
-      ? modelRegistryQuery.data[provider]
-      : null
-    if (rows && rows.length) {
-      return rows.map((m) => ({
-        id: m.id,
-        label: m.label || m.id,
-        available: m.available,
-        effort_levels: m.effort_levels,
-      }))
-    }
-    return []
-  }, [modelRegistryQuery.data])
+  const providerModels = useCallback(
+    (provider) => modelsForProvider(modelRegistryQuery.data, provider),
+    [modelRegistryQuery.data],
+  )
 
   const persistBackgroundAgents = useCallback((draft, companionSettings = {}) => {
     const rows = Array.isArray(draft) ? draft : []
@@ -471,7 +528,13 @@ export default function SettingsView({
           const isEnabled = row.enabled !== false
           const choice = {
             provider: row.provider,
-            model: isEnabled ? (row.model || null) : null,
+            model: isEnabled ? (
+              selectedCatalogModel(
+                modelRegistryQuery.data,
+                row.provider,
+                row.model || defaultBackgroundModel(row.provider, modelRegistryQuery.data),
+              ) || null
+            ) : null,
             effort: isEnabled ? (row.effort || null) : null,
           }
           if (includeEnabled) choice.enabled = isEnabled
@@ -503,7 +566,7 @@ export default function SettingsView({
     })
     backgroundSaveChainRef.current = save
     return save
-  }, [queryClient])
+  }, [queryClient, modelRegistryQuery.data])
 
   // The draft is the owner's saved order. Connected-first grouping is applied
   // only when rendering (see effectiveBackgroundDraft), never persisted.
@@ -512,6 +575,7 @@ export default function SettingsView({
       normalizeBackgroundAgents(
         settingsQuery.data?.background_agents,
         providerFromSettings(settingsQuery.data),
+        modelRegistryQuery.data,
       )
     const next = typeof updater === 'function' ? updater(current) : updater
     if (disablesLastConnectedProvider(current, next, configuredProvidersRef.current)) {
@@ -521,7 +585,7 @@ export default function SettingsView({
     backgroundDraftRef.current = next
     setBackgroundDraft(next)
     persistBackgroundAgents(next)
-  }, [persistBackgroundAgents, settingsQuery.data])
+  }, [persistBackgroundAgents, settingsQuery.data, modelRegistryQuery.data])
 
   const setBackgroundProviderChoice = useCallback((provider, patch) => {
     updateBackgroundDraft((current) => current.map((row) => {
@@ -536,10 +600,11 @@ export default function SettingsView({
       normalizeBackgroundAgents(
         settingsQuery.data?.background_agents,
         providerFromSettings(settingsQuery.data),
+        modelRegistryQuery.data,
       )
     const next = moveConnectedProvider(current, fromIndex, toIndex, configuredProvidersRef.current)
     if (next) updateBackgroundDraft(next)
-  }, [settingsQuery.data, updateBackgroundDraft])
+  }, [settingsQuery.data, modelRegistryQuery.data, updateBackgroundDraft])
 
   useEffect(() => {
     backgroundDragRef.current = backgroundDrag
@@ -704,24 +769,36 @@ export default function SettingsView({
     setGithubAccountOpen(value => !value)
   }, [])
   const expandGithub = useCallback(() => setGithubAccountOpen(true), [])
+  const toggleGoogle = useCallback(() => setGoogleAccountOpen(value => !value), [])
+  const expandGoogle = useCallback(() => setGoogleAccountOpen(true), [])
   const onProviderConnected = useCallback(async (provider) => {
     const providersBefore = authProvidersAtStartRef.current || configuredProviders
     const newlyConnected = !providersBefore.has(provider)
     if (newlyConnected) {
+      // Account linking may change the service catalogue. Do not persist a
+      // retired hard-coded model when the connection establishes its default.
+      let connectedCatalog = modelRegistryQuery.data
+      if (provider === 'mobius' && !catalogDefault(connectedCatalog, provider)) {
+        try {
+          connectedCatalog = await queryClient.fetchQuery({
+            ...modelQueries.registry.options(), staleTime: 0,
+          })
+        } catch {
+          // An unavailable registry leaves the model unselected; the backend
+          // owns execution fallback and the picker can retry discovery.
+        }
+      }
       const current = backgroundDraftRef.current || normalizeBackgroundAgents(
         settingsQuery.data?.background_agents,
         providerFromSettings(settingsQuery.data),
+        connectedCatalog,
       )
-      const connectedRow = {
+      const connectedModel = defaultBackgroundModel(provider, connectedCatalog)
+      const next = rowsAfterConnect(current, {
         ...(current.find(row => row.provider === provider) || { provider }),
-        enabled: true,
-        model: defaultBackgroundModel(provider),
-        effort: defaultEffort(provider),
-      }
-      const rest = current.filter(row => row.provider !== provider)
-      const next = providersBefore.size === 0
-        ? [connectedRow, ...rest.map(row => ({ ...row, enabled: false }))]
-        : current.map(row => row.provider === provider ? connectedRow : row)
+        model: connectedModel,
+        effort: defaultBackgroundEffort(provider, connectedCatalog, connectedModel),
+      }, { first: providersBefore.size === 0 })
       backgroundDraftRef.current = next
       setBackgroundDraft(next)
       const saved = await persistBackgroundAgents(
@@ -736,7 +813,7 @@ export default function SettingsView({
     settingsQueries.owner.invalidate(queryClient)
     settingsQueries.providerUsage.invalidate(queryClient, provider)
     setConnectionEpoch(epoch => epoch + 1)
-  }, [configuredProviders, persistBackgroundAgents, queryClient, settingsQuery.data])
+  }, [configuredProviders, persistBackgroundAgents, queryClient, settingsQuery.data, modelRegistryQuery.data])
   const onProviderDisconnected = useCallback((provider) => {
     // A later reconnect from this page counts as a first connection again.
     const remaining = new Set(configuredProvidersRef.current)
@@ -749,6 +826,9 @@ export default function SettingsView({
   }, [onProviderConnected])
   const onCodexAuthDone = useCallback(() => {
     onProviderConnected('codex')
+  }, [onProviderConnected])
+  const onGeminiAuthDone = useCallback(() => {
+    onProviderConnected('gemini')
   }, [onProviderConnected])
 
   async function toggleTheme() {
@@ -834,13 +914,6 @@ export default function SettingsView({
     }
   }
 
-  // Display order only: connected providers lead, disconnected ones sit below
-  // outside the reorderable priority. Row indexes below are display positions.
-  const effectiveBackgroundDraft = connectedProvidersFirst(backgroundDraft ||
-    normalizeBackgroundAgents(
-      settingsQuery.data?.background_agents,
-      providerFromSettings(settingsQuery.data),
-    ), configuredProviders)
   useEffect(() => {
     backgroundRowRefs.current.length = effectiveBackgroundDraft.length
   }, [effectiveBackgroundDraft.length])
@@ -919,7 +992,48 @@ export default function SettingsView({
         onBack={closeDetailPage}
       />
     )
-    detailBody = <MobiusAccountPage active={active} onOpenModels={() => openDetailPage('mobius')} />
+    // Credits are the owner's money: a guest neither sees nor reads them.
+    detailBody = (
+      <MobiusAccountPage
+        active={active}
+        creditsSummary={wallet.summary}
+        onOpenCredits={showOwnerAccounts ? () => openDetailPage(CREDITS_PAGE) : null}
+        onOpenModels={() => openDetailPage('mobius')}
+      />
+    )
+  } else if (creditsOpen) {
+    subhead = (
+      <SettingsSubhead
+        title="Credits"
+        mark={<Credits width={20} height={20} />}
+        subtitle={<span>Balance and activity</span>}
+        backLabel="Back to Möbius"
+        onBack={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
+      />
+    )
+    detailBody = <AccountCredits wallet={wallet} />
+  } else if (keysOpen) {
+    subhead = <SettingsSubhead title="Keys" mark={<Key width={20} height={20} />} onBack={closeDetailPage} />
+    detailBody = (
+      <KeysGate>
+        <KeysPage
+          onOpenKey={(name) => openDetailPage(`key:${name}`)}
+          onAddKey={() => openDetailPage('key:')}
+          onOpenChat={onOpenChat}
+        />
+      </KeysGate>
+    )
+  } else if (keyPage !== null) {
+    subhead = <SettingsSubhead title={keyPage || 'New key'} mark={<Key width={20} height={20} />} subtitle={<KeyPageSubtitle name={keyPage} />} backLabel="Back to Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
+    detailBody = (
+      <KeysGate>
+        <KeyPage
+          name={keyPage}
+          onOpenKey={(name) => openDetailPage(`key:${name}`)}
+          onClose={() => openDetailPage(KEYS_PAGE)}
+        />
+      </KeysGate>
+    )
   } else if (sharedFoldersOpen) {
     subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />
@@ -960,8 +1074,17 @@ export default function SettingsView({
       <ProviderConnection key={connectionEpoch} provider="claude" name="Claude Code" connected={claudeAuthenticated} onDisconnected={() => onProviderDisconnected('claude')}>
         <ProviderAuth authenticated={claudeAuthenticated} compact onDone={onClaudeAuthDone} />
       </ProviderConnection>
+    ) : selectedProvider === 'gemini' ? (
+      <GeminiConnection
+        key={connectionEpoch}
+        connected={geminiAuthenticated}
+        onConnected={onGeminiAuthDone}
+        onDisconnected={() => onProviderDisconnected('gemini')}
+      />
     ) : null
     const version = selectedProvider === 'codex' ? codexVersion : selectedProvider === 'claude' ? claudeVersion : null
+    // The Möbius account and its credit are the owner's: a guest sees neither.
+    const ownerAccountProvider = selectedProvider === 'mobius'
     detailBody = row ? (
       <div
         className={`settings-provider-page${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
@@ -969,18 +1092,21 @@ export default function SettingsView({
         <ProviderPage
           provider={selectedProvider}
           info={info}
-          models={modelsForProvider(selectedProvider)}
+          models={providerModels(selectedProvider)}
           configured={configured}
           enabled={configured && row.enabled !== false}
-          model={row.model || defaultBackgroundModel(selectedProvider)}
+          model={selectedCatalogModel(modelRegistryQuery.data, selectedProvider, row.model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data))}
           effort={row.effort}
           onModelChange={(model, effort) => setBackgroundProviderChoice(selectedProvider, {
             enabled: !!model,
-            model: model || defaultBackgroundModel(selectedProvider),
-            ...(effort ? { effort } : {}),
+            model: model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data),
+            // Picking a model always writes its resolved effort, so a model
+            // that takes no effort clears the previous one instead of keeping
+            // it. "None" leaves effort alone; the disabled row nulls it anyway.
+            ...(model ? { effort: effort ?? null } : {}),
           })}
           onEffortChange={(effort) => setBackgroundProviderChoice(selectedProvider, { effort })}
-          usage={usageQuery ? (
+          usage={usageQuery && (showOwnerAccounts || !ownerAccountProvider) ? (
             <ProviderUsage
               id={`provider-usage-${selectedProvider}`}
               snapshot={usageQuery.data}
@@ -991,11 +1117,18 @@ export default function SettingsView({
               {...usageExtras}
             />
           ) : null}
-          access={selectedProvider === 'mobius' && showOwnerAccounts ? (
+          access={!ownerAccountProvider ? null : showOwnerAccounts ? (
             <MobiusModelAccess onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} />
+          ) : !configured ? (
+            <p className="settings__notice">Möbius models use the owner’s Möbius account, which only the owner can sign in to.</p>
           ) : null}
           connection={connection}
-          connectionDetails={configured && version ? [{ label: 'Version', value: version }] : []}
+          signInNotice={signInNoticeFor(selectedProvider)}
+          connectionDetails={selectedProvider === 'gemini'
+            ? geminiConnectionDetails(providerStatusQuery.data?.gemini)
+            : configured && version ? [{ label: 'Version', value: version }] : []}
+          chatModelsRef={(node) => setSetupFocusRef('chat-models', node)}
+          chatModelsAttention={attentionSection === 'chat-models'}
         />
         {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
       </div>
@@ -1056,8 +1189,19 @@ export default function SettingsView({
               focusRef={(node) => setSetupFocusRef('github', node)}
               attention={attentionSection === 'github'}
             />
+            <GoogleConnection
+              active={active}
+              expanded={googleAccountOpen}
+              onToggle={toggleGoogle}
+              onExpand={expandGoogle}
+              onOpenKey={name => openDetailPage(`key:${name}`)}
+              focusRef={(node) => setSetupFocusRef('google', node)}
+              attention={attentionSection === 'google'}
+            />
           </div>
         </section>}
+
+        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
 
         <section
           className={`settings-group settings-ai${attentionSection === 'ai-providers' ? ' settings-setup-target' : ''}`}
@@ -1083,10 +1227,11 @@ export default function SettingsView({
                 <BackgroundProviderRow
                   status={providerStatusQuery.data?.[row.provider]}
                   key={row.provider}
-                  row={row}
+                  row={{ ...row, model: selectedCatalogModel(modelRegistryQuery.data, row.provider, row.model) }}
+                  defaultModel={defaultBackgroundModel(row.provider, modelRegistryQuery.data)}
                   providerInfo={modelProviderInfo[row.provider]}
                   index={index}
-                  models={modelsForProvider(row.provider)}
+                  models={providerModels(row.provider)}
                   usage={rowUsage(usageQueries[row.provider]?.data)}
                   dragging={backgroundDrag?.fromIndex === index}
                   dropTarget={
@@ -1105,6 +1250,8 @@ export default function SettingsView({
                     moveBackgroundProvider(index, index + delta)
                   }}
                   configuredProviders={configuredProviders}
+                  connectPrompt={row.provider !== 'mobius' ? 'Connect' : showOwnerAccounts ? 'Sign in' : null}
+                  signInNotice={signInNoticeFor(row.provider)}
                   onReorderStart={startBackgroundReorder}
                   onOpen={() => openDetailPage(row.provider)}
                 />
@@ -1172,15 +1319,6 @@ export default function SettingsView({
           </div>
         </section>
         </>}
-        {manageModelsProvider && (
-          <ManageModelsModal
-            onClose={() => setManageModelsProvider(null)}
-            providerOrder={modelProviderOrder}
-            providerInfo={modelProviderInfo}
-            configuredProviders={configuredProviders}
-            onlyProvider={manageModelsProvider === 'all' ? null : manageModelsProvider}
-          />
-        )}
       </div>
     </div>
   )

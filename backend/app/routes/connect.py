@@ -23,7 +23,7 @@ Owner/app surface:
   GET    /api/connect/outbound            list people this Möbius joined
   POST   /api/connect/outbound            paste another Connect command
   PATCH  /api/connect/outbound/{id}       turn agent access on or off
-  DELETE /api/connect/outbound/{id}       revoke that outbound access
+  DELETE /api/connect/outbound/{id}       revoke that outbound access here
   POST   /api/connect/hosts               create a host + pairing code
   GET    /api/connect/hosts               list hosts + live status
   PATCH  /api/connect/hosts/{id}          rename a host
@@ -72,7 +72,6 @@ from fastapi import (
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from slowapi import Limiter
-from slowapi.util import get_remote_address
 
 from app import browser_access, connect_outbound, connect_runner, connect_output, models
 from app.config import get_settings
@@ -84,6 +83,7 @@ from app.deps import (
   reject_cross_site,
   require_nondelegated_owner_or_app_control,
 )
+from app.net_utils import rate_limit_client
 from app.storage_io import atomic_write
 
 log = logging.getLogger(__name__)
@@ -93,7 +93,7 @@ router = APIRouter(
   tags=["connect"],
   dependencies=[Depends(reject_cross_site)],
 )
-_pair_limiter = Limiter(key_func=get_remote_address)
+_pair_limiter = Limiter(key_func=rate_limit_client)
 
 # A pairing code has no time limit: the owner may send the command to someone
 # who runs it days later. It stays redeemable until it is used once, replaced
@@ -774,6 +774,23 @@ async def set_outbound_agent_access(
     raise HTTPException(status_code=404, detail="No such shared access.") from exc
 
 
+@router.post(
+  "/outbound/{profile_id}/reconnect",
+  dependencies=[Depends(require_nondelegated_owner_or_app_control)],
+)
+async def reconnect_outbound_access(
+  profile_id: str,
+  _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
+) -> dict:
+  """Restart a granted connection that stopped, with its saved pairing."""
+  try:
+    return await connect_outbound.reconnect_profile(profile_id)
+  except LookupError as exc:
+    raise HTTPException(status_code=404, detail="No such shared access.") from exc
+  except connect_outbound.OutboundConnectError as exc:
+    raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.delete(
   "/outbound/{profile_id}",
   dependencies=[Depends(require_nondelegated_owner_or_app_control)],
@@ -782,13 +799,12 @@ async def revoke_outbound_access(
   profile_id: str,
   _owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
 ) -> dict:
+  # Access ends here whether or not the other Möbius can be told.
   try:
-    await connect_outbound.revoke_profile(profile_id)
+    notified = await connect_outbound.revoke_profile(profile_id)
   except LookupError as exc:
     raise HTTPException(status_code=404, detail="No such shared access.") from exc
-  except connect_outbound.OutboundConnectError as exc:
-    raise HTTPException(status_code=409, detail=str(exc)) from exc
-  return {"ok": True}
+  return {"ok": True, "remote_notified": notified}
 
 
 def _base_url() -> str:
@@ -1017,7 +1033,11 @@ async def list_hosts(
   return {"hosts": [_public_host(h) for h in _list_hosts()]}
 
 
-@router.patch("/hosts/{host_id}")
+@router.patch(
+  "/hosts/{host_id}",
+  # A name is how agents pick a machine, so renaming is an owner control too.
+  dependencies=[Depends(require_nondelegated_owner_or_app_control)],
+)
 async def rename_host(
   host_id: str,
   body: RenameHostBody,

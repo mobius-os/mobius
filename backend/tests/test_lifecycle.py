@@ -9,6 +9,7 @@ import pytest
 
 from app import browser_profiles, chat_retention, chat_search, models
 from app.chat_retention import purge_expired_chat_tombstones
+from app.config import get_settings
 from sqlalchemy import event
 
 
@@ -113,6 +114,63 @@ def test_hard_purge_removes_durable_waits(db, chat):
 
   assert db.get(models.Chat, chat_id) is None
   assert db.get(models.ChatWait, "wait-for-purged-chat") is None
+
+
+def _purge_helper(db, parent_id, child_title, *, cancelled=True):
+  """Attach one delegated helper chat under ``parent_id``."""
+  child = create_chat(id=str(uuid.uuid4()), title=child_title, messages=[])
+  db.add(child)
+  db.add(models.Delegation(
+    id=f"delegation-{child.id}", parent_chat_id=parent_id,
+    parent_root_run_id=f"root-{child.id}", task_key=child_title,
+    child_chat_id=child.id, provider="claude", model="claude-opus-4-8",
+    effort="high", scope="write", cwd="/data", prompt_sha256="sha",
+    cancelled_at=(
+      datetime.now(UTC).replace(tzinfo=None) - timedelta(days=9)
+      if cancelled else None
+    ),
+  ))
+  db.commit()
+  return child.id
+
+
+def test_hard_purge_reclaims_nested_helper_graph(db, chat):
+  """A helper's own helpers go with the expired root, rows and files alike."""
+  root_id = chat.id
+  helper_id = _purge_helper(db, root_id, "helper")
+  nested_id = _purge_helper(db, helper_id, "nested helper")
+  data_dir = Path(get_settings().data_dir)
+  (data_dir / "chats" / nested_id).mkdir(parents=True)
+  (data_dir / "chats" / nested_id / "note.txt").write_text("nested")
+  chat.deleted_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=8)
+  db.commit()
+
+  assert set(purge_expired_chat_tombstones(db)) == {root_id, helper_id, nested_id}
+  db.expire_all()
+  for chat_id in (root_id, helper_id, nested_id):
+    assert db.get(models.Chat, chat_id) is None
+  assert db.query(models.Delegation).filter(
+    models.Delegation.child_chat_id.in_((helper_id, nested_id)),
+  ).count() == 0
+  assert not (data_dir / "chats" / nested_id).exists()
+
+
+def test_hard_purge_waits_for_an_active_nested_helper(db, chat):
+  """A nested helper still working keeps its whole graph recoverable."""
+  root_id = chat.id
+  helper_id = _purge_helper(db, root_id, "helper")
+  nested_id = _purge_helper(db, helper_id, "nested helper", cancelled=False)
+  run_id = f"run-{uuid.uuid4().hex}"
+  db.add(models.ChatRun(
+    id=run_id, root_run_id=run_id, chat_id=nested_id, status="parked",
+  ))
+  chat.deleted_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=8)
+  db.commit()
+
+  assert purge_expired_chat_tombstones(db) == []
+  db.expire_all()
+  for chat_id in (root_id, helper_id, nested_id):
+    assert db.get(models.Chat, chat_id) is not None
 
 
 def test_hard_purge_removes_peer_mail_on_both_sides(db, chat):

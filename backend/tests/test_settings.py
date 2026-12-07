@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import re
 import sys
 import threading
@@ -444,8 +445,11 @@ def test_set_background_agents_persists_only_current_provider_rows(client, auth)
   assert merged["skills_enabled"] is True
   assert merged["background_agents"] == {"providers": rows}
   resolved = client.get("/api/settings", headers=auth).json()["background_agents"]
-  # The platform-owned Möbius row is offered with no app installed.
-  assert resolved["providers"] == rows
+  # The platform-owned Möbius row is offered with no app installed; built-in
+  # Gemini is offered too, switched off until the owner chooses it.
+  assert resolved["providers"] == rows + [
+    {"provider": "gemini", "model": "gemini-3.8-flash", "effort": "medium", "enabled": False},
+  ]
   assert resolved["primary"]["provider"] == "claude"
   assert resolved["fallback"]["provider"] == "codex"
 
@@ -735,7 +739,8 @@ def test_model_registry_returns_known_models_on_discovery_failure(
   assert res.status_code == 200
   body = res.json()
   # Möbius stays listed while not linked; its catalogue is local data.
-  assert set(body["providers"]) == {"claude", "codex", "mobius"}
+  assert set(body["providers"]) == {"claude", "codex", "mobius", "gemini"}
+  assert [m["id"] for m in body["providers"]["gemini"]] == providers.known_model_ids("gemini")
   assert [m["id"] for m in body["providers"]["mobius"]] == providers.known_model_ids("mobius")
   claude_ids = [m["id"] for m in body["providers"]["claude"]]
   assert claude_ids == KNOWN_MODELS["claude"]
@@ -849,7 +854,57 @@ def test_model_prefs_default_is_curated(client, auth):
   from app import providers
   res = client.get("/api/owner/model-prefs", headers=auth)
   assert res.status_code == 200
-  assert res.json() == {"hidden_ids": providers.hidden_model_ids(None)}
+  assert res.json() == {"hidden_ids": providers.hidden_model_ids(None), "recent_ids": [], "selected_agent": None}
+
+
+def test_model_prefs_empty_history_is_not_ordered_by_unsent_global_pick(client, auth, db):
+  """A selection is not model use, even for an owner with no history."""
+  from app import models, providers
+
+  providers.update_agent_settings(
+    os.environ["DATA_DIR"],
+    lambda current: {**current, "provider": "claude", "model": "claude-opus-4-7"},
+  )
+  owner = db.query(models.Owner).first()
+  owner.model_prefs_json = {"hidden_ids": ["custom-hidden"]}
+  db.commit()
+
+  response = client.get("/api/owner/model-prefs", headers=auth)
+  assert response.status_code == 200
+  assert response.json() == {
+    "hidden_ids": ["custom-hidden"], "recent_ids": [],
+    "selected_agent": {"provider": "claude", "model": "claude-opus-4-7", "effort": "medium"},
+  }
+  db.refresh(owner)
+  assert owner.model_prefs_json == {"hidden_ids": ["custom-hidden"]}
+
+  owner.model_prefs_json = {"hidden_ids": ["custom-hidden"], "recent_ids": ["gpt-5.4"]}
+  db.commit()
+  assert client.get("/api/owner/model-prefs", headers=auth).json()["recent_ids"] == ["gpt-5.4"]
+
+
+def test_app_picker_can_read_saved_agent_without_reading_owner_settings(client, auth, db, tmp_path):
+  from app import models, providers
+  from app.auth import create_app_token
+
+  owner = db.query(models.Owner).first()
+  app = models.App(name="Picker test", slug="picker-test", source_dir=str(tmp_path / "picker-test"))
+  db.add(app)
+  db.commit()
+  providers.update_agent_settings(os.environ["DATA_DIR"], lambda current: {
+    **current, "provider": "codex", "model": "gpt-5.4", "effort": "high",
+    "unrelated_setting": "not-for-apps",
+  })
+  token = create_app_token(app.id, owner.username, owner.token_epoch, app.token_nonce)
+  headers = {"Authorization": f"Bearer {token}"}
+  response = client.get("/api/owner/model-prefs", headers=headers)
+  assert response.status_code == 200
+  assert response.json()["selected_agent"] == {
+    "provider": "codex", "model": "gpt-5.4", "effort": "high",
+  }
+  assert "unrelated_setting" not in response.text
+  assert client.get("/api/settings", headers=headers).status_code == 403
+  assert client.patch("/api/owner/model-prefs", headers=headers, json={"hidden": {}}).status_code == 403
 
 
 def _hide(client, auth, changes):
@@ -867,11 +922,11 @@ def test_model_prefs_change_applies_to_the_curated_default_set(client, auth, db)
   res = _hide(client, auth, {defaults[0]: False, "test-extra-model": True})
   assert res.status_code == 200
   expected = [*defaults[1:], "test-extra-model"]
-  assert res.json() == {"hidden_ids": expected}
+  assert res.json() == {"hidden_ids": expected, "recent_ids": []}
   owner = db.query(models.Owner).first()
   assert owner.model_prefs_json == {"hidden_ids": expected}
   assert client.get("/api/owner/model-prefs", headers=auth).json() == {
-    "hidden_ids": expected,
+    "hidden_ids": expected, "recent_ids": [], "selected_agent": None,
   }
 
 
@@ -884,11 +939,11 @@ def test_model_prefs_showing_every_default_saves_an_explicit_empty_set(client, a
   defaults = providers.hidden_model_ids(None)
   res = _hide(client, auth, {model_id: False for model_id in defaults})
   assert res.status_code == 200
-  assert res.json() == {"hidden_ids": []}
+  assert res.json() == {"hidden_ids": [], "recent_ids": []}
   db.refresh(owner)
   assert owner.model_prefs_json == {"hidden_ids": []}
   assert client.get("/api/owner/model-prefs", headers=auth).json() == {
-    "hidden_ids": [],
+    "hidden_ids": [], "recent_ids": [], "selected_agent": None,
   }
 
 
@@ -900,6 +955,49 @@ def test_model_prefs_one_change_keeps_every_other_saved_choice(client, auth):
   assert "page-b-model" in res.json()["hidden_ids"]
   assert "page-a-model" not in res.json()["hidden_ids"]
   assert res.json()["hidden_ids"].count("page-b-model") == 1
+
+
+def test_visibility_change_preserves_confirmed_model_recency(client, auth, db):
+  from app import models
+
+  owner = db.query(models.Owner).first()
+  owner.model_prefs_json = {"recent_ids": ["claude-opus-4-7"]}
+  db.commit()
+  response = _hide(client, auth, {"page-model": True})
+  assert response.status_code == 200
+  assert response.json()["recent_ids"] == ["claude-opus-4-7"]
+  db.refresh(owner)
+  assert owner.model_prefs_json["recent_ids"] == ["claude-opus-4-7"]
+
+
+def test_distinct_chat_sends_merge_recent_models_under_owner_lock(client, auth):
+  """Distinct admitted turns serialize owner MRU with their writer commits."""
+  from app.chat_writer import StartTurn, create_chat, get_writer
+  from app.database import SessionLocal
+
+  model_ids = [f"model-{n}" for n in range(8)]
+  with SessionLocal() as session:
+    session.add_all(create_chat(
+      id=f"recent-chat-{n}", title="Recent model test", provider="claude",
+      messages=[], agent_settings_json={"model": model_id},
+    ) for n, model_id in enumerate(model_ids))
+    session.commit()
+
+  def admit(item):
+    n, _model_id = item
+    get_writer().submit(StartTurn(
+      chat_id=f"recent-chat-{n}", run_token=f"recent-run-{n}",
+      user_msg={"role": "user", "content": "hello", "ts": 1,
+                "cid": f"recent-msg-{n}"},
+      title_source="hello", default_provider="claude",
+      remember_owner_model_use=True,
+    )).result(timeout=5)
+
+  with ThreadPoolExecutor(max_workers=8) as pool:
+    list(pool.map(admit, enumerate(model_ids)))
+  recent = client.get("/api/owner/model-prefs", headers=auth).json()["recent_ids"]
+  assert set(recent) == set(model_ids)
+  assert len(recent) == len(model_ids)
 
 
 def test_model_prefs_concurrent_changes_all_land(client, auth):

@@ -1,3 +1,4 @@
+import { expectComposerValue } from './_composer.mjs'
 /**
  * Tests for SSE stream reconnection behavior.
  *
@@ -17,7 +18,7 @@ import {
   QUICK_WAKE_HIDDEN_MS,
 } from '../frontend/src/components/ChatView/streamTiming.js'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
-import { waitForComposerSendable } from './_chatSession.mjs'
+import { waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { testChatAgentSettings, mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
 import { mockLiveRuntime } from './_mockLiveRuntime.mjs'
 import { installControlledChatStream } from './_controlledChatStream.mjs'
@@ -42,12 +43,7 @@ async function setupChat(page) {
   await mockDeliveryReady(page)
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page, { painted: false })
   const chat = await createTaggedChat(page, 'stream-reconnect')
   await page.goto(`${BASE}/shell/?chat=${encodeURIComponent(chat.id)}`, {
     waitUntil: 'domcontentloaded',
@@ -59,10 +55,11 @@ async function setupChat(page) {
       const surface = document.querySelector('[data-chat-surface="painted"]')
       const composer = surface?.querySelector('[aria-label="Message Möbius…"]')
       return !!composer
-        && !composer.disabled
+        && composer.isContentEditable
         && !surface.querySelector('.chat__stop')
         && !surface.querySelector('.queued__row')
     },
+    undefined,
     { timeout: 10000 },
   )
   return chat
@@ -544,7 +541,7 @@ test.describe('Stream reconnection', () => {
     await page.waitForTimeout(50)
     await setVisibility(page, 'visible')
 
-    await page.waitForFunction(() => window.__streamFetchCount === 2, {
+    await page.waitForFunction(() => window.__streamFetchCount === 2, undefined, {
       timeout: 5000,
     })
     await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toContainText(
@@ -802,7 +799,7 @@ test.describe('Stream reconnection', () => {
     await expect(surface.locator('.queued__text')).toHaveText('follow up')
     await expect(surface.getByRole('button', { name: 'Send queued message now', exact: true })).toBeEnabled()
     await expect(surface.locator('.chat__msg--user')).toHaveCount(1)
-    await expect(input).toHaveValue('')
+    await expectComposerValue(input, '')
     expect(live.pending[0]).toMatchObject({ content: 'follow up', cid: posts[1].cid })
     expect(live.running).toBe(true)
     expect(await stream.state()).toEqual({ requests: 1, open: true, terminals: 0, aborts: 0 })
@@ -919,7 +916,7 @@ test.describe('Stream reconnection', () => {
       route.fulfill({
         status: 200,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pending_messages: [] }),
+        body: JSON.stringify({ pending_messages: [], pending_revision: 0 }),
       })
     })
 
@@ -973,7 +970,7 @@ test.describe('Stream reconnection', () => {
     // Send the first message. Its /stream fetch is parked by the shim.
     await send(page, 'first turn')
     await expect(page.locator('[data-chat-surface="painted"] button[aria-label="Stop"]')).toHaveCount(1)
-    await page.waitForFunction(() => window.__staleStreamRequested === true, {
+    await page.waitForFunction(() => window.__staleStreamRequested === true, undefined, {
       timeout: 5000,
     })
 
@@ -1278,8 +1275,7 @@ test.describe('Stream reconnection', () => {
     expect(JSON.stringify(answerPosted.answers)).toContain('Red')
     await expect(questionCard).toHaveCount(1)
     await expect(questionCard.locator('.qcard__submit')).toHaveText('Submitted')
-    await expect(activeComposer)
-      .toHaveValue('keep this draft safe')
+    await expectComposerValue(activeComposer, 'keep this draft safe')
     // With the card answered, a kept draft offers Send even while the run is
     // live, so the button cannot show it. The goal rail on both sides of the
     // connection status is the guarantee that the run was not settled.

@@ -16,7 +16,7 @@ from py_vapid import Vapid
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import models, presence
+from app import models, notification_channels, presence
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -108,6 +108,28 @@ def get_vapid_claims() -> dict:
 
 
 _DELIVERY_TIMEOUT_SECONDS = 10
+# Push services refuse an encrypted request over 4096 bytes. aes128gcm adds an
+# 86-byte header, a padding delimiter and a 16-byte tag around the plaintext.
+_WEB_PUSH_MAX_PLAINTEXT_BYTES = 4096 - 86 - 1 - 16
+
+
+def _web_push_data(payload: dict) -> str:
+  """Serialize compactly, shortening body then title so the request fits."""
+  from app.push_relay import fit_text
+
+  def encode(title: str, body: str) -> str:
+    fitted = dict(payload)
+    if "title" in payload:
+      fitted["title"] = title
+    if payload.get("body") is not None:
+      fitted["body"] = body
+    return json.dumps(fitted, ensure_ascii=False, separators=(",", ":"))
+
+  title, body = fit_text(
+    str(payload.get("title") or ""), str(payload.get("body") or ""),
+    lambda t, b: len(encode(t, b).encode()), _WEB_PUSH_MAX_PLAINTEXT_BYTES,
+  )
+  return encode(title, body)
 
 
 def send_push(subscription_info: dict, payload: dict) -> bool:
@@ -127,7 +149,7 @@ def send_push(subscription_info: dict, payload: dict) -> bool:
     # avoids the PEM-vs-raw-key parsing ambiguity in from_string().
     webpush(
       subscription_info=subscription_info,
-      data=json.dumps(payload),
+      data=_web_push_data(payload),
       vapid_private_key=_vapid,
       vapid_claims=get_vapid_claims(),
       content_encoding="aes128gcm",
@@ -150,6 +172,9 @@ class _PreparedPush:
   subscriptions: tuple[dict, ...]
   # Native push devices (Möbius mobile app): {"id", "token", "registered_at"}.
   devices: tuple[dict, ...] = ()
+  # Outside channels (Slack, Discord, …) and the message they receive.
+  channels: tuple[notification_channels.Selected, ...] = ()
+  channel_message: notification_channels.Message | None = None
 
 
 # APNs caps a collapse id at 64 bytes; FCM accepts the same key.
@@ -170,7 +195,7 @@ def _collapse_key(tag: str | None, notification_id: str) -> str:
 _TAP_URL_MAX_BYTES = 2048
 
 
-def _tap_url(target: str | None) -> str:
+def tap_url(target: str | None) -> str:
   """The phone opens this on tap: always a page of this installation."""
   origin = get_settings().frontend_origin.rstrip("/")
   if (
@@ -353,6 +378,11 @@ def _prepare_owner_notification(
       .all()
     )
   ]
+  channels = notification_channels.channels_for(db, owner_id, source_type, source_id)
+  channel_message = notification_channels.Message(
+    title=title, body=body, url=tap_url(target), notification_id=notification_id,
+    source_type=source_type, source_id=source_id,
+  ) if channels else None
   # Web Push is remote I/O and may wait on several endpoints. Copy the four
   # scalar fields we need, then release the checkout before delivery. If stale
   # subscriptions are found, delivery opens a fresh short cleanup transaction.
@@ -362,6 +392,8 @@ def _prepare_owner_notification(
     payload=payload,
     subscriptions=tuple(subscriptions),
     devices=tuple(devices),
+    channels=channels,
+    channel_message=channel_message,
   )
 
 
@@ -396,6 +428,9 @@ def _deliver_prepared_push(prepared: _PreparedPush) -> None:
 
   if prepared.devices:
     _send_native_later(prepared)
+
+  if prepared.channels:
+    notification_channels.send_later(prepared.channels, prepared.channel_message)
 
   if stale_ids:
     from app.database import SessionLocal
@@ -446,7 +481,7 @@ def _deliver_native(prepared: _PreparedPush) -> list[dict]:
         [device["token"] for device in batch],
         title=payload["title"],
         body=payload["body"] or "",
-        data={"url": _tap_url(payload["target"]), "notificationId": prepared.notification_id},
+        data={"url": tap_url(payload["target"]), "notificationId": prepared.notification_id},
         collapse_key=_collapse_key(payload["tag"], prepared.notification_id),
       )
     except push_relay.RelayError as exc:

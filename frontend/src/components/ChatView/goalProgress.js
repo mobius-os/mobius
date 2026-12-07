@@ -91,10 +91,10 @@ export function goalDependencyOutcomeLabel(dependency) {
   const label = {
     cancelled: 'Stopped', superseded: 'Replaced', source_deleted: 'The chat was deleted',
     completed: 'Work completed', released: 'Work handed back', owner_deleted: 'The chat was deleted',
+    failed: 'Work failed', stopped: 'Work stopped',
     owner_not_progressing: 'Work interrupted',
   }[kind] || 'Waiting ended with this Goal'
-  const detail = dependency?.outcome?.outcome
-  return detail ? `${label} · ${detail}` : label
+  return label
 }
 
 export function goalDependencyHref(dependency) {
@@ -202,7 +202,7 @@ export function visibleGoalTasks(goalPlan) {
 export function progressRailViewModel(
   goal,
   buildPhases,
-  { turnActive = false } = {},
+  { turnActive = false, directHelpersInTray = false } = {},
 ) {
   const items = []
   const presentation = normalizeGoalPresentation(goal)
@@ -214,7 +214,7 @@ export function progressRailViewModel(
     const planned = Number.isInteger(completed) && Number.isInteger(total)
     const activeTasks = visibleGoalTasks(goalPlan)
     const activeLabels = activeTasks.map(progressLabel).filter(Boolean)
-    const statusLabel = goalHelperWaitingLabel(presentation, { turnActive }) || goalStatusLabel(presentation)
+    const statusLabel = goalHelperWaitingLabel(presentation, { turnActive, directHelpersInTray }) || goalStatusLabel(presentation)
     const progressSummary = planned ? `${completed}/${total}` : goalObjective
     items.push({
       key: 'goal',

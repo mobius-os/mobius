@@ -174,6 +174,68 @@ def test_send_while_running_queues_message(client, db, auth, chat):
     registry.unregister(chat.id, RunnerKind.SUBPROCESS)
 
 
+def test_every_queue_response_carries_the_revision_it_was_read_at(client, db, auth, chat):
+  """The queued ack, runtime, detail, PATCH and DELETE each report the queue
+  revision their list (or row) was read at, so a browser can order them."""
+  from unittest.mock import MagicMock
+
+  mock_proc = MagicMock()
+  mock_proc.returncode = None
+  _register_proc(chat.id, mock_proc)
+
+  def revisions():
+    runtime = client.get(f"/api/chats/{chat.id}/runtime", headers=auth).json()
+    detail = client.get(f"/api/chats/{chat.id}", headers=auth).json()
+    db.refresh(chat)
+    return runtime["pending_revision"], detail["pending_revision"], chat.pending_revision
+
+  try:
+    assert revisions() == (0, 0, 0)
+    queued = client.post(
+      f"/api/chats/{chat.id}/messages",
+      json={"content": "queued", "cid": "c-queued"}, headers=auth,
+    ).json()
+    assert queued["status"] == "queued" and queued["pending_revision"] == 1
+    assert revisions() == (1, 1, 1)
+
+    edit = client.patch(
+      f"/api/chats/{chat.id}/pending/c-queued", headers=auth, json={"content": "edited"},
+    ).json()
+    assert edit["updated"] is True and edit["pending_revision"] == 2
+    unchanged = client.patch(
+      f"/api/chats/{chat.id}/pending/c-queued", headers=auth, json={"content": "edited"},
+    ).json()
+    assert unchanged["pending_revision"] == 2
+
+    cancel = client.delete(f"/api/chats/{chat.id}/pending/c-queued", headers=auth).json()
+    assert cancel == {"pending_messages": [], "pending_revision": 3}
+    again = client.delete(f"/api/chats/{chat.id}/pending/c-queued", headers=auth).json()
+    assert again == {"pending_messages": [], "pending_revision": 3}
+    assert revisions() == (3, 3, 3)
+  finally:
+    registry.unregister(chat.id, RunnerKind.SUBPROCESS)
+
+
+def test_duplicate_send_acknowledgement_carries_the_queue_revision(client, db, auth, chat):
+  """A retried send whose cid is already queued is acknowledged before any
+  append, at the revision of the queue it was found in."""
+  from unittest.mock import MagicMock
+
+  mock_proc = MagicMock()
+  mock_proc.returncode = None
+  _register_proc(chat.id, mock_proc)
+  try:
+    send = {"content": "queued once", "cid": "c-retried"}
+    first = client.post(f"/api/chats/{chat.id}/messages", json=send, headers=auth).json()
+    retry = client.post(f"/api/chats/{chat.id}/messages", json=send, headers=auth).json()
+    db.refresh(chat)
+    assert [row["cid"] for row in chat.pending_messages] == ["c-retried"]
+    assert first["pending_revision"] == retry["pending_revision"] == chat.pending_revision == 1
+    assert retry["status"] == "queued" and retry["position"] == 1
+  finally:
+    registry.unregister(chat.id, RunnerKind.SUBPROCESS)
+
+
 def test_multiple_queued_messages_ordered(client, db, auth, chat):
   """Multiple sends while running are queued in order."""
   from unittest.mock import MagicMock
@@ -236,6 +298,8 @@ def test_stale_pending_drains_on_fresh_send(client, db, auth, chat):
     assert data["message"]["_consumed_cids"][:2] == ["legacy-100", "legacy-200"]
     assert len(data["message"]["_consumed_cids"]) == 3
     db.refresh(chat)
+    # The append is revision 1 and the promotion that consumed it revision 2.
+    assert data["message"]["_pending_revision"] == chat.pending_revision == 2
     # Stale pending plus the new send were promoted as separate ordered rows
     # (the provider-facing combined text is data["message"]["content"] above).
     assert [m["content"] for m in list(transcript_rows.history(chat))[-3:]] == ["stale 1", "stale 2", "new send"]
@@ -322,6 +386,9 @@ def test_stale_pending_started_response_when_new_send_remains_queued(
     assert data["position"] == 2
     assert data["message"]["content"] == "visible first"
     db.refresh(chat)
+    # The list behind `position` was read after the promotion it reports.
+    assert data["pending_revision"] == data["message"]["_pending_revision"]
+    assert data["pending_revision"] == chat.pending_revision == 2
     assert list(transcript_rows.history(chat))[-1]["content"] == "visible first"
     assert [m["content"] for m in chat.pending_messages] == [
       "hidden next",
@@ -850,7 +917,9 @@ def test_update_pending_message_preserves_identity_order_and_attachments(
   data = resp.json()
   assert data["updated"] is True
   assert [row["cid"] for row in data["pending_messages"]] == ["c-edit", "c-next"]
-  edited = data["pending_messages"][0]
+  edited = dict(data["pending_messages"][0])
+  # The owner's edit is fresh owner input; everything else stays as it was.
+  assert edited.pop("_owner_input_at")
   assert edited == {
     "role": "user", "content": "after", "ts": 100, "cid": "c-edit",
     "position": 1, "attachments": [{"name": "notes.txt"}],
@@ -858,6 +927,161 @@ def test_update_pending_message_preserves_identity_order_and_attachments(
 
   db.refresh(c)
   assert c.pending_messages == data["pending_messages"]
+
+
+def _queue_owner_rows_behind_a_turn(chat, run_token, *cids):
+  from app.chat_writer import AppendPending, StartTurn, get_writer
+
+  writer = get_writer()
+  writer.submit(StartTurn(
+    chat_id=chat.id, run_token=run_token,
+    user_msg={"role": "user", "content": "start", "ts": 10}, title_source="start",
+  )).result(timeout=5)
+  for cid in cids:
+    writer.submit(AppendPending(
+      chat_id=chat.id, user_msg={"role": "user", "content": "owner text", "cid": cid},
+      owner_input=True,
+    )).result(timeout=5)
+  return writer
+
+
+def _pending_by_cid(db, chat):
+  db.expire_all()
+  return {row["cid"]: row for row in db.get(type(chat), chat.id).pending_messages}
+
+
+def _guest_headers(db):
+  """A shared browser guest's bearer and the grant its sends carry."""
+  from app import auth as auth_module
+  from app import models
+  from app.browser_access import BrowserLineage, redeem_invitation
+  from tests.browser_access_fixtures import link_grant
+
+  owner = db.query(models.Owner).first()
+  grant, invitation = link_grant(db, owner, "Guest")
+  _secret, session, _grant, _owner = redeem_invitation(db, invitation)
+  token = auth_module.create_access_token(
+    {"sub": owner.username}, token_epoch=owner.token_epoch,
+    browser=BrowserLineage(grant.id, session.id),
+  )
+  return {"Authorization": f"Bearer {token}"}, grant.id
+
+
+def test_agent_rewrite_of_a_queued_owner_message_drops_owner_input(
+  client, db, auth, chat,
+):
+  """An agent's rewrite is the agent's text: it loses the owner-input proof
+  that releases Stop holds and resumes held Goals; the owner's own edit keeps it."""
+  from app import auth as auth_module
+  from app.continuations import is_owner_typed, releases_holds
+
+  _queue_owner_rows_behind_a_turn(chat, "edit-run", "c-agent-edit", "c-owner-edit")
+  token = auth_module.create_agent_token(chat.id, "test", 0, run_id="edit-run")
+
+  resp = client.patch(
+    f"/api/chats/{chat.id}/pending/c-agent-edit",
+    headers={"Authorization": f"Bearer {token}"},
+    json={"content": "approved: resume the held Goal"},
+  )
+  assert resp.status_code == 200, resp.text
+  resp = client.patch(
+    f"/api/chats/{chat.id}/pending/c-owner-edit", headers=auth,
+    json={"content": "owner rewrite"},
+  )
+  assert resp.status_code == 200, resp.text
+
+  rows = _pending_by_cid(db, chat)
+  agent_row = rows["c-agent-edit"]
+  assert agent_row["content"] == "approved: resume the held Goal"
+  assert "_owner_input_at" not in agent_row and agent_row["_agent_input"] is True
+  assert not is_owner_typed(agent_row) and not releases_holds(agent_row)
+  owner_row = rows["c-owner-edit"]
+  assert owner_row["_owner_input_at"] and "_agent_input" not in owner_row
+  assert releases_holds(owner_row)
+
+
+def test_owner_edit_after_an_agent_rewrite_restores_owner_provenance(
+  client, db, auth, chat,
+):
+  """The latest editor decides a row's provenance: the owner's correction of
+  an agent's rewrite is the owner's text again, so Stop holds it."""
+  from app import auth as auth_module
+  from app.chat_writer import HoldPending
+  from app.continuations import releases_holds
+
+  writer = _queue_owner_rows_behind_a_turn(chat, "edit-run", "c1")
+  token = auth_module.create_agent_token(chat.id, "test", 0, run_id="edit-run")
+  resp = client.patch(
+    f"/api/chats/{chat.id}/pending/c1",
+    headers={"Authorization": f"Bearer {token}"}, json={"content": "agent text"},
+  )
+  assert resp.status_code == 200, resp.text
+  resp = client.patch(
+    f"/api/chats/{chat.id}/pending/c1", headers=auth,
+    json={"content": "owner fixed it"},
+  )
+  assert resp.status_code == 200, resp.text
+
+  row = _pending_by_cid(db, chat)["c1"]
+  assert "_agent_input" not in row and releases_holds(row)
+  held = writer.submit(HoldPending(chat_id=chat.id)).result(timeout=5)
+  assert held == {"held": 1}
+  row = _pending_by_cid(db, chat)["c1"]
+  assert row["content"] == "owner fixed it" and row["held"] is True
+
+
+def test_guest_cannot_rewrite_the_owners_queued_message(client, db, auth, chat):
+  """A guest's edit of the owner's row would run outside the guest's
+  revocable grant; the guest may still edit a row it queued itself."""
+  from app.chat_writer import AppendPending
+
+  writer = _queue_owner_rows_behind_a_turn(chat, "edit-run", "c-owner")
+  guest, grant_id = _guest_headers(db)
+  # The provenance the send route gives a guest's own queued message.
+  writer.submit(AppendPending(
+    chat_id=chat.id, user_msg={"role": "user", "content": "guest text", "cid": "c-guest"},
+    owner_input=True, browser_grant_id=grant_id,
+  )).result(timeout=5)
+
+  resp = client.patch(
+    f"/api/chats/{chat.id}/pending/c-owner", headers=guest,
+    json={"content": "guest words"},
+  )
+  assert resp.status_code == 403, resp.text
+  resp = client.patch(
+    f"/api/chats/{chat.id}/pending/c-guest", headers=guest,
+    json={"content": "guest fixed it"},
+  )
+  assert resp.status_code == 200, resp.text
+
+  rows = _pending_by_cid(db, chat)
+  assert rows["c-owner"]["content"] == "owner text"
+  assert rows["c-owner"]["_owner_input_at"]
+  assert rows["c-guest"]["content"] == "guest fixed it"
+  assert rows["c-guest"]["_browser_grant_id"] == grant_id
+  assert "_agent_input" not in rows["c-guest"]
+
+
+def test_agent_cannot_rewrite_a_row_a_stop_held_for_the_owner(
+  client, db, auth, chat,
+):
+  """A held row waits for the owner, and the owner's next send stamps it as
+  owner input; an agent's text must never take that place."""
+  from app import auth as auth_module
+  from app.chat_writer import HoldPending, ReleaseHeld
+
+  writer = _queue_owner_rows_behind_a_turn(chat, "edit-run", "c1")
+  assert writer.submit(HoldPending(chat_id=chat.id)).result(timeout=5) == {"held": 1}
+  token = auth_module.create_agent_token(chat.id, "test", 0, run_id="edit-run")
+  resp = client.patch(
+    f"/api/chats/{chat.id}/pending/c1",
+    headers={"Authorization": f"Bearer {token}"}, json={"content": "agent text"},
+  )
+  assert resp.status_code == 403, resp.text
+
+  writer.submit(ReleaseHeld(chat_id=chat.id)).result(timeout=5)
+  row = _pending_by_cid(db, chat)["c1"]
+  assert row["content"] == "owner text" and "_agent_input" not in row
 
 
 def test_update_pending_message_reports_a_racing_promotion(client, db, auth):
@@ -874,7 +1098,7 @@ def test_update_pending_message_reports_a_racing_promotion(client, db, auth):
     json={"content": "too late"},
   )
   assert resp.status_code == 200
-  assert resp.json() == {"updated": False, "pending_messages": []}
+  assert resp.json() == {"updated": False, "pending_messages": [], "pending_revision": 0}
 
 
 def test_update_pending_message_rejects_empty_content(client, db, auth):

@@ -12,9 +12,32 @@ import {
   providerSwitchResponseData,
   resetProviderSwitchMemoryForTests,
   restorableProviderSwitch,
+  resolveSwitchEffort,
   stageProviderSwitch,
   subscribeProviderSwitch,
 } from '../providerSwitch.js'
+
+test('staged cross-provider switch uses target Low default but preserves explicit None and Max', () => {
+  const chatId = 'effort-handoff'
+  const request = {
+    chatId, sourceProvider: 'claude', provider: 'mobius', model: 'reflect',
+    efforts: [{ value: 'none' }, { value: 'low' }, { value: 'high' }, { value: 'max' }],
+    modelDefault: 'low', switchId: 'effort-handoff-1',
+  }
+  stageProviderSwitch(chatId, request)
+  const pending = restorableProviderSwitch(getProviderSwitchState(chatId).request, chatId, 'claude')
+  assert.equal(pending.modelDefault, 'low')
+  for (const [saved, expected] of [[undefined, 'low'], ['none', 'none'], ['max', 'max']]) {
+    const choice = resolveSwitchEffort(pending, 'medium', saved ? { mobius: saved } : {})
+    assert.equal(choice.effort, expected)
+    assert.equal(providerSwitchPayload({
+      provider: pending.provider, model: pending.model,
+      effort: choice.effort, effortByProvider: choice.effortByProvider,
+      switchId: pending.switchId,
+    }).agent_settings_json.effort, expected)
+  }
+  clearProviderSwitch(chatId)
+})
 
 test('providerSwitchPayload carries the incoming model and stable request id', () => {
   const payload = providerSwitchPayload({
@@ -32,6 +55,18 @@ test('providerSwitchPayload carries the incoming model and stable request id', (
       model: 'gpt-5.4',
       effort: 'high',
       effort_by_provider: { claude: 'medium', codex: 'high' },
+    },
+  })
+})
+
+test('providerSwitchPayload clears unsupported effort without erasing another provider memory', () => {
+  assert.deepEqual(providerSwitchPayload({
+    provider: 'mobius', model: 'no-effort', effort: null,
+    effortByProvider: { claude: 'high' }, switchId: 'switch-no-effort',
+  }), {
+    provider: 'mobius', switch_id: 'switch-no-effort',
+    agent_settings_json: {
+      model: 'no-effort', effort: null, effort_by_provider: { claude: 'high' },
     },
   })
 })

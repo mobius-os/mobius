@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from app import platform_tools
+
 
 def _control(monkeypatch):
   monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
@@ -90,8 +92,8 @@ def test_wait_for_decision_is_exact_top_level_operation_not_an_external_poll(mon
   control = _control(monkeypatch)
   captured = []
   monkeypatch.setattr(control._WAITS, "_call", lambda *args: captured.append(args) or {"status": "waiting"})
-  assert control.WAIT_FOR_DECISION_TOOL in control.OWNER_TOOLS
-  assert control.WAIT_FOR_DECISION_TOOL not in control.DELEGATED_TOOLS
+  assert control.WAIT_FOR_DECISION_TOOL in platform_tools.OWNER_CONTROL_TOOL_NAMES
+  assert control.WAIT_FOR_DECISION_TOOL not in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
   assert control._call_wait_for_decision({"chat_id": "source", "question_id": "card"}) == {"status": "waiting"}
   assert captured == [("POST", "/api/chat-waits/decision", {"chat_id": "source", "question_id": "card"})]
   assert "wait_for_decision" in control.DECLARE_WAIT_DESCRIPTION
@@ -99,3 +101,26 @@ def test_wait_for_decision_is_exact_top_level_operation_not_an_external_poll(mon
               {"chat_id": "source", "question_id": ""}):
     with pytest.raises(ValueError):
       control._call_wait_for_decision(bad)
+
+
+def test_a_lost_reply_is_reported_as_possibly_applied_not_as_a_failure(monkeypatch):
+  path = Path(__file__).parents[1] / "scripts" / "chat_wait.py"
+  spec = importlib.util.spec_from_file_location("chat_wait_timeout", path)
+  waits = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(waits)
+  monkeypatch.setenv("API_BASE_URL", "http://local.test")
+  monkeypatch.setenv("AGENT_TOKEN", "token")
+  monkeypatch.setenv("CHAT_ID", "chat")
+
+  def slow(*args, **kwargs):
+    raise TimeoutError("timed out")
+
+  monkeypatch.setattr(waits, "urlopen", slow)
+  with pytest.raises(SystemExit) as lost:
+    waits.declare_wait("Ready", delay_secs=60)
+  assert "may already have taken effect" in str(lost.value)
+  assert "identical declare_wait in the same turn returns the wait it already declared" in str(lost.value)
+  with pytest.raises(SystemExit) as lost_cancel:
+    waits.cancel_wait("wait-1")
+  assert "may already have taken effect" in str(lost_cancel.value)
+  assert "declare_wait" not in str(lost_cancel.value)

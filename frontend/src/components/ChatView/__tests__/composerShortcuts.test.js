@@ -162,6 +162,15 @@ test('inline editor: Cmd/Ctrl+Enter always sends, even on touch', () => {
   assert.equal(isInlineEditorSubmit(enter({ ctrlKey: true }), { isTouchPrimary: false }), true)
 })
 
+test('inline editor: Enter that confirms an input method composition never sends', () => {
+  // Chrome/Firefox mark the confirming keydown as composing; Safari sends it
+  // after compositionend with only keyCode 229. React wraps the native event.
+  assert.equal(isInlineEditorSubmit(enter({ isComposing: true, keyCode: 229 }), { isTouchPrimary: false }), false)
+  assert.equal(isInlineEditorSubmit(enter({ nativeEvent: { isComposing: true } }), { isTouchPrimary: false }), false)
+  assert.equal(isInlineEditorSubmit(enter({ keyCode: 229 }), { isTouchPrimary: false }), false)
+  assert.equal(isInlineEditorSubmit(enter({ metaKey: true, keyCode: 229 }), { isTouchPrimary: true }), false)
+})
+
 test('inline editor: non-Enter keys never send', () => {
   assert.equal(isInlineEditorSubmit({ key: 'a' }, { isTouchPrimary: false }), false)
 })

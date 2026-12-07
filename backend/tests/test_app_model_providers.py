@@ -10,7 +10,6 @@ from app import background_agents, models, providers
 from app.app_capabilities import contract_from_manifest
 from app.config import get_settings
 from app.manifest_contract import ManifestContractError, validate_manifest_contract
-from app.routes.secrets import _write_secret
 
 
 def _manifest():
@@ -145,7 +144,7 @@ def test_bad_app_model_declarations_fail_before_acceptance(change):
 
 
 @pytest.mark.asyncio
-async def test_installed_app_models_join_chat_and_background_then_revoke(db, tmp_path):
+async def test_installed_app_models_join_chat_and_background_then_revoke(db, tmp_path, monkeypatch):
   manifest = _manifest()
   app = models.App(
     name="DeepSeek Connect", slug="deepseek-connect", description="",
@@ -175,7 +174,17 @@ async def test_installed_app_models_join_chat_and_background_then_revoke(db, tmp
   assert resolved["primary"] == {
     "provider": provider_id, "model": "deepseek-flash", "effort": "high",
   }
-  _write_secret(Path(data_dir) / "app-secrets" / str(app_id) / "api_key", "test-only-placeholder-key")
+  # The owner approves the app's request for its declared vault key.
+  from app import key_vault
+  granted = {(app_id, "api_key")}
+  monkeypatch.setattr(
+    key_vault, "model_provider_key_sync",
+    lambda a, name, base_url, **_destination: name if (a, name) in granted else None,
+  )
+  monkeypatch.setattr(
+    key_vault, "reveal_model_provider_key",
+    lambda a, name, base_url, **_destination: "test-only-placeholder-key" if (a, name) in granted else None,
+  )
   adapter = providers.PROVIDERS[provider_id]
   assert providers.provider_runtime_kind(provider_id) == "codex_sdk"
   assert adapter.check_auth(data_dir) is None
@@ -188,9 +197,11 @@ async def test_installed_app_models_join_chat_and_background_then_revoke(db, tmp
     **current, "model_providers_enabled": {provider_id: True},
   })
   env = adapter.build_env({}, data_dir, "chat-test")
-  assert env[f"MOBIUS_APP_MODEL_KEY_{app_id}"] == "test-only-placeholder-key"
+  # The engine holds only the relay token; the real key stays in the relay.
+  assert env[f"MOBIUS_MODEL_RELAY_TOKEN_{app_id}"] == adapter.relay_token()
+  assert "test-only-placeholder-key" not in "\n".join(env.values())
   assert "test-only-placeholder-key" not in "\n".join(adapter.codex_config_overrides())
-  catalog = json.loads((Path(data_dir) / "apps" / str(app_id) / "model-runtime" / "catalog.json").read_text())
+  catalog = json.loads((Path(data_dir) / "cli-auth" / f"app-{app_id}" / "catalog.json").read_text())
   assert [row["slug"] for row in catalog["models"]] == [
     "deepseek-flash", "deepseek-v4-pro",
   ]
@@ -211,6 +222,32 @@ async def test_installed_app_models_join_chat_and_background_then_revoke(db, tmp
     "deepseek-next",
   ]
   assert providers.DEFAULT_BACKGROUND_MODELS[provider_id] == "deepseek-next"
+  assert providers.PROVIDERS[provider_id].resolve_selection("deepseek-flash", "low") == (None, None)
+  assert providers.effective_agent_settings(
+    data_dir, {"model": "deepseek-flash"}, provider=provider_id,
+  )["model"] is None
+  assert providers.snapshot_chat_agent_settings(
+    data_dir, provider_id, model="deepseek-flash", fallback_model="deepseek-next",
+  ) is None
+  assert providers.snapshot_chat_agent_settings(
+    data_dir, provider_id, fallback_model="deepseek-next",
+  )["model"] == "deepseek-next"
+  assert "deepseek-next" not in [row["id"] for row in (await providers.list_models(data_dir))["mobius"]]
+  from app.routes.chats import AppChatCreate, _add_app_chat
+  from fastapi import HTTPException
+  before = db.query(models.Chat).count()
+  with pytest.raises(HTTPException, match="selected model is unavailable") as exc:
+    _add_app_chat(AppChatCreate(provider=provider_id, model="deepseek-flash"), app_id, db)
+  assert exc.value.status_code == 422
+  assert db.query(models.Chat).count() == before
+  default_chat = _add_app_chat(AppChatCreate(provider=provider_id), app_id, db)
+  assert default_chat.agent_settings_json["model"] == "deepseek-next"
+  db.rollback()
+  monkeypatch.setattr(background_agents, "resolve_background_provider", lambda *a, **kw: {
+    "provider": provider_id, "model": "deepseek-flash", "effort": "low",
+  })
+  with pytest.raises(RuntimeError, match="deepseek-flash is unavailable"):
+    background_agents.resolve_background_chat_choice(data_dir, db)
 
   app.deleted_at = datetime.now(UTC)
   db.commit()

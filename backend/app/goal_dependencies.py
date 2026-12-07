@@ -8,7 +8,6 @@ result grants takeover authority, and a held Goal is never reopened by delivery.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 
@@ -17,6 +16,7 @@ from sqlalchemy.orm import Session
 from app import models, transcript_rows
 from app.continuations import DEPENDENCY_RESULT_MESSAGE_KIND
 from app.timeutil import now_naive_utc
+from app.prompt_blocks import json_block_data
 
 _LOG = logging.getLogger("moebius.goal_dependencies")
 
@@ -89,10 +89,32 @@ def receivable_dependency_results(db, chat_id, run_id, *, receipt=False):
   )
 
 
+def _shared_outcome(outcome: dict | None) -> dict | None:
+  """Keep source execution diagnostics in operator storage, not follower context."""
+  return ({key: value for key, value in outcome.items() if key != "source_diagnostics"}
+    if outcome is not None else None)
+
+
+def _notice_outcome(row):
+  """The shared outcome with a claim's texts within their display limits.
+
+  The excerpt is deterministic, so startup orphan checks still match the
+  notice text; the stored outcome and the claim keep the whole texts.
+  """
+  outcome = _shared_outcome(row.outcome_json)
+  if outcome is None or row.target_kind != "claim_acquisition":
+    return outcome
+  from app.agent_work_claims import claim_text
+  work_key = outcome.get("work_key")
+  return {**outcome, **{field: claim_text(outcome[field], work_key, field)
+                        for field in ("summary", "outcome") if field in outcome}}
+
+
 def dependency_notice(row):
-  body = json.dumps({"dependency_id": row.id, "goal_id": row.waiting_goal_id,
+  # Startup orphan checks compare notice text; retain the existing JSON layout.
+  body = json_block_data({"dependency_id": row.id, "goal_id": row.waiting_goal_id,
     "target_kind": row.target_kind, "target_key": row.target_key,
-    "outcome": row.outcome_json}, ensure_ascii=False)
+    "outcome": _notice_outcome(row)}, separators=(", ", ": "))
   return ("A dependency of this exact Goal has resolved. This is factual evidence, "
     "not permission to perform another chat's action or take over its work. "
     "Verify the result and continue or re-plan your own Goal.\n"
@@ -199,7 +221,7 @@ def _retain_source_context(db, rows):
       from app.decision_cards import saved_decision
       if saved_decision(db, row.target_chat_id, row.target_question_id) is None:
         continue
-    summary = dependency_summary(db, row)
+    summary = dependency_summary(db, row, bounded=False)
     db.query(models.GoalDependency).filter(
       models.GoalDependency.id == row.id, models.GoalDependency.resolved_at.is_(None),
       models.GoalDependency.result_disposition.is_(None),
@@ -223,12 +245,9 @@ def selected_dependency_carrier(db, row):
 
 def dependency_resume_blocker(db, row):
   from app.chat import programmatic_start_blocker
-  from app.platform_update import late_edits_pending
   blocker = dependency_delivery_blocker(db, row)
   if blocker:
     return blocker
-  if late_edits_pending():
-    return "restoring_edits"
   blocker = programmatic_start_blocker(db, row.waiting_chat_id)
   if blocker:
     return blocker
@@ -262,12 +281,45 @@ def goal_dependency_handoffs(db, goal, *, include_foreign_context=True):
       "id", "target_kind", "condition", "source_chat_id", "source_chat_title",
       "source_question_id", "source_deleted", "outcome")})
     result[-1].update(automatic=automatic, delivery_pending=row.resolved_at is not None,
-      resume_blocker=blocker)
+      resume_blocker=blocker, truncated=bool(context.get("truncated")))
   return result
 
 
-def dependency_summary(db, row, *, include_foreign_context=True):
-  """Safe source identity shared by settled history and transcript receipts."""
+def _bounded_claim_texts(summary):
+  """Owner and embed views show a claim's texts within the claim display
+  limits, marked truncated; dependency_full_texts reads them whole."""
+  from app.context_budget import CLAIM_SUMMARY_CHARS, CLAIM_TEXT_CHARS
+  truncated = False
+  condition = summary["condition"]
+  if isinstance(condition, str) and len(condition) > CLAIM_SUMMARY_CHARS:
+    summary["condition"], truncated = condition[:CLAIM_SUMMARY_CHARS], True
+  outcome = summary["outcome"]
+  if isinstance(outcome, dict):
+    bounded = dict(outcome)
+    for key, limit in (("summary", CLAIM_SUMMARY_CHARS), ("outcome", CLAIM_TEXT_CHARS)):
+      if isinstance(bounded.get(key), str) and len(bounded[key]) > limit:
+        bounded[key], truncated = bounded[key][:limit], True
+    summary["outcome"] = bounded
+  if truncated:
+    summary["truncated"] = True
+  return summary
+
+
+def dependency_full_texts(db, row, *, include_foreign_context=True):
+  """The whole condition and outcome text a bounded view showed in part."""
+  summary = dependency_summary(db, row, include_foreign_context=include_foreign_context,
+                               bounded=False)
+  outcome = summary["outcome"] if isinstance(summary["outcome"], dict) else {}
+  return {"id": row.id, "condition": summary["condition"],
+          "outcome": outcome.get("outcome") if isinstance(outcome.get("outcome"), str) else None}
+
+
+def dependency_summary(db, row, *, include_foreign_context=True, bounded=True):
+  """Safe source identity shared by settled history and transcript receipts.
+
+  ``bounded`` (every view) shows a claim's texts within the claim display
+  limits; the whole texts stay on the dependency and the claim.
+  """
   outcome = row.outcome_json or {}
   # Exact-chat embeds may display facts already saved on their subscription,
   # never enrich them from another chat or export its navigation identifiers.
@@ -286,17 +338,20 @@ def dependency_summary(db, row, *, include_foreign_context=True):
     condition = outcome.get("summary") or (card.summary if card else None) or (claim.summary if claim else "Shared work")
     title = (source.title if source else None) or outcome.get("source_chat_title") or "Deleted chat"
     deleted = source is None or source.deleted_at is not None
-  safe_outcome = row.outcome_json
+  safe_outcome = _shared_outcome(row.outcome_json)
   if not include_foreign_context and safe_outcome is not None:
     safe_outcome = {key: value for key, value in outcome.items()
-      if key in {"kind", "summary", "answers", "outcome"}}
-  return {"id": row.id, "target_kind": row.target_kind,
+      if key in {"kind", "summary", "answers", "outcome", "work_report"}}
+  summary = {"id": row.id, "target_kind": row.target_kind,
     "condition": condition, "source_chat_id": source_id,
     "source_question_id": row.target_question_id if include_foreign_context else None,
     "source_chat_title": title, "source_deleted": deleted,
     "automatic": False, "delivery_pending": row.result_disposition is None,
     "outcome": safe_outcome, "disposition": row.result_disposition,
     "result_disposition": row.result_disposition, "received_run_id": row.received_run_id}
+  if bounded and row.target_kind == "claim_acquisition":
+    return _bounded_claim_texts(summary)
+  return summary
 
 
 def goal_dependency_history(db, goal, *, include_foreign_context=True):
@@ -413,7 +468,6 @@ async def deliver_dependency(row_id):
   from app.chat_start import start_programmatic_chat_continuation
   from app.chat_writer import AppendPending, await_ack, get_writer
   from app.database import SessionLocal
-  from app.platform_update import late_edits_pending
   with SessionLocal() as db:
     row = db.get(models.GoalDependency, row_id)
     if row is None:
@@ -425,7 +479,7 @@ async def deliver_dependency(row_id):
     elif blocker == "goal_closed":
       stage_retire_goal_dependencies(db, row.waiting_chat_id, row.waiting_goal_id)
       db.commit()
-    if blocker or late_edits_pending():
+    if blocker:
       return False
     run_id, carrier = selected_dependency_carrier(db, row)
     if carrier is not None and not (carrier.status == "running"
@@ -488,8 +542,20 @@ def _select_dependency_deliveries():
   """Select owed results after source reconciliation, off the event loop."""
   from app.database import SessionLocal
   with SessionLocal() as db:
+    # A held, live Goal keeps its result owed until the owner resumes it.
+    # Closed/missing Goals and deleted chats still enter delivery's retirement
+    # path; excluding them here would strand their outstanding records.
+    held_goal = db.query(models.ChatGoal.id).join(
+      models.Chat, models.Chat.id == models.ChatGoal.chat_id,
+    ).filter(
+      models.ChatGoal.id == models.GoalDependency.waiting_goal_id,
+      models.ChatGoal.chat_id == models.GoalDependency.waiting_chat_id,
+      models.ChatGoal.status == "stopped",
+      models.Chat.deleted_at.is_(None),
+    ).exists()
     rows = outstanding_dependencies(db).filter(
       models.GoalDependency.resolved_at.is_not(None),
+      ~held_goal,
     ).with_entities(models.GoalDependency.id, models.GoalDependency.waiting_chat_id).all()
     return [row.id for row in rows], {row.waiting_chat_id for row in rows}
 

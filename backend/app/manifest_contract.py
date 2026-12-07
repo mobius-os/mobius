@@ -13,9 +13,12 @@ import shlex
 # stays below the API's request body cap.
 STORE_LISTING_IMAGE_MAX_BYTES = 6 * 1024 * 1024
 MAX_STORE_SCREENSHOTS = 5
+# A Store category id (store.category), a slug the Store app defines. The
+# listing editor shows and saves only this shape.
+STORE_CATEGORY = re.compile(r"[a-z][a-z0-9-]{0,39}")
 
 REQUIRED_STRING_FIELDS = ("id", "name", "version", "description", "entry")
-RECOGNIZED_CAPABILITIES = (
+BOOLEAN_PERMISSIONS = (
   "manage_apps",
   "manage_skills",
   "github_access",
@@ -24,11 +27,30 @@ RECOGNIZED_CAPABILITIES = (
   "connections_manage",
   "connect_manage",
   "identity_manage",
+  "credits_manage",
   "railway_manage",
+  "channels_manage",
   "helper_activity_read",
   "location_history_read",
 )
+# What an app's service may pay for from the owner's credits, as
+# ``"<seller handle>/<app>"`` entries naming the creators' priced apps.
+# ``"*/<app>"`` names every creator's app of that name: a marketplace pays
+# whichever creator listed what its buyer chose, so it cannot name them.
+SPEND_CREDITS_TARGET = re.compile(
+  r"(?:\*|[a-z0-9][a-z0-9_-]{0,39})/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
+)
+SPEND_CREDITS_MAX = 16
+# The owner's own priced apps whose sales an app's service may check by charge
+# id: read-only, so it is its own permission rather than a spend grant.
+CHECK_CREDITS_CHARGES_APP = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
+CHECK_CREDITS_CHARGES_MAX = 16
+RECOGNIZED_CAPABILITIES = (*BOOLEAN_PERMISSIONS, "spend_credits", "check_credits_charges")
 SKILLS_COUNT_MAX = 5
+# Wire protocols an app-secret model provider may declare. `responses` runs on
+# the Codex engine; `anthropic_messages` runs on the Claude engine through the
+# local model relay (see MODEL-PROVIDERS.md).
+MODEL_PROVIDER_PROTOCOLS = ("responses", "anthropic_messages", "gemini")
 MANIFEST_MAX_BYTES = 64 * 1024
 # The one size bound for an app package: every file its manifest declares
 # (entry, job, source files, static assets, storage seeds, icon), summed per
@@ -80,6 +102,10 @@ _SOURCE_FILES_MANAGED_EXACT = frozenset((
   "index.jsx", ".gitignore", "init-cron.sh", ".mobius-static-assets.json",
 ))
 _CRON_FIELD_OK = re.compile(r"[0-9\*/,\- ]+", re.ASCII)
+# Debian cron's get_number reads each number into a MAX_TEMPSTR (1000) buffer
+# and refuses the whole crontab install at 1000 digits; shorter zero-padded
+# numbers such as `005` install fine.
+_CRON_NUMBER_MAX_DIGITS = 999
 _SKILL_FILENAME_OK = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$")
 # A folder skill is `<id>/`: `<id>/SKILL.md` plus sibling markdown the entry
 # links to relatively, mirroring installed ecosystem skills so progressive
@@ -322,8 +348,18 @@ def validate_cron_expr(expr: str) -> None:
         _fail(f"schedule.default has an empty {label} item: {expr!r}")
       base, separator, step_text = item.partition("/")
       if separator:
-        if "/" in step_text or not step_text.isdigit():
+        if (
+          "/" in step_text or not step_text.isdigit()
+          or len(step_text) > _CRON_NUMBER_MAX_DIGITS
+        ):
           _fail(f"schedule.default has an invalid {label} step: {expr!r}")
+        # Debian cron accepts a step only after `*` or `a-b`; `5/15` makes
+        # it refuse the whole crontab install.
+        if base != "*" and "-" not in base:
+          _fail(
+            f"schedule.default has a {label} step without `*` or a range "
+            f"(use e.g. `5-59/15`): {expr!r}"
+          )
         try:
           step = int(step_text)
         except ValueError:
@@ -333,7 +369,11 @@ def validate_cron_expr(expr: str) -> None:
       if base == "*":
         continue
       start_text, dash, end_text = base.partition("-")
-      if not start_text.isdigit() or (dash and not end_text.isdigit()) or "-" in end_text:
+      if (
+        not start_text.isdigit() or (dash and not end_text.isdigit())
+        or "-" in end_text or len(start_text) > _CRON_NUMBER_MAX_DIGITS
+        or len(end_text) > _CRON_NUMBER_MAX_DIGITS
+      ):
         _fail(f"schedule.default has an invalid {label} value: {expr!r}")
       try:
         start = int(start_text)
@@ -665,14 +705,19 @@ def validate_manifest_contract(manifest) -> None:
     if not isinstance(model_provider, Mapping):
       _fail("Manifest `model_provider` must be an object.")
     # The identity_broker transport is inert: the platform owns the Möbius
-    # catalogue (mobius_models.json) and the registry skips this declaration.
+    # service-discovered catalogue and the registry skips this declaration.
     # It stays valid, and reserved to the reviewed `identity` app, so
     # installed copies and the published Möbius · You package keep applying.
     broker = model_provider.get("transport") == "identity_broker"
     expected = {"name", "base_url", "models", "default_model"}
     expected |= {"transport"} if broker else {"secret_name"}
-    if set(model_provider) != expected:
+    # App-secret providers may name their wire protocol; omission means the
+    # original OpenAI Responses contract.
+    optional = set() if broker else {"protocol"}
+    if not expected <= set(model_provider) <= expected | optional:
       _fail("Manifest `model_provider` has invalid fields for its transport.")
+    if model_provider.get("protocol", "responses") not in MODEL_PROVIDER_PROTOCOLS:
+      _fail("Manifest `model_provider.protocol` must be `responses`, `anthropic_messages` or `gemini`.")
     if not isinstance(model_provider["name"], str) or not 1 <= len(model_provider["name"].strip()) <= 80:
       _fail("Manifest `model_provider.name` must be 1–80 characters.")
     url = urlparse(model_provider["base_url"] if isinstance(model_provider["base_url"], str) else "")
@@ -687,7 +732,16 @@ def validate_manifest_contract(manifest) -> None:
         _fail("Manifest `model_provider.base_url` must be an HTTPS API base URL without credentials or query.")
       secret_name = model_provider["secret_name"]
       if not isinstance(secret_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", secret_name):
-        _fail("Manifest `model_provider.secret_name` must name one app secret.")
+        _fail("Manifest `model_provider.secret_name` must name the key the app asks for.")
+    # A declared effort must survive every launch path on the protocol's
+    # engine: Responses-only values cannot be sent to Claude or dropped by
+    # its helper/compaction dispatchers.
+    messages = model_provider.get("protocol") == "anthropic_messages"
+    allowed_efforts = (
+      {"low", "medium", "high", "max"}
+      if messages
+      else {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+    )
     entries = model_provider["models"]
     if not isinstance(entries, list) or not 1 <= len(entries) <= 32:
       _fail("Manifest `model_provider.models` must contain 1–32 models.")
@@ -702,8 +756,10 @@ def validate_manifest_contract(manifest) -> None:
       if not isinstance(entry["label"], str) or not 1 <= len(entry["label"].strip()) <= 100:
         _fail("Manifest model labels must be 1–100 characters.")
       efforts = entry.get("effort_levels")
-      if efforts is not None and (not isinstance(efforts, list) or not efforts or len(efforts) > 8
-          or not all(isinstance(value, str) and value in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"} for value in efforts)
+      # On the Claude engine an empty list means the model takes no effort,
+      # so the owner's default effort is not sent (Responses has `none`).
+      if efforts is not None and (not isinstance(efforts, list) or (not efforts and not messages) or len(efforts) > 8
+          or not all(isinstance(value, str) and value in allowed_efforts for value in efforts)
           or len(set(efforts)) != len(efforts)):
         _fail("Manifest model effort_levels contains unsupported or duplicate values.")
       window = entry.get("context_window")
@@ -784,9 +840,21 @@ def validate_manifest_contract(manifest) -> None:
   if manifest.get("icon") is not None:
     validate_repo_relative_path(manifest["icon"], "icon")
 
-  for field in ("offline_capable", "embeds_agent", "shell_shortcuts"):
+  for field in ("offline_capable", "embeds_agent", "shell_shortcuts", "owner_confirm"):
     if field in manifest and not isinstance(manifest[field], bool):
       _fail(f"Manifest `{field}` must be a boolean.")
+  if "agent_role" in manifest:
+    # Ignoring it would leave the app undeclared, which is full access.
+    _fail(
+      "Manifest `agent_role` is now `agent`: "
+      '{"scope": "tools|read|edit|admin", "allow_tools": [...], "reason": "..."}.'
+    )
+  if manifest.get("agent") is not None:
+    from app.agent_roles import normalize_declaration
+    try:
+      normalize_declaration(manifest["agent"])
+    except ValueError as exc:
+      _fail(str(exc))
 
   permissions = manifest.get("permissions", {})
   if not isinstance(permissions, Mapping):
@@ -812,16 +880,35 @@ def validate_manifest_contract(manifest) -> None:
       f"Manifest permission {names} has been removed; server-side app jobs "
       "run as ordinary Möbius processes."
     )
-  job_secrets = permissions.get("job_secret_read", [])
+  if "job_secret_read" in permissions:
+    _fail(
+      "Manifest permission `permissions.job_secret_read` has been removed; apps "
+      "never read key values. Ask for a key with POST /api/keys/requests and "
+      "use it through /api/keys/use (see 'Keys' in the building-apps guide)."
+    )
+  targets = permissions.get("spend_credits", [])
   if (
-    not isinstance(job_secrets, list) or len(job_secrets) > 16
-    or any(not isinstance(name, str) or not re.fullmatch(
-      r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name,
-    ) for name in job_secrets)
-    or len(set(job_secrets)) != len(job_secrets)
+    not isinstance(targets, list) or len(targets) > SPEND_CREDITS_MAX
+    or any(not isinstance(target, str) or not SPEND_CREDITS_TARGET.fullmatch(target)
+           for target in targets)
+    or len(set(targets)) != len(targets)
   ):
-    _fail("Manifest `permissions.job_secret_read` must list up to 16 unique secret names.")
-  for field in RECOGNIZED_CAPABILITIES:
+    _fail(
+      "Manifest `permissions.spend_credits` must list up to "
+      f"{SPEND_CREDITS_MAX} unique \"<seller>/<app>\" or \"*/<app>\" entries it may pay for."
+    )
+  checked_apps = permissions.get("check_credits_charges", [])
+  if (
+    not isinstance(checked_apps, list) or len(checked_apps) > CHECK_CREDITS_CHARGES_MAX
+    or any(not isinstance(app, str) or not CHECK_CREDITS_CHARGES_APP.fullmatch(app)
+           for app in checked_apps)
+    or len(set(checked_apps)) != len(checked_apps)
+  ):
+    _fail(
+      "Manifest `permissions.check_credits_charges` must list up to "
+      f"{CHECK_CREDITS_CHARGES_MAX} unique priced app names whose charges it checks."
+    )
+  for field in BOOLEAN_PERMISSIONS:
     if field in permissions and not isinstance(permissions[field], bool):
       _fail(f"Manifest `permissions.{field}` must be a boolean.")
 

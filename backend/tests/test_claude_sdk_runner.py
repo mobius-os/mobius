@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import pathlib
+import re
 import tempfile
 import time
 from collections import deque
@@ -56,6 +57,15 @@ from app.claude_sdk_runner import (
 )
 from app.database import SessionLocal
 from app.runner_registry import RunnerKind, registry
+from tests.test_answer_check import (
+  _ANSWER_ONLY_IN_THINKING,
+  _CHECKOUT,
+  _DRAFT,
+  _answer_as_second_thinking_part,
+  _closing_draft_in_thinking,
+  _link_only_in_tool_output,
+  _viewed_before_after,
+)
 
 
 class _Bus:
@@ -625,10 +635,11 @@ def _tool_boundary_interrupt_result(
   )
 
 
-_OWNER_CARD_RECEIPT = {
-  "state": "waiting_for_owner",
-  "question_id": "card-9",
-  "next_action": "The turn is over.",
+# A helper's recorded question to its parent and a saved key card are the
+# turn-ending results; owner-input requests never end a turn.
+_OWNER_CARD_RECEIPT = {"state": "turn_end", "turn_end_id": "card-9"}
+_KEY_CARD_RECEIPT = {
+  "state": "waiting_for_owner", "question_id": "card-9", "next_action": "The turn is over.",
 }
 
 
@@ -654,15 +665,18 @@ async def _fire_card_end_hook(options, **overrides) -> dict:
   """Invoke the card-end hook exactly as the CLI does after a tool result."""
   hook_input = {
     "hook_event_name": "PostToolUse",
-    "tool_name": "mcp__mobius_control__request_approval",
+    "tool_name": "mcp__mobius_control__ask_parent",
     "tool_input": {"question": "Deploy?"},
     "tool_response": [{"type": "text", "text": json.dumps(_OWNER_CARD_RECEIPT)}],
     "tool_use_id": "toolu_1",
   }
   hook_input.update(overrides)
-  # The hook is registered with matcher=None, so it is the last PostToolUse
-  # callback; the WebSearch one never sees a card tool.
-  return await _post_tool_use_hooks(options)[-1](hook_input, "toolu_1", {})
+  return await _post_tool_use_hook(options, "turn_end_hook")(hook_input, "toolu_1", {})
+
+
+def _post_tool_use_hook(options, name: str):
+  """One PostToolUse callback by its function name (registration order varies)."""
+  return next(hook for hook in _post_tool_use_hooks(options) if hook.__name__ == name)
 
 
 @pytest.mark.asyncio
@@ -709,7 +723,7 @@ async def test_owner_card_hook_cuts_the_turn_before_the_receipt_reaches_the_mode
 
   client = clients[0]
   assert decisions == [
-    {"continue_": False, "stopReason": "Saved owner card ends the turn."},
+    {"continue_": False, "stopReason": "Recorded question or key card ends the turn."},
   ]
   # Generation is cut at its source, so nothing is interrupted; the original
   # prompt is the ONLY query — the card end never requeries.
@@ -730,6 +744,37 @@ async def test_owner_card_hook_cuts_the_turn_before_the_receipt_reaches_the_mode
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["mcp__mobius_control__request_key", "Bash"])
+async def test_a_saved_key_card_ends_the_turn_at_its_receipt(monkeypatch, tool_name):
+  """The key vault's card is the one owner card saved mid-turn; its receipt
+  (from the tool or its command-line fallback) ends the turn like a helper's
+  recorded question."""
+  decisions: list[dict] = []
+  response = json.dumps(_KEY_CARD_RECEIPT)
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_card_end_hook(
+        self.options, tool_name=tool_name,
+        tool_response=(
+          {"stdout": response, "stderr": ""} if tool_name == "Bash"
+          else [{"type": "text", "text": response}]
+        ),
+      ))
+      yield _tool_boundary_interrupt_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  bus = _CardBus()
+  bus.assistant_blocks = []
+  result = await _run_turn("key-card-chat", bc=bus, prompt="fetch the forecast")
+
+  assert decisions == [
+    {"continue_": False, "stopReason": "Recorded question or key card ends the turn."},
+  ]
+  assert result["terminal_status"] == "completed"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
   ("label", "overrides"),
   [
@@ -740,8 +785,16 @@ async def test_owner_card_hook_cuts_the_turn_before_the_receipt_reaches_the_mode
     (
       "foreign_card",
       {"tool_response": [{"type": "text", "text": json.dumps(
-        {**_OWNER_CARD_RECEIPT, "question_id": "card-from-last-week"},
+        {**_OWNER_CARD_RECEIPT, "turn_end_id": "card-from-last-week"},
       )}]},
+    ),
+    # A saved card's receipt this turn's sink does not own as a key card
+    # (open requests are shown only after the turn ends, never as a card).
+    (
+      "owner_card_receipt",
+      {"tool_name": "Bash", "tool_response": {"stdout": json.dumps({
+        **_KEY_CARD_RECEIPT, "question_id": "list-card-1",
+      }), "stderr": ""}},
     ),
     # A child agent's own tool: cutting here would end the CHILD, not the turn.
     ("subagent_tool", {"agent_id": "agent-7", "agent_type": "general-purpose"}),
@@ -1339,8 +1392,11 @@ async def _run_claude_stop_outcome(
   stop_reason: str | None = "interrupt",
   terminal_reason: str | None = None,
   exit_code: int | None = None,
+  frames: tuple = (),
 ):
   """Run one fake response stream, with an owner Stop in flight when `owned`.
+
+  `frames` stream before the Stop lands, as output already under way would.
 
   The Stop goes through the public `interrupt()`: it records ownership before
   its first await, signals the client, then waits for the runner to finish —
@@ -1363,6 +1419,8 @@ async def _run_claude_stop_outcome(
       self._transport = type("Transport", (), {"_process": None})()
 
     async def receive_response(self):
+      for frame in frames:
+        yield frame
       if owned:
         handle = registry.get_handle("claude-stop-shape", RunnerKind.CLAUDE_SDK)
         assert handle is not None
@@ -1389,6 +1447,137 @@ async def _run_claude_stop_outcome(
   return result
 
 
+def _stream_event(event, parent_tool_use_id=None):
+  return StreamEvent(
+    uuid="stream-1", session_id="sess-1", event=event,
+    parent_tool_use_id=parent_tool_use_id,
+  )
+
+
+def _text_stream_event(parent_tool_use_id=None):
+  return _stream_event(
+    {"type": "content_block_delta", "index": 0,
+     "delta": {"type": "text_delta", "text": "Looking"}},
+    parent_tool_use_id,
+  )
+
+
+_MESSAGE_START = {"type": "message_start", "message": {
+  "id": "msg_1", "type": "message", "role": "assistant", "content": [],
+  "model": "claude-opus-4-8",
+}}
+
+
+@pytest.mark.parametrize("event, responded", [
+  (_MESSAGE_START, True),
+  ({"type": "content_block_start", "index": 0,
+    "content_block": {"type": "text", "text": ""}}, True),
+  ({"type": "content_block_delta", "index": 0,
+    "delta": {"type": "text_delta", "text": "Looking"}}, True),
+  ({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, True),
+  ({"type": "message_stop"}, True),
+  ({"type": "ping"}, False),
+  ({"type": "error", "error": {"type": "overloaded_error"}}, False),
+  ({"type": "future_unknown_event"}, False),
+  ({}, False),
+])
+def test_only_known_response_stream_events_prove_a_provider_response(
+  event, responded,
+):
+  """Keepalives, error frames and event types added later are tolerated on
+  the stream but never count as the model's response."""
+  assert claude_events.is_provider_response(_stream_event(event)) is responded
+
+
+def _owner_card_tool_call():
+  return AssistantMessage(
+    content=[ToolUseBlock(
+      id="toolu-card", name="mcp__mobius_control__request_key",
+      input={"key": "weather", "reason": "Fetch the forecast."},
+    )],
+    model="claude-opus-4-8", session_id="sess-1", message_id="msg-card",
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["terminal", "resultless", "process_error"])
+@pytest.mark.parametrize("evidence", [
+  "message_start", "text_delta", "owner_card_tool_call", "native_child_delta",
+])
+async def test_claude_stop_after_model_output_reports_a_provider_response(
+  monkeypatch, mode, evidence,
+):
+  """Partial model output proves availability even though Stop cut it short."""
+  frame = {
+    "message_start": lambda: _stream_event(_MESSAGE_START),
+    "text_delta": _text_stream_event,
+    "owner_card_tool_call": _owner_card_tool_call,
+    "native_child_delta": lambda: _text_stream_event("toolu-agent"),
+  }[evidence]()
+  result = await _run_claude_stop_outcome(
+    monkeypatch, mode, owned=True, frames=(frame,),
+  )
+
+  assert result["error"] is None
+  assert result["terminal_status"] == "interrupted"
+  assert result["provider_responded"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["terminal", "resultless", "process_error"])
+@pytest.mark.parametrize("local_frames", [
+  "none", "synthetic_limit_error", "synthetic_no_response", "replayed_input",
+  "system_frame", "keepalive_ping", "unknown_stream_frame",
+])
+async def test_claude_stop_before_model_output_reports_no_provider_response(
+  monkeypatch, mode, local_frames,
+):
+  """Only remote model output counts: a CLI-fabricated assistant message (the
+  usage-limit report included), replayed input, system frames and the
+  ResultMessage aggregate never prove that an older quota limit is stale."""
+  frames = {
+    "none": (),
+    "synthetic_limit_error": (AssistantMessage(
+      content=[TextBlock(text="You've hit your usage limit")],
+      model="<synthetic>", error="rate_limit", session_id="sess-1",
+    ),),
+    "synthetic_no_response": (AssistantMessage(
+      content=[TextBlock(text="No response requested.")],
+      model="<synthetic>", session_id="sess-1",
+    ),),
+    "replayed_input": (UserMessage(content="Any news?", uuid="replayed-1"),),
+    "system_frame": (SystemMessage(subtype="init", data={"session_id": "sess-1"}),),
+    "keepalive_ping": (_stream_event({"type": "ping"}),),
+    "unknown_stream_frame": (_stream_event({"type": "future_unknown_event"}),),
+  }[local_frames]
+  result = await _run_claude_stop_outcome(
+    monkeypatch, mode, owned=True, frames=frames,
+  )
+
+  assert result["error"] is None
+  assert result["terminal_status"] == "interrupted"
+  assert "provider_responded" not in result
+
+
+@pytest.mark.asyncio
+async def test_claude_completed_turn_with_model_output_reports_a_provider_response(
+  monkeypatch,
+):
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      yield AssistantMessage(
+        content=[TextBlock(text="Done.")], model="claude-opus-4-8",
+        session_id="sess-1", message_id="msg-1",
+      )
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  result = await _run_turn("claude-response-complete")
+
+  assert result["error"] is None
+  assert result["provider_responded"] is True
+
+
 @pytest.mark.asyncio
 async def test_claude_interrupt_marks_owner_request_before_sdk_await():
   observed = []
@@ -1398,6 +1587,7 @@ async def test_claude_interrupt_marks_owner_request_before_sdk_await():
       observed.append(handle.interrupt_requested)
 
   handle = ActiveClaudeClient(_Client(), chat_id="claude-owned-stop")
+  handle.mark_connected()
   task = asyncio.create_task(handle.interrupt())
   while not observed:
     await asyncio.sleep(0)
@@ -1885,6 +2075,8 @@ async def test_claude_new_and_resumed_turns_exclude_native_owner_questions(
   for name in ("AskUserQuestion", "request_user_input"):
     denied = await clients[0].options.can_use_tool(name, {}, None)
     assert isinstance(denied, PermissionResultDeny)
+    # The refusal names the tool that does ask the owner.
+    assert denied.message == "Use the Möbius owner_input tool instead."
   assert not any(event.get("type") == "question" for event in bus.events)
 
 
@@ -1969,6 +2161,28 @@ async def test_a_long_system_prompt_reaches_claude_whole_without_a_long_argument
   assert "--system-prompt-file" in commands[0]
   assert "--system-prompt" not in commands[0]
   assert max(len(arg.encode()) for arg in commands[0]) < 128 * 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id,fork_from,start", [
+  (None, None, {"kind": "fresh"}),
+  ("sess-1", None, {"kind": "resumed", "session_id": "sess-1"}),
+  (None, {"session_id": "source", "at": "turn-7"},
+   {"kind": "forked", "session_id": "source"}),
+])
+async def test_claude_cost_reports_the_session_it_restored(
+  monkeypatch, session_id, fork_from, start,
+):
+  # Claude's cost is a session total that includes whatever a resume or fork
+  # restored; accounting needs to know which session that was.
+  _install_fake_client(monkeypatch)
+
+  result = await _run_turn(
+    "chat-cost-start", bc=_Bus(), session_id=session_id, fork_from=fork_from,
+  )
+
+  assert result["cost_scope"] == "session"
+  assert result["session_start"] == start
 
 
 @pytest.mark.asyncio
@@ -3770,50 +3984,6 @@ async def test_cancel_during_turn_teardown_still_disconnects_and_unregisters(mon
   assert runners.get_handle("teardown-cancel-chat", RunnerKind.CLAUDE_SDK) is None
 
 
-# The owner reads only text blocks. This is the stored shape of a reply whose
-# answer lived only in its thinking: a closing line after a checkpoint.
-_ANSWER_ONLY_IN_THINKING = [
-  {"type": "thinking", "content": "Checking the deploy log for the failure."},
-  {"type": "text", "content": "I'll check the deploy log before answering."},
-  {"type": "tool", "tool": "Bash", "status": "done"},
-  {"type": "thinking", "content": "Confirmed: the deploy failed because the "
-   "build ran out of memory while bundling the frontend. " * 10},
-  {"type": "tool", "tool": "mcp__mobius_control__checkpoint_chat", "status": "done"},
-  {"type": "text", "content": "Nothing has been changed."},
-]
-
-
-def test_answer_check_flags_an_answer_written_only_in_thinking():
-  from app.claude_sdk_runner import _answer_may_be_only_in_thinking
-
-  assert _answer_may_be_only_in_thinking(_ANSWER_ONLY_IN_THINKING)
-  # The CLI's final message may not have reached the sink yet; a short one
-  # does not hide the problem.
-  assert _answer_may_be_only_in_thinking(
-    _ANSWER_ONLY_IN_THINKING[:-1], "Nothing has been changed.",
-  )
-
-
-def test_answer_check_leaves_ordinary_replies_alone():
-  from app.claude_sdk_runner import _answer_may_be_only_in_thinking
-
-  answered = [*_ANSWER_ONLY_IN_THINKING, {
-    "type": "text",
-    "content": "The deploy failed: the build ran out of memory. " * 10,
-  }]
-  assert not _answer_may_be_only_in_thinking(answered)
-  # An answer the stream reader has not dispatched yet still counts.
-  assert not _answer_may_be_only_in_thinking(
-    _ANSWER_ONLY_IN_THINKING, answered[-1]["content"],
-  )
-  # A short answer after brief reasoning is a normal short reply.
-  assert not _answer_may_be_only_in_thinking([
-    {"type": "thinking", "content": "Simple greeting."},
-    {"type": "text", "content": "Hi!"},
-  ])
-  for malformed in (None, "blocks", [None, {"type": "thinking", "content": 5}]):
-    assert not _answer_may_be_only_in_thinking(malformed)
-
 
 async def _fire_stop_hook(options, **overrides) -> dict:
   hook_input = {"hook_event_name": "Stop", "stop_hook_active": False}
@@ -3830,8 +4000,11 @@ async def test_answer_check_returns_the_turn_once_when_the_answer_is_hidden(monk
   class _Client(_FakeClient):
     async def receive_response(self):
       decisions.append(await _fire_stop_hook(self.options))
-      # The agent's own continuation writes the answer, and a second Stop from
-      # any cause never loops back into the check.
+      # The agent's continuation ends with long reasoning and nothing more to
+      # say, as the reminder allows: that Stop, and any later one, passes.
+      bus.assistant_blocks.append({
+        "type": "thinking", "content": "The reply already covers it. " * 40,
+      })
       decisions.append(await _fire_stop_hook(self.options, stop_hook_active=True))
       decisions.append(await _fire_stop_hook(self.options))
       yield _success_result()
@@ -3840,11 +4013,44 @@ async def test_answer_check_returns_the_turn_once_when_the_answer_is_hidden(monk
   result = await _run_turn("answer-check-chat", bc=bus)
 
   assert result["error"] is None
-  assert decisions[0] == {
-    "decision": "block", "reason": claude_sdk_runner._ANSWER_CHECK_REASON,
-  }
-  assert "only in your thinking" in decisions[0]["reason"]
+  assert decisions[0]["decision"] == "block"
+  assert decisions[0]["reason"].startswith("Möbius end-of-turn check.")
+  assert "brief explanation of the conclusion" in decisions[0]["reason"]
   assert decisions[1:] == [{"continue_": True}, {"continue_": True}]
+
+
+@pytest.mark.asyncio
+async def test_answer_check_at_the_end_catches_an_answer_swallowed_again_after_its_reminder(monkeypatch):
+  from app.answer_check import MAX_REMINDERS
+
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = list(_ANSWER_ONLY_IN_THINKING)
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_stop_hook(self.options))
+      # Each continuation does more work and again writes its answer only as
+      # thinking; the CLI marks those Stops as continuing from this hook.
+      for _ in range(MAX_REMINDERS):
+        bus.assistant_blocks.append({"type": "tool", "tool": "Bash", "status": "done"})
+        bus.assistant_blocks.append(_answer_as_second_thinking_part(
+          f"Step {len(bus.assistant_blocks)}: the preview build memory limit is "
+          "still too low, so the deploy cannot be retried yet.",
+        ))
+        decisions.append(await _fire_stop_hook(self.options, stop_hook_active=True))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  result = await _run_turn("answer-check-stop-rearm-chat", bc=bus)
+
+  assert result["error"] is None
+  # Each new swallowed answer is caught until the per-turn cap ends the turn.
+  assert [d.get("decision") for d in decisions] == [
+    *["block"] * MAX_REMINDERS, None,
+  ]
+  assert decisions[-1] == {"continue_": True}
+  assert all("preview build memory limit" not in d.get("reason", "") for d in decisions)
 
 
 @pytest.mark.asyncio
@@ -3863,3 +4069,647 @@ async def test_answer_check_never_reopens_a_turn_a_saved_card_ended(monkeypatch)
   await _run_turn("answer-check-card-chat", bc=bus)
 
   assert decisions == [{"continue_": True}]
+
+
+async def _fire_pre_card_hook(options, **overrides) -> dict:
+  hook_input = {
+    "hook_event_name": "PreToolUse",
+    # request_key is the one owner card still saved mid-turn; owner_input
+    # requests are shown at the turn's natural end, behind the Stop check.
+    "tool_name": "mcp__mobius_control__request_key",
+    "tool_input": {
+      "key": "openweather",
+      "reason": "Weather.",
+      "message": "The new layout is in place; pick a direction below.",
+    },
+    "tool_use_id": "toolu_q",
+  }
+  hook_input.update(overrides)
+  return await options.hooks["PreToolUse"][0].hooks[0](hook_input, "toolu_q", {})
+
+
+@pytest.mark.asyncio
+async def test_answer_check_declines_one_key_card_save_when_an_image_is_unshown(monkeypatch):
+  chat_id = "answer-check-before-card-chat"
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _viewed_before_after(chat_id)
+  card = {}
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      # A delegated child's card passes untouched.
+      decisions.append(await _fire_pre_card_hook(self.options, agent_id="child-1", **card))
+      decisions.append(await _fire_pre_card_hook(self.options, **card))
+      # The agent's repaired card (an unchanged one when it judges the image
+      # was only its own check), and the turn's end, are not stopped again.
+      decisions.append(await _fire_pre_card_hook(self.options))
+      decisions.append(await _fire_stop_hook(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  result = await _run_turn(chat_id, bc=bus)
+
+  assert result["error"] is None
+  assert decisions[0] == {"continue_": True}
+  denied = decisions[1]["hookSpecificOutput"]
+  assert denied["hookEventName"] == "PreToolUse"
+  assert denied["permissionDecision"] == "deny"
+  reason = denied["permissionDecisionReason"]
+  assert "before-after.png" in reason
+  assert "This card has no message" not in reason
+  assert decisions[2:] == [{"continue_": True}, {"continue_": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["image", "link"])
+async def test_owner_input_open_requests_leave_unshown_content_for_stop(monkeypatch, missing):
+  """owner_input never saves a mid-turn card; Stop checks the final reply."""
+  chat_id = "answer-check-owner-input-unshown-chat"
+  bus = _ChatBus()
+  bus.assistant_blocks = (
+    _viewed_before_after(chat_id) if missing == "image"
+    else _link_only_in_tool_output("Pay on the test checkout page linked above.")
+  )
+  decisions = []
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      (pre_card,) = self.options.hooks["PreToolUse"]
+      assert "mcp__mobius_control__owner_input" not in pre_card.matcher.split("|")
+      decisions.append(await _fire_stop_hook(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn(chat_id, bc=bus)
+  assert decisions[0]["decision"] == "block"
+  assert ("before-after.png" if missing == "image" else "link") in decisions[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_answer_check_before_a_key_request_is_registered_only_for_its_tool(monkeypatch):
+  clients = _install_fake_client(monkeypatch)
+  await _run_turn("answer-check-matcher-chat", bc=_ChatBus())
+
+  (matcher,) = clients[0].options.hooks["PreToolUse"]
+  assert [hook.__name__ for hook in matcher.hooks] == ["visible_answer_before_key_request_hook"]
+  # The CLI reads a matcher of only letters, digits, `_` and `|` as a list of
+  # exact tool names, so no other tool call pays a hook round trip
+  # (proved against the bundled CLI in test_claude_subagent_hook_stop_e2e).
+  assert re.fullmatch(r"[a-zA-Z0-9_|]+", matcher.matcher)
+  assert set(matcher.matcher.split("|")) == {
+    "mcp__mobius_control__request_key",
+  }
+
+
+async def _call_key_request(options, **tool_input) -> dict:
+  """A `request_key` call through the PreToolUse hooks the CLI would run.
+
+  The CLI runs a hook only when its matcher lists the tool by exact name.
+  """
+  tool_name = "mcp__mobius_control__request_key"
+  hook_input = {
+    "hook_event_name": "PreToolUse", "tool_name": tool_name,
+    "tool_input": {"key": "weather", "reason": "Fetch the forecast.", **tool_input},
+    "tool_use_id": "toolu_k",
+  }
+  for matcher in options.hooks["PreToolUse"]:
+    if tool_name in matcher.matcher.split("|"):
+      for hook in matcher.hooks:
+        output = await hook(hook_input, "toolu_k", {})
+        if "hookSpecificOutput" in output:
+          return output
+  return {"continue_": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["image", "link"])
+async def test_a_key_request_is_held_while_its_reply_points_to_something_unshown(monkeypatch, missing):
+  chat_id = "answer-check-key-card-chat"
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  if missing == "image":
+    bus.assistant_blocks = _viewed_before_after(chat_id)
+    shown = f"![Before and after](/api/chats/{chat_id}/media/before-after.png)"
+  else:
+    bus.assistant_blocks = _link_only_in_tool_output("Pay on the page linked above.")
+    shown = f"[Open checkout]({_CHECKOUT})"
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _call_key_request(self.options))
+      # The agent shows it in visible text and asks again unchanged.
+      bus.assistant_blocks.append({"type": "text", "content": shown})
+      decisions.append(await _call_key_request(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn(chat_id, bc=bus)
+  output = decisions[0]["hookSpecificOutput"]
+  assert output["permissionDecision"] == "deny"
+  reason = output["permissionDecisionReason"]
+  assert ("before-after.png" if missing == "image" else "link but shows none") in reason
+  # No message is asked for: a key request that answers at once drops it, so
+  # the repair goes into visible text, which the owner sees either way.
+  assert "This card has no message" not in reason
+  assert "card's message" not in reason
+  # It may never save a card, so it is told about the request, not a card.
+  assert "The card was NOT saved" not in reason
+  assert "The request was NOT made" in reason
+  assert "make the same key request again with the same arguments" in reason
+  assert decisions[1] == {"continue_": True}
+
+
+async def _key_request_returns(options, response: dict) -> None:
+  """The PostToolUse hooks the CLI runs when a `request_key` call returns."""
+  tool_name = "mcp__mobius_control__request_key"
+  hook_input = {
+    "hook_event_name": "PostToolUse", "tool_name": tool_name,
+    "tool_input": {"key": "weather", "reason": "Fetch the forecast."},
+    "tool_response": [{"type": "text", "text": json.dumps(response)}],
+    "tool_use_id": "toolu_k",
+  }
+  for matcher in options.hooks["PostToolUse"]:
+    if matcher.matcher is None or tool_name in matcher.matcher.split("|"):
+      for hook in matcher.hooks:
+        await hook(hook_input, "toolu_k", {})
+
+
+@pytest.mark.asyncio
+async def test_a_held_key_request_answered_at_once_leaves_the_end_of_turn_check_its_image(monkeypatch):
+  # Held for an unshown image, the key request is made again unchanged and
+  # answers at once without a card, so the turn goes on. The hold must not
+  # count as having reviewed that image: the turn still ends without showing
+  # it, and the end-of-turn check says so, as it would with no key request.
+  chat_id = "answer-check-key-answered-at-once-chat"
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _viewed_before_after(chat_id)
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _call_key_request(self.options))
+      decisions.append(await _call_key_request(self.options))
+      await _key_request_returns(self.options, {
+        "state": "answered_without_card", "answer": "granted",
+      })
+      bus.assistant_blocks.append({"type": "text", "content": "Here is the before and after."})
+      decisions.append(await _fire_stop_hook(
+        self.options, last_assistant_message="Here is the before and after.",
+      ))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn(chat_id, bc=bus)
+  assert decisions[0]["hookSpecificOutput"]["permissionDecision"] == "deny"
+  assert decisions[1] == {"continue_": True}
+  assert decisions[2]["decision"] == "block"
+  assert "before-after.png" in decisions[2]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["missing", None, "", "   "])
+async def test_a_key_request_without_a_message_goes_through_when_nothing_is_unshown(monkeypatch, message):
+  # A key the agent may already use answers at once with no card, and the
+  # turn continues; nothing here may hold that call for a closing message.
+  chat_id = "answer-check-key-no-message-chat"
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = [
+    {"type": "thinking", "content": "The forecast needs the weather key. " * 30},
+    {"type": "text", "content": "Checking the forecast."},
+  ]
+  tool_input = {} if message == "missing" else {"message": message}
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _call_key_request(self.options, **tool_input))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn(chat_id, bc=bus)
+  assert decisions == [{"continue_": True}]
+
+
+@pytest.mark.asyncio
+async def test_answer_check_lets_a_card_through_when_the_reply_is_complete(monkeypatch):
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = [
+    {"type": "thinking", "content": "Two options to offer."},
+    {"type": "text", "content": "Two ways to go; pick one below."},
+  ]
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_pre_card_hook(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn("answer-check-card-ok-chat", bc=bus)
+
+  assert decisions == [{"continue_": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocks,message", [
+  (_closing_draft_in_thinking(), _DRAFT),
+  (_ANSWER_ONLY_IN_THINKING, "The deploy failed because the build ran out of memory. " * 10),
+], ids=["closing-draft", "long-reasoning"])
+async def test_a_key_request_with_a_message_passes_whatever_the_reasoning(monkeypatch, blocks, message):
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = list(blocks)
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_pre_card_hook(
+        self.options, tool_name="mcp__mobius_control__request_key",
+        tool_input={"message": message},
+      ))
+      # Merely considering a card must not publish its text or alter the stream.
+      assert bus.assistant_blocks == blocks
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn("answer-check-card-message-chat", bc=bus)
+  assert decisions == [{"continue_": True}]
+
+
+@pytest.mark.asyncio
+async def test_owner_input_without_a_visible_reply_is_caught_at_stop(monkeypatch):
+  """Owner-input cards publish at natural turn end, behind the Stop check."""
+  decisions = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _closing_draft_in_thinking()
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_stop_hook(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn("answer-check-owner-input-stop-chat", bc=bus)
+  assert decisions[0]["decision"] == "block"
+  assert "visible reply" in decisions[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_an_unsaved_card_message_does_not_count_as_a_delivered_reply(monkeypatch):
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _closing_draft_in_thinking()
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_pre_card_hook(self.options, tool_input={"message": _DRAFT}))
+      # The card could fail its own validation. Its proposed text must not
+      # suppress the end-of-turn check if it was never actually published.
+      decisions.append(await _fire_stop_hook(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn("answer-check-unsaved-card-message-chat", bc=bus)
+  assert decisions[0] == {"continue_": True}
+  assert decisions[1]["decision"] == "block"
+
+
+@pytest.mark.asyncio
+async def test_owner_input_secret_card_keeps_stop_reply_text_guidance(monkeypatch):
+  # A sealed owner_input entry is published at natural turn end, not by a
+  # request_secret tool; its unshown image is checked at Stop.
+  chat_id = "answer-check-secret-card-chat"
+  decisions = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _viewed_before_after(chat_id)
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_stop_hook(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn(chat_id, bc=bus)
+  assert decisions[0]["decision"] == "block"
+  assert "before-after.png" in decisions[0]["reason"]
+  assert "card's message" not in decisions[0]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["image", "link"])
+@pytest.mark.parametrize("included", [False, True])
+async def test_key_request_message_participates_in_image_and_link_checks(monkeypatch, missing, included):
+  chat_id = "answer-check-card-media-chat"
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  if missing == "image":
+    bus.assistant_blocks = _viewed_before_after(chat_id)
+    reference = f"![Before and after](/api/chats/{chat_id}/media/before-after.png)"
+  else:
+    bus.assistant_blocks = _link_only_in_tool_output("Here is the link below:")
+    reference = f"[Open checkout]({_CHECKOUT})"
+  message = "Here is the result." + ("\n" + reference if included else "")
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_pre_card_hook(self.options, tool_input={"message": message}))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn(chat_id, bc=bus)
+  if included:
+    assert decisions == [{"continue_": True}]
+  else:
+    output = decisions[0]["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert ("before-after.png" if missing == "image" else "link but shows none") in output["permissionDecisionReason"]
+    assert "visible reply" in output["permissionDecisionReason"]
+    assert "same key request again" in output["permissionDecisionReason"]
+
+
+@pytest.mark.asyncio
+async def test_answer_check_catches_a_new_unshown_image_after_its_reminder(monkeypatch):
+  from app.answer_check import MAX_REMINDERS
+
+  chat_id = "answer-check-rearm-chat"
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _viewed_before_after(chat_id)
+
+  def view_another() -> None:
+    bus.assistant_blocks.append({
+      "type": "tool", "tool": "mcp__mobius_control__screenshot", "status": "done",
+      "saved_image": f"shot-{len(bus.assistant_blocks)}.png",
+    })
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_pre_card_hook(self.options))
+      # An unchanged retry is the agent judging its reply complete: it passes.
+      decisions.append(await _fire_pre_card_hook(self.options))
+      for _ in range(MAX_REMINDERS):
+        view_another()
+        decisions.append(await _fire_pre_card_hook(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  result = await _run_turn(chat_id, bc=bus)
+
+  assert result["error"] is None
+  denied = ["hookSpecificOutput" in d for d in decisions]
+  # First miss caught, unchanged retry passes, each later new image caught
+  # until the per-turn cap, after which the card goes through.
+  assert denied == [
+    True, False, *[True] * (MAX_REMINDERS - 1), False,
+  ]
+
+
+@pytest.mark.asyncio
+async def test_answer_check_accepts_an_unchanged_card_after_a_long_thought(monkeypatch):
+  # The image reminder allows "leave it out": a verification screenshot, the
+  # card declined for it, the agent reasons at length that the picture was
+  # only its own check and retries the same call. That retry is its decision.
+  chat_id = "answer-check-leave-it-out-chat"
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = [
+    {"type": "text", "content": "Checking the layout once more."},
+    {"type": "tool", "tool": "mcp__mobius_control__screenshot",
+     "status": "done", "saved_image": "check-1.png"},
+  ]
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      decisions.append(await _fire_pre_card_hook(self.options))
+      bus.assistant_blocks.append({
+        "type": "thinking",
+        "content": "The screenshot was only my own verification that the layout "
+        "renders; the owner does not need it, and the card's message already "
+        "says what changed and what they decide. " * 2,
+      })
+      decisions.append(await _fire_pre_card_hook(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  await _run_turn(chat_id, bc=bus)
+  assert "check-1.png" in decisions[0]["hookSpecificOutput"]["permissionDecisionReason"]
+  assert decisions[1] == {"continue_": True}
+
+
+async def _fire_after_step_hook(options, **overrides) -> dict:
+  hook_input = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                "tool_input": {}, "tool_response": "ok", "tool_use_id": "toolu_b"}
+  hook_input.update(overrides)
+  hook = _post_tool_use_hook(options, "visible_answer_after_step_hook")
+  return await hook(hook_input, "toolu_b", {})
+
+
+def _second_thinking_part_before_a_step() -> list[dict]:
+  return [
+    {"type": "text", "content": "Checking the preview build."},
+    _answer_as_second_thinking_part(),
+    {"type": "tool", "tool": "Bash", "status": "done"},
+  ]
+
+
+@pytest.mark.asyncio
+async def test_answer_check_after_a_step_notes_once_without_blocking_the_step(monkeypatch):
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _second_thinking_part_before_a_step()
+  after_step = _fire_after_step_hook
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      # A delegated child's step and a card tool are not this check's to note.
+      decisions.append(await after_step(self.options, agent_id="child-1"))
+      decisions.append(await after_step(
+        self.options, tool_name="mcp__mobius_control__request_key",
+      ))
+      decisions.append(await after_step(self.options))
+      # The next step with nothing new since is not noted again.
+      decisions.append(await after_step(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  result = await _run_turn("answer-check-after-step-chat", bc=bus)
+
+  assert result["error"] is None
+  assert decisions[:2] == [{"continue_": True}, {"continue_": True}]
+  noted = decisions[2]
+  assert noted["continue_"] is True
+  assert noted["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+  assert noted["hookSpecificOutput"]["additionalContext"].startswith("Möbius check after this step.")
+  assert "permissionDecision" not in noted["hookSpecificOutput"]
+  assert decisions[3] == {"continue_": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["after_step", "end_of_turn"])
+async def test_answer_check_points_out_one_swallowed_draft_once(monkeypatch, first):
+  # The after-step note and the end-of-turn check share what they already
+  # spoke about, so a draft the agent chose to leave unsaid is not raised twice.
+  decisions: list[dict] = []
+  bus = _ChatBus()
+  bus.assistant_blocks = _second_thinking_part_before_a_step()
+
+  class _Client(_FakeClient):
+    async def receive_response(self):
+      if first == "after_step":
+        decisions.append(await _fire_after_step_hook(self.options))
+        decisions.append(await _fire_stop_hook(self.options))
+      else:
+        decisions.append(await _fire_stop_hook(self.options))
+        bus.assistant_blocks.append({"type": "tool", "tool": "Bash", "status": "done"})
+        decisions.append(await _fire_after_step_hook(self.options))
+      yield _success_result()
+
+  _install_fake_client(monkeypatch, _Client)
+  result = await _run_turn("answer-check-one-draft-once-chat", bc=bus)
+
+  assert result["error"] is None
+  spoke = decisions[0].get("decision") == "block" or "hookSpecificOutput" in decisions[0]
+  assert spoke
+  assert decisions[1] == {"continue_": True}
+
+
+@pytest.mark.asyncio
+async def test_stop_while_claude_turn_prepares_never_sends_the_prompt(monkeypatch):
+  """Stop before registration found no handle; the stale turn must not run unseen."""
+  from app import providers
+
+  gate = asyncio.Event()
+  entered = asyncio.Event()
+
+  async def slow_effort_lookup(_data_dir, _model, *, provider_id):
+    entered.set()
+    await gate.wait()
+    return True
+
+  monkeypatch.setattr(providers, "model_supports_effort", slow_effort_lookup)
+  clients = _install_fake_client(monkeypatch)
+  chat_id = "stop-during-claude-startup"
+  run_gen = registry.bump_generation(chat_id)
+  registry.mark_starting(chat_id)
+  try:
+    task = asyncio.create_task(claude_sdk_runner.run_claude_sdk_turn(
+      user_message="hello", session_id=None, base_env={}, cwd="/tmp",
+      chat_id=chat_id, skill_text="system", bc=_ChatBus(),
+      agent_settings={"model": "claude-opus-4-8"}, run_generation=run_gen,
+    ))
+    await entered.wait()
+    # What Stop does to the runner registry while no handle is registered yet:
+    # supersede the run's generation and find nothing to interrupt.
+    assert registry.get_handles(chat_id) == []
+    registry.bump_generation(chat_id)
+    gate.set()
+    result = await task
+
+    assert result["prompt_sent"] is False
+    assert "provider_responded" not in result
+    assert registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK) is None
+    assert all(not client.queries for client in clients)
+  finally:
+    registry.discard_starting(chat_id)
+    registry.forget(chat_id)
+
+
+@pytest.mark.asyncio
+async def test_stop_while_claude_connects_ends_the_turn_before_its_prompt(monkeypatch):
+  connecting = asyncio.Event()
+  release = asyncio.Event()
+
+  class _SlowConnect(_FakeClient):
+    async def connect(self):
+      connecting.set()
+      await release.wait()
+
+  clients = _install_fake_client(monkeypatch, _SlowConnect)
+  chat_id = "stop-during-claude-connect"
+  run_gen = registry.bump_generation(chat_id)
+  try:
+    task = asyncio.create_task(claude_sdk_runner.run_claude_sdk_turn(
+      user_message="hello", session_id=None, base_env={}, cwd="/tmp",
+      chat_id=chat_id, skill_text="system", bc=_ChatBus(), run_generation=run_gen,
+    ))
+    await connecting.wait()
+    assert registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK) is not None
+    registry.bump_generation(chat_id)
+    release.set()
+    result = await task
+
+    assert result["prompt_sent"] is False
+    assert "provider_responded" not in result
+    assert clients[0].queries == []
+    assert clients[0].disconnected is True
+    assert registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK) is None
+  finally:
+    registry.forget(chat_id)
+
+
+@pytest.mark.asyncio
+async def test_stop_that_finds_the_handle_while_connecting_ends_the_turn_cleanly(monkeypatch):
+  """Stop reaching the handle mid-connect must not need the hard-kill path."""
+  connecting = asyncio.Event()
+  release = asyncio.Event()
+
+  class _SdkLikeConnect(_FakeClient):
+    connected = False
+
+    async def connect(self):
+      connecting.set()
+      await release.wait()
+      self.connected = True
+
+    async def interrupt(self):
+      if not self.connected:
+        # What the real SDK raises before connect() returns.
+        raise RuntimeError("Not connected. Call connect() first.")
+      await super().interrupt()
+
+  clients = _install_fake_client(monkeypatch, _SdkLikeConnect)
+  chat_id = "stop-handle-during-claude-connect"
+  run_gen = registry.bump_generation(chat_id)
+  try:
+    task = asyncio.create_task(claude_sdk_runner.run_claude_sdk_turn(
+      user_message="hello", session_id=None, base_env={}, cwd="/tmp",
+      chat_id=chat_id, skill_text="system", bc=_ChatBus(), run_generation=run_gen,
+    ))
+    await connecting.wait()
+    handle = registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK)
+    registry.bump_generation(chat_id)
+    stop = asyncio.create_task(handle.stop())
+    await asyncio.sleep(0)
+    release.set()
+
+    assert await stop is True
+    result = await task
+    assert result["prompt_sent"] is False
+    assert "provider_responded" not in result
+    assert clients[0].queries == []
+    assert clients[0].disconnected is True
+  finally:
+    registry.forget(chat_id)
+
+
+def test_registry_refuses_a_runner_whose_run_was_superseded():
+  class _Handle:
+    chat_id = "superseded-registration"
+    kind = RunnerKind.CLAUDE_SDK
+
+  run_gen = registry.bump_generation(_Handle.chat_id)
+  try:
+    registry.bump_generation(_Handle.chat_id)
+    assert registry.register(_Handle(), run_generation=run_gen) is False
+    assert registry.get_handle(_Handle.chat_id, RunnerKind.CLAUDE_SDK) is None
+    assert registry.register(_Handle(), run_generation=run_gen + 1) is True
+  finally:
+    registry.unregister(_Handle.chat_id, RunnerKind.CLAUDE_SDK)
+    registry.forget(_Handle.chat_id)
+
+
+@pytest.mark.asyncio
+async def test_wedged_claude_turn_is_reported_not_stopped():
+  """stop(timeout) is the only drain budget; a wedged turn reports False."""
+  handle = claude_sdk_runner.ActiveClaudeClient(_FakeClient(None), chat_id="wedged-turn")
+  assert await handle.stop(timeout=0.2) is False
