@@ -492,7 +492,8 @@ test('mounted Apps wheel handler retires pending glide before native sideways sc
   children().find(child => child?.type === 'ul').props.ref.current = row
   // Re-enter collapsed mode after the ref is attached so the real effect
   // installs its native wheel handler (the hook shim does not mount DOM refs).
-  const toggle = () => children().find(child => child?.props?.className === 'drawer__apps-card-toggle')
+  const toggle = () => children().find(child => child?.props?.className === 'drawer__apps-card-header')
+    .props.children.find(child => child?.props?.className === 'drawer__apps-card-toggle')
   toggle().props.onClick()
   toggle().props.onClick()
   assert.equal(typeof rowListeners.get('wheel'), 'function')
