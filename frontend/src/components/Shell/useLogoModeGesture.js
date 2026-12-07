@@ -226,6 +226,13 @@ export function useLogoModeGesture({
   }, [enabled, tick, stopRaf, writeProgress, brandRef])
 
   const onPointerMove = useCallback((e) => {
+    // Keep tracking the touch tap even after the narrower hold slop ended the
+    // press. Returning to the origin must not revive a real drag as a tap.
+    const candidate = tapCandidateRef.current
+    if (candidate?.pointerId === e.pointerId
+      && Math.hypot(e.clientX - candidate.x, e.clientY - candidate.y) > TAP_SLOP_PX) {
+      tapCandidateRef.current = null
+    }
     const press = pressRef.current
     if (!press || e.pointerId !== press.pointerId) return
     const dx = e.clientX - press.x

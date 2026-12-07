@@ -21,6 +21,8 @@ function harness(t, props = {}) {
   define('document', { ...listen(docListeners), visibilityState: 'visible' })
   define('requestAnimationFrame', () => 1)
   define('cancelAnimationFrame', () => {})
+  const vibrations = []
+  define('navigator', { vibrate: (ms) => { vibrations.push(ms); return true } })
   const el = {
     ...listen(elListeners),
     style: { setProperty() {} },
@@ -39,7 +41,7 @@ function harness(t, props = {}) {
   const ev = (fields) => ({ button: 0, isPrimary: true, clientX: 10, clientY: 10, pointerType: 'touch', pointerId: 1, timeStamp: 0, preventDefault() {}, ...fields })
   return {
     g: () => hook.result.current,
-    taps, modes, elListeners, winListeners,
+    taps, modes, vibrations, elListeners, winListeners,
     rerender: (p) => hook.rerender({ ...args, ...p }),
     down: (f) => hook.result.current.onPointerDown(ev(f)),
     move: (f) => hook.result.current.onPointerMove(ev(f)),
@@ -69,6 +71,20 @@ test('a touch tap, including a drifting thumb, activates exactly once and guards
   assert.equal(h.taps.length, 2, 'a 14px drift past the hold slop is still a tap')
   h.down({ timeStamp: 2000 }); h.move({ clientY: 50, timeStamp: 2050 }); h.up({ clientY: 50, timeStamp: 2100 })
   assert.equal(h.taps.length, 2, 'a 40px drag is not a tap')
+})
+
+test('touch tap disqualification persists when a drag returns to its origin', (t) => {
+  const h = harness(t)
+  h.down({ timeStamp: 0 })
+  h.move({ clientX: 24, timeStamp: 30 }) // 14px: abandon hold, retain tap
+  h.move({ clientX: 35, timeStamp: 60 }) // 25px: disqualify tap
+  h.move({ clientX: 10, timeStamp: 90 })
+  h.up({ clientX: 10, timeStamp: 130 })
+  assert.equal(h.taps.length, 0)
+  assert.deepEqual(h.modes, [])
+  assert.deepEqual(h.vibrations, [])
+  h.down({ timeStamp: 1000 }); h.move({ clientX: 34, timeStamp: 1050 }); h.up({ clientX: 10, timeStamp: 1130 })
+  assert.equal(h.taps.length, 1, 'a drift at the 24px boundary remains a tap')
 })
 
 test('a mouse keeps its native click and a pen barrel button is ignored', (t) => {
@@ -101,6 +117,7 @@ test('a completed hold, a swipe, or an outside cancellation never also taps', (t
   const h = harness(t)
   h.down({ timeStamp: 0 }); h.up({ timeStamp: 600 })
   assert.deepEqual(h.modes, ['hold']); assert.equal(h.taps.length, 0)
+  assert.equal(h.vibrations.length, 1, 'a completed hold has one haptic')
   h.down({ timeStamp: 1000 }); h.move({ clientX: 60, timeStamp: 1050 }); h.up({ clientX: 60, timeStamp: 1100 })
   assert.deepEqual(h.modes, ['hold', 'swipe']); assert.equal(h.taps.length, 0)
   // Drawer opened elsewhere mid-press.
