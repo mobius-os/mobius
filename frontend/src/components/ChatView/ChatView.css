@@ -3401,15 +3401,21 @@
 /* Keep the solid gauge fills legible while the popover is open. A purple
    active disc would swallow the left half, so the brain uses a quieter
    selected surface and the existing accent border for open state. */
-.chat__brain-usage {
+:root {
+  --brain-provider: light-dark(var(--accent), color-mix(in srgb, var(--accent) 78%, white));
+  --brain-context: light-dark(#c65e43, #ff9879);
+}
+
+.chat__plus.chat__brain-usage {
   align-self: flex-end;
+  color: var(--shell-secondary-ink);
 }
 .chat__brain-usage:focus { outline: none; }
 .chat__brain-usage:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat__plus.chat__brain-usage.chat__plus--active {
   background-color: color-mix(in srgb, var(--surface-2) 82%, transparent) !important;
   border-color: var(--accent);
-  color: var(--text);
+  color: var(--shell-secondary-ink);
 }
 
 /* ── Composer popover (Attach + Model picker) ────────── */

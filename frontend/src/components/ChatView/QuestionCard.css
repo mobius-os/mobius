@@ -116,6 +116,13 @@
   min-width: 0;
   gap: .5em;
 }
+/* A quote (a service's preview, e.g. the email a held send would deliver)
+   keeps the same small gap between its paragraphs and lists. */
+.qcard .md-blockquote {
+  display: flex;
+  flex-direction: column;
+  gap: .5em;
+}
 .qcard :is(.md-paragraph, .md-heading) {
   margin: 0;
   padding: 0;
