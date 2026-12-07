@@ -134,6 +134,7 @@ from app.routes import (
   project_change_stream_router,
   project_guest_chats_router,
   live_copies_router,
+  connect_offers_router,
   shared_apps_router,
   router_import_failures,
 )
@@ -1176,6 +1177,7 @@ app.include_router(live_copy_source_router)
 app.include_router(project_change_stream_router)
 app.include_router(project_guest_chats_router)
 app.include_router(live_copies_router)
+app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
 app.include_router(chat_continuity_router)

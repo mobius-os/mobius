@@ -798,7 +798,7 @@ stages the app. Source: `backend/app/app_consent.py`.
 
 ## App agent access
 
-An app's `agent` declaration (`scope`, `allow_tools`, `reason`) decides what
+An app's `agent` declaration (`scope`, `allow_tools`, `reason`, `connections`) decides what
 every agent it starts can reach (manifest shape in the `building-apps` skill). Source: `backend/app/agent_roles.py`,
 `backend/app/agent_gateway.py` and `backend/scripts/mobius_fence.py`.
 
@@ -872,6 +872,17 @@ every agent it starts can reach (manifest shape in the `building-apps` skill). S
   reason and the requested tools. Admin and undeclared agent apps use the
   critical `agent_start` row ("Full access to your Möbius"), which covers every
   confined scope; dropping an accepted scope asks for it.
+- **The owner's connections.** App chats get none of the owner's MCP
+  connections, except that an `admin` declaration may name managed services in
+  `connections` (`<manager>/<service>`, such as `google/calendar`; names from
+  `connection_managers`). That app's own chats then get exactly those
+  connections, and their helpers never more than the chat that started their
+  helper tree (`agent_roles.owner_connection_urls`). A chat the app started
+  with narrower `agent_access` runs confined and gets none, and a confined
+  scope cannot name any. A Store app asks with an `agent_connections` row
+  naming each connection, so adding one asks again; for a local app the
+  declaration is the owner's grant. For an Admin app this is least privilege
+  by default rather than a wall: its agents already have full access.
 - **History.** A confined agent continues only its own grant's session. The
   chat transcript is never reseeded into a room, because it may hold what a
   wider grant (or the era before scopes) read.

@@ -10489,6 +10489,45 @@ def _late_edit_park(platform: Path, origin: Path, *, dirty: bool) -> tuple[str, 
   return pu._read_conflict_flag()["overlay"]["target"], replay
 
 
+@pytest.mark.parametrize("dirty", [False, True])
+def test_a_late_edit_finish_never_records_the_local_update_commit_as_the_release(
+  clone_env, monkeypatch, dirty,
+):
+  """Late edits merge onto the booted update, a local commit on the release.
+  Recording that commit as the release would count every local change under it
+  as official, so the next update would drop them."""
+  origin, platform = clone_env
+  merge_base, _replay = _late_edit_park(platform, origin, dirty=dirty)
+  release = pu.read_prepared_update()["target"]
+  assert merge_base != release
+  flag = pu._read_conflict_flag()
+  pu._write_conflict_flag(
+    flag["upstream"], flag["paths"], "resolver-chat", overlay=flag["overlay"],
+  )
+  retired = []
+  monkeypatch.setattr(
+    pu.app_git, "retire_landed_equivalent_changes",
+    lambda _repo, target: retired.append(target),
+  )
+
+  if dirty:
+    # The uncommitted edit overlaps the committed answer and parks again.
+    assert pu.continue_platform_overlay_update(platform) == "conflict"
+    replay = Path(pu._read_conflict_flag()["overlay"]["worktree"])
+    (replay / "backend/app/main.py").write_text(
+      _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'RESOLVED, LATE AND DIRTY'"),
+    )
+    _git(replay, "add", "backend/app/main.py")
+  assert pu.continue_platform_overlay_update(platform) == "updated"
+
+  assert pu.recorded_upstream_sha(platform) == release
+  # The swap can still be reverted: contribution provenance waits for it.
+  assert retired == []
+  # The receipt names the release, so confirming it can file the resolver.
+  receipt = json.loads(pu._completed_resolver_path(platform).read_text())
+  assert receipt == {"target": release, "chat_id": "resolver-chat"}
+
+
 @pytest.mark.asyncio
 async def test_a_late_edit_finish_keeps_edits_made_while_its_tests_ran(
   finish_env, monkeypatch,

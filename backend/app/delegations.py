@@ -803,9 +803,8 @@ def retired_delegation_for_chat(db: Session, chat_id: str) -> bool:
   ).first() is not None
 
 
-def delegation_depth(db: Session, row: models.Delegation) -> int:
-  """Return durable local-ownership depth by following parent child chats."""
-  depth = 1
+def _ancestors(db: Session, row: models.Delegation):
+  """The delegations above ``row``, nearest first, following parent child chats."""
   parent_chat_id = row.parent_chat_id
   seen = {row.id}
   while True:
@@ -813,12 +812,25 @@ def delegation_depth(db: Session, row: models.Delegation) -> int:
       models.Delegation.child_chat_id == parent_chat_id,
     ).first()
     if parent is None:
-      return depth
+      return
     if parent.id in seen:
       raise RuntimeError("delegation parentage contains a cycle")
     seen.add(parent.id)
-    depth += 1
+    yield parent
     parent_chat_id = parent.parent_chat_id
+
+
+def delegation_depth(db: Session, row: models.Delegation) -> int:
+  """Return durable local-ownership depth by following parent child chats."""
+  return 1 + sum(1 for _ in _ancestors(db, row))
+
+
+def top_level_chat_id(db: Session, row: models.Delegation) -> str:
+  """The chat whose agent started this helper's tree (no helper itself)."""
+  top = row
+  for top in _ancestors(db, row):
+    pass
+  return top.parent_chat_id
 
 
 def latest_run(db: Session, chat_id: str) -> models.ChatRun | None:

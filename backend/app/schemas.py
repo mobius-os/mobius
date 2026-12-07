@@ -1238,6 +1238,8 @@ class ModelEntry(BaseModel):
   # without teaching every picker about that model id. An empty list means the
   # model takes no effort setting.
   effort_levels: list[str] | None = None
+  # Live model default, used when a picker changes to a different effort scale.
+  default_effort: str | None = None
   # Effective pre-compaction capacity for this exact model. The composer uses
   # it before a chat has a run, so a new chat can show `0 / N` immediately
   # rather than waiting for the first provider event to establish the limit.
