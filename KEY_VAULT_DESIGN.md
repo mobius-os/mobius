@@ -581,10 +581,11 @@ each minted token to the key's redaction set.
       `{signed_in: false, revoked}`.
 
     These are open to the owner, top-level agents while the key's Agents
-    switch is on (an agent's sign-in or
-    sign-out notifies the owner, as any value it replaces does) and an app
-    with a live (not paused) grant that has a site on the key; an app without
-    one hears what a borrow without a grant hears. Delegated helpers, app
+    switch is on and an app with a live (not paused) grant that has a site
+    on the key; an app without one hears what a borrow without a grant
+    hears. An agent's or an app's sign-in or sign-out notifies the owner
+    (naming the app), as any value an agent replaces does, since it changes
+    the account the key acts as for the owner's agents too; renewals do not. Delegated helpers, app
     tokens a helper minted and an app's own agent may check but never sign in
     or out, and shared-browser guests are refused as for a borrow. The
     server waits for them as long as for a borrow, since they reach a site.

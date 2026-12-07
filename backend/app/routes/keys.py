@@ -348,16 +348,24 @@ def _refuse_helpers_signing_in(principal: Principal) -> None:
   refuse_app_agent(principal, "sign a key in or out")
 
 
-async def _tell_owner_an_agent_signed(db: Session, principal: Principal, name: str, what: str) -> None:
-  """An agent's sign-in replaces the account a key acts as, so the owner
-  hears of it, as of any value an agent replaces."""
-  if not _is_agent(principal):
+async def _tell_owner_a_key_was_signed(db: Session, principal: Principal, name: str, what: str) -> None:
+  """Signing in or out replaces the account a key acts as for the owner and
+  the owner's agents, so the owner hears when an agent or an app does it, as
+  of any value an agent replaces. Renewals happen inside the vault and never
+  come through here."""
+  if _is_agent(principal):
+    activity.log_event("key_changed", key=name, chat_id=principal.chat_id, changes=[what])
+    title, who = "An agent changed a saved key", "An agent"
+  elif principal.app_id is not None:
+    app_name = db.query(models.App.name).filter(models.App.id == principal.app_id).scalar()
+    activity.log_event("key_changed", key=name, app_id=principal.app_id, changes=[what])
+    title, who = "An app changed a saved key", f"The app “{app_name}”" if app_name else "An app"
+  else:
     return
-  activity.log_event("key_changed", key=name, chat_id=principal.chat_id, changes=[what])
   await push.notify_owner_async(
     db, principal.owner.id,
-    title="An agent changed a saved key",
-    body=f"An agent {what} for “{name}”. Review it in Settings › Keys.",
+    title=title,
+    body=f"{who} {what} for “{name}”. Review it in Settings › Keys.",
     source_type="system",
     target="/shell/?settings=keys",
     tag=f"key-changed-{name}",
@@ -384,7 +392,7 @@ async def sign_in(
   _refuse_helpers_signing_in(principal)
   payload = {k: body[k] for k in ("code", "code_verifier", "redirect_uri") if k in body}
   answer = await _sign_in_call("POST", f"/keys/{quote(name, safe='')}/oauth2/exchange", principal, payload)
-  await _tell_owner_an_agent_signed(db, principal, name, "signed it in")
+  await _tell_owner_a_key_was_signed(db, principal, name, "signed it in")
   return answer
 
 
@@ -396,7 +404,7 @@ async def sign_out(
   names a revoke endpoint, then removes it. Answers ``{signed_in, revoked}``."""
   _refuse_helpers_signing_in(principal)
   answer = await _sign_in_call("POST", f"/keys/{quote(name, safe='')}/oauth2/disconnect", principal)
-  await _tell_owner_an_agent_signed(db, principal, name, "signed it out")
+  await _tell_owner_a_key_was_signed(db, principal, name, "signed it out")
   return answer
 
 

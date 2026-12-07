@@ -681,7 +681,53 @@ def test_an_app_signs_in_through_the_server_and_borrows_without_seeing_a_token(c
   assert used.json()["headers"]["Authorization"] == "Bearer [redacted by key vault]"
   out = client.post("/api/keys/gmail/oauth2/disconnect", headers=app_auth)
   assert out.json() == {"signed_in": False, "revoked": True}
-  # An app signing in its own granted key tells no one: the owner was there.
+
+
+def test_an_app_signing_a_key_in_or_out_tells_the_owner_naming_the_app(client, auth, db, routed, pushes):
+  """Signing in decides the account the key acts as for the owner and the
+  owner's agents too, so the owner hears of an app's sign-in and sign-out
+  as of an agent's."""
+  mail = _app(db)
+  _granted(routed, mail)
+  app_auth = _app_auth(db, mail)
+  assert client.post("/api/keys/gmail/oauth2/exchange", headers=app_auth, json=SIGN_IN).status_code == 200
+  assert [(p["title"], p["body"], p["target"], p["tag"]) for p in pushes] == [(
+    "An app changed a saved key", "The app “Mail” signed it in for “gmail”. Review it in Settings › Keys.",
+    "/shell/?settings=keys", "key-changed-gmail",
+  )]
+  pushes.clear()
+  assert client.post("/api/keys/gmail/oauth2/disconnect", headers=app_auth).status_code == 200
+  assert [p["body"] for p in pushes] == ["The app “Mail” signed it out for “gmail”. Review it in Settings › Keys."]
+
+
+def test_a_refused_app_sign_in_tells_no_one(client, auth, db, routed, pushes):
+  mail = _app(db)
+  _granted(routed, mail, paused=True)
+  assert client.post("/api/keys/gmail/oauth2/exchange", headers=_app_auth(db, mail), json=SIGN_IN).status_code == 403
+  assert pushes == []
+
+
+def test_an_apps_renewals_tell_no_one(client, auth, db, routed, pushes):
+  """Only signing in with an account and signing out notify: the vault
+  renewing (and rotating) the sign-in on a borrow changes no account."""
+  mail = _app(db)
+  _key(routed, grants={"apps": [{"id": mail.id, "install": mail.install_id, "sites": [SITE]}],
+                       "agents": False, "sites": []})
+  app_auth = _app_auth(db, mail)
+  # Every renewal rotates the refresh token, and each access token is stale at once.
+  _Provider.rotate, _Provider.expires_in = True, 30
+  for _ in range(2):
+    used = client.get("/api/keys/use/gmail/gmail.googleapis.com/gmail/v1/users/me/labels", headers=app_auth)
+    assert used.status_code == 200, used.text
+  assert [r["form"]["grant_type"] for r in _Provider.token_requests] == ["refresh_token", "refresh_token"]
+  assert [e["outcome"] for e in routed.usage(key="gmail")].count("sign-in renewed") == 2
+  assert pushes == []
+
+
+def test_the_owner_signing_a_key_in_or_out_tells_no_one(client, auth, db, routed, pushes):
+  _key(routed, signed_in=False)
+  assert client.post("/api/keys/gmail/oauth2/exchange", headers=auth, json=SIGN_IN).status_code == 200
+  assert client.post("/api/keys/gmail/oauth2/disconnect", headers=auth).status_code == 200
   assert pushes == []
 
 
@@ -725,7 +771,12 @@ def test_an_agent_signing_a_key_in_tells_the_owner(client, auth, db, routed, pus
   owner = db.query(models.Owner).first()
   agent = {"Authorization": f"Bearer {auth_mod.create_agent_token('chat-keys', owner.username, owner.token_epoch)}"}
   assert client.post("/api/keys/gmail/oauth2/exchange", headers=agent, json=SIGN_IN).status_code == 200
-  assert [p["body"] for p in pushes] == ["An agent signed it in for “gmail”. Review it in Settings › Keys."]
+  assert client.post("/api/keys/gmail/oauth2/disconnect", headers=agent).status_code == 200
+  assert [(p["title"], p["body"], p["target"], p["tag"]) for p in pushes] == [
+    ("An agent changed a saved key", f"An agent {what} for “gmail”. Review it in Settings › Keys.",
+     "/shell/?settings=keys", "key-changed-gmail")
+    for what in ("signed it in", "signed it out")
+  ]
 
 
 def test_a_refusal_with_a_code_keeps_it_through_the_server(client, auth, db, routed):
