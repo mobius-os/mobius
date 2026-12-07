@@ -2526,6 +2526,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     return next
   }, [chats])
+  // Each project's live line, keyed by project id, read from the drawer's own
+  // chat rows (which carry their project) rather than the projects list's
+  // chats. Needs you wins over Working, matching a single chat's precedence.
+  const projectLiveStates = useMemo(() => {
+    const next = new Map()
+    for (const chat of chats) {
+      const projectId = chat.project?.id
+      if (projectId == null) continue
+      const key = String(projectId)
+      if (ownerInputChatIds.has(chat.id)) next.set(key, 'needs')
+      else if (streamingChatIds.has(chat.id) && next.get(key) !== 'needs') next.set(key, 'working')
+    }
+    return next
+  }, [chats, ownerInputChatIds, streamingChatIds])
   const failureChatIds = useMemo(
     () => failedChatIds(chats, visibleChatIds),
     [chats, visibleChatIds],
@@ -3414,6 +3428,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_recovered') {
+      void projectQueries.list.invalidate(queryClient)
+    } else if (ev.type === 'project_chat_created') {
+      // A chat created in another tab or server-side changes the project's
+      // chat count and can change its live line. The projects list is not
+      // refetched on window focus, so invalidate it here to keep both fresh.
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_file_changed') {
       const projectId = ev.projectId == null ? null : String(ev.projectId)
@@ -5624,6 +5643,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 >
                   <ProjectsDirectory
                     projects={pins.projectedItems.projects}
+                    liveStates={projectLiveStates}
                     templates={projectTemplates}
                     status={projectsStatus}
                     onRetry={() => Promise.all([

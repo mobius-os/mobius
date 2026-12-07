@@ -1110,7 +1110,11 @@ test('projects are pinned and unpinned from the Projects list', () => {
   assert.match(shell, /onPin=\{pinProject\}/)
   assert.match(shell, /function pinProject\(project, pinned\) \{\s+return pins\.pin\('project', project\.id, pinned\)/)
   assert.doesNotMatch(shell, /api\.projects\.setPinned/)
-  assert.match(directory, /\.sort\(\(a, b\) => Boolean\(b\.pinned_at\) - Boolean\(a\.pinned_at\)\)/)
+  // Pinned projects lead under their own heading, then Recent; every sort
+  // keeps them first.
+  assert.match(directory, /\.sort\(\(a, b\) => \(Boolean\(b\.pinned_at\) - Boolean\(a\.pinned_at\)\)/)
+  assert.match(directory, /title: 'Pinned'/)
+  assert.match(directory, /sort === 'activity' \? 'Recent'/)
   assert.match(directory, /aria-label=\{`Unpin \$\{project\.name\}`\}/)
   // The pin owner projects the change and reports failures itself, so the
   // menu closes at once instead of waiting on the server.
