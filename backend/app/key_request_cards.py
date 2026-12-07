@@ -2,9 +2,11 @@
 
 When a top-level agent needs a key the owner has not given it (a new key, or
 sites a key does not list yet), it asks with the ``request_key`` control. The
-vault records the request; if the owner must answer, the ask is saved as an
-ordinary owner card, so the chat waits for the owner like every other card and
-the answer resumes the agent.
+vault records the request; if the owner must answer, the ask is saved as a
+barring owner card that ends the turn (routes/key_requests.py), so the chat
+waits for the owner and the answer resumes the agent. It is one of the
+platform-authored saved-card asks outside the `owner_input` request list;
+shared-project deletion confirmation is another.
 
 The card only records the owner's answer. The grant itself is the owner's own
 input: the owner's browser answers the vault request through the owner-only
@@ -72,6 +74,44 @@ def card_payload(answer: dict) -> dict:
   }
 
 
+def unlock_card_payload(key: str, reason: str, sites: list[dict]) -> dict:
+  """The Unlock card for a locked key the agent may already use.
+
+  Möbius draws it, not the agent: the owner types the vault password into it
+  and the browser sends it straight to the owner-only unlock route, so the
+  password never reaches the card's answer, the transcript or the agent.
+  """
+  return {
+    "questions": [{
+      "id": QUESTION_ID,
+      "header": "Unlock",
+      "question": f"Unlock **{key}** for your agent?",
+      "options": [
+        {"id": ALLOW, "label": "Unlock",
+         "description": f"Enter your vault password. Your agent may use {key} for the next hour, "
+                        "but never read it."},
+        {"id": DENY, "label": "Not now", "description": f"{key} stays locked and your agent carries on without it."},
+      ],
+    }],
+    "key_request": {"unlock": True, "id": f"unlock:{key}", "key": key, "reason": reason, "sites": sites},
+  }
+
+
+async def lock_state(key: str) -> str:
+  """``key``'s lock right now: ``locked``, ``open`` (unlocked or never
+  locked) or ``gone``."""
+  keys = (await key_vault.vault_call("GET", "/keys"))["keys"]
+  record = next((item for item in keys if item.get("name") == key), None)
+  if record is None:
+    return "gone"
+  return "locked" if record.get("locked") and not record.get("unlocked_until") else "open"
+
+
+async def locked_now(key: str) -> bool:
+  """Whether ``key`` is locked and not unlocked right now."""
+  return await lock_state(key) == "locked"
+
+
 async def stored_request(answer: dict) -> dict | None:
   """The request ``answer`` names, as the vault stores it (with its chat and ticket)."""
   try:
@@ -132,6 +172,9 @@ async def check_answer(card: dict, selections: dict | None) -> None:
   else, a typed reply included, is refused: the owner answers on the card.
   """
   key_request = card.get("key_request") or {}
+  if key_request.get("unlock"):
+    await _check_unlock_answer(key_request, (selections or {}).get(QUESTION_ID))
+    return
   request_id = key_request.get("id")
   chosen = (selections or {}).get(QUESTION_ID)
   sites = key_request.get("sites")
@@ -155,3 +198,21 @@ async def check_answer(card: dict, selections: dict | None) -> None:
     raise HTTPException(409, detail="Nothing was allowed for this request. Choose Not now, or allow the key in Settings › Keys.")
   if chosen == [DENY] and covered and not (own is not None and own.get("status") == "denied"):
     raise HTTPException(409, detail="Your agents may already use this key there. Choose Allow.")
+
+
+async def _check_unlock_answer(key_request: dict, chosen) -> None:
+  """Unlock counts only once the vault shows the key open (the owner's
+  browser unlocked it first), never for a key since deleted; Not now always
+  may, and leaves it locked."""
+  if chosen not in ([ALLOW], [DENY]):
+    raise HTTPException(409, detail="Answer this unlock request with Unlock or Not now on its card.")
+  if chosen == [DENY]:
+    return
+  try:
+    state = await lock_state(key_request.get("key") or "")
+  except (key_vault.VaultUnavailable, key_vault.VaultTimeout) as exc:
+    raise HTTPException(503, detail="The key vault isn't running. Try again in a moment.") from exc
+  if state == "locked":
+    raise HTTPException(409, detail="The key is still locked. Enter your vault password on the card to unlock it.")
+  if state == "gone":
+    raise HTTPException(409, detail="This key no longer exists. Choose Not now.")

@@ -42,7 +42,7 @@ export default function ProjectsDirectory({
       </header>
       {projects.length > 0 && <label className="projects-directory__search"><Search width={18} height={18} aria-hidden="true" /><input type="search" aria-label="Find a project" placeholder="Find a project" value={query} onChange={event => setQuery(event.target.value)} /></label>}
       <div className="projects-directory__scroll">
-        <ProjectInvitations />
+        <ProjectInvitations onOpenProject={onOpen} />
         {status === 'loading' ? (
           <p className="projects-empty" role="status">Loading projects…</p>
         ) : status === 'error' ? (

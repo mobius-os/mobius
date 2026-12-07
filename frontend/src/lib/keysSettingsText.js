@@ -236,13 +236,15 @@ export function usedByRows(key, names, lastUse = {}, now = Date.now()) {
     }
   })
   const agentsUsed = lastUse.agent
+  // Agents never read a locked key; they use it while it is unlocked.
+  const may = key.locked ? 'Can use it while unlocked, never read it' : 'Can use it and read it'
   const agents = {
     id: 'agents',
     label: 'Your agents',
     on: Boolean(grants.agents),
     sub: !grants.agents ? 'Switched off'
-      : agentsUsed ? `Can use it and read it · last used ${relativeTime(agentsUsed, now)}`
-      : 'Can use it and read it',
+      : agentsUsed ? `${may} · last used ${relativeTime(agentsUsed, now)}`
+      : may,
   }
   return { apps, agents }
 }
@@ -356,7 +358,7 @@ const strong = text => ({ text, strong: true })
  * the key is sent (``slot``, or ``keptSlot`` when the key keeps its own
  * although asked otherwise) is a detail, shown under Details.
  */
-export function requestWording(request, names) {
+export function requestWording(request, names, { lockSet = false } = {}) {
   const subject = requestSubject(request, names)
   const who = requestAppName(request, names)
   const hostNames = (request.sites || []).map(site => site.host)
@@ -406,8 +408,12 @@ export function requestWording(request, names) {
           ? ['Let ', strong(asked), ' send ', strong(key), ' to ', strong(hosts), '?']
           : ['Let ', strong(asked), ' use ', strong(key), '?'],
         note: needsValue
-          ? 'You have no key by that name yet. Your agents will be able to read it, and send it only to websites you allow.'
-          : hosts ? `Allowing lets your agents read it and send it to ${hosts}.` : 'Allowing lets your agents read and use it.',
+          ? (lockSet
+            ? 'You have no key by that name yet. It is saved locked: your agents can send it only to websites you allow, only while you’ve unlocked it, and never read it.'
+            : 'You have no key by that name yet. Your agents will be able to read it, and send it only to websites you allow.')
+          : request.key_locked
+            ? (hosts ? `Allowing lets your agents send it to ${hosts} while it is unlocked. They never read it.` : 'Allowing lets your agents use it while it is unlocked. They never read it.')
+            : hosts ? `Allowing lets your agents read it and send it to ${hosts}.` : 'Allowing lets your agents read and use it.',
       }
     case 'new':
       return { ...base, lead: ['Let ', strong(who), ' use a key', ...on, '?'], note: appNote('a key') }

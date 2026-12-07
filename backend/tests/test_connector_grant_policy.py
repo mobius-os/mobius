@@ -34,11 +34,13 @@ async def _drive_turn(chat_id, monkeypatch, *, expected_include):
 
   def fake_connector_plan(
     _db, *, include_owner_connectors, owner_id, owner_epoch,
-    browser_grant_id,
+    browser_grant_id, chat_id,
   ):
     observed.append(include_owner_connectors)
     assert type(owner_id) is int and type(owner_epoch) is int
     assert browser_grant_id is None
+    # The chat names where an owner confirmation for a held action came from.
+    assert isinstance(chat_id, str) and chat_id
     return granted_plan if include_owner_connectors else None
 
   monkeypatch.setattr("app.connectors.build_turn_plan", fake_connector_plan)

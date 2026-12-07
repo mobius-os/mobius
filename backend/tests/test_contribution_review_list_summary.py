@@ -35,10 +35,11 @@ def heavy_options(text):
 
 
 def add_run(db, like, run_id, *, app_id=1, text=None, owner_id=None):
-  """Another run for the same chat and PR, holding `text`-sized documents when given."""
+  """A run for the same chat and PR, with the same start time for payload comparisons."""
   db.add(models.ContributionReviewRun(
     id=run_id, app_id=app_id, owner_id=owner_id or like.owner_id, request_id=f"request-{run_id}", mode="review",
     targets_json=like.targets_json, chat_id=like.chat_id, github_actor_id="42",
+    created_at=like.created_at,
     app_nonce=like.app_nonce if app_id else None,
     options_json=heavy_options(text) if text else {}, outcomes_json={ITEM_KEY: heavy_outcome(text)} if text else {}))
   db.commit()

@@ -9,7 +9,7 @@ import { composerValue, expectComposerValue } from './_composer.mjs'
  */
 import { test, expect } from '@playwright/test'
 import { attachCleanup } from './_chatTracker.mjs'
-import { createChat, sendMessage, waitForComposerSendable } from './_chatSession.mjs'
+import { createChat, sendMessage, waitForChatShell, waitForComposerSendable } from './_chatSession.mjs'
 import { mockPendingQuestionState } from './_mockPendingQuestion.mjs'
 import { applyApp } from './app-source.mjs'
 import { mockDeliveryReady, runtimeSnapshot } from './_chatTestPrerequisites.mjs'
@@ -42,12 +42,7 @@ async function setup(page, viewport = { width: 412, height: 915 }) {
   )
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page, { painted: false })
 }
 
 async function waitForChatMode(page, chatId, kind, timeout = 3000) {
@@ -251,7 +246,7 @@ test.describe('Message rendering', () => {
 
     // Stop and send second
     await page.evaluate(() => document.querySelector('[data-chat-surface="painted"] .chat__stop')?.click())
-    await page.waitForFunction(() => !document.querySelector('[data-chat-surface="painted"] .chat__stop'), { timeout: 3000 })
+    await page.waitForFunction(() => !document.querySelector('[data-chat-surface="painted"] .chat__stop'), undefined, { timeout: 3000 })
     await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
     await sendMessage(page, 'Second')
 
@@ -298,11 +293,7 @@ test.describe('Message rendering', () => {
 
     await page.setViewportSize({ width: 412, height: 915 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Render markdown')
     // sendMessage returns once the user row paints; the reply is still being
@@ -406,11 +397,7 @@ test.describe('Message rendering', () => {
 
     await page.setViewportSize({ width: 412, height: 915 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Ask me something')
 
@@ -491,10 +478,7 @@ test.describe('Message rendering', () => {
 
     await page.setViewportSize({ width: 412, height: 915 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap') || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Ask me')
     await expect(page.locator('[data-chat-surface="painted"] .qcard')).toBeVisible({ timeout: 5000 })
@@ -533,10 +517,7 @@ test.describe('Message rendering', () => {
 
     await page.setViewportSize({ width: 412, height: 915 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap') || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
     await sendMessage(page, 'Ask me')
 
@@ -678,6 +659,7 @@ test.describe('Scroll position', () => {
           && el.scrollHeight > el.clientHeight + 100
           && el.textContent.includes('Scroll restore paragraph 36')
       },
+      undefined,
       { timeout: 10000 }
     )
 
@@ -724,6 +706,7 @@ test.describe('Scroll position', () => {
           && el.scrollHeight > el.clientHeight + 100
           && el.textContent.includes('Scroll restore paragraph 36')
       },
+      undefined,
       { timeout: 10000 }
     )
     await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))
@@ -785,6 +768,7 @@ test.describe('Scroll position', () => {
           && el.scrollHeight > el.clientHeight + 100
           && el.textContent.includes('Initial follow paragraph 32')
       },
+      undefined,
       { timeout: 10000 },
     )
 
@@ -800,12 +784,12 @@ test.describe('Scroll position', () => {
       return !!el
         && el.scrollTop > 0
         && el.scrollHeight - el.scrollTop - el.clientHeight > 100
-    }, { timeout: 3000 })
+    }, undefined, { timeout: 3000 })
     await page.mouse.wheel(0, 100000)
     await page.waitForFunction(() => {
       const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
       return !!el && el.scrollHeight - el.scrollTop - el.clientHeight < 50
-    }, { timeout: 3000 })
+    }, undefined, { timeout: 3000 })
     await waitForChatMode(page, chatId, 'FOLLOW_BOTTOM')
     const scrollBefore = await page.evaluate(
       () => document.querySelector('[data-chat-surface="painted"] .chat__scroll')?.scrollTop ?? null,
@@ -841,6 +825,7 @@ test.describe('Scroll position', () => {
           && getComputedStyle(el).visibility !== 'hidden'
           && el.textContent.includes('Grown while away marker 18')
       },
+      undefined,
       { timeout: 10000 },
     )
     await page.evaluate(() => new Promise(r =>
@@ -901,6 +886,7 @@ test.describe('Scroll position', () => {
     await page.goto(`${BASE}/shell/?chat=${chatId}`, { waitUntil: 'domcontentloaded' })
     await page.waitForFunction(
       () => document.querySelector('[data-key="history-cid-44"]'),
+      undefined,
       { timeout: 10000 },
     )
     // Older pages now prefetch from the reader's near-top gesture instead of
@@ -914,6 +900,7 @@ test.describe('Scroll position', () => {
     })
     await page.waitForFunction(
       () => document.querySelector('[data-key="history-cid-10"]'),
+      undefined,
       { timeout: 5000 },
     )
     // The prepend and its viewport compensation complete in one task. Wait for
@@ -951,6 +938,7 @@ test.describe('Scroll position', () => {
         const el = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
         return !!el && getComputedStyle(el).visibility !== 'hidden'
       },
+      undefined,
       { timeout: 10000 },
     )
     await page.evaluate(() => new Promise(resolve =>
@@ -1172,7 +1160,7 @@ test.describe('Scroll position', () => {
       return !!el && getComputedStyle(el).visibility !== 'hidden'
         && !!img?.src.includes('entry-image-return.png') && !!img.complete
         && !!document.querySelector('[data-key="entry-anchor"]')
-    }, { timeout: 10000 })
+    }, undefined, { timeout: 10000 })
 
     const trajectory = await page.evaluate(() => window.__entryTrajectory || [])
     const visibleRows = trajectory.filter(row => row.visible)
@@ -1207,11 +1195,7 @@ test.describe('Enter key — touch-primary device (mobile)', () => {
     )
 
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
 
     const input = page.getByRole('textbox', { name: 'Message Möbius…' })
@@ -1307,11 +1291,7 @@ test.describe('Scroll after stream end', () => {
     )
 
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
 
     // Send message → stream completes.
@@ -1416,11 +1396,7 @@ test.describe('Connection recovery', () => {
     })
 
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
 
     // Send message → first stream completes.
@@ -1431,6 +1407,7 @@ test.describe('Connection recovery', () => {
 
     await page.waitForFunction(
       () => !document.querySelector('[data-chat-surface="painted"] .chat__stop'),
+      undefined,
       { timeout: 10000 }
     )
     await expect(page.locator('[data-chat-surface="painted"] .chat__scroll')).toContainText(
@@ -1473,11 +1450,7 @@ test.describe('Connection recovery', () => {
     })
 
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-            || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      { timeout: 10000 }
-    )
+    await waitForChatShell(page)
     await createChat(page)
 
     const input = page.getByRole('textbox', { name: 'Message Möbius…' })
@@ -1487,6 +1460,7 @@ test.describe('Connection recovery', () => {
 
     await page.waitForFunction(
       () => !document.querySelector('[data-chat-surface="painted"] .chat__stop'),
+      undefined,
       { timeout: 10000 }
     )
     await expect(page.locator('[data-chat-surface="painted"] .chat__msg--assistant')).toContainText('Agent response.')

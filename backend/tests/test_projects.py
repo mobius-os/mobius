@@ -1357,6 +1357,86 @@ def test_project_agent_direct_notes_broadcasts_and_disconnect_state_stay_confine
   assert '"ended_at":' in observer_context
 
 
+def _paused_project_helper(db, parent_chat_id):
+  """Give a project chat one delegated helper paused mid-task."""
+  child = create_chat(id=str(uuid.uuid4()), title="Helper", messages=[])
+  db.add(child)
+  delegation_id = f"delegation-{child.id}"
+  db.add(models.Delegation(
+    id=delegation_id, parent_chat_id=parent_chat_id,
+    parent_root_run_id=f"root-{child.id}", task_key="helper",
+    child_chat_id=child.id, provider="claude", model="claude-opus-4-8",
+    effort="high", scope="write", cwd="/data", prompt_sha256="sha",
+  ))
+  run_id = f"run-{uuid.uuid4().hex}"
+  db.add(models.ChatRun(
+    id=run_id, root_run_id=run_id, chat_id=child.id, status="parked",
+  ))
+  db.commit()
+  return delegation_id
+
+
+def test_project_delete_stops_its_chats_helpers_so_retention_can_finish(
+  client, auth, db,
+):
+  from app.delegations import active_delegation_ids_for_chat
+
+  project = client.post(
+    "/api/projects", headers=auth,
+    json={"name": "Helpers", "template_id": "blank"},
+  ).json()
+  chat = _create_project_chat(client, auth, project, "Plan")
+  delegation_id = _paused_project_helper(db, chat["id"])
+
+  assert client.delete(f"/api/projects/{project['id']}", headers=auth).status_code == 204
+  db.expire_all()
+  assert db.get(models.Delegation, delegation_id).cancelled_at is not None
+  assert active_delegation_ids_for_chat(db, chat["id"]) == []
+
+  expired_at = now_naive_utc() - (SOFT_DELETE_TTL * 2)
+  db.get(models.Project, project["id"]).deleted_at = expired_at
+  db.get(models.Chat, chat["id"]).deleted_at = expired_at
+  db.commit()
+  assert chat["id"] in purge_expired_chat_tombstones(db)
+  db.expire_all()
+  assert db.get(models.Project, project["id"]) is None
+  assert db.get(models.Chat, chat["id"]) is None
+
+
+@pytest.mark.parametrize("unstoppable", [True, False])
+def test_project_delete_refuses_while_a_chats_helper_stays_active(
+  client, auth, db, monkeypatch, unstoppable,
+):
+  from app import delegations
+
+  project = client.post(
+    "/api/projects", headers=auth,
+    json={"name": "Busy helpers", "template_id": "blank"},
+  ).json()
+  chat = _create_project_chat(client, auth, project, "Plan")
+  _paused_project_helper(db, chat["id"])
+
+  async def provider_will_not_stop(_delegation_id, **_kwargs):
+    return False
+
+  async def started_after_cancel(_db, _chat_id):
+    # Models a helper spawned between cancellation and the locked recheck.
+    return True
+
+  if unstoppable:
+    monkeypatch.setattr(delegations, "cancel_delegation_execution", provider_will_not_stop)
+  else:
+    monkeypatch.setattr(
+      delegations, "cancel_active_delegations_for_chat", started_after_cancel,
+      raising=False,
+    )
+  refused = client.delete(f"/api/projects/{project['id']}", headers=auth)
+  assert refused.status_code == 409, refused.text
+  db.expire_all()
+  assert db.get(models.Project, project["id"]).deleted_at is None
+  assert db.get(models.Chat, chat["id"]).deleted_at is None
+
+
 def test_project_delete_and_recover_are_atomic_with_its_live_chats(
   client, auth, db,
 ):

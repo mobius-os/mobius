@@ -20,8 +20,12 @@ The lifecycle, per (app_id, record_id):
   recovery pass mirrors the released round onto the ledger
   2 consecutive stale/failed rounds ─▶ escalate (there is no round budget:
   follow-up continues while rounds keep completing)
-  escalate ─▶ blocked + human_required warning, claim revoked but grant retained
+  escalate ─▶ blocked + human_required warning, claim revoked but grant retained;
+  it may carry choices for the owner, whose picks ride with Resume to the next
+  round's brief once (contribution_choices.py)
   fresh reviewed repair + cleared warning ─▶ recovery returns the grant to idle
+  the check that stopped the round passes again ─▶ the same recovery returns it to idle and
+  records a "released" round (Contribute's policy decides; Resume or Pause by the owner also ends it)
   merged / closed ─▶ close_out, autopilot ends
 
 Round identity is the ``run_id`` (a fresh uuid per claim): every agent-called
@@ -676,15 +680,37 @@ def release_for_retry(
   return result.rowcount == 1
 
 
+def consume_owner_choices(
+  db: Session, app_id: int, record_id: str, *, run_id: str,
+) -> bool:
+  """Drop the owner's picks once the round holding ``run_id`` has been briefed.
+
+  They are used once. Not before the round started: a busy chat releases the
+  claim for a retry, and the retry must still carry them. A round the owner
+  revoked meanwhile (Pause, or Resume with new picks) leaves them alone.
+  """
+  result = db.execute(
+    update(models.ContributionAutopilot)
+    .where(_claim_match(app_id, record_id, run_id))
+    .values(owner_choices_json=None)
+  )
+  db.commit()
+  return result.rowcount == 1
+
+
 def set_enabled(
   db: Session, app_id: int, record_id: str, enabled: bool,
-  *, push_mode: str | None = None,
+  *, push_mode: str | None = None, owner_choices: list[dict] | None = None,
 ) -> models.ContributionAutopilot | None:
   """Owner Pause/Resume. Resume clears escalation state and the round count.
 
   ``push_mode`` changes how an existing grant pushes; the caller has spent the
   owner's confirmation for it. Either way the live claim is released, so a
   round started under the old mode cannot act under the new one.
+
+  ``owner_choices`` are the owner's resolved answers to a hand-back
+  (``contribution_choices.resolve_picks``), kept for the next round's brief.
+  Pause drops any still waiting; a Resume without them leaves them be.
   """
   if push_mode is not None and push_mode not in PUSH_MODES:
     raise ValueError("push_mode must be auto or ask")
@@ -698,11 +724,14 @@ def set_enabled(
     _release_claim(row)
     row.rounds_used = 0
     row.consecutive_failures = 0
+    if owner_choices is not None:
+      row.owner_choices_json = owner_choices
   else:
     # Pause revokes future calls under the live run_id. A public request already
     # executing may still finish, but resume always starts with fresh authority
     # and a zombie round can never become valid again.
     _release_claim(row)
+    row.owner_choices_json = None
   row.updated_at = now_naive_utc()
   # The owner has taken control (paused or resumed), so the chat no longer needs
   # their attention. Land the state and visibility together.
@@ -718,6 +747,7 @@ def close_out(db: Session, app_id: int, record_id: str) -> None:
     return
   _release_claim(row)
   row.enabled = False
+  row.owner_choices_json = None
   row.updated_at = now_naive_utc()
   # PR merged/closed: the round is over for good, so hide the chat again.
   stage_followup_drawer_hidden(db, row, True)
