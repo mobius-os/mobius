@@ -20,6 +20,15 @@ export function InlineMarkdown({ text }) {
   return <InlineContent tokens={tokens} />
 }
 
+// A single blank line is ordinary Markdown paragraph spacing. Render longer
+// owner-authored gaps as blocks so they also separate otherwise adjacent images.
+function ownerBlankLineBlocks(tokens) {
+  return tokens.map((token, i) => {
+    if (token.type !== 'space' || i === 0 || i === tokens.length - 1) return token
+    const blankLines = (token.raw.match(/\n/g)?.length ?? 0) - 1
+    return blankLines > 1 ? { type: 'ownerBlankLines', blankLines } : token
+  })
+}
 
 /**
  * Saved and live content share a tree so liveness changes preserve existing DOM.
@@ -39,12 +48,12 @@ export function StandardMarkdown({
   math = true,
 }) {
   // Cursor and liveness changes reuse the already-tokenized content.
-  const tokens = useMemo(
-    () => groupMarkdownImages(markdownRange
+  const tokens = useMemo(() => {
+    const blocks = markdownRange
       ? markdownRangeTokens(markdownRange)
-      : tokenize(text, { writtenByOwner, literalTags, math })),
-    [text, markdownRange, writtenByOwner, literalTags, math],
-  )
+      : tokenize(text, { writtenByOwner, literalTags, math })
+    return groupMarkdownImages(writtenByOwner ? ownerBlankLineBlocks(blocks) : blocks)
+  }, [text, markdownRange, writtenByOwner, literalTags, math])
   const fraction = Number(renderFraction)
   const visibleTokens = Number.isFinite(fraction) && fraction > 0 && fraction < 1
     ? tokens.slice(0, Math.max(1, Math.ceil(tokens.length * fraction)))
@@ -58,6 +67,10 @@ export function StandardMarkdown({
       aria-atomic={isStreaming ? 'false' : undefined}
     >
       {visibleTokens.map((token, i) => {
+        if (token.type === 'ownerBlankLines') {
+          return <div key={i} className="md-owner-blank-lines" aria-hidden="true"
+            style={{ '--md-blank-lines': token.blankLines }} />
+        }
         const appCard = appLinkCardFromParagraph(token, globalThis.window?.location?.href)
         if (appCard) {
           return <AppLinkCard key={i} card={appCard} onInternalNav={onInternalNav} />

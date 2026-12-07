@@ -81,6 +81,26 @@ test('a single typed line break stays a line break in owner messages only', () =
   assert.doesNotMatch(reply, /<br\/>/, 'replies keep CommonMark soft-break joining')
 })
 
+test('sent messages keep intentional two- and three-blank-line gaps without changing Markdown', () => {
+  const content = 'Start\n\n\n**test**\n\n\n\n_test_\n\nEnd'
+  const owner = render({ role: 'user', id: 'u', content })
+  const reply = render({ role: 'assistant', id: 'a', content })
+  const gaps = [...owner.matchAll(/class="md-owner-blank-lines" aria-hidden="true" style="--md-blank-lines:(\d+)"/g)]
+  assert.deepEqual(gaps.map(match => Number(match[1])), [2, 3])
+  assert.match(owner, /Start<\/p>.*--md-blank-lines:2.*<strong>test<\/strong>.*--md-blank-lines:3.*<em>test<\/em>/)
+  assert.doesNotMatch(reply, /md-owner-blank-lines/)
+  assert.equal(messageCopyText({ role: 'user', content }), content)
+})
+
+test('extra owner blank lines separate Markdown blocks, not lines inside fenced code', () => {
+  const content = '# Heading\n \n\t\n```\nfirst\n\n\nlast\n```\n\n\n- item'
+  const html = render({ role: 'user', id: 'u', content })
+  assert.deepEqual([...html.matchAll(/--md-blank-lines:(\d+)/g)].map(match => Number(match[1])), [2, 2])
+  assert.match(html, /<h1[^>]*>Heading<\/h1>/)
+  assert.match(html, /<code[^>]*>first\n\n\nlast<\/code>/)
+  assert.match(html, /<ul class="md-list"><li class="md-list-item">item<\/li>/)
+})
+
 test('tag-like text the owner typed stays visible instead of being dropped as HTML', () => {
   const text = 'Why does Promise<void> fail?\nat <anonymous>:1:2 <b>not bold</b> <https://example.com>'
   const owner = elementAt(render({ role: 'user', id: 'u', content: text }), 'md-blocks')
