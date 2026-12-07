@@ -195,7 +195,9 @@ export function reconcileStripOrder(previous, recentIds, promote, visibleCount) 
 
 /**
  * How many collapsed-strip tiles sit clear of the faded edge, given the row's
- * available `width` and the rendered `tile`/`gap`/`fade` sizes.
+ * available `width` and the rendered `tile`/`gap`/`fade` sizes. `padding`
+ * locates the first tile; `overflow` is the row's measured scrollable excess
+ * when available (the expanded grid cannot supply that measurement).
  *
  * The fade only hides a tile when the row actually overflows: if every tile
  * already fits the width there is nothing to scroll to, no fade is drawn, and
@@ -204,15 +206,17 @@ export function reconcileStripOrder(previous, recentIds, promote, visibleCount) 
  * so opening that last, fully visible icon reordered it to the front and
  * persisted the move. Only an overflowing row loses the fade's width.
  */
-export function visibleStripCount({ width, tile, gap, fade = 0, total }) {
+export function visibleStripCount({ width, tile, gap, fade = 0, padding = 0, overflow, total }) {
   const count = Number(total) || 0
   if (count <= 0) return 0
   if (tile <= 0) return count
-  // Whole tiles that fit the width: n tiles need n*tile + (n-1)*gap.
-  const fits = n => n * tile + Math.max(0, n - 1) * gap <= width
-  if (fits(count)) return count
-  const faded = Math.max(1, Math.floor((width - fade + gap) / (tile + gap)))
-  return Math.min(faded, count)
+  const contentWidth = 2 * padding + count * tile + Math.max(0, count - 1) * gap
+  const excess = Math.max(0, overflow ?? contentWidth - width)
+  // The mask grows only as far as the row can scroll. A small overflow must
+  // not reserve the entire maximum fade and hide an otherwise clear tile.
+  const clearEdge = width - Math.min(fade, excess)
+  const whole = Math.floor((clearEdge - padding + gap) / (tile + gap))
+  return Math.min(count, Math.max(1, whole))
 }
 
 /**

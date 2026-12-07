@@ -193,8 +193,9 @@ export default function DrawerAppsStrip({
   const updateEdges = useCallback(() => {
     const row = rowRef.current
     if (!row) return
-    const start = Math.max(0, Math.min(EDGE_FADE, row.scrollLeft))
-    const end = Math.max(0, Math.min(EDGE_FADE, row.scrollWidth - row.clientWidth - row.scrollLeft))
+    const fade = dpx(EDGE_FADE)
+    const start = Math.max(0, Math.min(fade, row.scrollLeft))
+    const end = Math.max(0, Math.min(fade, row.scrollWidth - row.clientWidth - row.scrollLeft))
     row.style.setProperty('--fade-start', `${start}px`)
     row.style.setProperty('--fade-end', `${end}px`)
   }, [])
@@ -471,21 +472,26 @@ export default function DrawerAppsStrip({
       // 4px side padding is not room for a tile.
       const tile = dpx(TILE, { even: true })
       const gap = dpx(GAP)
-      const pad = 2 * dpx(4)
-      const width = host.clientWidth - pad
-      setPerRow(Math.max(2, Math.floor((width + gap) / (tile + gap))))
+      const padding = dpx(4)
+      const width = row.clientWidth
+      setPerRow(Math.max(2, Math.floor((width - 2 * padding + gap) / (tile + gap))))
       // The collapsed row fills the sidebar and fades at an edge it can still
       // scroll past; tiles clear of that fade count as visible. A row whose
       // tiles already fit has no overflow and so no fade, so every tile is
       // visible and opening one never reorders an icon that was in plain view.
-      setVisibleCount(visibleStripCount({ width, tile, gap, fade: dpx(EDGE_FADE), total: apps.length }))
+      setVisibleCount(visibleStripCount({
+        width, tile, gap, padding, fade: dpx(EDGE_FADE), total: apps.length,
+        // The expanded grid has different scrollWidth; derive its collapsed
+        // excess from tile geometry until the collapsed row is rendered again.
+        overflow: expanded ? undefined : row.scrollWidth - row.clientWidth,
+      }))
       updateEdges()
     }
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(host)
     return () => observer.disconnect()
-  }, [apps.length, updateEdges])
+  }, [apps.length, expanded, updateEdges])
 
   // Any change to this card's height (expanding, the rename field, wrapping
   // to more grid rows on resize) moves the windowed Recents list below it, so

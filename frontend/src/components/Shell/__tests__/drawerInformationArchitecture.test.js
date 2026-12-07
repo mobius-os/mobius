@@ -172,10 +172,10 @@ test('an Apps-row icon is announced with the status its dot shows', () => {
 // overflows. A row whose tiles all fit has no fade, so every tile is visible
 // and opening the last one never reorders an icon that was in plain view.
 test('every tile that fits counts as visible, so a fitting row never reorders', () => {
-  // Five 48px tiles with four 8px gaps need 272px; 280px fits them exactly.
-  assert.equal(visibleStripCount({ width: 280, tile: 48, gap: 8, fade: 40, total: 5 }), 5)
-  // A hair under the exact fit still fits five (ceil of nothing left over).
-  assert.equal(visibleStripCount({ width: 272, tile: 48, gap: 8, fade: 40, total: 5 }), 5)
+  // Five 48px tiles, four 8px gaps and 4px on each side need 280px.
+  assert.equal(visibleStripCount({ width: 280, tile: 48, gap: 8, padding: 4, fade: 40, total: 5 }), 5)
+  // A 1px overflow consumes only the trailing padding, not the fifth tile.
+  assert.equal(visibleStripCount({ width: 279, tile: 48, gap: 8, padding: 4, fade: 40, total: 5 }), 5)
   // Far wider than the apps need: all of them are visible, no phantom fade.
   assert.equal(visibleStripCount({ width: 600, tile: 48, gap: 8, fade: 40, total: 3 }), 3)
   const ids = ['a', 'b', 'c', 'd', 'e']
@@ -254,6 +254,28 @@ test('an overflowing row hides the tiles under its faded edge', () => {
   assert.equal(visibleStripCount({ width: 50, tile: 48, gap: 8, fade: 40, total: 3 }), 1)
   // The visible count never exceeds the number of apps present.
   assert.equal(visibleStripCount({ width: 280, tile: 48, gap: 8, fade: 40, total: 0 }), 0)
+})
+
+test('the fade tracks actual overflow, including the row padding and the tile boundary', () => {
+  const geometry = { tile: 48, gap: 8, padding: 4, fade: 40, total: 6 }
+  // Chromium: six tiles need 336px including padding; at 318px the 18px
+  // overflow fades from 300px. The fifth ends at 276px and stays in place.
+  assert.equal(visibleStripCount({ ...geometry, width: 318, overflow: 18 }), 5)
+  assert.equal(visibleStripCount({ ...geometry, width: 318 }), 5)
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f']
+  assert.deepEqual(reconcileStripOrder(ids, ids, 'e', 5), ids)
+  assert.deepEqual(reconcileStripOrder(ids, ids, 'f', 5), ['f', 'a', 'b', 'c', 'd', 'e'])
+  // Exactly at the fifth tile's end is visible; one pixel shy is not.
+  assert.equal(visibleStripCount({ ...geometry, width: 306 }), 5)
+  assert.equal(visibleStripCount({ ...geometry, width: 305 }), 4)
+  // The actual scroll extent, not the nominal size, governs the fade.
+  assert.equal(visibleStripCount({ ...geometry, width: 306, overflow: 40 }), 4)
+  // Dense shell rounds tiles to 44px, gaps to 7px, padding to 4px and
+  // the maximum fade to 36px. The same boundary holds in its own pixels.
+  const dense = { tile: 44, gap: 7, padding: 4, fade: 36, total: 6 }
+  assert.equal(visibleStripCount({ ...dense, width: 282, overflow: 25 }), 5)
+  assert.equal(visibleStripCount({ ...dense, width: 280 }), 5)
+  assert.equal(visibleStripCount({ ...dense, width: 279 }), 4)
 })
 
 // A collapsed-row mouse pan captures the pointer only once it moves. If the
