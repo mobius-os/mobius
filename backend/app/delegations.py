@@ -48,6 +48,83 @@ _HELPER_ANSWER_RUN_PREFIX = "helper-answer-"
 REVIEW_REQUIRED_MARKER = "DELEGATION_WRITE_REVIEW_REQUIRED"
 
 
+def held_helper_may_start_fresh(
+  db: Session, chat: models.Chat, run_token: str | None,
+) -> bool:
+  """Whether a sessionless helper's history is only one turn held at admission.
+
+  The write-replay review gate exists because a helper with history but no
+  resumable session may already have changed state. A helper whose every
+  earlier turn was deferred at admission (for memory, storage or processes)
+  never reached a provider, so it did no work and its resource-park
+  continuation is its first real start. Proof is the run ledger, never
+  transcript text: every earlier run must be recorded as not admitted, and
+  every assistant row must belong to one of those runs. A row without a run
+  identity, or a run upgraded with unknown admission (NULL), counts as work.
+
+  The earlier runs must also be one logical turn (one root): the fresh
+  provider learns its task only from ``continuations.undelivered_input``,
+  which re-sends the input of that turn's own held attempts and stops at
+  another root's row. Held turns of several roots keep the review gate.
+
+  The current run must itself be the held turn's own resource-park
+  continuation, not an unrelated follow-up. A plain follow-up (an owner send
+  or a parent ``message_agent``) opens an ordinary run with no continuation
+  control, so it would reach a fresh provider carrying its own new input
+  instead of the helper's original task and constraints. Require durable
+  continuation identity from the run ledger: ``run_token`` must carry a
+  resource-park continuation control bound by ``supersedes_run_token`` to a
+  held run, and that continuation must actually re-deliver the original task
+  (``undelivered_input`` is non-empty). Identity comes from
+  ``ChatRun.continuation_json``, never transcript text, so a fabricated or
+  owner-typed row cannot forge it.
+  """
+  from app.chat_message_identity import assistant_message_run_id
+  from app.continuations import undelivered_input
+
+  # The current turn must be the held run's own durable resource-park
+  # continuation. Its identity is the writer-committed control, never a
+  # transcript row an unrelated follow-up could supply.
+  current = db.get(models.ChatRun, run_token) if run_token else None
+  control = current.continuation_json if current is not None else None
+  if not isinstance(control, dict):
+    return False
+  if control.get("reason") not in models.RESOURCE_PARK_REASONS:
+    return False
+  superseded_id = control.get("supersedes_run_token")
+  if not isinstance(superseded_id, str) or not superseded_id:
+    return False
+  superseded = db.get(models.ChatRun, superseded_id)
+  if (
+    superseded is None
+    or superseded.chat_id != chat.id
+    or superseded.provider_execution_admitted is not False
+  ):
+    return False
+  # The continuation must carry the helper's original task forward; otherwise
+  # the fresh provider would start without its assignment and constraints.
+  if not undelivered_input(db, chat, superseded):
+    return False
+
+  earlier = models.ChatRun.chat_id == chat.id
+  if run_token:
+    earlier = and_(earlier, models.ChatRun.id != run_token)
+  runs = db.query(
+    models.ChatRun.id, models.ChatRun.root_run_id,
+    models.ChatRun.provider_execution_admitted,
+  ).filter(earlier).all()
+  if any(admitted is not False for _id, _root, admitted in runs):
+    return False
+  if len({root or run_id for run_id, root, _admitted in runs}) > 1:
+    return False
+  held = {run_id for run_id, _root, _admitted in runs}
+  return all(
+    assistant_message_run_id(row.get("id")) in held
+    for row in transcript_rows.history(chat)
+    if row.get("role") == "assistant"
+  )
+
+
 @dataclass(frozen=True)
 class RunPolicy:
   """Immutable execution policy projected from a Delegation record."""

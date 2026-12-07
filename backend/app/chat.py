@@ -6980,9 +6980,16 @@ async def _run_chat_impl_with_db(
     system_prompt = f"{system_prompt}\n\n{startup_context}"
 
   # A trusted delegated task may already have changed state. If it has history
-  # but no resumable provider session, refuse replay for parent review.
+  # but no resumable provider session, refuse replay for parent review, unless
+  # the run ledger proves its history is one turn held at admission before any
+  # provider ran, which makes this continuation the helper's first start.
+  from app.delegations import held_helper_may_start_fresh
   fresh_delegated_session = (
     run_policy is not None and not session_id and len(messages) > 1
+    and not (
+      chat_row is not None
+      and held_helper_may_start_fresh(db, chat_row, run_token)
+    )
   )
   # A close() below detaches chat_row. Precompute the only provider-time value
   # that still reads it (the bounded fallback for a session that cannot be
