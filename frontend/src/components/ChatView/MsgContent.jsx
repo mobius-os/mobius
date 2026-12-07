@@ -46,6 +46,7 @@ import { helperCanRetry } from './helperRecovery.js'
 import { ParentChatLink } from './HelperChatSendNotice.jsx'
 import { HELPER_CHAT_SEND_LINK_TEXT } from './sendFailure.js'
 import { RESOURCE_PAUSE_LABELS } from './waitingPresentation.js'
+import MemoryConsumers from './MemoryConsumers.jsx'
 import ContextCompactionMarker from './ContextCompactionMarker.jsx'
 import { assistantBlockKey } from './streamPromotion.js'
 import { copyMarkdownSelection } from './markdownClipboard.js'
@@ -681,6 +682,11 @@ function MsgContentInner({
         // are not about the provider's allowance, so they never offer it.
         const switchProviderAvailable = recoveryOwner && !!onChooseModel
           && ((parked && !modelCapacity && !resourceWait) || credits)
+        // A memory wait names what is using memory so the owner can stop it.
+        // `canContinueAnyway` is ChatView's owner-workspace control gate
+        // (never an embed or a guest); the server refuses anyone else too.
+        const memoryConsumersAvailable = recoveryOwner && canContinueAnyway
+          && block.pause?.kind === 'memory'
         return (
           <ErrorCard
             key={assistantBlockKey(block, i)}
@@ -719,6 +725,7 @@ function MsgContentInner({
                 )}
               </div>
             )}
+            {memoryConsumersAvailable && <MemoryConsumers limit={3} />}
             {continueAnywayAvailable && (
               <span className="chat__recovery-copy">{continueAnywayCopy}</span>
             )}

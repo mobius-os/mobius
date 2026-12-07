@@ -25,7 +25,7 @@ const vite = await createSsrRenderServer({
   }],
 })
 after(() => vite.close())
-const { AnsweredBlock } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
+const { AnsweredBlock, AsideTrace } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
 const { ownerInputAsked, toolCallLabel } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
 const { toolGroupPastSummary } = await vite.ssrLoadModule('/src/components/ChatView/groupBlocks.js')
@@ -36,16 +36,12 @@ beforeEach(() => { values.clear(); _resetDisclosureStateForTests() })
 const regionsAsked = { id: 'r-regions', kind: 'question', prompt: 'Which regions?', multiple: true,
   options: [{ id: '0', label: 'EU' }, { id: '1', label: 'US' }, { id: '2', label: 'APAC' }] }
 
-test('an answer leaves the block where it was asked, read-only: picks marked, the reply in its box, the rest folded', () => {
+test('an answer leaves the block read-only with no duplicate unanswered trace', () => {
   const html = renderToStaticMarkup(createElement(AnsweredBlock, {
     answers: [
       { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['EU', 'US'], chosen: ['0', '1'], text: 'and APAC soon', asked: regionsAsked },
       { key: 'publish', kind: 'approval', prompt: 'Publish the notes?', selected: ['Not now'], chosen: ['1'],
         asked: { id: 'r-publish', kind: 'approval', prompt: 'Publish the notes?', options: [{ id: '0', label: 'Publish' }, { id: '1', label: 'Not now' }] } },
-    ],
-    unanswered: [
-      { id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] },
-      { id: 'r-tone', kind: 'question', prompt: 'How formal?', options: [{ id: '0', label: 'Plain' }] },
     ],
   }))
   assert.doesNotMatch(html, /You answered/)
@@ -56,8 +52,8 @@ test('an answer leaves the block where it was asked, read-only: picks marked, th
   assert.match(html, /qcard__opt--dim[^"]*"[\s\S]*APAC/)
   assert.match(html, /<textarea[^>]*readOnly=""[^>]*>and APAC soon<\/textarea>|<textarea[^>]*readonly=""[^>]*>and APAC soon<\/textarea>/i)
   assert.match(html, />Approval</)
-  // The rest of the block: one folded line, its prompts a tap away.
-  assert.match(html, /aria-expanded="false"[^>]*>[\s\S]*2 more asked, not answered here/)
+  // Unanswered prompts are represented by their one saved-origin trace, not duplicated in this answer card.
+  assert.doesNotMatch(html, /more asked, not answered here/)
   assert.doesNotMatch(html, /What is it called\?/)
   // The block's own foot as sent: the same Submitted button, disabled, so
   // the record is the block greyed at its size, with nothing to submit.
@@ -104,7 +100,7 @@ test('an answer another participant gave is not credited to the owner', () => {
   const html = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [
     { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Plain', by: 'participant' },
   ] }))
-  assert.match(html, /An agent or app answered/)
+  assert.doesNotMatch(html, /An agent or app answered/)
   assert.doesNotMatch(html, /You answered/)
 })
 
@@ -180,22 +176,12 @@ test('the owner_input tool row expands to what the agent asked', () => {
   assert.doesNotMatch(opened, /<textarea|<input|role="radio"/, 'read-only: the panel is where it is answered')
 })
 
-test('a lone unanswered request is not counted as one more', () => {
-  const html = renderToStaticMarkup(createElement(AnsweredBlock, {
-    answers: [{ key: 'tone', kind: 'question', prompt: 'How formal?', selected: ['Plain'], chosen: ['0'],
-      asked: { id: 'r-tone', kind: 'question', prompt: 'How formal?', options: [{ id: '0', label: 'Plain' }] } }],
-    unanswered: [{ id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] }],
-  }))
-  assert.match(html, /Asked, not answered here/)
-  assert.doesNotMatch(html, /1 more asked/)
-})
-
-test('a request closed without an answer leaves only the folded line', () => {
+test('a request closed without an answer uses the same quiet trace, not an empty block', () => {
   const closed = { id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] }
-  const one = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [], unanswered: [closed] }))
-  assert.match(one, /aria-expanded="false"[^>]*>[\s\S]*Asked, not answered here/)
-  assert.doesNotMatch(one, /qcard|owner-requests--record|Submitted|Your answers|What is it called\?/)
-  const two = renderToStaticMarkup(createElement(AnsweredBlock, { answers: [], unanswered: [closed, { ...closed, id: 'r-tone' }] }))
-  assert.match(two, /2 asked, not answered here/)
-  assert.equal(renderToStaticMarkup(createElement(AnsweredBlock, { answers: [], unanswered: [] })), '')
+  // Its record draws nothing where it was closed; its trace stands for it.
+  assert.equal(renderToStaticMarkup(createElement(AnsweredBlock, { answers: [] })), '')
+  const trace = renderToStaticMarkup(createElement(AsideTrace, { asked: [closed, { ...closed, id: 'r-tone' }] }))
+  assert.match(trace, /What is it called\?/)
+  assert.equal((trace.match(/<li title="What is it called\?"/g) || []).length, 2)
+  assert.doesNotMatch(trace, /<button|aria-expanded|qcard|Submitted/)
 })

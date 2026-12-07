@@ -25,7 +25,7 @@ for (let i = 0; i < 12; i += 1) {
   messages.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: now - 3000000 + i * 60000, content: `Draft part ${i + 1} of the release notes, please.` })
   messages.push({ role: 'assistant', id: `a${i}`, ts: now - 2990000 + i * 60000, run_ended_ts: now - 2980000 + i * 60000, blocks: [{ type: 'text', content: para + para + para }] })
 }
-const tone = { id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
+const tone = { asking_run_id: 'a11', id: 'r-tone', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal should the release notes read?', options: [
   { id: '0', label: 'Plain and friendly', description: 'Short sentences, no jargon.' },
   { id: '1', label: 'Formal', description: 'Full sentences, product names in full.' }] }
 if (carried) messages.find(message => message.id === 'a11').blocks.push({
@@ -34,7 +34,7 @@ if (carried) messages.find(message => message.id === 'a11').blocks.push({
     { idx: 2, item: { type: 'tool', tool: 'mcp__mobius_control__owner_input', status: 'done', tool_use_id: 'ask-tone' } }],
   tool_count: 1,
 })
-const publish = { id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
+const publish = { asking_run_id: 'a-run', id: 'r-publish', key: 'publish', kind: 'approval', revision: 1, action_key: 'site:notes:publish',
   prompt: 'Publish the release notes to the public site?', context: 'Publishing emails the subscriber list.', options: [
     { id: '0', label: 'Publish', description: 'Post them now and email subscribers.' },
     { id: '1', label: 'Not now', description: 'Keep them as a draft.' }] }
@@ -129,7 +129,7 @@ window.fetch = async (input, options = {}) => {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, asking_run_id: request.asking_run_id },
       }
     })
     const row = {

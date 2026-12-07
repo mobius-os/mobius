@@ -23,6 +23,10 @@
 // over merely because its cached iframe stayed mounted. A live frame promotion
 // is the one replay boundary; AppCanvas owns that distinction below.
 
+// Only the opt-in menu lease uses this ceiling. It does not set the shell's
+// drawer or pane layout breakpoints.
+const COMPACT_MENU_MAX_WIDTH = 768
+
 export function immersiveReducer(request, action) {
   switch (action.type) {
     case 'request':
@@ -36,7 +40,7 @@ export function immersiveReducer(request, action) {
       if (action.value) {
         const next = {
           appId: action.appId,
-          mode: action.mode === 'bar' ? 'bar' : 'full',
+          mode: action.mode === 'bar' || action.mode === 'menu' ? action.mode : 'full',
         }
         return sameApp(request?.appId, next.appId) && request.mode === next.mode
           ? request
@@ -63,9 +67,16 @@ export function immersiveReducer(request, action) {
 // and takes effect once that pane has the screen (maximized or single view).
 // Applying it would also resize the requester, and an app that decides by its
 // own width would then release and re-request in a loop.
-export function isImmersiveActive(request, activeView, activeAppId, { sharesScreen = false } = {}) {
+export function isImmersiveActive(request, activeView, activeAppId, {
+  sharesScreen = false,
+  compactMenuViewportWidth = 0,
+} = {}) {
   return request?.appId != null
     && !sharesScreen
+    // Measure the shell, not the iframe: a desktop pane can be phone-narrow.
+    && (request.mode !== 'menu' || (
+      compactMenuViewportWidth > 0 && compactMenuViewportWidth <= COMPACT_MENU_MAX_WIDTH
+    ))
     && activeView === 'canvas'
     && sameApp(request.appId, activeAppId)
 }

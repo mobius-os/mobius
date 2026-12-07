@@ -104,7 +104,7 @@ from app.routes import (
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
   chat_waits_router,
-  debug_router, delegations_router, fs_router, goal_plans_router, github_router,
+  debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
   reviewer_router,
   identity_router,
@@ -1237,6 +1237,7 @@ app.include_router(push_router)
 app.include_router(channels_router)
 app.include_router(notifications_router)
 app.include_router(debug_router)
+app.include_router(memory_router)
 app.include_router(theme_router)
 app.include_router(admin_router)
 app.include_router(self_reminders_router)

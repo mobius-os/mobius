@@ -262,3 +262,19 @@ def test_newer_decline_supersedes_an_unspent_yes(status_harness):
   owner_answer(db, current, "1")
   assert apply(client, auth, previous, body).status_code == 409
   assert calls == []
+
+def test_platform_status_approval_uses_normal_show_anchor(status_harness):
+  client, chat, db, auth, _calls = status_harness
+  approval_id = ask(client, auth, intent("close"))
+  row = db.get(models.OwnerInputRequest, approval_id)
+  assert row.shown_revision is None
+  run = db.get(models.ChatRun, f"status-{chat.id}")
+  shown = requests.stage_shown(db, chat, run=run, restart_requirement=None, stopped=False)
+  db.commit()
+  db.refresh(row)
+  db.refresh(chat)
+  assert [entry.id for entry in shown] == [approval_id]
+  assert row.shown_revision == row.revision == 1
+  assert row.shown_spec_json == {**row.spec_json, "_asking_run_id": run.id}
+  assert chat.owner_block_run_id == run.id
+  assert chat.owner_requests_version > 0

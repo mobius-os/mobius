@@ -32,6 +32,7 @@ const vite = await createSsrRenderServer({
           } }
           export const BASE = ''
           export const getAuthHeaders = () => ({})
+          export const getAuthSessionCacheKey = () => 'owner'
           export const chatPath = chatId => '/chats/' + encodeURIComponent(chatId)
           export async function jsonOrThrow(response) {
             if (response.ok) return response.body

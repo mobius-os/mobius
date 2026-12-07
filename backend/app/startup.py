@@ -277,9 +277,10 @@ def _migrate_saved_theme(context: StartupContext) -> None:
 
   Two fix-forward steps, each idempotent and missing-file-safe, and each the
   only code that knows its old values: the legacy --surface2 token becomes
-  --surface-2 (no alias, so the owner's value would otherwise be lost), and a
-  retired default page palette saved by a light/dark switch moves to the
-  current one (owner-chosen colours are left alone). Runs before the database
+  --surface-2 (no alias, so the owner's value would otherwise be lost), and
+  retired default colours saved by a light/dark switch (the page palette, the
+  dark text colour) move to the current ones (owner-chosen colours are left
+  alone). Runs before the database
   phase because it only touches shared/theme.css.
   """
   from app.theme import migrate_retired_default_palette, migrate_theme_surface2_token
@@ -288,7 +289,7 @@ def _migrate_saved_theme(context: StartupContext) -> None:
   if migrate_theme_surface2_token(data_dir):
     context.logger.info("migrated saved theme.css --surface2 -> --surface-2")
   if migrate_retired_default_palette(data_dir):
-    context.logger.info("moved saved theme.css from a retired default page palette")
+    context.logger.info("moved saved theme.css from retired default colours")
 
 
 _SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
