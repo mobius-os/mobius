@@ -347,8 +347,59 @@ def _hex_declaration_re(name: str) -> re.Pattern:
   return re.compile(rf"(?<![\w-]){re.escape(name)}(\s*:\s*)(#[0-9a-fA-F]{{3,8}})(?=\s*[;}}])")
 
 
-def _declaration_re(name: str) -> re.Pattern:
-  return re.compile(rf"(?<![\w-]){re.escape(name)}\s*:")
+def _apply_retired_palette(css: str, retired: dict[str, str], current: dict[str, str]) -> str:
+  """`css` with one retired default page palette moved to the current colours,
+  or `css` unchanged when the set is not a genuine default.
+
+  The set is migrated only when the existing parser confirms every colour in
+  it is a genuine shipped default: declared exactly once in the whole file,
+  all in the SAME plain top-level `:root` rule, and each equal to the retired
+  value. A colour declared in another rule (`.badge { --text: ... }`), inside
+  a string or `content:` value, split across two `:root` rules, or declared a
+  second time means the owner made that palette their own (or the match is
+  ambiguous), so the file is left byte-for-byte alone. CSS the parser cannot
+  follow is left alone too. Only the matched declarations' value bytes are
+  rewritten; every other byte is preserved.
+  """
+  nodes, exact = _parse_css(css)
+  if not exact:
+    return css
+  counts: dict[str, int] = {}
+  for name, _value, _node in _all_custom_declarations(nodes):
+    counts[name] = counts.get(name, 0) + 1
+  # Each retired name's single declaration found inside a plain :root rule.
+  in_root: dict[str, tuple[_CssNode, _CssNode]] = {}
+  for node in nodes:
+    if _is_root_rule(node):
+      for name, _value, decl_node in _custom_declarations(node.body):
+        if name in retired:
+          in_root.setdefault(name, (node, decl_node))
+  targets: dict[str, _CssNode] = {}
+  rule_ids: set[int] = set()
+  for name, expected in retired.items():
+    occurrence = in_root.get(name)
+    decl = _declaration(occurrence[1]) if occurrence else None
+    if (counts.get(name, 0) != 1 or occurrence is None or decl is None
+        or _normalized_color(decl[1]) != _normalized_color(expected)):
+      return css
+    targets[name] = occurrence[1]
+    rule_ids.add(id(occurrence[0]))
+  if len(rule_ids) != 1:
+    return css  # the defaults must live together in one plain :root rule
+  edits = []
+  for name, value in current.items():
+    node = targets[name]
+    rewritten = _hex_declaration_re(name).sub(
+        lambda m: f"{name}{m.group(1)}{value}", css[node.start:node.end], count=1)
+    edits.append((node.start, node.end, rewritten))
+  edits.sort()
+  out, prev = [], 0
+  for start, end, rewritten in edits:
+    out.append(css[prev:start])
+    out.append(rewritten)
+    prev = end
+  out.append(css[prev:])
+  return "".join(out)
 
 
 def migrate_retired_default_palette(data_dir: str) -> bool:
@@ -356,16 +407,18 @@ def migrate_retired_default_palette(data_dir: str) -> bool:
   current ones, once and in place.
 
   Each retired set is checked on its own (page palette, including text for the
-  dark text update): a set is rewritten only when every colour in it exactly
-  equals the retired default and is declared once anywhere in the file; any
-  other value or a second declaration means the owner chose that colour and
-  it is left alone. Every
-  matching set moves in the same pass, so one boot is enough. An owner who
-  deliberately re-enters a complete retired set would see it moved again on
-  the next boot, which is accepted as vanishingly rare. Like
-  `migrate_theme_surface2_token`, it snapshots the prior file before one atomic
-  write, preserves every other byte, and returns True only when it changed the
-  file.
+  dark text update) with the CSS parser (`_apply_retired_palette`): a set is
+  rewritten only when every colour in it is a genuine default -- declared once
+  in the whole file, together in the same plain top-level `:root` rule, and
+  equal to the retired value. A declaration in another rule, a string or
+  `content:` value, or a second declaration means the owner chose that colour,
+  and it is left alone. Every matching set moves in the same pass (later sets
+  see earlier rewrites, so the dark-text set matches after the page set moves
+  --bg), so one boot is enough. An owner who deliberately re-enters a complete
+  retired set would see it moved again on the next boot, which is accepted as
+  vanishingly rare. Like `migrate_theme_surface2_token`, it snapshots the prior
+  file before one atomic write, preserves every other byte, and returns True
+  only when it changed the file.
   """
   path = Path(data_dir) / "shared" / "theme.css"
   with THEME_CSS_LOCK:
@@ -375,13 +428,7 @@ def migrate_retired_default_palette(data_dir: str) -> bool:
       return False
     migrated = content
     for retired, current in _RETIRED_PAGE_PALETTES:
-      found = {name: _hex_declaration_re(name).findall(migrated) for name in retired}
-      if not all(len(_declaration_re(name).findall(migrated)) == 1
-                 and len(values) == 1 and values[0][1].lower() == retired[name]
-                 for name, values in found.items()):
-        continue
-      for name, value in current.items():
-        migrated = _hex_declaration_re(name).sub(lambda m: f"{name}{m.group(1)}{value}", migrated, count=1)
+      migrated = _apply_retired_palette(migrated, retired, current)
     if migrated == content:
       return False
     _write_theme_css(data_dir, migrated)
@@ -876,6 +923,18 @@ def _custom_declarations(nodes: "list[_CssNode]") -> "list[tuple[str, str, _CssN
   """(name, value, node) of each custom property among `nodes`, in order."""
   return [(*decl, node) for node in nodes
           if (decl := _declaration(node)) and decl[0].startswith("--")]
+
+
+def _all_custom_declarations(nodes: "list[_CssNode]") -> "list[tuple[str, str, _CssNode]]":
+  """(name, value, node) of every custom property among `nodes` at any depth
+  (walked without recursion, so no nesting depth can overflow the stack)."""
+  out: list[tuple[str, str, _CssNode]] = []
+  pending = [nodes]
+  while pending:
+    level = pending.pop()
+    out += _custom_declarations(level)
+    pending += [node.body for node in level if node.body is not None]
+  return out
 
 
 def _winners(declarations: "list[tuple[str, str, _CssNode]]") -> dict[str, int]:

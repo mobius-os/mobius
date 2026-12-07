@@ -802,3 +802,36 @@ def test_the_retired_dark_text_default_moves_and_nothing_else_does(tmp_path):
     path = _write_theme(tmp_path, css)
     assert migrate_retired_default_palette(str(tmp_path)) is False, css
     assert path.read_text(encoding="utf-8") == css
+
+
+def test_a_colour_outside_the_plain_root_is_never_a_default(tmp_path):
+  """Regression: the migrator must read genuine defaults from the plain
+  :root rule with the CSS parser, not match declaration-like text anywhere.
+
+  When :root carries the three default dark surfaces but no --text, the dark
+  text set must NOT complete from a --text declared somewhere else. The old
+  whole-file regex rewrote that stray declaration -- a `--text` inside another
+  rule or even inside a visible `content:` string -- and corrupted bytes the
+  owner never meant as a page default. Every case below is left untouched.
+  """
+  from app.theme import migrate_retired_default_palette
+
+  surfaces = (":root {\n  --bg: #000000;\n  --surface: #171717;\n"
+              "  --surface-2: #212121;\n}\n")
+  for css in (
+    # --text only in a different rule: not a page default.
+    surfaces + ".badge { --text: #ececec; }\n",
+    # --text only inside a string the shell renders as content.
+    surfaces + '.note::before { content: "--text: #ececec;"; }\n',
+    # The retired page set split across two plain :root rules: a default
+    # palette ships as one block, so a split set is ambiguous and skipped.
+    # (The old whole-file regex ignored rule boundaries and would migrate it.)
+    (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n}\n"
+     ":root {\n  --surface-2: #212121;\n  --accent: #ff00aa;\n}\n"),
+  ):
+    path = _write_theme(tmp_path, css)
+    assert migrate_retired_default_palette(str(tmp_path)) is False, css
+    assert path.read_text(encoding="utf-8") == css
+    # No snapshot is written when nothing changed.
+    assert list((tmp_path / "shared").glob("theme.css.bak-*")) == [], css
+    path.unlink()
