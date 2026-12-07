@@ -167,7 +167,13 @@ export async function checkActivitySpacing(page) {
       })
     } finally { host.remove() }
   })
+  // Inside the dense desktop shell the stylesheet's whole-pixel 0.9 copy
+  // applies (8px -> 7px; 4px stays 4px).
+  const dense = await page.evaluate(() => (
+    document.documentElement.classList.contains('mobius-desktop-density')
+    && matchMedia('(min-width: 1024px)').matches
+  ))
   expect(gaps[0]).toBeCloseTo(4, 1)
-  expect(gaps[1]).toBeCloseTo(8, 1)
+  expect(gaps[1]).toBeCloseTo(dense ? 7 : 8, 1)
   expect(gaps[2]).toBe(gaps[1])
 }

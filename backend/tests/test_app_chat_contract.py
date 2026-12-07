@@ -127,6 +127,7 @@ def test_scoped_app_chat_start_reuses_one_exact_first_turn(
     "chat_id": first.json()["chat_id"],
     "outcome": "reused",
     "response": None,
+    "agent_access": None,
   }
   rows = db.query(models.Chat).filter(
     models.Chat.created_by_app_id == app_id,
@@ -398,6 +399,16 @@ def test_app_chat_list_can_filter_by_scope(client, owner_token, db):
     total_tokens=1_000,
     usage_json={"provider": "codex"},
   ))
+  # A partial zero and an unmeasured run must not change the observed sums.
+  db.add(models.ChatRun(
+    id="session-a-partial-run", chat_id=session_a_2, status="stopped",
+    provider="claude", total_tokens=0,
+    usage_json={"provider": "claude", "calculation": "helper_call_sum"},
+  ))
+  db.add(models.ChatRun(
+    id="session-a-missing-run", chat_id=session_a_2, status="failed",
+    provider="claude",
+  ))
   db.commit()
 
   owner_list = client.get(
@@ -419,10 +430,7 @@ def test_app_chat_list_can_filter_by_scope(client, owner_token, db):
   assert all(row["scope"] == "workout-session:session-a" for row in rows)
   assert all(row["scope_label"] == "Session A" for row in rows)
   measured = next(row for row in rows if row["id"] == session_a_2)
-  assert measured["usage"]["coverage"] == {
-    "runs": 1,
-    "runs_with_usage": 1,
-  }
+  assert measured["usage"]["coverage"] == {"runs": 3, "runs_with_usage": 2}
   assert measured["usage"]["totals"]["total_tokens"] == 1_000
   assert "cost_usd" not in measured["usage"]["totals"]
 
@@ -730,6 +738,21 @@ def test_an_app_chat_keeps_the_name_its_app_gave_it(client, owner_token, db):
     )
   }
   assert locked == {named.json()["id"]: True, unnamed.json()["id"]: False}
+
+
+def test_an_app_can_keep_a_chat_out_of_recent_chat_context(client, owner_token, db):
+  _app_id, app_token = _make_app(client, owner_token, "quiet-chat")
+  auth = {"Authorization": f"Bearer {app_token}"}
+  quiet = client.post(
+    "/api/app-chats", json={"title": "Run", "recent_context": False}, headers=auth,
+  ).json()["id"]
+  default = client.post("/api/app-chats", json={"title": "Review"}, headers=auth).json()["id"]
+
+  settings = {
+    row.id: (row.agent_settings_json or {}).get("recent_context")
+    for row in db.query(models.Chat).filter(models.Chat.id.in_([quiet, default]))
+  }
+  assert settings == {quiet: False, default: None}
 
 
 def test_app_chat_list_shows_when_a_chat_awaits_the_owner(client, owner_token, db):

@@ -8,10 +8,16 @@ being external attackers reaching the public HTTPS endpoint.
 
 - **Authentication:** bcrypt-12 password hashing, HS256 JWT (30-day expiry),
   rate-limited login (5/min per IP + global backoff after 10 failures).
+- **First-owner setup:** a self-hosted instance with no owner requires a
+  one-time setup code, printed to the server log and stored in
+  `<data_dir>/setup-code` (mode 0600), so reaching the URL first cannot claim
+  it. The code is deleted when the owner is created. Managed deployments bind
+  their owner through managed sign-in instead.
 - **PKCE OAuth:** Server-side token exchange for CLI provider auth.
   No client-side token exposure.
-- **Encryption at rest:** API keys stored with Fernet (AES-128 + HMAC),
-  derived from SECRET_KEY.
+- **Encryption at rest:** keys in Settings › Keys are sealed with AES-GCM
+  under the key vault's own master key (`.vault/master.key`), never under
+  SECRET_KEY; connector credentials use Fernet keys derived from SECRET_KEY.
 - **TLS and response headers:** Caddy auto-provisions HTTPS certificates, while
   the backend owns standard response headers and scoped document CSPs so direct
   Railway and self-hosted proxy paths cannot drift. The primary Caddy host
@@ -33,6 +39,9 @@ being external attackers reaching the public HTTPS endpoint.
   the app's exact installed permissions. Opacity protects ambient **owner**
   authority — it is not a promise that ordinary app code never sees its own
   scoped credential.
+- **First-open consent:** a Store-installed app is dormant until the owner
+  accepts what it asks for (all or nothing, only a human owner session can
+  answer); see "First-open consent for Store apps" in `CAPABILITIES.md`.
 - **Standalone mini-app host:** `/apps/<slug>/` is a signed platform host, not
   a second app runtime. It renders the same `AppCanvas` opaque frame used by
   the workspace, so app-authored code never executes in the top-level owner
@@ -40,7 +49,10 @@ being external attackers reaching the public HTTPS endpoint.
   app-scoped token; the retired direct-execution cache is evicted on service
   worker activation.
 - **Rate limiting:** 120 req/min global, 3-5/min on auth endpoints.
-  Uses TCP peer address (not X-Forwarded-For).
+  Counts each visitor, not the proxy in front: X-Forwarded-For is read only
+  from a peer on an internal network (the deployment's proxy), and only its
+  rightmost entry, which that proxy wrote; a publicly routable peer is
+  counted by its own address and its headers are ignored.
 
 ## Accepted trade-offs
 
@@ -62,6 +74,39 @@ These are intentional design decisions appropriate for a single-owner app:
   evolve, and there is no synchronous `/api/ai` surface.
 - **`unsafe-inline` in style-src CSP:** Required for server-injected theme
   CSS. The owner controls the theme content.
+- **Phone notification content passes through mobius.you:** Web Push payloads
+  are end-to-end encrypted to the browser, but native push to the Möbius mobile
+  app is not. To reach a phone, each notification's title and text pass in
+  plaintext through the mobius.you push relay and then Google's or Apple's push
+  service; mobius.you stores none of it (only a keyed hash of each phone's
+  token and which installation owns it). Whether a phone gets notifications is
+  that phone's own notification setting for the app; Möbius has no switch of
+  its own, and the owner can disconnect a phone through `DELETE
+  /api/push/devices/{id}`. The last installation to register a phone owns it,
+  so a phone signed in to two installations gets notifications only from the
+  most recent one. The same rule means a linked installation that obtained
+  another phone's push token could take it over and show it arbitrary text;
+  tokens are not exposed outside the phone and its own installation, the relay
+  rate-limits and can revoke each installation, and the mobile app must open a
+  notification's tap link only when it is on the origin of the Möbius it is
+  signed in to, so a taken-over phone can be shown text but not sent elsewhere.
+- **The identity broker trusts every `mobius` process alike:** its socket is
+  `root:mobius` mode 0660, and the backend, agents and app processes all run
+  as `mobius`, so any of them can call a broker route directly, without the
+  backend's checks on who is asking. That is no new opening at the operating
+  system level, since the same user can already read the installation secret,
+  but it does step around backend-only rules such as "delegated helpers cannot
+  manage credits". The managed credits-key route used by one-tap credits
+  pairing is the first broker route that returns a credential that spends
+  money: a direct call receives a live `mbc_` key in plain text and makes
+  mobius.you retire the key the backend holds. The backend asks again only
+  once the service refuses the key it holds; that check binds honest callers,
+  not a hostile local process. The same holds for every rule the backend puts
+  on spending credits, such as an app's reviewed `spend_credits` grant and the
+  sellers it lists: it binds callers of the backend's API, not code running as
+  `mobius`. An app's server-side service is a subprocess of the backend, so it
+  can reach the socket, take a live key and charge outside those rules: it has
+  the Möbius process's operating-system authority, as server-side app jobs do.
 - **90-day service token:** The app-job supervisor reads it only to mint a
   short-lived app token; job scripts do not inherit it. It is stored at
   `/data/service-token.txt` (chmod 600, mobius user only).
@@ -81,6 +126,79 @@ prompt- and review-based. This is appropriate because:
 Full agent root is the default normal-instance capability. The root-owned baked
 entrypoint creates an unrestricted sudo rule unless an operator sets
 `MOBIUS_AGENT_SUDO=0`; changing that boundary requires recreating the container.
+
+### Keys: the agent may read them, apps only borrow them
+
+Keys live encrypted in the key vault (`/data/.vault/`), managed in
+**Settings › Keys**. The owner and the owner's top-level agents may read a key
+unless its Agents switch is off, and only the owner's own input turns that
+switch back on; delegated helpers may borrow a key but never read its value.
+Every read and change is logged without its value, under the caller it was
+made for, and an agent replacing a value or changing how a key is sent
+through the server notifies the owner. Only the owner's own input can let an
+app or the agents use a key on more sites (an agent asks on a card, as an app
+does), or switch a paused app back on; each app's sites belong to
+its own grant, so approving one app never widens another. Apps never receive a value: an app
+asks once for a key by name, the owner approves it, and the app then sends
+requests through `/api/keys/use/…`, where the server identifies the app (its
+id and its installation) from its own platform-issued token and the vault adds
+the key on the way out
+(default-deny sites, methods and paths, with method- and path-override
+headers dropped and paths a site could decode differently refused;
+public-address pinning; no redirects; echoed values redacted in their common
+encodings, also when streamed, with a fixed hold-back so timing never hints at
+the key; only an allowlist of the site's answer headers, sandboxed). The vault
+listens only on a mode-0600 socket and applies a change only once it is
+safely on disk. Approving requests and changing grants is refused to apps,
+shared-browser guests (including app tokens a guest's session minted, which
+cannot borrow or ask either) and delegated helpers; approving a request is
+refused to agents as well. These rules, the owner's notifications and the
+caller a change is logged under are enforced by the server's HTTP routes,
+which attest each caller from its token. The vault trusts any local process
+that can open its socket, and such a process can act as any caller: owner
+tools such as `store-key.py` (which replaces an existing key only when given
+`--replace`, and notifies no one), and anything running with the server
+user's rights or sudo, which agents have. A planned peer check
+(KEY_VAULT_DESIGN.md, *Future work*) keeps sandboxed app code off the socket;
+agents stay trusted.
+A key an app saves for itself gets a name scoped to that app, so it can never
+answer another app's request for a plain name, and a request card names the
+app that saved an existing key. Such a key obeys its grant's sites too,
+including when the platform sends it to the app's model provider (a new
+provider key starts on the paths that provider's protocol calls). It stops
+being the app's, and the app loses its grant, once the owner or an agent
+stores a new value in it.
+App ids are reused after a purge, so every grant, request and saved key's
+origin names the app's installation as well as its id: an id that never
+changes through trash, recovery, a data wipe or an update, and is never
+reused. A grant is used only by the installation it was given to. A purge
+still removes that app's grants and, like a data wipe, erases the keys it
+saved for itself; a restore keeps the grants whose installation the restored
+database holds and withdraws the rest, keeping every value. Backups carry the vault only in the secrets archive (skipped when no
+backup recipient is configured): encrypted by default, but a
+`--plaintext-secrets` backup holds every key in readable form. Agents are guided to borrow keys through the vault rather than read them,
+so values stay out of chat logs.
+
+Known limitation: app *browser* code cannot reach a value, but an app's
+server-side service and scheduled jobs still run as the same OS user as the
+server, which has root by default, so determined server-side app code could
+read the vault folder. A kernel sandbox for that code is future work
+(KEY_VAULT_DESIGN.md). Treat any key as readable by your agent, and by
+installed apps' server code until then.
+
+Two further limits follow from how upstream identifies callers. The service
+token in `/data/service-token.txt` is a plain owner token, so anything that
+can read that file (agents and app server code, as above) counts as the
+owner's own input and could approve a request. And an agent run an app starts
+at Admin, or for an app that declares no agent access, is an ordinary agent:
+the app can ask that agent to read or borrow a key the Agents switch allows.
+Tools, Read and Edit agents run in a room whose only door accepts their own
+agent key, so they reach no key the app was not granted (`agent` in the
+manifest; CAPABILITIES.md "App agent access").
+
+Every process can read every other process's command line, agent rooms
+included, so never pass a token, key or password as a program argument; send
+it through a pipe or a file instead, as `mapi` does.
 
 ## Opaque embedded-chat contract
 

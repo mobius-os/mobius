@@ -24,7 +24,8 @@ import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
-import { artifactTypeForFile } from '../../lib/projectArtifacts.js'
+import { artifactTypeForFile, refreshSourceViews } from '../../lib/projectArtifacts.js'
+import { projectQueries } from '../../hooks/queries.js'
 import { lineNumbersFor, windowedCode } from '../../lib/codeWindow.js'
 import {
   addProjectCsvColumn,
@@ -39,6 +40,7 @@ import {
   gitChangeCount,
   gitIdentityLabel,
   gitStatusPresentation,
+  onlyUntrackedSharedFiles,
 } from '../../lib/projectGit.js'
 import { useHistoryDismissControls } from '../../hooks/useHistoryDismiss.jsx'
 import {
@@ -59,7 +61,10 @@ import ProjectPdfPreview from './ProjectPdfPreview.jsx'
 import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
 import { highlightCode } from '../ChatView/markdown/highlight.js'
+import { saveBlobAs } from '../../lib/saveFile.js'
 import './Projects.css'
+import './ProjectSourceEditor.css'
+import { dpx } from '../../lib/desktopDensity.js'
 
 // A scan that settles inside this window swaps content with no spinner at all —
 // only a genuinely slow read surfaces the indicator (deepseek-harness pattern).
@@ -94,6 +99,10 @@ function entryIcon(entry, size) {
   return <File size={size} />
 }
 
+// Matches the `project-finder (min-width: 680px)` container query that shows
+// the side pane beside the file list.
+const FINDER_WIDE_MIN_PX = 680
+
 function formatSize(bytes) {
   if (!Number.isFinite(bytes)) return ''
   if (bytes < 1024) return `${bytes} B`
@@ -117,6 +126,8 @@ export default function ProjectFinder({
   resources,
   fileSource,
   requestedFile,
+  entryFile,
+  onEntryFileHandled,
   onOpenGit,
 }) {
   const history = useHistoryDismissControls()
@@ -221,22 +232,6 @@ export default function ProjectFinder({
     }
   }, [source.id, history])
 
-  // A project artifact's edit-source control can return directly to its editable
-  // source. This is a mount-time destination rather than another browsing
-  // step, so it does not manufacture a Back-stack sentinel.
-  useEffect(() => {
-    const requestedPath = typeof requestedFile === 'string'
-      ? requestedFile
-      : requestedFile?.path
-    if (!requestedPath) return
-    const parent = parentPath(requestedPath)
-    let next = initFinder()
-    if (parent) next = finderOpenFolder(next, parent).state
-    next = finderOpenFile(next, requestedPath).state
-    navRef.current = next
-    setNav(next)
-  }, [requestedFile, source.id])
-
   // ── Folder listing: keep the stale view while the next folder loads, and only
   // reveal a spinner if the scan stays silent past SLOW_SCAN_DELAY_MS.
   const filesQuery = useQuery({
@@ -262,6 +257,7 @@ export default function ProjectFinder({
   const gitStatus = gitQuery.data
   const gitChanges = useMemo(() => gitStatus?.changes || [], [gitStatus?.changes])
   const gitTotal = gitChangeCount(gitStatus)
+  const onlyNewSharedFiles = onlyUntrackedSharedFiles(gitStatus)
   const [commitOpen, setCommitOpen] = useState(false)
   const [commitMessage, setCommitMessage] = useState('')
   const [versionBusy, setVersionBusy] = useState(false)
@@ -309,6 +305,53 @@ export default function ProjectFinder({
   const liveFileRef = useRef(null)
   liveFileRef.current = { selected, dirty, editing, revision }
 
+  const pendingEditRef = useRef(null)
+  const loadedFileRef = useRef(null)
+
+  // An artifact request enters the existing editor, without replacing a draft.
+  useEffect(() => {
+    const requestedPath = typeof requestedFile === 'string' ? requestedFile : requestedFile?.path
+    if (!requestedPath) return
+    if (liveFileRef.current?.dirty && selected !== requestedPath
+      && !window.confirm('Discard your unsaved changes and open another file?')) return
+    pendingEditRef.current = requestedPath
+    setViewSelection({ sourceId: source.id, path: requestedPath, mode: 'code' })
+    if (selected === requestedPath && loadedFileRef.current === requestedPath) {
+      if (!readOnly && fileKind === 'text' && !windowed) setEditing(true)
+      pendingEditRef.current = null
+      return
+    }
+    revealFile(requestedPath)
+  // This is a one-shot request, not a reaction to subsequent file changes.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedFile, source.id])
+
+  function revealFile(filePath) {
+    const parent = parentPath(filePath)
+    let next = initFinder()
+    if (parent) next = finderOpenFolder(next, parent).state
+    next = finderOpenFile(next, filePath).state
+    navRef.current = next
+    setNav(next)
+  }
+
+  // A fresh project entry fills the empty side pane with the main file, read
+  // only. It never replaces a selection or a draft, and the narrow layout keeps
+  // its file list because it has no empty pane to fill.
+  const finderRef = useRef(null)
+  useEffect(() => {
+    if (!entryFile?.path) return undefined
+    const frame = requestAnimationFrame(() => {
+      onEntryFileHandled?.()
+      const wide = (finderRef.current?.clientWidth || 0) >= dpx(FINDER_WIDE_MIN_PX)
+      if (!wide || liveFileRef.current?.selected || liveFileRef.current?.dirty) return
+      revealFile(entryFile.path)
+    })
+    return () => cancelAnimationFrame(frame)
+  // One request per entry key; later file changes must not re-trigger it.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entryFile?.key, source.id])
+
   const objectUrlRef = useRef(null)
   const replaceObjectUrl = useCallback((next) => {
     if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current)
@@ -333,20 +376,21 @@ export default function ProjectFinder({
     return DOMPurify.sanitize(String(PROJECT_MARKDOWN.parse(content) || ''))
   }, [content, fileKind, markdownLike])
   const csvRows = useMemo(
-    () => (fileKind === 'text' && csvLike ? parseProjectCsv(content) : []),
-    [content, csvLike, fileKind],
+    () => (fileKind === 'text' && csvLike && !windowed ? parseProjectCsv(content) : []),
+    [content, csvLike, fileKind, windowed],
   )
   const selectedGitChange = useMemo(
     () => gitChanges.find(change => change.path === selected) || null,
     [gitChanges, selected],
   )
+  const checkSelectedGitChange = !!selected && (!!selectedGitChange || !!gitStatus?.truncated)
   const gitDiffQuery = useQuery({
     queryKey: source.gitDiffKey(selected || ''),
     queryFn: async ({ signal }) => jsonOrThrow(
       await source.gitDiff(selected, { signal }),
       'File changes failed:',
     ),
-    enabled: !!selected && !!selectedGitChange,
+    enabled: checkSelectedGitChange,
     staleTime: 5_000,
   })
   const previewable = (fileKind === 'text' && (markdownLike || htmlLike || csvLike)) || ['image', 'pdf', 'binary'].includes(fileKind)
@@ -375,6 +419,7 @@ export default function ProjectFinder({
     }
     const controller = new AbortController()
     let active = true
+    loadedFileRef.current = null
     setFileError('')
     setEditing(false)
     const spinner = setTimeout(() => { if (active) setFileLoading(true) }, SLOW_SCAN_DELAY_MS)
@@ -392,6 +437,11 @@ export default function ProjectFinder({
           const data = await jsonOrThrow(res, 'File open failed:')
           if (!active) return
           setContent(data.content); setBaseline(data.content); setFileKind('text')
+          loadedFileRef.current = selected
+          if (pendingEditRef.current === selected) {
+            if (!readOnly && !windowedCode(data.content, WINDOW_CHARS).windowed) setEditing(true)
+            pendingEditRef.current = null
+          }
           setRevision(data.revision || null); setRemoteChange(null)
           setPdfData(null); replaceObjectUrl(null)
         } else if (res.ok) {
@@ -417,11 +467,14 @@ export default function ProjectFinder({
         setFileError(cause?.message || 'Could not open that file.')
         setFileKind('error')
       } finally {
-        if (active) setFileLoading(false)
+        if (active) {
+          if (pendingEditRef.current === selected) pendingEditRef.current = null
+          setFileLoading(false)
+        }
       }
     })()
     return () => { active = false; controller.abort(); clearTimeout(spinner) }
-  }, [source, selected, replaceObjectUrl])
+  }, [source, selected, replaceObjectUrl, readOnly])
 
   const refreshSelectedFromRemote = useCallback(async ({ force = false, change = null } = {}) => {
     const snapshot = liveFileRef.current
@@ -496,7 +549,7 @@ export default function ProjectFinder({
     let delay = PROJECT_CHANGES_ACTIVE_MS
     const handleChanges = async (changes, truncated = false) => {
       if (!active || (!truncated && (!changes || changes.length === 0))) return false
-      await source.invalidate(queryClient)
+      await refreshSourceViews(queryClient, source, projectQueries.keys.artifacts(projectId))
       const selectedNow = liveFileRef.current?.selected
       if (
         selectedNow
@@ -640,8 +693,8 @@ export default function ProjectFinder({
 
   // ── File mutations ──────────────────────────────────────────────────────────
   const refetchWorkspace = useCallback(async () => {
-    await source.invalidate(queryClient)
-  }, [source, queryClient])
+    await refreshSourceViews(queryClient, source, projectQueries.keys.artifacts(projectId))
+  }, [source, queryClient, projectId])
 
   async function refreshOutputAfterSourceChange(changedPath) {
     if (!onSourceChanged) return
@@ -702,6 +755,12 @@ export default function ProjectFinder({
     } finally { setBusy(false) }
   }
 
+  function cancelEditing() {
+    if (dirty && !window.confirm('Discard your unsaved changes?')) return
+    setContent(baseline)
+    setEditing(false)
+  }
+
   async function saveConflictCopy() {
     if (!selected || busy) return
     const slash = selected.lastIndexOf('/')
@@ -727,16 +786,20 @@ export default function ProjectFinder({
     } finally { setBusy(false) }
   }
 
+  function setCsvRows(rows) {
+    setContent(serializeProjectCsv(rows, { bom: content.startsWith('\uFEFF') }))
+  }
+
   function updateCsv(rowIndex, columnIndex, value) {
-    setContent(serializeProjectCsv(updateProjectCsvCell(csvRows, rowIndex, columnIndex, value)))
+    setCsvRows(updateProjectCsvCell(csvRows, rowIndex, columnIndex, value))
   }
 
   function appendCsvRow() {
-    setContent(serializeProjectCsv(addProjectCsvRow(csvRows)))
+    setCsvRows(addProjectCsvRow(csvRows))
   }
 
   function appendCsvColumn() {
-    setContent(serializeProjectCsv(addProjectCsvColumn(csvRows)))
+    setCsvRows(addProjectCsvColumn(csvRows))
   }
 
   async function downloadFile(target = selected) {
@@ -744,12 +807,7 @@ export default function ProjectFinder({
     try {
       const res = await source.readFile(target, { download: true })
       if (!res.ok) throw new Error(`Download failed: ${res.status}`)
-      const url = URL.createObjectURL(await res.blob())
-      const anchor = document.createElement('a')
-      anchor.href = url
-      anchor.download = target.split('/').pop()
-      anchor.click()
-      setTimeout(() => URL.revokeObjectURL(url), 0)
+      saveBlobAs(await res.blob(), target.split('/').pop())
     } catch (cause) {
       setError(cause?.message || 'Could not download that file.')
     }
@@ -840,7 +898,7 @@ export default function ProjectFinder({
   const selectedName = selected ? selected.split('/').pop() : ''
 
   return (
-    <section className="project-finder" aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
+    <section ref={finderRef} className="project-finder" aria-label={`${projectName} workspace`} data-inspecting={inspecting || undefined}>
       <div className="project-finder__body">
         <div className="project-finder__explorer">
           <div className="project-finder__explorer-scroll">
@@ -889,8 +947,10 @@ export default function ProjectFinder({
             {(gitStatus?.available || (!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus))) && (
               <details className="project-finder__changes">
                 <summary>
-                  <span><GitBranch size={14} aria-hidden="true" /> Changes</span>
-                  <ChangeLineCounts {...(gitStatus.line_stats?.available ? gitStatus.line_stats : gitTotal === 0 ? { additions: 0, deletions: 0 } : {})} />
+                  <span><GitBranch size={14} aria-hidden="true" /> {onlyNewSharedFiles ? 'New files' : 'Changes'}</span>
+                  {onlyNewSharedFiles
+                    ? <span>{gitTotal} {gitTotal === 1 ? 'file' : 'files'}</span>
+                    : <ChangeLineCounts {...(gitStatus.line_stats?.available ? gitStatus.line_stats : gitTotal === 0 ? { additions: 0, deletions: 0 } : {})} />}
                 </summary>
                 <div className="project-finder__git-controls">
                   {gitStatus?.available && !canInitializeProjectGit(gitStatus) && (
@@ -925,6 +985,7 @@ export default function ProjectFinder({
                   <div><input id={`project-commit-${projectId}`} autoFocus value={commitMessage} maxLength={500} placeholder="What changed?" disabled={versionBusy} onChange={event => setCommitMessage(event.target.value)} /><button type="submit" disabled={versionBusy || !commitMessage.trim()}>{versionBusy ? 'Committing…' : 'Commit locally'}</button></div>
                   <small>The owner controls publishing separately.</small>
                 </form>}
+                {onlyNewSharedFiles && <ChangeLineCounts {...gitStatus.line_stats} />}
                 <div className="project-finder__change-list">
                   {gitChanges.map(change => <ProjectChangeDiff key={change.path} change={change} onOpenFile={openChange} />)}
                   {gitStatus.truncated && <small>Showing a partial change list.</small>}
@@ -1014,7 +1075,7 @@ export default function ProjectFinder({
           {!inspecting ? (
             <div className="project-finder__placeholder" role="status">
               <File size={38} strokeWidth={1.3} aria-hidden="true" />
-              <h2>Your workspace</h2><p>Select a file to read or edit it.<br />{sourceDescription || 'Open a Creation to see the built result, or start a project chat to make changes.'}</p>
+              <h2>Your workspace</h2><p>Select a file to read or edit it.<br />{sourceDescription || 'Open a result, or start a project chat to make changes.'}</p>
             </div>
           ) : (
             <>
@@ -1037,7 +1098,11 @@ export default function ProjectFinder({
                     <button type="button" onClick={() => { setEditing(true); selectView('code') }}><Pencil size={14} aria-hidden="true" /> Edit</button>
                   )}
                   {fileKind === 'text' && editing && (
-                    <button type="button" disabled={!dirty || busy} onClick={saveFile}>{busy ? 'Saving…' : 'Save'}</button>
+                    <>
+                      <span className="project-source-editor__state" role="status">{dirty ? 'Editing · unsaved changes' : 'Editing · no changes'}</span>
+                      <button type="button" disabled={!dirty || busy} onClick={saveFile}>{busy ? 'Saving…' : 'Save'}</button>
+                      <button type="button" disabled={busy} onClick={cancelEditing}>Cancel</button>
+                    </>
                   )}
                 </div>
               </header>
@@ -1088,7 +1153,7 @@ export default function ProjectFinder({
                 </div>
               )}
               <div className="project-finder__surface">
-                {fileView === 'changes' ? <ProjectFileDiff query={gitDiffQuery} changed={!!selectedGitChange} dirty={dirty} /> : fileLoading && fileKind === 'none' ? (
+                {fileView === 'changes' ? <ProjectFileDiff query={gitDiffQuery} changed={checkSelectedGitChange && gitDiff?.status !== 'clean'} dirty={dirty} /> : fileLoading && fileKind === 'none' ? (
                   <div className="project-document__empty" role="status"><p>Opening file…</p></div>
                 ) : fileKind === 'text' ? (
                   csvLike && fileView === 'preview' && !windowed ? (
@@ -1145,7 +1210,7 @@ export default function ProjectFinder({
                     </div>
                   ) : htmlLike && fileView === 'preview' ? (
                     <div className="project-preview">
-                      <p>Isolated preview</p>
+                      <p>Live preview of your files. Results update when you build.</p>
                       {htmlPreviewError
                         ? <div className="project-document__empty" role="alert"><p>{htmlPreviewError}</p></div>
                         : <ProjectPreviewFrame projectId={projectId} sourcePath={selected} title={`${selected} preview`} srcDoc={htmlPreview} />}
@@ -1160,6 +1225,7 @@ export default function ProjectFinder({
                     />
                   ) : (
                     <div className="project-finder__code">
+                      <p className="project-source-editor__scroll-hint">Scroll sideways to see long lines</p>
                       {windowed && (
                         <p className="project-finder__notice" role="status">
                           Large file — showing lines 1–{codeWindow.shownLines.toLocaleString()} of {codeWindow.totalLines.toLocaleString()}. Download to see all of it.

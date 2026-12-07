@@ -202,6 +202,8 @@ def test_static_embed_policy_authoritatively_replaces_route_headers(monkeypatch)
   assert "allow-popups-to-escape-sandbox" in policy
   assert "allow-same-origin" not in policy
   assert "allow-top-navigation" not in policy
+  assert "'wasm-unsafe-eval'" in policy
+  assert " 'unsafe-eval'" not in policy
   assert "x-frame-options" not in response.headers
 
 
@@ -291,6 +293,17 @@ def test_backend_owns_complete_app_frame_policy():
     sources = policy.split(f"{directive} ", 1)[1].split(";", 1)[0]
     assert origin in sources
     assert "'self'" not in sources
+
+
+def test_app_frame_policy_allows_inline_fonts_like_inline_images():
+  """A page previewed in the app frame may inline its font as it may its images."""
+  policy = app_frame_csp("https://app.example.test")
+  assert "data:" in policy.split("font-src ", 1)[1].split(";", 1)[0].split()
+  for directive in (
+    "default-src", "script-src", "style-src", "connect-src", "frame-src",
+  ):
+    sources = policy.split(f"{directive} ", 1)[1].split(";", 1)[0].split()
+    assert "data:" not in sources
 
 
 def test_app_frame_policy_allows_a_distinct_configured_api_origin():
@@ -470,7 +483,7 @@ def test_app_agent_chat_and_third_party_bytes_never_run_as_the_shell():
     "/api/proxy/favicon",
     "/api/chats/c1/uploads/page.html",
     "/api/chats/c1/generated-files/page.html",
-    "/api/chats/c1/tmp-images/x.svg",
+    "/api/chats/c1/scratch-images/x.svg",
     "/api/community/publications/github/preview/assets/1/abc/x.svg",
     "/api/fs/read?path=/tmp/x.html",
     "/api/storage/apps/1/x.html",

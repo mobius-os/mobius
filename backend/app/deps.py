@@ -1,6 +1,6 @@
 """FastAPI dependency functions."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlparse
 
 from fastapi import Depends, Header, HTTPException, Request
@@ -8,7 +8,8 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 from starlette.requests import HTTPConnection
 
-from app import access_signal, auth, browser_access, connect_outbound, models
+from app import access_signal, app_consent, auth, browser_access, connect_outbound, models
+from app.agent_roles import PROJECT_CLAIM, AgentKey, confined_role_for_chat
 from app.app_capabilities import storage_grant
 from app.browser_access import BrowserLineage
 from app.config import get_settings
@@ -94,10 +95,18 @@ class Principal:
   JWT claim), never for the app's browser-frame bearer or a public invocation. It lets a route trust that the
   caller is the app's reviewed backend code, not its untrusted frame, without
   granting it anything beyond `app_id`'s existing app-scoped authority.
+
+  `app_is_public_service` is set only by `get_principal_or_public_service`,
+  for the app's service answering an anonymous visitor. Every other resolver
+  refuses that lane, so a route reading it already chose to admit visitors.
   """
   owner: models.Owner
   app_id: int | None
   app_instance_id: str | None = None
+  # The installation (``App.install_id``) of the row an app token's nonce was
+  # checked against; None for any other caller and for a token that names no
+  # nonce. The key vault matches app callers by it (routes/keys.py).
+  app_install_id: str | None = None
   scope: str = "owner"
   chat_id: str | None = None
   run_id: str | None = None
@@ -106,11 +115,18 @@ class Principal:
   embed_role: str | None = None
   operations: frozenset[str] = frozenset()
   delegation_id: str | None = None
+  # Restrictive provenance, not the chat/run identity of an app caller.
+  delegation_chat: str | None = None
+  # The chat of the agent bearer that minted this app token (auth.create_app_token).
+  # Kept apart from chat_id, which an app caller never has.
+  via_agent_chat: str | None = None
   app_is_service: bool = False
-  # Signed supervised-job identity/grant; never copied into frame bearers.
-  app_job_secrets: frozenset[str] = frozenset()
+  app_is_public_service: bool = False
   # Set when this bearer acts for a shared-browser guest (see browser_access).
   browser: BrowserLineage | None = None
+  # Set for the key of one confined app agent run: the role, tools and
+  # provider its room was built for (agent_roles.AgentKey).
+  app_agent: AgentKey | None = None
 
   @property
   def browser_grant_id(self) -> str | None:
@@ -143,6 +159,8 @@ class SharedAppPrincipal:
   member_id: str | None = None
   display_name: str | None = None
   browser: BrowserLineage | None = None
+  # A delegated helper's bearer; it may use the app, never administer access.
+  delegation_id: str | None = None
 
   @property
   def is_owner(self) -> bool:
@@ -188,13 +206,60 @@ def chat_embed_grant_is_latest_consumed(
   if grant is None:
     return False
   newer_consumed = db.query(models.ChatEmbedGrant.token_hash).filter(
-    models.ChatEmbedGrant.app_id == grant.app_id,
+    models.ChatEmbedGrant.app_id == grant.app_id
+    if grant.project_member_id is None
+    else models.ChatEmbedGrant.project_member_id == grant.project_member_id,
     models.ChatEmbedGrant.chat_id == grant.chat_id,
     models.ChatEmbedGrant.instance_id == grant.instance_id,
     models.ChatEmbedGrant.id > grant.id,
     models.ChatEmbedGrant.consumed_at.isnot(None),
   ).first()
   return newer_consumed is None
+
+
+def chat_embed_embedder_live(db: Session, grant: models.ChatEmbedGrant) -> bool:
+  """Whether whoever a grant names may still embed its chat: the app, still
+  installed as the same installation and owning the chat; or the project
+  member, still in the project, and the chat still
+  theirs (``participant``) or shared in their project (``reader``)."""
+  chat = db.query(models.Chat).filter(
+    models.Chat.id == grant.chat_id, models.Chat.deleted_at.is_(None),
+  ).first()
+  if chat is None:
+    return False
+  if grant.project_member_id is None:
+    app = db.query(models.App).filter(
+      models.App.id == grant.app_id, models.App.deleted_at.is_(None),
+    ).first()
+    return (
+      app is not None and app.token_nonce == grant.app_nonce
+      and chat.created_by_app_id == grant.app_id
+    )
+  from app import project_guest_chats
+  member = db.get(models.ProjectMember, grant.project_member_id)
+  project = db.get(models.Project, member.project_id) if member is not None else None
+  if (
+    member is None or member.revoked_at is not None
+    or project is None or project.deleted_at is not None
+  ):
+    return False
+  standing = project_guest_chats.readable_by(db, chat.id, member)
+  if grant.role == "participant":
+    return standing == "author" and project_guest_chats.may_write(member)
+  return standing is not None
+
+
+def _embedder_claims_match(payload: dict, grant: models.ChatEmbedGrant) -> bool:
+  """An embed token names the same app (or none, for a member's grant) as
+  the session row it points at."""
+  app_id = payload.get("app_id")
+  app_nonce = payload.get("app_nonce")
+  if grant.project_member_id is not None:
+    return app_id is None and app_nonce is None
+  return (
+    isinstance(app_id, int) and isinstance(app_nonce, str)
+    and grant.app_id == app_id and grant.app_nonce == app_nonce
+  )
 
 
 def _resolve_owner(
@@ -248,7 +313,24 @@ def _resolve_owner(
     ).first()
     if live_run is None:
       raise HTTPException(status_code=401, detail="Agent run is no longer active.")
+  if payload.get(PROJECT_CLAIM) is not None:
+    _require_project_grant(payload, db)
   return owner, payload
+
+
+def _require_project_grant(payload: dict, db: Session) -> None:
+  """A confined project room's key works only while the project's access is
+  still its grant: a project that became private, or whose access changed,
+  ends it from the next request (project_agent_access)."""
+  from app import project_agent_access
+  key = AgentKey.from_claims(payload)
+  project = db.get(models.Project, key.project) if key is not None else None
+  if (
+    project is None
+    or project.deleted_at is not None
+    or not key.matches(project_agent_access.role_for(db, project))
+  ):
+    raise HTTPException(status_code=401, detail="This project's agent access has changed.")
 
 
 def resolve_owner_only(token: str, db: Session) -> models.Owner:
@@ -290,12 +372,18 @@ def resolve_media_or_header_owner(
   browser history, and Referer headers. A media token is 15 minutes, scoped
   to one chat, and only appears in URLs for that chat's own resources.
 
-  Genuine unscoped owner tokens remain broad when carried in the header. Media
+  Genuine unscoped owner tokens remain broad when carried in the header,
+  except for a project member's own chat, which they never reach. Media
   and embedded-media tokens are accepted from either transport only for their
   exact ``media_chat``. Every other scoped principal is rejected centrally.
   """
   owner, payload = _resolve_owner(token, db)
   scope = payload.get("scope")
+  if scope != "chat_embed_media" and db.get(models.ProjectGuestChat, chat_id) is not None:
+    # A project member's own chat (``project_guest_chats``): its files are
+    # reached only through that member's embedded session; to the owner, as
+    # in ``resource_access.get_active_chat_or_404``, the chat is not there.
+    raise HTTPException(status_code=404, detail="Chat not found.")
   if scope is None:
     if from_query:
       raise HTTPException(
@@ -314,37 +402,20 @@ def resolve_media_or_header_owner(
       detail="Media token is not valid for this chat.",
     )
   if scope == "chat_embed_media":
-    app_id = payload.get("app_id")
-    app_nonce = payload.get("app_nonce")
     session_id = payload.get("embed_session")
     now = now_naive_utc()
     grant = db.query(models.ChatEmbedGrant).filter(
       models.ChatEmbedGrant.session_id == session_id,
-    ).first()
-    app = db.query(models.App).filter(
-      models.App.id == app_id,
-      models.App.deleted_at.is_(None),
-    ).first() if isinstance(app_id, int) else None
-    chat = db.query(models.Chat).filter(
-      models.Chat.id == chat_id,
-      models.Chat.deleted_at.is_(None),
-    ).first()
+    ).first() if isinstance(session_id, str) else None
     if (
-      not isinstance(app_id, int)
-      or not isinstance(app_nonce, str)
-      or not isinstance(session_id, str)
-      or grant is None
+      grant is None
+      or not _embedder_claims_match(payload, grant)
       or grant.revoked_at is not None
       or grant.session_expires_at is None
       or grant.session_expires_at <= now
-      or grant.app_id != app_id
-      or grant.app_nonce != app_nonce
       or grant.chat_id != chat_id
       or grant.owner_epoch != owner.token_epoch
-      or app is None
-      or app.token_nonce != app_nonce
-      or chat is None
-      or chat.created_by_app_id != app_id
+      or not chat_embed_embedder_live(db, grant)
       or not chat_embed_grant_is_latest_consumed(db, grant)
     ):
       raise HTTPException(
@@ -414,7 +485,8 @@ def resolve_shared_app_principal(token: str, db: Session) -> SharedAppPrincipal:
   scope = payload.get("scope")
   if scope is None:
     return SharedAppPrincipal(owner=owner, role="owner", display_name=owner.username,
-                              browser=BrowserLineage.from_claims(payload))
+                              browser=BrowserLineage.from_claims(payload),
+                              delegation_id=payload.get("delegation_id"))
   if scope != "shared_app_collaborator":
     raise HTTPException(403, "Token scope is not valid for shared apps.")
   member_id = payload.get("shared_app_member")
@@ -487,11 +559,11 @@ def authorize_current_owner_detached(
     db.close()
 
 
-def _enforce_app_scope(payload: dict, db: Session) -> int | None:
-  """Validates an app-scoped token's app identity; returns its app_id.
+def _enforce_app_scope(payload: dict, db: Session) -> models.App | None:
+  """Validates an app-scoped token's app identity; returns its app row.
 
-  Returns the int app_id for an app-scoped token, or None for an owner
-  token. Raises 401 when the token is app-scoped but:
+  Returns the live app row an app-scoped token was checked against, or None
+  for an owner token. Raises 401 when the token is app-scoped but:
     - it carries no integer app_id (malformed — it would otherwise read
       as an owner caller downstream), or
     - the app no longer exists (uninstalled: the token must stop working
@@ -527,7 +599,16 @@ def _enforce_app_scope(payload: dict, db: Session) -> int | None:
   stamped = payload.get("app_nonce")
   if stamped is not None and stamped != app.token_nonce:
     raise HTTPException(status_code=401, detail="App token no longer valid.")
-  return app_id
+  if not app_consent.session_valid(app, payload.get("consent")):
+    raise HTTPException(status_code=401, detail="App has not been approved.")
+  key = AgentKey.from_claims(payload)
+  if key is not None and not key.matches(confined_role_for_chat(
+    app, db.get(models.Chat, key.chat) if key.chat else None,
+  )):
+    # A narrower role (or none) applies from the next request of a run that
+    # started under a wider one, not from its next run.
+    raise HTTPException(status_code=401, detail="This app's agent access has changed.")
+  return app
 
 
 def _enforce_chat_embed_scope(
@@ -552,9 +633,7 @@ def _enforce_chat_embed_scope(
   role = payload.get("embed_role")
   operations = payload.get("embed_ops")
   if (
-    not isinstance(app_id, int)
-    or not isinstance(app_nonce, str)
-    or not isinstance(chat_id, str)
+    not isinstance(chat_id, str)
     or not isinstance(instance_id, str)
     or not isinstance(session_id, str)
     or not isinstance(role, str)
@@ -565,24 +644,17 @@ def _enforce_chat_embed_scope(
   if request_instance_id != instance_id:
     raise HTTPException(status_code=401, detail="Chat embed instance mismatch.")
 
-  app = db.query(models.App).filter(
-    models.App.id == app_id,
-    models.App.deleted_at.is_(None),
-  ).first()
-  if app is None or app.token_nonce != app_nonce:
-    raise HTTPException(status_code=401, detail="Chat embed app is no longer valid.")
   grant = db.query(models.ChatEmbedGrant).filter(
     models.ChatEmbedGrant.session_id == session_id,
   ).first()
   now = now_naive_utc()
   if (
     grant is None
+    or not _embedder_claims_match(payload, grant)
     or grant.revoked_at is not None
     or grant.consumed_at is None
     or grant.session_expires_at is None
     or grant.session_expires_at <= now
-    or grant.app_id != app_id
-    or grant.app_nonce != app_nonce
     or grant.chat_id != chat_id
     or grant.instance_id != instance_id
     or grant.role != role
@@ -591,11 +663,13 @@ def _enforce_chat_embed_scope(
     or not chat_embed_grant_is_latest_consumed(db, grant)
   ):
     raise HTTPException(status_code=401, detail="Chat embed session is invalid.")
-  chat = db.query(models.Chat).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat is None or chat.created_by_app_id != app_id:
+  if grant.project_member_id is None:
+    app = db.query(models.App).filter(
+      models.App.id == app_id, models.App.deleted_at.is_(None),
+    ).first()
+    if app is None or app.token_nonce != app_nonce:
+      raise HTTPException(status_code=401, detail="Chat embed app is no longer valid.")
+  if not chat_embed_embedder_live(db, grant):
     raise HTTPException(status_code=403, detail="Chat embed no longer owns this chat.")
   return {
     "app_id": app_id,
@@ -734,18 +808,33 @@ def get_principal(
 def _generic_principal(owner: models.Owner, payload: dict, db: Session) -> Principal:
   if payload.get("scope") not in (None, "app"):
     raise HTTPException(status_code=403, detail="Token scope is not valid here.")
-  app_id = _enforce_app_scope(payload, db)
+  # A partial signed lineage cannot be forwarded without either a mint-time
+  # error or dropping the caller's restrictions. Refuse it at resolution.
+  if (payload.get("delegation_id") is None) != (payload.get("delegation_chat") is None):
+    raise HTTPException(status_code=401, detail="Incomplete delegation lineage.")
+  app = _enforce_app_scope(payload, db)
+  app_id = app.id if app is not None else None
   return Principal(
     owner=owner,
     app_id=app_id,
     app_instance_id=payload.get("app_nonce") if app_id is not None else None,
+    # Only a token bound to its installation's nonce names the installation.
+    app_install_id=app.install_id if app is not None and payload.get("app_nonce") is not None else None,
     scope="app" if app_id is not None else "owner",
-    chat_id=payload.get("agent_chat") or payload.get("delegation_chat"),
-    run_id=payload.get("agent_run"),
+    # App tokens retain the initiating helper's restrictions, never its agent
+    # identity. Consumers of chat_id/run_id must not mistake an app for it.
+    chat_id=(payload.get("agent_chat") or payload.get("delegation_chat")) if app_id is None else None,
+    run_id=payload.get("agent_run") if app_id is None else None,
     delegation_id=payload.get("delegation_id"),
+    delegation_chat=payload.get("delegation_chat"),
+    via_agent_chat=payload.get("via_agent_chat") if app_id is not None else None,
     browser=BrowserLineage.from_claims(payload),
     app_is_service=app_id is not None and payload.get("service") is True,
-    app_job_secrets=frozenset(payload.get("job_secrets", [])) if app_id is not None else frozenset(),
+    # An app's room key, or a project's (an owner bearer naming its project).
+    app_agent=(
+      AgentKey.from_claims(payload)
+      if app_id is not None or payload.get(PROJECT_CLAIM) is not None else None
+    ),
   )
 
 
@@ -763,9 +852,10 @@ def get_principal_or_public_service(
   resolve through here, where it is an ordinary app caller.
   """
   owner, payload = _resolve_owner(token, db)
-  if payload.get("scope") == auth.PUBLIC_SERVICE_SCOPE:
-    payload = {**payload, "scope": "app"}
-  return _generic_principal(owner, payload, db)
+  if payload.get("scope") != auth.PUBLIC_SERVICE_SCOPE:
+    return _generic_principal(owner, payload, db)
+  principal = _generic_principal(owner, {**payload, "scope": "app"}, db)
+  return replace(principal, app_is_public_service=principal.app_id is not None)
 
 
 def require_nondelegated_owner_control(principal: Principal) -> None:
@@ -798,6 +888,13 @@ def _owner_principal_or_403(principal: Principal) -> models.Owner:
   return principal.owner
 
 
+def get_owner_principal(principal: Principal = Depends(get_principal)) -> Principal:
+  """``get_current_owner``'s caller, for owner-only routes that also need its
+  lineage."""
+  _owner_principal_or_403(principal)
+  return principal
+
+
 def get_current_owner_for_lifecycle_control(
   principal: Principal = Depends(get_principal),
 ) -> models.Owner:
@@ -807,11 +904,66 @@ def get_current_owner_for_lifecycle_control(
   return owner
 
 
+def acts_for_guest(principal: Principal) -> bool:
+  """Whether this bearer acts for a shared-browser guest: the guest's own
+  session, or an app, service, agent or helper working for one."""
+  return principal.browser is not None
+
+
+def is_installation_owner_control(principal: Principal) -> bool:
+  """Whether this bearer may use installation-owner controls: the owner or the
+  owner's own top-level agent, never a delegated helper or a shared-browser
+  guest (or work one started). The non-raising form of
+  ``require_installation_owner_control``, for reads that stay private by
+  returning nothing rather than refusing."""
+  return principal.delegation_id is None and not acts_for_guest(principal)
+
+
+def refuse_app_agent(principal: Principal, action: str) -> None:
+  """A confined app agent's key reaches only the routes its declared tools open
+  (agent_roles.AgentKeyScope). A route that hands out keys or secrets refuses
+  it itself too, so a looser allow-list can never open it by accident."""
+  if principal.app_agent is not None:
+    raise HTTPException(status_code=403, detail=f"An app's agent cannot {action}.")
+
+
 def require_installation_owner_control(principal: Principal) -> None:
   """Shared collaborators may use the workspace, not mint installation authority."""
+  if is_installation_owner_control(principal):
+    return
+  # A delegated helper and a shared-browser guest are refused separately so each
+  # learns which boundary it hit.
   require_nondelegated_owner_control(principal)
-  if principal.browser is not None:
-    raise HTTPException(403, "Only the installation owner can manage this access.")
+  raise HTTPException(403, "Only the installation owner can manage this access.")
+
+
+def require_owner_or_full_access_control(
+  principal: Principal = Depends(get_principal),
+) -> None:
+  """``require_installation_owner_control``, or a shared-browser guest (or
+  their top-level work) whose grant has Full access, read on every request.
+
+  The only gate Full access lifts, on routes a test pins (see the Full
+  access rule in ARCHITECTURE.md). No route on it may mint or use a
+  credential, spend or choose the owner's credit or provider, make the
+  owner's own decision, manage sharing, forge the owner's records, or start
+  work under the owner's lineage that would outlive the grant. A delegated
+  helper's bearer never passes it."""
+  if principal.delegation_id is None and principal.browser is not None:
+    with SessionLocal() as db:
+      if browser_access.has_full_access(db, principal.browser, principal.owner.id):
+        return
+  require_installation_owner_control(principal)
+
+
+def get_current_owner_for_full_access_control(
+  principal: Principal = Depends(get_principal),
+) -> models.Owner:
+  """``get_current_owner_for_lifecycle_control`` behind
+  ``require_owner_or_full_access_control``."""
+  owner = _owner_principal_or_403(principal)
+  require_owner_or_full_access_control(principal)
+  return owner
 
 
 def get_owner_or_delegated_owner_for_app_token(
@@ -824,7 +976,7 @@ def get_owner_or_delegated_owner_for_app_token(
   already presents (scoped to one app), and a delegated helper can already read
   that app's frame/module/storage with its owner-scoped bearer. So a delegated
   child is admitted here — unlike ``get_current_owner_for_lifecycle_control`` —
-  but the caller MUST forward ``principal.delegation_id``/``principal.chat_id``
+  but the caller MUST forward ``principal.delegation_id``/``principal.delegation_chat``
   into ``auth.create_app_token`` so the down-scoped token stays a delegated
   bearer. Without that lineage a child could launder its inherited access into a
   CLEAN app credential and bypass the delegation boundary that
@@ -890,8 +1042,16 @@ def get_agent_run_principal(
   token: str = Depends(_oauth2),
   db: Session = Depends(get_db),
 ) -> Principal:
-  """Resolve the owner bearer minted for one exact physical agent run."""
+  """Resolve the bearer minted for one exact physical agent run.
+
+  A confined app agent's key is one too, bound to its app's own chat. The key
+  allow-list (agent_roles.AgentKeyScope) decides which of these run-bound
+  routes it reaches: the ones its app's declared tools name.
+  """
   principal = get_principal(token, db)
+  agent = principal.app_agent
+  if agent is not None and agent.chat and agent.run:
+    return replace(principal, chat_id=agent.chat, run_id=agent.run)
   if (
     principal.scope != "owner"
     or principal.app_id is not None
@@ -909,7 +1069,11 @@ def get_delegation_principal(
   token: str = Depends(_oauth2),
   db: Session = Depends(get_db),
 ) -> Principal:
-  """Resolve owner/app plus the route-confined delegated-child bearer."""
+  """Resolve owner/app plus the route-confined delegated-child bearer.
+
+  An app carrying a helper's lineage is restricted by it, not authorized to
+  observe or drive that helper's children. Refuse it across this route family.
+  """
   owner, payload = _resolve_owner(token, db)
   if payload.get("scope") == "delegation":
     delegation_id = payload.get("delegation_id")
@@ -927,7 +1091,17 @@ def get_delegation_principal(
       chat_id=str(chat_id), delegation_id=str(delegation_id),
       browser=BrowserLineage.from_claims(payload),
     )
-  return _generic_principal(owner, payload, db)
+  principal = _generic_principal(owner, payload, db)
+  if principal.scope == "app" and principal.delegation_id is not None:
+    raise HTTPException(
+      status_code=403,
+      detail="Delegated app tokens cannot act as helper agents.",
+    )
+  agent = principal.app_agent
+  if agent is not None and agent.chat and agent.run:
+    # A confined app agent steers only its own chat's helpers.
+    return replace(principal, chat_id=agent.chat, run_id=agent.run)
+  return principal
 
 
 def get_chat_view_principal(
@@ -994,14 +1168,6 @@ def chat_embed_session_is_active(session_id: str | None) -> bool:
     grant = db.query(models.ChatEmbedGrant).filter(
       models.ChatEmbedGrant.session_id == session_id,
     ).first()
-    app = db.query(models.App).filter(
-      models.App.id == grant.app_id,
-      models.App.deleted_at.is_(None),
-    ).first() if grant is not None else None
-    chat = db.query(models.Chat).filter(
-      models.Chat.id == grant.chat_id,
-      models.Chat.deleted_at.is_(None),
-    ).first() if grant is not None else None
     owner = db.query(models.Owner).first()
     return bool(
       grant is not None
@@ -1009,10 +1175,7 @@ def chat_embed_session_is_active(session_id: str | None) -> bool:
       and grant.consumed_at is not None
       and grant.session_expires_at is not None
       and grant.session_expires_at > now_naive_utc()
-      and app is not None
-      and app.token_nonce == grant.app_nonce
-      and chat is not None
-      and chat.created_by_app_id == grant.app_id
+      and chat_embed_embedder_live(db, grant)
       and owner is not None
       and owner.token_epoch == grant.owner_epoch
       and chat_embed_grant_is_latest_consumed(db, grant)
@@ -1251,10 +1414,38 @@ def get_owner_or_app_with_connect_manage(
   )
 
 
+def require_account_owner(principal: Principal = Depends(get_principal)) -> None:
+  """The owner's own accounts (the Möbius account's profile, sign-in email,
+  deployments and credit; the GitHub connection; their public Store
+  identity) are theirs alone, like their own device: the API never serves
+  them to a shared-browser guest or work it started, whatever workspace
+  access the guest holds."""
+  if acts_for_guest(principal):
+    raise HTTPException(403, "Only the installation owner can use this account.")
+
+
+def require_account_owner_control(principal: Principal = Depends(get_principal)) -> None:
+  """``require_account_owner`` for changes, which a delegated helper may not
+  make either. Deliberately independent of how much workspace access a guest
+  holds, unlike ``require_installation_owner_control``.
+
+  Linking the owner's Möbius account, and writes to GitHub or the Community
+  Store under the owner's identity, require this: Contribute's PR sends,
+  updates, assignments, merges and replies,
+  project pushes, Reviewer grants and manual posts, and Store publishing,
+  reviews and install receipts. Reviewer's automatic posts under an existing
+  grant require only ``require_account_owner``, so a delegated helper may
+  still consume that grant. A guest's apps may read GitHub through the
+  owner's connection but never act on it as the owner."""
+  require_nondelegated_owner_control(principal)
+  require_account_owner(principal)
+
+
 def get_owner_or_app_with_identity_manage(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ) -> models.Owner:
+  require_account_owner(principal)
   return _identity_manager(principal, db)
 
 
@@ -1263,6 +1454,17 @@ def get_identity_reader(
   db: Session = Depends(get_db),
 ) -> models.Owner:
   """``get_owner_or_app_with_identity_manage`` for reads a public service makes."""
+  require_account_owner(principal)
+  return _identity_manager(principal, db)
+
+
+def get_handle_directory_reader(
+  principal: Principal = Depends(get_principal_or_public_service),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """``get_identity_reader`` for the public handle directory. It resolves
+  other accounts' handles rather than reading this owner's account, so the
+  apps a guest uses may look collaborators up too."""
   return _identity_manager(principal, db)
 
 
@@ -1298,6 +1500,7 @@ def get_owner_or_app_with_railway_manage(
   db: Session = Depends(get_db),
 ) -> models.Owner:
   """Owner JWT, or an app with reviewed Railway deployment authority."""
+  require_account_owner(principal)
   owner = principal.owner
   if principal.app_id is None:
     return owner
@@ -1317,12 +1520,297 @@ def get_owner_or_app_with_railway_manage(
   )
 
 
+def get_owner_or_app_with_channels_manage(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """The owner or their top-level agent, or an app holding ``channels_manage``.
+
+  Outside channels receive owner notifications and speak for the owner in
+  other places, so, like a push subscription, a delegated helper or a
+  shared-browser guest may not manage or post to one. The grant lives in the
+  accepted capability contract (see ``_identity_manager``): omission on a later
+  app version revokes it on the next request. A helper can mint an app
+  credential that keeps its delegation, so both branches check lineage first.
+  """
+  require_installation_owner_control(principal)
+  if principal.app_id is None:
+    return _owner_principal_or_403(principal)
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  if not app:
+    raise HTTPException(status_code=401, detail="App not found.")
+  contract = app.capability_contract if isinstance(app.capability_contract, dict) else {}
+  data = contract.get("data") if isinstance(contract.get("data"), dict) else {}
+  if data.get("channels_manage") is True:
+    return principal.owner
+  raise HTTPException(
+    status_code=403,
+    detail=(
+      "This app needs permissions.channels_manage=true in its manifest "
+      "to manage or post to your outside channels."
+    ),
+  )
+
+
+def get_owner_or_app_with_location_history_read(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """Owner JWT, or an app with the reviewed location-history grant.
+
+  Like ``identity_manage``, the grant lives in the accepted capability
+  contract, so an app version that stops declaring it loses access on the
+  next request.
+  """
+  owner = principal.owner
+  if principal.app_id is None:
+    return owner
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  if not app:
+    raise HTTPException(status_code=401, detail="App not found.")
+  contract = app.capability_contract if isinstance(app.capability_contract, dict) else {}
+  data = contract.get("data") if isinstance(contract.get("data"), dict) else {}
+  if data.get("location_history_read") is True:
+    return owner
+  raise HTTPException(
+    status_code=403,
+    detail=(
+      "This app needs permissions.location_history_read=true in its manifest "
+      "to read your location history."
+    ),
+  )
+
+
+def get_credits_reader(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """Who may see the owner's credits: the balance, earnings and history.
+
+  The owner, or an app holding the reviewed ``credits_manage`` grant; never a
+  shared-browser guest or work a guest started, since these are the
+  installation owner's private finances. Every credits route that reads the
+  owner's account uses this or ``get_credits_controller``, so the grant and the
+  guest refusal cannot be applied one without the other.
+  """
+  if principal.browser is not None:
+    raise HTTPException(403, "Only the installation owner can see their credits.")
+  return _require_credits_manage(principal, db)
+
+
+def get_credits_controller(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """Who may move the owner's credits: pair, buy, fund, publish, withdraw.
+
+  As ``get_credits_reader``, and never a delegated helper either: these are
+  installation-owner controls (``require_installation_owner_control``).
+  """
+  require_installation_owner_control(principal)
+  return _require_credits_manage(principal, db)
+
+
+def _require_credits_manage(principal: Principal, db: Session) -> models.Owner:
+  """The owner, or a Store app's accepted ``credits_manage`` contract.
+
+  The owner's credits are money at the paired credits service. That is its own
+  critical grant, never implied by ``identity_manage``, whose consent covers
+  only the sign-in link. Like that grant it lives in the accepted capability
+  contract, so an app version that stops declaring it loses access on the next
+  request.
+  """
+  if principal.app_id is None:
+    return principal.owner
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  if not app:
+    raise HTTPException(status_code=401, detail="App not found.")
+  _require_credits_app_consent(app)
+  if _contract_data(app).get("credits_manage") is True:
+    return principal.owner
+  raise HTTPException(
+    status_code=403,
+    detail=(
+      "This app needs permissions.credits_manage=true in its manifest "
+      "to see or manage your credits."
+    ),
+  )
+
+
+def _contract_data(app: models.App) -> dict:
+  contract = app.capability_contract if isinstance(app.capability_contract, dict) else {}
+  data = contract.get("data")
+  return data if isinstance(data, dict) else {}
+
+
+def app_manages_credits(app: models.App) -> bool:
+  """Whether the app holds an accepted ``credits_manage`` grant, so a charge
+  answer may still reveal the owner's balance to it. Only a Store app's
+  accepted first-open consent grants it; a local app that merely declares it
+  is a spend-only payer."""
+  return (_contract_data(app).get("credits_manage") is True
+          and app_consent.gated(app) and app_consent.status(app) == "accepted")
+
+
+def _require_credits_app_consent(app: models.App) -> None:
+  """Local manifests never self-grant access to the owner's credits.
+
+  Use the same Store/consent boundary as first-open approval, not package
+  identity: local apply can copy these permissions into a contract without
+  ever showing the owner a consent card. So ``credits_manage`` is Store-only:
+  a local app never gets it, whatever its manifest declares.
+  """
+  if not app_consent.gated(app) or app_consent.status(app) != "accepted":
+    raise HTTPException(
+      status_code=403,
+      detail="App credits permissions need an installed Store app with accepted consent.",
+    )
+
+
+def spend_credits_targets(app: models.App) -> list[str]:
+  """The ``"<seller>/<app>"`` entries the owner allowed this app to pay for."""
+  targets = _contract_data(app).get("spend_credits")
+  return [t for t in targets if isinstance(t, str)] if isinstance(targets, list) else []
+
+
+def spend_credits_allows(app: models.App, seller: str, priced_app: str) -> bool:
+  """Whether the owner allowed this app to pay ``seller``'s ``priced_app``.
+
+  ``"*/<app>"`` allows every creator of that app name, as a marketplace needs.
+  ``*`` is that wildcard only in the grant: no creator is literally named
+  ``*``, so a charge naming that seller is never allowed.
+  """
+  if seller == "*":
+    return False
+  targets = spend_credits_targets(app)
+  return f"{seller}/{priced_app}" in targets or f"*/{priced_app}" in targets
+
+
+def get_credits_spender(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> models.App:
+  """The paying app: its own service, with a reviewed ``spend_credits`` grant.
+
+  A charge spends the owner's money, so only the app's reviewed backend may
+  make one: never its browser frame, which untrusted page content can drive,
+  and never a public invocation (``get_principal`` refuses that scope), whose
+  caller is a visitor. A service a shared-browser guest or delegated helper
+  invoked is refused too: neither may spend the installation owner's credits.
+  The route then refuses a seller the grant does not name, and holds every
+  charge for the owner's Pay.
+  """
+  require_nondelegated_owner_control(principal)
+  if principal.app_id is None or not principal.app_is_service:
+    raise HTTPException(
+      status_code=403,
+      detail="Only an app's own service can spend credits for the owner.",
+    )
+  if principal.browser is not None:
+    raise HTTPException(
+      status_code=403,
+      detail="Only the installation owner's own use of an app can spend their credits.",
+    )
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  if not app:
+    raise HTTPException(status_code=401, detail="App not found.")
+  # A Store app's first-open consent covers its spending. A local app needs
+  # no standing grant just to spend: every charge waits for the owner's Pay
+  # (credits_confirmations). It never manages credits, even if it asks to.
+  if app_consent.gated(app):
+    _require_credits_app_consent(app)
+  if not spend_credits_targets(app):
+    raise HTTPException(
+      status_code=403,
+      detail=(
+        "This app needs permissions.spend_credits in its manifest, listing the "
+        "\"<seller>/<app>\" it pays for, to spend credits."
+      ),
+    )
+  return app
+
+
+def credits_charge_apps(app: models.App) -> list[str]:
+  """The owner's priced apps whose charges this app may check."""
+  apps = _contract_data(app).get("check_credits_charges")
+  return [a for a in apps if isinstance(a, str)] if isinstance(apps, list) else []
+
+
+def get_credits_receipt_reader(
+  principal: Principal = Depends(get_principal_or_public_service),
+  db: Session = Depends(get_db),
+) -> models.App:
+  """An app service that checks sales of the apps its ``check_credits_charges``
+  grant names, on either lane.
+
+  Checking a charge moves no money, and the caller that most needs it is the
+  public lane: a marketplace answering a visitor who says they paid. So,
+  unlike ``get_credits_spender``, a service a delegated helper or a
+  shared-browser guest invoked may check one too. The browser frame stays
+  excluded, as for every credits action. A Store app's token resolves only
+  under its accepted consent (``app_consent.session_valid``), so the owner has
+  seen this grant's row. A local app's manifest is the owner's own, and the
+  read is limited to payments made to this owner for the apps it names
+  (``credits_client.own_sale_receipt``), so it may check one without managing
+  credits.
+  """
+  if principal.app_id is None or not (
+    principal.app_is_service or principal.app_is_public_service
+  ):
+    raise HTTPException(
+      status_code=403,
+      detail="Only an app's own service can check a credits charge.",
+    )
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  if not app:
+    raise HTTPException(status_code=401, detail="App not found.")
+  if not credits_charge_apps(app):
+    raise HTTPException(
+      status_code=403,
+      detail=(
+        "This app needs permissions.check_credits_charges in its manifest, "
+        "listing the priced apps whose charges it checks."
+      ),
+    )
+  return app
+
+
+def get_credits_price_reader(
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+) -> models.Owner:
+  """Owner JWT, or a consented Store app's credits-management/spending grant.
+
+  A paying app reads the seller's published price to show the owner before it
+  charges. Prices are public at the credits service, so reading one grants no
+  spending or account authority and needs no credits-management grant. A
+  local app therefore reads them unasked; each charge waits for the owner's Pay.
+  """
+  owner = principal.owner
+  if principal.app_id is None:
+    return owner
+  app = db.query(models.App).filter(models.App.id == principal.app_id).first()
+  if not app:
+    raise HTTPException(status_code=401, detail="App not found.")
+  if app_consent.gated(app):
+    _require_credits_app_consent(app)
+  if app_manages_credits(app) or spend_credits_targets(app):
+    return owner
+  raise HTTPException(
+    status_code=403,
+    detail="This app needs permissions.spend_credits in its manifest to read credit prices.",
+  )
+
+
 def get_owner_or_app_with_github_connect(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ) -> models.Owner:
-  """Owner JWT, or an app token with live GitHub credential authority."""
-  require_nondelegated_owner_control(principal)
+  """Owner JWT, or an app token with live GitHub credential authority.
+
+  The connection is the owner's credential: neither a delegated helper nor a
+  shared-browser guest, or work it started, may read or change it."""
+  require_account_owner_control(principal)
   owner = principal.owner
   if principal.app_id is None:
     db.close()
@@ -1376,7 +1864,7 @@ def revocable_browser_stream(iterator, principal: Principal):
   changed (``access_signal``), so streamed events cost no queries and an idle
   stream still closes promptly on revocation or logout.
   """
-  if principal.browser is None:
+  if not acts_for_guest(principal):
     return iterator
   # Read plain values now, while the request's ORM session is still open.
   return _until_browser_revoked(

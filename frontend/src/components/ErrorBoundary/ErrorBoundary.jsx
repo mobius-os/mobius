@@ -8,7 +8,7 @@ import {
   readErrorRecoveryAttempt,
   writeRefreshedRecoveryAttempt,
 } from '../../lib/errorRecovery.js'
-import { reloadIfGenerationStale } from '../../lib/shellUpdate.js'
+import { reloadIfGenerationStale, safeServiceWorker } from '../../lib/shellUpdate.js'
 import RecoveryPanel from './RecoveryPanel.jsx'
 import './ErrorBoundary.css'
 
@@ -66,17 +66,6 @@ function CrashRecovery({ context, canAskAgent, diagnostic, headingRef, onRefresh
   )
 }
 
-// A sandboxed frame without allow-same-origin keeps navigator.serviceWorker
-// PRESENT while making its getter throw, so a bare read turns a crash this
-// boundary is handling into a second, uncatchable page error. Recovery simply
-// has no worker to consult there.
-function safeServiceWorker() {
-  try {
-    return typeof navigator !== 'undefined' ? navigator.serviceWorker : null
-  } catch {
-    return null
-  }
-}
 export default class ErrorBoundary extends Component {
   state = {
     error: null,
@@ -91,7 +80,6 @@ export default class ErrorBoundary extends Component {
   }
 
   componentDidCatch(error, info) {
-    clearTimeout(this.stableTimer)
     this.props.onError?.(error)
     // Record through the shared client-error log (console + owner-readable ring
     // buffer), same sink the global window handlers use.
@@ -125,37 +113,35 @@ export default class ErrorBoundary extends Component {
   // Recovery reload shared by auto-heal and the manual refresh: escape a stale
   // generation through the SW handoff, reloading via applyRecoveryReload.
   // Resolves true when a newer generation was found and a reload was initiated.
-  recoverReload = (context) => reloadIfGenerationStale({
+  recoverReload = (context, { automatic = false } = {}) => reloadIfGenerationStale({
     serviceWorker: safeServiceWorker(),
-    reload: () => this.applyRecoveryReload(context),
+    beforeReload: () => this.recordRecoveryReload(context) || !automatic,
+    reload: this.applyRecoveryReload,
   })
 
   selfHealIfStale = async () => {
     const context = this.crashContext
     let healing = false
     try {
-      healing = await this.recoverReload(context)
+      healing = await this.recoverReload(context, { automatic: true })
     } catch {
       healing = false
     }
-    // No newer generation: the running build itself is broken. Drop the
-    // "updating" state and show the recovery panel (manual refresh + ask agent).
+    // No safe automatic reload: drop "updating" and show the recovery panel.
     // The identity guard skips this if a newer crash has since replaced context.
     if (!healing && this.crashContext === context) {
       this.setState({ selfHealing: false }, () => this.headingRef?.focus())
     }
   }
 
-  // Single reload executor for both auto-heal and the manual refresh button:
-  // record the attempt (loop guard for a repeat crash), notify the owning
-  // surface, then reload through the ordinary launch cover.
-  applyRecoveryReload = (context) => {
-    if (context) {
-      writeRefreshedRecoveryAttempt({
-        surfaceKey: context.surfaceKey,
-        fingerprint: context.fingerprint,
-      })
-    }
+  // An automatic reload needs a durable loop guard. A manual refresh remains
+  // available even in browsers that deny access to session storage.
+  recordRecoveryReload = (context) => context && writeRefreshedRecoveryAttempt({
+    surfaceKey: context.surfaceKey,
+    fingerprint: context.fingerprint,
+  })
+
+  applyRecoveryReload = () => {
     this.props.onReset?.()
     window.location.reload()
   }
@@ -167,7 +153,10 @@ export default class ErrorBoundary extends Component {
     // Escape a stale generation if one exists; otherwise honor the refresh with a
     // plain reload. A blind reload alone can be answered by the outgoing worker's
     // precache and land back on the same stale bundle.
-    if (!(await this.recoverReload(context))) this.applyRecoveryReload(context)
+    if (!(await this.recoverReload(context))) {
+      this.recordRecoveryReload(context)
+      this.applyRecoveryReload()
+    }
   }
 
   render() {

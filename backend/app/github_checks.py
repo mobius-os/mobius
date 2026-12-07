@@ -9,8 +9,7 @@ from urllib.parse import quote
 
 import httpx
 
-from app.config import get_settings
-from app.contribution_records import MAX_RECORD_BYTES
+from app.contribution_records import MAX_RECORD_BYTES, records_dir as _contributions_dir
 
 _API_BASE = "https://api.github.com"
 _GITHUB_REPO = re.compile(
@@ -78,21 +77,28 @@ fragment repositoryHead on Repository {
 """.strip()
 
 
-def _contributions_dir(app_id: int) -> Path:
-  return Path(get_settings().data_dir) / "apps" / str(app_id) / "contributions"
-
-
 def _read_record_tolerant(path: Path) -> dict | None:
   """Reads a small JSON object — a contribution record, or the app's settings
   file — returning None (not raising) on a missing, oversized, or corrupt file so
   one bad record can't abort a whole refresh sweep."""
+  raw = _read_record_bytes(path)
+  return None if raw is None else _record_from_bytes(raw)
+
+
+def _read_record_bytes(path: Path) -> bytes | None:
+  """A record file's bytes, or None when missing, unreadable or oversized."""
   try:
     with path.open("rb") as handle:
       raw = handle.read(MAX_RECORD_BYTES + 1)
-    if len(raw) > MAX_RECORD_BYTES:
-      return None
+  except OSError:
+    return None
+  return None if len(raw) > MAX_RECORD_BYTES else raw
+
+
+def _record_from_bytes(raw: bytes) -> dict | None:
+  try:
     data = json.loads(raw)
-  except (OSError, UnicodeDecodeError, ValueError):
+  except (UnicodeDecodeError, ValueError):
     return None
   return data if isinstance(data, dict) else None
 

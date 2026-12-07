@@ -22,6 +22,7 @@ from app.tool_sources import (
   enrich_tool_source,
   normalize_tool_sources,
 )
+from app.viewed_images import SNAPSHOT_NAME
 
 
 # The canonical terminal subagent statuses the persisted block stores, matching
@@ -74,6 +75,7 @@ EventType = Literal[
   "tool_output",
   "tool_sources",
   "tool_end",
+  "viewed_image",
   "skill_loaded",
   "generated_file",
   "task_start",
@@ -268,7 +270,8 @@ def _persisted_block(block: dict) -> dict:
 #    fragmented one continuous reasoning pass into dozens of ~1s "Thought for 1
 #    second" blocks (even splitting mid-word). They change no block, so they must
 #    not touch thinking structure.
-#  - tool_input / tool_output / tool_sources / tool_end / skill_loaded only MUTATE
+#  - tool_input / tool_output / tool_sources / tool_end / viewed_image /
+#    skill_loaded only MUTATE
 #    an existing tool block. tool_start (which IS in this set) has already closed
 #    thinking and made a tool the trailing block before any of these arrive, so a
 #    later thinking auto-separates regardless.
@@ -549,12 +552,18 @@ def _process_question_event(event: dict, assistant_blocks: list) -> bool:
     platform_action = event.get("platform_action")
     if isinstance(platform_action, dict):
       new_block["platform_action"] = copy.deepcopy(platform_action)
+    message = card_message(event)
+    if message:
+      new_block["message"] = message
     # Answer delivery is fixed when the card is created, not by later partial
     # updates. Continuation cards have no provider future to keep alive.
     if event.get("response_mode") == "continuation":
       new_block["response_mode"] = "continuation"
       if isinstance(event.get("secure_input"), dict):
         new_block["secure_input"] = copy.deepcopy(event["secure_input"])
+      # An agent's key ask (app/key_request_cards.py): names the vault request.
+      if isinstance(event.get("key_request"), dict):
+        new_block["key_request"] = copy.deepcopy(event["key_request"])
     if question_id:
       new_block["question_id"] = question_id
     key = question_block_key(new_block)
@@ -769,7 +778,7 @@ def _process_subagent_event(event: dict, assistant_blocks: list) -> bool:
 
 _TOOL_EVENT_TYPES = frozenset({
   "tool_start", "tool_input", "tool_output", "tool_sources", "tool_end",
-  "skill_loaded", "generated_file",
+  "viewed_image", "skill_loaded", "generated_file",
 })
 
 
@@ -793,6 +802,8 @@ def _process_tool_event(event: dict, assistant_blocks: list) -> bool:
       block["tool_use_id"] = tool_use_id
     if isinstance(event.get("recall"), dict):
       block["recall"] = event["recall"]
+    if event.get("routine") is True:
+      block["routine"] = True
     if isinstance(event.get("app_activity"), dict):
       block["app_activity"] = event["app_activity"]
     if isinstance(event.get("peer_message"), dict):
@@ -852,7 +863,14 @@ def _process_tool_event(event: dict, assistant_blocks: list) -> bool:
       # arrive with an EMPTY payload when the provider omits its re-aggregated
       # copy (Codex's aggregatedOutput is optional). An empty completed payload
       # is not evidence that the output was empty — never erase what streamed.
-      if event.get("content", ""):
+      # A marked delta is the next piece of a running command's output: append
+      # it, keeping a bounded tail until the completed item replaces it with the
+      # (separately reduced and stashed) full text. Every other output replaces.
+      if event.get("output_delta") is True:
+        if event.get("content", ""):
+          combined = (blk.get("output") or "") + event["content"]
+          blk["output"] = combined[-TOOL_OUTPUT_INLINE_THRESHOLD:]
+      elif event.get("content", ""):
         blk["output"] = event.get("content", "")
       # A tool_output the sink reduced (contract rule 6) carries a bounded
       # excerpt as `content` plus the metadata below; carry it onto the block
@@ -919,6 +937,27 @@ def _process_tool_event(event: dict, assistant_blocks: list) -> bool:
         blk["viewed_image_sha256"] = digest
     return True
 
+  if event_type == "viewed_image":
+    # Codex records a view's model-bound image only after the view completes,
+    # so the runner binds the chat snapshot of it once the turn has ended.
+    # Exact id only: a snapshot must never be adopted by a different view.
+    view_id = event.get("tool_use_id")
+    blk = next((
+      candidate for candidate in reversed(assistant_blocks)
+      if view_id and candidate.get("type") == "tool"
+      and candidate.get("tool_use_id") == view_id
+    ), None)
+    name = event.get("viewed_image_media")
+    if (
+      blk is None
+      or blk.get("tool") != "ViewImage"
+      or not isinstance(name, str)
+      or not SNAPSHOT_NAME.fullmatch(name)
+    ):
+      return False
+    blk["viewed_image_media"] = name
+    return True
+
   if event_type == "skill_loaded":
     # Skill observability belongs to the tool that performed the read. Both
     # providers usually load skill files through Read/Bash rather than a
@@ -972,9 +1011,9 @@ def _process_tool_event(event: dict, assistant_blocks: list) -> bool:
     return True
 
   if event_type == "generated_file":
-    # Deliverables belong to the completed assistant turn, not to a guessed
-    # provider tool. A dedicated block keeps the transcript contract identical
-    # across providers and lets the UI render one handoff after the final text.
+    # Deliverables belong to the assistant turn, never to a guessed provider
+    # tool. A dedicated block keeps the transcript contract identical across
+    # providers and lets the UI render one handoff after the final text.
     name = event.get("name")
     if not isinstance(name, str) or not name:
       return False
@@ -986,6 +1025,15 @@ def _process_tool_event(event: dict, assistant_blocks: list) -> bool:
     }
     if isinstance(event.get("sha256"), str):
       entry["sha256"] = event["sha256"]
+    # A native picture's runner knows (not guesses) the step that produced
+    # it and its decoded size: the UI shows it beside that step in a frame
+    # sized before any byte loads.
+    source = event.get("source_tool_use_id")
+    if isinstance(source, str) and source:
+      entry["source_tool_use_id"] = source
+    width, height = event.get("width"), event.get("height")
+    if all(type(side) is int and side > 0 for side in (width, height)):
+      entry["width"], entry["height"] = width, height
     target = next((
       block for block in reversed(assistant_blocks)
       if block.get("type") == "generated_files"
@@ -1480,14 +1528,28 @@ def undo_question_scrub(
         target.pop("action_key", None)
 
 
+def card_message(block: dict) -> str:
+  """The closing message an owner card carries, shown above the card."""
+  message = block.get("message")
+  return message if isinstance(message, str) else ""
+
+
+def assistant_prose(blocks: list) -> str:
+  """The reply's prose in transcript order: text blocks and card messages."""
+  return _join_text_parts([
+    b.get("content") if b.get("type") == "text" else card_message(b)
+    for b in blocks
+    if isinstance(b, dict) and b.get("type") in ("text", "question")
+  ])
+
+
 def build_assistant_message(
   assistant_blocks: list,
 ) -> dict:
   """Converts accumulated blocks into a message dict for DB storage."""
-  all_text = _join_text_parts([
-    b["content"] for b in assistant_blocks
-    if b.get("type") == "text" and b.get("content")
-  ])
+  # `content` is what search, compaction and handoffs read, so a card's
+  # closing message counts as the reply's prose at the card's position.
+  all_text = assistant_prose(assistant_blocks)
   # Drop the internal `text_boundary` marker from the persisted blocks. It is
   # a live-stream-only signal (the frontend's forceNewTextBlock) and is never
   # a renderable block; the throttled mid-turn PersistTranscript path writes

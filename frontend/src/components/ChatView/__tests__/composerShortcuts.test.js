@@ -162,6 +162,15 @@ test('inline editor: Cmd/Ctrl+Enter always sends, even on touch', () => {
   assert.equal(isInlineEditorSubmit(enter({ ctrlKey: true }), { isTouchPrimary: false }), true)
 })
 
+test('inline editor: Enter that confirms an input method composition never sends', () => {
+  // Chrome/Firefox mark the confirming keydown as composing; Safari sends it
+  // after compositionend with only keyCode 229. React wraps the native event.
+  assert.equal(isInlineEditorSubmit(enter({ isComposing: true, keyCode: 229 }), { isTouchPrimary: false }), false)
+  assert.equal(isInlineEditorSubmit(enter({ nativeEvent: { isComposing: true } }), { isTouchPrimary: false }), false)
+  assert.equal(isInlineEditorSubmit(enter({ keyCode: 229 }), { isTouchPrimary: false }), false)
+  assert.equal(isInlineEditorSubmit(enter({ metaKey: true, keyCode: 229 }), { isTouchPrimary: true }), false)
+})
+
 test('inline editor: non-Enter keys never send', () => {
   assert.equal(isInlineEditorSubmit({ key: 'a' }, { isTouchPrimary: false }), false)
 })
@@ -281,4 +290,18 @@ test('every other paste stays ordinary', () => {
   assert.equal(linkPasteText('word', 'not an address'), null)
   assert.equal(linkPasteText('word', 'https://a.example and more'), null)
   assert.equal(linkPasteText('two\nlines', 'https://example.com'), null)
+})
+
+test('Enter in an empty box sends a held queue, and text still wins', () => {
+  assert.equal(resolveComposerEnterAction(enter(), { canSendQueue: true }), 'send-queue')
+  assert.equal(
+    resolveComposerEnterAction(enter(), { hasInput: true, canSendQueue: true }),
+    'submit',
+  )
+  assert.equal(resolveComposerEnterAction(enter(), {}), 'noop')
+  assert.equal(
+    resolveComposerEnterAction(enter(), { canSendQueue: true, isTouchPrimary: true }),
+    null,
+    'touch Enter stays a newline',
+  )
 })

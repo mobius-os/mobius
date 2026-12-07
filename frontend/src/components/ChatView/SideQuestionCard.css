@@ -106,23 +106,6 @@
   color: var(--muted);
 }
 
-.side-question__spinner {
-  width: 12px;
-  height: 12px;
-  border: 2px solid var(--border);
-  border-top-color: var(--accent);
-  border-radius: 50%;
-  animation: side-question-spin 0.8s linear infinite;
-}
-
-@keyframes side-question-spin {
-  to { transform: rotate(360deg); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .side-question__spinner { animation-duration: 2.4s; }
-}
-
 .side-question__error {
   margin: 0;
   color: var(--danger);
@@ -150,14 +133,15 @@
 .side-question__button:hover { background: var(--surface-2); }
 
 .side-question__button--primary {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--accent-fg, #fff);
+  border-color: var(--accent-fill, var(--accent));
+  background: var(--accent-fill, var(--accent));
+  color: var(--accent-fg);
 }
 
+/* Deepen rather than brighten: a lighter fill would drop the label below 4.5:1. */
 .side-question__button--primary:hover {
-  background: var(--accent);
-  filter: brightness(1.08);
+  border-color: var(--accent-fill-hover, var(--accent-hover));
+  background: var(--accent-fill-hover, var(--accent-hover));
 }
 
 .side-question__button:focus-visible,

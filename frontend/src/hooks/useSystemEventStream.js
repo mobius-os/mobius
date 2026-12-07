@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import {
   BASE, getToken, getAuthHeaders, isEphemeralAuth,
-  clearExpiredOwnerSession,
+  endExpiredOwnerSession,
 } from '../api/client.js'
 import * as setupSession from '../lib/setupSession.js'
 import {
@@ -35,6 +35,11 @@ export const SYSTEM_QUICK_WAKE_MS = 10_000
  * in-chat catch-up coherence. Handlers should be idempotent (theme
  * reload, refreshApps, version bump) so duplicates are harmless.
  *
+ * `onOpen({ signal, failedAttempts })` is the reconnect barrier: it settles
+ * durable state before buffered events apply. `failedAttempts` counts the
+ * attempts retired since the last healthy read, so the barrier can widen its
+ * own read bounds on retry rather than repeating a read that cannot finish.
+ *
  * `onSubscription(id)` receives the live connection's server subscription id
  * from its opening event, and `null` once that connection is retired. State
  * reported against the id (useVisibleAppPresence) lives exactly as long as
@@ -60,6 +65,8 @@ export default function useSystemEventStream(
     let active = null
     let retryTimer = null
     let backoffMs = 1000
+    // Attempts retired since the last healthy read; passed to onOpen.
+    let failedAttempts = 0
     let hiddenAt = document.visibilityState === 'hidden' ? Date.now() : null
 
     const visible = () => document.visibilityState !== 'hidden'
@@ -86,6 +93,7 @@ export default function useSystemEventStream(
         void connect()
       }, backoffMs)
       backoffMs = Math.min(backoffMs * 2, 30_000)
+      failedAttempts += 1
     }
 
     // The server emits bytes at least every 30s, including keepalive comments.
@@ -113,7 +121,10 @@ export default function useSystemEventStream(
         signal.addEventListener('abort', onAbort, { once: true })
       })
       try {
-        await Promise.race([onOpenRef.current?.({ signal }), aborted])
+        await Promise.race([
+          onOpenRef.current?.({ signal, failedAttempts }),
+          aborted,
+        ])
       } finally {
         signal.removeEventListener('abort', onAbort)
       }
@@ -136,6 +147,8 @@ export default function useSystemEventStream(
       active = attempt
       armDeadline(attempt)
       let reader
+      // The credential this connection rides with, so a 401 is judged against it.
+      const credential = getToken()
       try {
         const res = await fetch(`${BASE}/api/events/system`, {
           headers: getAuthHeaders(),
@@ -151,10 +164,7 @@ export default function useSystemEventStream(
           // Renewal preserves principal-partitioned accepted owner intent.
           // Never turn an expired credential into an endless reconnect loop.
           stopped = true
-          if (!setupSession.isInProgress()) {
-            await clearExpiredOwnerSession()
-            setTimeout(() => window.location.reload(), 100)
-          }
+          if (!setupSession.isInProgress()) await endExpiredOwnerSession({ credential })
           return
         }
         if (!res.ok || !res.body) throw new Error(`system stream status ${res.status}`)
@@ -172,6 +182,7 @@ export default function useSystemEventStream(
           if (!owns(attempt) || done) break
           attempt.lastReadAt = Date.now()
           backoffMs = 1000
+          failedAttempts = 0
           armDeadline(attempt)
           buffer += decoder.decode(value, { stream: true })
           let nl

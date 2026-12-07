@@ -255,21 +255,43 @@ def test_delegated_bearer_cannot_add_connector(
   assert calls == []
 
 
-def test_delegated_bearer_cannot_write_app_secret(
+def test_delegated_bearer_cannot_connect_or_disconnect_google(
+  client, owner_token, db, monkeypatch,
+):
+  from app.routes import connectors
+
+  auths, _app_id = _external_control_auth(client, owner_token, db)
+  calls = []
+
+  async def handshake(*args, **kwargs):
+    calls.append(("handshake", args, kwargs))
+    return {"name": "Gmail", "tools": [], "est_tokens": 0}
+
+  monkeypatch.setattr(connectors.core, "handshake", handshake)
+  connected = client.post(
+    "/api/google-connection",
+    headers=auths["delegated"],
+    json={"client_id": "id", "client_secret": "secret", "gmail": "read"},
+  )
+  assert connected.status_code == 403, connected.text
+  disconnected = client.delete("/api/google-connection", headers=auths["delegated"])
+  assert disconnected.status_code == 403, disconnected.text
+  assert calls == []
+  assert db.query(models.OAuthClientRegistration).count() == 0
+
+
+def test_delegated_bearer_cannot_manage_keys(
   client, owner_token, db,
 ):
-  auths, app_id = _external_control_auth(client, owner_token, db)
-  secret = client.put(
-    f"/api/apps/{app_id}/secrets/provider-key",
-    headers=auths["delegated"],
-    json={"value": "private-value"},
+  auths, _app_id = _external_control_auth(client, owner_token, db)
+  saved = client.put(
+    "/api/keys/provider-key", headers=auths["delegated"], json={"value": "private-value"},
   )
-  assert secret.status_code == 403, secret.text
-  deleted = client.delete(
-    f"/api/apps/{app_id}/secrets/provider-key",
-    headers=auths["delegated"],
-  )
+  assert saved.status_code == 403, saved.text
+  deleted = client.delete("/api/keys/provider-key", headers=auths["delegated"])
   assert deleted.status_code == 403, deleted.text
+  approved = client.post("/api/keys/requests/1-k/approve", headers=auths["delegated"], json={})
+  assert approved.status_code == 403, approved.text
 
 
 def test_delegated_bearer_cannot_create_paired_host(
@@ -296,6 +318,12 @@ def test_delegated_bearer_cannot_create_paired_host(
     headers=auths["delegated"],
   )
   assert pairing.status_code == 403, pairing.text
+  renamed = client.patch(
+    "/api/connect/hosts/h_missing",
+    headers=auths["delegated"],
+    json={"name": "Production"},
+  )
+  assert renamed.status_code == 403, renamed.text
   assert calls == []
 
 
@@ -305,8 +333,10 @@ def test_owner_top_level_agent_and_scoped_app_keep_external_controls(
   from app.routes import github, identity
 
   auths, app_id = _external_control_auth(client, owner_token, db)
+  mutations = []
 
   async def mutate(*args, **kwargs):
+    mutations.append((args, kwargs))
     return {"instance": {"id": "mob_example"}}
 
   monkeypatch.setattr(identity, "_railway_mutation", mutate)
@@ -314,11 +344,14 @@ def test_owner_top_level_agent_and_scoped_app_keep_external_controls(
   monkeypatch.setattr(github.github_auth, "clear_credentials", lambda: None)
 
   for actor in ("owner", "top_level", "app"):
+    # Deleting a deployment is never performed by Möbius, for any actor: the
+    # owner finishes it on the account website behind their own sign-in.
     railway = client.delete(
       "/api/identity/railway/deployments/mob_example",
       headers=auths[actor],
     )
-    assert railway.status_code == 202, (actor, railway.text)
+    assert railway.status_code == 409, (actor, railway.text)
+    assert railway.json()["detail"]["code"] == "confirm_on_account"
 
     disconnected = client.delete("/api/github/connect", headers=auths[actor])
     assert disconnected.status_code == 200, (actor, disconnected.text)
@@ -338,6 +371,7 @@ def test_owner_top_level_agent_and_scoped_app_keep_external_controls(
       json={"confirm_publication": True},
     )
     assert relay.status_code == 404, (actor, relay.text)
+  assert mutations == []
 
 
 def test_owner_top_level_and_scoped_app_keep_review_control_boundaries(
@@ -358,11 +392,14 @@ def test_owner_top_level_and_scoped_app_keep_review_control_boundaries(
     lambda _repo_path, *args, **_kwargs: calls.append(args) or "{}",
   )
 
+  # Pause reaches the route for all three. Switching following on where no
+  # grant exists is the owner's own confirmation, so it is covered separately
+  # (test_contribution_follow.py).
   for actor in ("owner", "top_level", "app"):
     toggled = client.post(
       f"/api/github/contributions/{app_id}/missing-record/autopilot",
       headers=auths[actor],
-      json={"enabled": True},
+      json={"enabled": False},
     )
     assert toggled.status_code == 404, (actor, toggled.text)
 
@@ -416,13 +453,6 @@ def test_owner_top_level_agent_and_scoped_app_keep_scoped_connection_controls(
       },
     )
     assert added.status_code == 201, (actor, added.text)
-
-    secret = client.put(
-      f"/api/apps/{app_id}/secrets/provider-key",
-      headers=auths[actor],
-      json={"value": f"private-{actor}"},
-    )
-    assert secret.status_code == 204, (actor, secret.text)
 
     host = client.post(
       "/api/connect/hosts",

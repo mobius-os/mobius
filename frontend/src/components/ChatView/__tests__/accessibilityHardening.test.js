@@ -44,7 +44,6 @@ test('ShareAppSheet presents hosted use and installable copies as separate lifec
 test('workspace-wide dialogs share one focus, inerting, and Escape contract', () => {
   const dialogs = [
     read('../../ui/ModelSheet.jsx'),
-    read('../ManageModelsModal.jsx'),
     read('../AgentContextInspector.jsx'),
     read('../ChatSummaryViewer.jsx'),
   ]
@@ -61,8 +60,6 @@ test('workspace-wide dialogs share one focus, inerting, and Escape contract', ()
   assert.match(imageViewer, /modal: false/)
   assert.match(imageViewer, /aria-modal="false"/)
 
-  const manageModels = dialogs[1]
-  assert.match(manageModels, /ref=\{keepEditingRef\}/)
   const updateReview = read('../../SettingsView/UpdateReviewModal.jsx')
   assert.match(updateReview, /const inFlight = applying \|\| rebuilding \|\| resolving/)
   assert.match(updateReview, /closeOnEscape: !inFlight/)
@@ -85,7 +82,8 @@ test('Chat Changes is a modeless panel whose outside press reaches its destinati
   assert.match(css, /\.chat-work__overlay\s*\{[\s\S]*?pointer-events:\s*none/)
   assert.match(css, /\.chat-work\s*\{[\s\S]*?pointer-events:\s*auto/)
   assert.match(outsideDismiss, /document\.addEventListener\('pointerdown', dismissFromOutsidePointer, true\)/)
-  assert.match(focus, /if \(modal\) \{[\s\S]*?holdInert\(element\)/)
+  assert.match(focus, /if \(modal\) return dialogSiblingElements\(container\)/)
+  assert.match(focus, /blocked\.elements\.forEach\(holdInert\)/)
   assert.match(focus, /event\.key !== 'Tab' \|\| !modal/)
   assert.doesNotMatch(changes, /elementFromPoint|dispatchEvent|\.click\(\)/,
     'outside activation must remain the browser’s real pointer sequence, not a replayed synthetic click')
@@ -129,7 +127,7 @@ test('a restored image with no media token stops spinning and exposes its failur
 
 test('QuestionCard gives the custom answer area a durable accessible name', () => {
   const source = read('../QuestionCard.jsx')
-  assert.match(source, /aria-label=\{`Custom answer for: \$\{question\}`\}/)
+  assert.match(source, /aria-label="Custom answer for:"\n\s*aria-labelledby=\{`\$\{id\} \$\{questionTextId\}`\}/)
   assert.match(source, /placeholder=\{answered \? 'No custom answer' : \(placeholder \|\| 'Or type your own answer…'\)\}/)
 })
 
@@ -144,7 +142,6 @@ test('message references are an accessible lazy disclosure with safe links', () 
   const source = read('../MessageSources.jsx')
   const sourceRead = read('../hooks/useMessageSources.js')
   const sourcePaths = read('../messageSources.js')
-  const reply = read('../AssistantReply.jsx')
   const css = read('../ChatView.css')
   const favicon = read('../SourceFavicon.jsx')
 
@@ -160,10 +157,8 @@ test('message references are an accessible lazy disclosure with safe links', () 
     'the metadata read must not begin before expansion')
   assert.match(source,
     /<ul className="chat__sources-list" aria-label="References for this answer">/)
-  assert.match(reply, /!isStreaming && <MessageSources/,
-    'the collapsed reference row should appear only after the whole reply settles')
-  assert.match(reply, /refs=\{sourceRows\.flatMap/,
-    'the reply must pass original indices from every source row, including folded rows')
+  // Where a reply's References appear (after it settles, once per stretch,
+  // with every source row) is rendered behaviour: replyFooter.test.js.
   assert.match(source,
     /<li key=\{source\.url\} className="chat__source-item chat__source-item--web">/)
   assert.doesNotMatch(source, /source\.snippet|chat__source-snippet|chat__source-rank/,
@@ -207,8 +202,8 @@ test('the Memory search is a collapsed disclosure with linked result summaries',
     /chat__memory-note"[\s\S]{0,240}target="_blank"/,
     'a Memory note opens in the workspace, not a new browser tab',
   )
-  assert.match(source, /onClick=\{event => openInternal\(/)
-  assert.match(source, /event\.metaKey \|\| event\.ctrlKey \|\| event\.shiftKey \|\| event\.altKey/)
+  // A modified click keeps the browser default: pinned in internalLink.test.js.
+  assert.match(source, /onClick=\{event => openInternalLink\(/)
   assert.match(source, /Nothing relevant is recorded yet\./)
   assert.match(css, /@media\s*\(pointer:\s*coarse\)\s*\{[^}]*\.chat__memory-note,\s*\.chat__app-activity-resource\s*\{\s*min-height:\s*44px/s)
   assert.match(css, /\.chat__memory-note:focus-visible,\s*\.chat__app-activity-resource:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\)/s)
@@ -218,6 +213,15 @@ test('incidental message focus has no box while search and controls retain keybo
   const css = read('../ChatView.css')
   assert.match(css, /\.chat__msg:focus\s*\{\s*outline:\s*none;\s*\}/)
   for (const selector of ['.chat__msg--search-reveal', '.chat__msg-copy', '.chat__tool-header']) {
+    const rule = css.slice(css.indexOf(`${selector}:focus-visible`)).split('}')[0]
+    assert.match(rule, /outline:\s*2px solid var\(--accent\)/)
+  }
+})
+
+test('a revealed question card has no focus box while its controls retain keyboard indicators', () => {
+  const css = read('../QuestionCard.css')
+  assert.match(css, /\.qcard:focus\s*\{\s*outline:\s*none;\s*\}/)
+  for (const selector of ['.qcard__opt', '.qcard__attach', '.qcard__submit']) {
     const rule = css.slice(css.indexOf(`${selector}:focus-visible`)).split('}')[0]
     assert.match(rule, /outline:\s*2px solid var\(--accent\)/)
   }

@@ -14,6 +14,10 @@ on:
         description: Prove per-message transcripts survive a real Host worker round trip to the previous release (disposable hosted runner)
         type: boolean
         default: false
+      mixed_upgrade_proof:
+        description: Prove Settings refuses a pinned image plus helper upgrade and the operator path cuts it over (disposable hosted runner)
+        type: boolean
+        default: false
   pull_request:
     # True PR stacks target the upstream branch directly beneath them. Run the
     # same suite for every layer so the chain is reviewable in parallel; main's
@@ -57,6 +61,35 @@ jobs:
           # No image build, publication, live-host credentials, or remote Docker.
           sudo git config --global --add safe.directory '*'
           sudo env MOBIUS_RELEASE_REPLAY=1 scripts/test-host-helper.sh "$PREVIOUS" "$TARGET"
+
+  mixed-upgrade-proof:
+    # Installs root-owned units, builds an image and replaces containers:
+    # never on PR/merge events or a self-hosted runner, never with live-host
+    # credentials.
+    if: github.event_name == 'workflow_dispatch' && inputs.mixed_upgrade_proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Make room for the target image build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Settings refuses an image plus helper span; the operator path cuts it over
+        env:
+          PREVIOUS: f6e61ae4240c10daf7ece40a74bb14eca4d43f87
+          TARGET: 6bac85f6834ad0507eae8dc12b2dcbdbcbe65193
+        run: |
+          # The proof requires an exact root-owned checkout, never broad Git trust.
+          sudo cp -a "$GITHUB_WORKSPACE" /root/mixed-upgrade-proof
+          sudo chown -R root:root /root/mixed-upgrade-proof
+          sudo chmod -R go-w /root/mixed-upgrade-proof
+          sudo /root/mixed-upgrade-proof/scripts/test-mixed-host-upgrade.sh "$PREVIOUS" "$TARGET"
 
   transcript-host-proof:
     # Installs root-owned units and replaces containers: never on PR/merge
@@ -380,14 +413,27 @@ jobs:
         with:
           node-version: 24
           cache: 'npm'
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
       - name: Install frontend deps
         # Required because themeService.test.js transitively imports
         # @tanstack/react-query (via hooks/queries.js). Without
         # node_modules the loader can't resolve the bare specifier
         # and the whole test suite fails on ERR_MODULE_NOT_FOUND.
+        # Install scripts stay off: no dependency needs one on Linux, and a
+        # hijacked release would otherwise run code here on install.
         working-directory: frontend
-        run: npm ci
+        run: npm ci --ignore-scripts
+      - name: Install root test deps
+        # The root lockfile provides Playwright for the browser harness unit
+        # tests and the mounted Shell test. Browsers come from the next step,
+        # so no package needs its install script.
+        run: npm ci --ignore-scripts
+      - name: Install Playwright browsers
+        # Shell/__tests__/chatOpenRequests.test.js drives the real app in
+        # Chromium and fails in CI without it; same install as the e2e job.
+        run: npx playwright install --with-deps chromium
       - name: Audit frontend runtime dependencies
         working-directory: frontend
         run: |
@@ -421,13 +467,12 @@ jobs:
         run: |
           npm run lint
           npm run test:coverage
+      - name: Test the pre-push gate on a read-only dependency loan
+        run: scripts/test-prepush-dependency-loan.sh
       - name: Run static app packager tests
         run: npm run test:packager
-      - name: Install browser harness deps
-        # The harness imports Playwright helpers even though it does not launch
-        # a browser. Install the root lockfile instead of relying on the
-        # unrelated frontend dependency tree to provide that package.
-        run: npm ci --ignore-scripts
+      - name: Run dependency safety check tests
+        run: node --test 'scripts/dependency-safety/*.test.mjs'
       - name: Run browser harness unit tests
         run: npm run test:e2e-harness
 
@@ -464,10 +509,11 @@ jobs:
     # own updater. A change it refuses (as the previous updater refused Python
     # package changes, #1469) strands every instance, and tests of the new
     # code alone cannot see it. Install each candidate from the release owners
-    # run, through the same HTTP calls Settings makes. The host helper is stood
-    # in for (its own code is not exercised here) and the Settings UI is not
-    # driven. Pull requests that cannot affect this path finish at once, so
-    # the job can be required.
+    # run, through the same HTTP calls Settings makes, then press Restart now
+    # and require the boot to rerun inside the same container. The host helper
+    # is stood in for (its own code is not exercised here) and the Settings UI
+    # is not driven. Pull requests that cannot affect this path finish at once,
+    # so the job can be required.
     timeout-minutes: 40
     needs: privacy
     permissions:
@@ -672,10 +718,21 @@ jobs:
         with:
           node-version: 24
           cache: 'npm'
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
 
       - name: Install test deps
-        run: npm ci
+        # Browsers come from the next step, so no package needs its install script.
+        run: npm ci --ignore-scripts
+
+      - name: Install frontend deps for component specs
+        # Some specs mount real components through Vite from frontend/node_modules.
+        # Playwright loads every spec in every shard, so one unresolved import
+        # fails the whole suite before any test runs. The test container seeds
+        # from `git archive HEAD`, so this host-only tree never reaches it.
+        working-directory: frontend
+        run: npm ci --ignore-scripts
 
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
@@ -753,8 +810,10 @@ jobs:
           fi
           echo "e2e passed"
 
-      - name: Upload Playwright test-results (on failure)
-        if: failure()
+      - name: Upload Playwright test-results (on failure or a kept first-attempt trace)
+        # A spec that fails its first attempt and passes its retry leaves the
+        # run green, so also upload whenever a first-failure trace was kept.
+        if: always() && (failure() || hashFiles('test-results/**/trace*.zip') != '')
         uses: actions/upload-artifact@v7
         with:
           name: playwright-test-results-${{ matrix.shard }}

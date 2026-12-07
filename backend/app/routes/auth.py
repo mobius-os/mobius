@@ -4,11 +4,15 @@ Owner-authorized credential minting and provider-link mutations reject delegated
 execution bearers; otherwise a child could exchange inherited tool access for a
 new unrestricted owner or app credential and bypass its delegation boundary. The
 app-frame token is the one exception: it is narrower than the bearer presented
-and carries the same delegation lineage, so it stays a delegated credential.
+and carries the same delegation lineage, so it stays a delegated credential. A
+top-level agent's app token carries the agent's chat (``via_agent_chat``): it still
+works wherever an app token does, but a route that wants the owner's own tap
+refuses it, so an agent cannot turn its bearer into a clean app credential there.
 """
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -25,13 +29,12 @@ from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from slowapi import Limiter
-from slowapi.util import get_remote_address
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import auth, models, runtime_identity, schemas
+from app import app_consent, auth, models, runtime_identity, schemas, setup_code
 from app.broadcast import get_system_broadcast
-from app.config import get_settings
+from app.config import _validated_origin, get_settings
 from app.database import get_db
 from app.deps import (
   Principal,
@@ -40,20 +43,24 @@ from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
   get_current_owner_or_app,
   get_owner_app_or_chat_embed_for_models,
-  get_owner_or_delegated_owner_for_app_token, reject_cross_site,
+  acts_for_guest, get_owner_or_delegated_owner_for_app_token, reject_cross_site,
+  require_account_owner_control,
   require_chat_embed_operation,
   require_installation_owner_control,
 )
+from app.net_utils import rate_limit_client
 from app.timeutil import now_naive_utc
 from app.routes.shell_install_pass import router as shell_install_pass_router
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 router.include_router(shell_install_pass_router)
-_limiter = Limiter(key_func=get_remote_address)
+_limiter = Limiter(key_func=rate_limit_client)
 log = logging.getLogger("moebius.auth")
 
-# Global login attempt tracking keyed by username. IP-level defense
-# remains handled separately by slowapi rate limits.
+# Login attempt tracking keyed by username and visitor (``_login_key``), so
+# one visitor's failures lock out only that visitor: keyed by username alone,
+# any stranger who knew the owner's username could keep the owner locked out.
+# Per-visitor request rates are limited separately by slowapi.
 #
 # Both dicts are bounded at _LOGIN_TRACK_CAP entries: a real instance
 # never sees more than a handful of distinct usernames, so a much lower
@@ -76,10 +83,14 @@ def _ensure_login_tracking_maps() -> None:
     _login_cooldown_until = {}
 
 
-def _check_login_cooldown(username: str):
+def _login_key(username: str, request: Request) -> str:
+  return f"{username}\x00{rate_limit_client(request)}"
+
+
+def _check_login_cooldown(key: str):
   """Raises 429 if in a cooldown period from too many failed logins."""
   _ensure_login_tracking_maps()
-  until = _login_cooldown_until.get(username)
+  until = _login_cooldown_until.get(key)
   if until and datetime.now(UTC) < until:
     remaining = int((until - datetime.now(UTC)).total_seconds())
     raise HTTPException(
@@ -87,7 +98,7 @@ def _check_login_cooldown(username: str):
       detail=f"Too many failed attempts. Try again in {remaining}s.",
     )
   if until:
-    _login_cooldown_until.pop(username, None)
+    _login_cooldown_until.pop(key, None)
 
 
 def _evict_oldest_if_over_cap(d: dict) -> None:
@@ -101,28 +112,28 @@ def _evict_oldest_if_over_cap(d: dict) -> None:
     d.pop(next(iter(d)), None)
 
 
-def _record_login_failure(username: str):
+def _record_login_failure(key: str):
   """Increments failure count and sets cooldown if threshold reached."""
   _ensure_login_tracking_maps()
-  failures = _login_failures.get(username, 0) + 1
-  _login_failures[username] = failures
+  failures = _login_failures.get(key, 0) + 1
+  _login_failures[key] = failures
   _evict_oldest_if_over_cap(_login_failures)
   if failures >= 30:
-    _login_cooldown_until[username] = datetime.now(UTC) + timedelta(minutes=15)
+    _login_cooldown_until[key] = datetime.now(UTC) + timedelta(minutes=15)
     _evict_oldest_if_over_cap(_login_cooldown_until)
   elif failures >= 20:
-    _login_cooldown_until[username] = datetime.now(UTC) + timedelta(minutes=5)
+    _login_cooldown_until[key] = datetime.now(UTC) + timedelta(minutes=5)
     _evict_oldest_if_over_cap(_login_cooldown_until)
   elif failures >= 10:
-    _login_cooldown_until[username] = datetime.now(UTC) + timedelta(minutes=1)
+    _login_cooldown_until[key] = datetime.now(UTC) + timedelta(minutes=1)
     _evict_oldest_if_over_cap(_login_cooldown_until)
 
 
-def _reset_login_failures(username: str):
+def _reset_login_failures(key: str):
   """Resets the failure counter on successful login."""
   _ensure_login_tracking_maps()
-  _login_failures.pop(username, None)
-  _login_cooldown_until.pop(username, None)
+  _login_failures.pop(key, None)
+  _login_cooldown_until.pop(key, None)
 
 
 def _extract_provider_code_and_state(raw_code: str) -> tuple[str, str | None]:
@@ -161,6 +172,9 @@ def setup_status(db: Session = Depends(get_db)):
   """
   settings = get_settings()
   owner = _ensure_managed_owner(db, settings)
+  if owner is None and not settings.mobius_sso_enabled:
+    # Make sure a code exists (and is in the log) while the setup page is open.
+    setup_code.current()
   return schemas.SetupStatus(
     configured=owner is not None,
     auth_mode=(
@@ -265,11 +279,12 @@ def _ensure_managed_owner(db: Session, settings=None):
   return owner
 
 
-# Self-hosted ownership contract: without managed SSO, possession of the
-# instance URL is the security boundary for the short first-setup window. A
-# Railway-managed instance never reaches this path: injected SSO configuration
-# closes local setup and the root broker's one-use enrollment receipt binds the
-# managed owner.
+# Self-hosted ownership contract: without managed SSO, the first owner must
+# present the one-time setup code from the server log (setup_code.py), so
+# reaching the URL first is not enough to claim the instance. A Railway-managed
+# instance never reaches this path: injected SSO configuration closes local
+# setup and the root broker's one-use enrollment receipt binds the managed
+# owner.
 @router.post("/setup", response_model=schemas.TokenResponse,
              dependencies=[Depends(reject_cross_site)])
 @_limiter.limit("3/minute")
@@ -285,6 +300,14 @@ def setup(
     )
   if db.query(models.Owner).first():
     raise HTTPException(status_code=400, detail="Already configured.")
+  if not setup_code.matches(body.setup_code):
+    raise HTTPException(
+      status_code=403,
+      detail=(
+        "Enter the setup code from the server log. It is also saved in "
+        "the setup-code file in the data folder."
+      ),
+    )
   owner = models.Owner(
     username=body.username,
     hashed_password=auth.hash_password(body.password),
@@ -305,6 +328,7 @@ def setup(
   except IntegrityError:
     db.rollback()
     raise HTTPException(status_code=400, detail="Already configured.")
+  setup_code.retire()
   db.refresh(owner)
   try:
     auth.write_service_token(owner.username, owner.token_epoch)
@@ -472,7 +496,8 @@ def login(
       status_code=403,
       detail="Local password login is disabled; sign in with mobius.you.",
     )
-  _check_login_cooldown(form.username)
+  login_key = _login_key(form.username, request)
+  _check_login_cooldown(login_key)
   owner = (
     db.query(models.Owner)
     .filter(models.Owner.username == form.username)
@@ -485,7 +510,7 @@ def login(
     form.password, owner.hashed_password if owner else _DUMMY_PASSWORD_HASH
   )
   if not owner or not password_ok:
-    _record_login_failure(form.username)
+    _record_login_failure(login_key)
     raise HTTPException(
       status_code=401,
       detail="Incorrect username or password.",
@@ -504,7 +529,7 @@ def login(
     except SQLAlchemyError as exc:
       db.rollback()
       log.warning("Could not upgrade legacy owner password hash: %s", exc)
-  _reset_login_failures(form.username)
+  _reset_login_failures(login_key)
   # TOCTOU guard: re-check the mode immediately before minting. A host-side flip
   # to mobius after the gate but before the credential verified must not still
   # issue a local session.
@@ -546,20 +571,28 @@ def create_app_token_endpoint(
   )
   if not app:
     raise HTTPException(status_code=404, detail="App not found.")
+  # A Store-installed app is dormant until the owner accepts what it asks for
+  # (app_consent.py). The shell answers this with its first-open popup.
+  if app_consent.dormant(app):
+    raise HTTPException(status_code=409, detail={
+      "code": "consent_required",
+      "message": "This app requires your approval before it opens.",
+    })
   owner = principal.owner
-  # Preserve the delegation lineage on the down-scoped token. create_agent_token
-  # keeps agent_chat == delegation_chat, so principal.chat_id is the child chat
-  # a delegated bearer must carry; a plain owner has neither claim.
+  # Restrictive lineage is separate from chat/run execution identity. Preserve
+  # the signed provenance, never reconstruct it from the current caller chat.
   delegation_id = principal.delegation_id
-  delegation_chat = principal.chat_id if delegation_id is not None else None
+  delegation_chat = principal.delegation_chat
   token = auth.create_app_token(
     body.app_id,
     owner.username,
     owner.token_epoch,
     app_nonce=app.token_nonce,
+    consent=app_consent.session_id(app),
     delegation_id=delegation_id,
     delegation_chat=delegation_chat,
     browser=principal.browser,
+    via_agent_chat=principal.chat_id,
   )
   return {"token": token}
 
@@ -568,6 +601,7 @@ def create_app_token_endpoint(
 def create_app_job_token_endpoint(
   body: schemas.AppTokenRequest,
   owner: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ):
   """Mint a narrower-lifetime app token for one supervised job run."""
@@ -580,14 +614,21 @@ def create_app_job_token_endpoint(
   )
   if not app:
     raise HTTPException(status_code=404, detail="App not found.")
+  # Nothing of a Store app runs before the owner accepts what it asks for.
+  if app_consent.dormant(app):
+    raise HTTPException(status_code=409, detail={
+      "code": "consent_required",
+      "message": "This app has not been accepted yet.",
+    })
   return {
     "token": auth.create_app_token(
       body.app_id,
       owner.username,
       owner.token_epoch,
       app_nonce=app.token_nonce,
+      consent=app_consent.session_id(app),
       expires_delta=timedelta(hours=2),
-      job_secrets=(app.capability_contract or {}).get("data", {}).get("job_secret_read", []),
+      via_agent_chat=principal.chat_id,
     )
   }
 
@@ -610,18 +651,23 @@ class ModelConnectionPatch(BaseModel):
   enabled: bool
 
 
-def _app_model_connection(provider_id: str, principal: Principal):
-  """The reviewed app connection this caller may switch, never a CLI provider."""
+def _app_model_connection(provider_id: str, principal: Principal, db: Session):
+  """The switchable model connection this caller may use, never a CLI provider.
+
+  The Möbius subscription is platform-owned: the owner switches it in
+  Settings, and an app with the reviewed identity-management grant (installed
+  Möbius · You copies) may too. An app connection belongs to its declaring app.
+  """
+  from app.deps import get_owner_or_app_with_identity_manage
   from app.providers import AppModelProvider, MobiusProvider, PROVIDERS, sync_app_model_providers
   sync_app_model_providers(get_settings().data_dir)
   provider = PROVIDERS.get(provider_id)
-  if isinstance(provider, MobiusProvider) and provider.declaration:
-    app_id = provider.app_id
-  elif isinstance(provider, AppModelProvider):
-    app_id = provider.app_id
-  else:
+  if isinstance(provider, MobiusProvider):
+    get_owner_or_app_with_identity_manage(principal, db)
+    return provider
+  if not isinstance(provider, AppModelProvider):
     raise HTTPException(404, "This app model connection is not installed.")
-  if principal.app_id is not None and principal.app_id != app_id:
+  if principal.app_id is not None and principal.app_id != provider.app_id:
     raise HTTPException(403, "Only the declaring app can change this model connection.")
   return provider
 
@@ -630,9 +676,10 @@ def _app_model_connection(provider_id: str, principal: Principal):
 def model_connection_enabled(
   provider_id: str,
   principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
 ):
   from app.providers import provider_enabled
-  _app_model_connection(provider_id, principal)
+  _app_model_connection(provider_id, principal, db)
   return {"enabled": provider_enabled(get_settings().data_dir, provider_id)}
 
 
@@ -641,10 +688,11 @@ def set_model_connection_enabled(
   provider_id: str,
   body: ModelConnectionPatch,
   principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
 ):
   from app.providers import update_agent_settings
   require_installation_owner_control(principal)
-  _app_model_connection(provider_id, principal)
+  _app_model_connection(provider_id, principal, db)
   data_dir = get_settings().data_dir
   if not update_agent_settings(data_dir, lambda current: {
     **current,
@@ -683,7 +731,7 @@ _PKCE_TIMEOUT = 300  # 5 minutes
 _active_pkce: dict | None = None
 # Serialize login/exchange/disconnect so an older sign-in cannot finish after
 # the owner's disconnect and silently restore the connection.
-_provider_login_locks = {"claude": asyncio.Lock(), "codex": asyncio.Lock()}
+_provider_login_locks = {"claude": asyncio.Lock(), "codex": asyncio.Lock(), "gemini": asyncio.Lock()}
 
 
 async def _provider_signin_changed(provider_id: str) -> None:
@@ -720,30 +768,12 @@ def _generate_pkce() -> tuple[str, str]:
 
 
 def _write_credentials(token_data: dict) -> None:
-  """Transforms the token endpoint response into CLI credential format."""
-  for field in ("access_token", "refresh_token", "expires_in"):
-    if field not in token_data:
-      raise ValueError(f"Token response missing '{field}'")
+  """Stores a new Claude sign-in from the token endpoint response
+  (providers.write_claude_sign_in), creating the CLI home if needed."""
+  from app.providers import write_claude_sign_in
 
   _, cli_home = _cli_env()
-
-  # Extract email from the account object if present.
-  account = token_data.get("account") or {}
-  email = account.get("email_address", "")
-
-  creds = {
-    "claudeAiOauth": {
-      "accessToken": token_data["access_token"],
-      "refreshToken": token_data["refresh_token"],
-      "expiresAt": int(time.time() * 1000) + token_data["expires_in"] * 1000,
-      "scopes": token_data.get("scope", "").split(),
-      "email": email,
-    }
-  }
-  path = os.path.join(cli_home, ".credentials.json")
-  fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-  with os.fdopen(fd, "w") as f:
-    json.dump(creds, f)
+  email = write_claude_sign_in(Path(cli_home) / ".credentials.json", token_data)
   log.info("Credentials written for %s", email or "(unknown)")
 
 
@@ -870,16 +900,23 @@ async def providers_status(
   model pickers can disable disconnected providers instead of guessing.
 
   Availability is safe to share across the app/embed boundary; the owner's
-  Möbius trial balance is not. `trial` is therefore attached only for a true
-  owner caller, so an app or chat-embed principal sees the same availability
-  fields without the owner's credit units and grant expiries.
+  Möbius trial balance and Claude sign-in expiry are not. `trial` (mobius)
+  and `login_expires_at` (claude: ISO 8601 UTC, or null when unknown or the
+  read failed) are therefore attached only for a true owner caller, so an app,
+  chat-embed principal, or shared-browser guest (or work it started) sees the
+  same availability fields without them.
+  `login_expires_at` is an upper bound: the CLI treats the stored end as a
+  window, so the sign-in can end up to three days before it.
   """
   require_chat_embed_operation(principal, "models:read")
-  is_owner_caller = principal.app_id is None and principal.scope == "owner"
+  is_owner_caller = (
+    principal.app_id is None and principal.scope == "owner"
+    and not acts_for_guest(principal)
+  )
   from app.providers import PROVIDERS, provider_selectable
   data_dir = get_settings().data_dir
-  from app.providers import sync_app_model_providers
-  sync_app_model_providers(data_dir)
+  from app.providers import refresh_app_model_providers
+  await refresh_app_model_providers(data_dir)
   out = {}
   for pid, provider in PROVIDERS.items():
     enabled = provider_selectable(data_dir, pid)
@@ -899,6 +936,11 @@ async def providers_status(
         out[pid]["trial"] = await run_in_threadpool(provider.trial_status)
       except Exception:
         out[pid]["trial"] = None
+    if pid == "claude" and error is None and is_owner_caller:
+      from app.providers import claude_login_expires_at
+      out[pid]["login_expires_at"] = await run_in_threadpool(
+        claude_login_expires_at, data_dir,
+      )
   return out
 
 
@@ -1051,7 +1093,10 @@ async def _consume_mobius_pending(state: str) -> dict:
 
 
 @router.post(
-  "/provider/mobius/login", dependencies=[Depends(reject_cross_site)],
+  "/provider/mobius/login",
+  # Linking the owner's Möbius account is theirs alone, whatever workspace
+  # access a guest holds.
+  dependencies=[Depends(reject_cross_site), Depends(require_account_owner_control)],
 )
 @_limiter.limit("3/minute")
 async def mobius_login_start(
@@ -1086,7 +1131,10 @@ async def mobius_login_callback(
   # two apart before the state is consumed.
   bound = request.cookies.get("mobius_login_state", "")
   is_login = bool(
-    bound and state and secrets.compare_digest(bound, state)
+    # Bytes, not str: compare_digest raises on non-ASCII text, and both values
+    # arrive from the browser.
+    bound and state
+    and hmac.compare_digest(bound.encode("utf-8"), state.encode("utf-8"))
   )
   complete = (
     _complete_mobius_web_login
@@ -1112,14 +1160,40 @@ async def mobius_login_callback(
 
 # -- mobius.you OAuth completion and owner login (either/or with local) -----
 #
-# When the singleton owner is in ``auth_mode == "mobius"``, the login screen
-# offers one "Sign in with mobius.you" button that navigates to
-# ``/mobius/login/start``. Trust comes entirely from the TLS + PKCE receipt the
-# callback fetches itself from mobius.you ``/identity/token`` (mirroring the
-# account-link callback above): the app holds no SaaS secret and verifies no
-# signature. This is login only — the owner row and its bound ``sso_subject``
-# already exist; the setup-status reconciliation created them from the root
-# broker's verified first-boot identity.
+# When the singleton owner is in ``auth_mode == "mobius"``, the shell sends a
+# signed-out visitor straight to ``/mobius/login/start`` (after an explicit
+# sign-out, or when that redirect just happened, the login screen offers one
+# "Sign in with mobius.you" button to the same address). Trust comes entirely
+# from the TLS + PKCE receipt the callback fetches itself from mobius.you
+# ``/identity/token`` (mirroring the account-link callback above): the app holds
+# no SaaS secret and verifies no signature. This is login only — the owner row
+# and its bound ``sso_subject`` already exist; the setup-status reconciliation
+# created them from the root broker's verified first-boot identity.
+
+
+def _mobius_pinned_issuer() -> str:
+  """Return the only issuer that may receive a verifier or mint a receipt.
+
+  The environment cannot move this off the canonical issuer, with one
+  exception: an instance deployed by a launcher may be pointed at that same
+  launcher, whose validated origin already receives its managed credential.
+  """
+  settings = get_settings()
+  configured = os.environ.get("MOBIUS_IDENTITY_ISSUER", "").strip()
+  if settings.mobius_sso_enabled and secrets.compare_digest(configured.rstrip("/"), settings.mobius_sso_issuer):
+    return settings.mobius_sso_issuer
+  if configured:
+    try:
+      configured = _validated_origin(configured, "MOBIUS_IDENTITY_ISSUER")
+    except ValueError:
+      return _MOBIUS_IDENTITY_ISSUER
+  if (
+    settings.mobius_sso_enabled
+    and configured
+    and secrets.compare_digest(configured, settings.mobius_sso_issuer)
+  ):
+    return settings.mobius_sso_issuer
+  return _MOBIUS_IDENTITY_ISSUER
 
 
 def _mobius_authorization_issuer() -> str:
@@ -1223,7 +1297,7 @@ def _validate_mobius_receipt_claims(receipt: str, pending: dict) -> dict:
       and isinstance(pending["instance_id"], str)
       and secrets.compare_digest(instance_id, pending["instance_id"])
       and isinstance(claims["iss"], str)
-      and secrets.compare_digest(claims["iss"], _MOBIUS_IDENTITY_ISSUER)
+      and secrets.compare_digest(claims["iss"], _mobius_pinned_issuer())
       and claims["aud"] == _MOBIUS_RECEIPT_AUDIENCE
       and float(claims["exp"]) > time.time()
     )
@@ -1240,11 +1314,11 @@ async def _exchange_mobius_receipt(
   """Exchange a one-use code at the pinned issuer and validate its receipt."""
   if not code:
     raise ValueError("authorization code is missing")
-  # The verifier is sent only to the canonical issuer, so an environment
+  # The verifier is sent only to the pinned issuer, so an environment
   # mistake cannot redirect this bearer-equivalent secret to another origin.
   async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
     exchange = await client.post(
-      _MOBIUS_IDENTITY_ISSUER + "/identity/token",
+      _mobius_pinned_issuer() + "/identity/token",
       json={
         "instance_id": pending["instance_id"],
         "code": code,
@@ -1328,14 +1402,21 @@ async def mobius_web_login_start(
     raise HTTPException(
       status_code=404, detail="mobius.you sign-in is not enabled."
     )
-  identity = await _mobius_broker_request("GET", "/identity")
-  # mobius.you only accepts the account-link callback path as the
-  # redirect_uri (_valid_identity_redirect hardcodes it), so the login
-  # rides the shared /provider/mobius/callback and is told apart there by
-  # the browser-binding cookie.
-  url, state = await _begin_mobius_pkce(
-    identity, owner.username, select_account=select_account,
-  )
+  # The shell navigates here automatically for a signed-out visitor, so a
+  # broker or launcher failure must land on the retryable error screen rather
+  # than a bare JSON page with no way back.
+  try:
+    identity = await _mobius_broker_request("GET", "/identity")
+    # mobius.you only accepts the account-link callback path as the
+    # redirect_uri (_valid_identity_redirect hardcodes it), so the login
+    # rides the shared /provider/mobius/callback and is told apart there by
+    # the browser-binding cookie.
+    url, state = await _begin_mobius_pkce(
+      identity, owner.username, select_account=select_account,
+    )
+  except Exception:
+    log.warning("mobius login start failed", exc_info=True)
+    return _mobius_login_error_redirect()
   response = RedirectResponse(url=url, status_code=303)
   # One-use browser binding: the callback requires this cookie to equal the
   # echoed state, so a callback link opened in a different browser cannot
@@ -1508,7 +1589,11 @@ def consume_mobius_web_login_session(
     owner is None
     or owner.auth_mode != "mobius"
     or owner.token_epoch != grant.owner_epoch
-    or not secrets.compare_digest(owner.username, str(payload.get("sub") or ""))
+    # Bytes, not str: compare_digest raises on a non-ASCII username.
+    or not hmac.compare_digest(
+      owner.username.encode("utf-8"),
+      str(payload.get("sub") or "").encode("utf-8"),
+    )
   ):
     raise HTTPException(status_code=401, detail="mobius.you sign-in expired.")
   # The conditional UPDATE is the one-use boundary. Two workers may both read
@@ -1659,7 +1744,7 @@ async def provider_disconnect(
     if provider_id == "claude":
       global _active_pkce
       _active_pkce = None
-    else:
+    elif provider_id == "codex":
       proc = _codex_login_procs.get("active")
       if proc and proc.returncode is None:
         proc.kill()

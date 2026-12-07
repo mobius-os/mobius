@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from app import models
 from app.agent_lifecycle import stable_activation_id
+from app.codex_rollouts import rollout_paths
 from app.config import get_settings
 from app.continuations import SIDE_QUESTION_MESSAGE_KIND
 from app.tool_summaries import summarize_tool_input
@@ -50,7 +51,7 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 def read_helper_conversation(
   db: Session, chat_id: str, task_id: str,
 ) -> dict | None:
-  """``{"provider", "blocks", "truncated"}`` for a helper this chat spawned.
+  """``{"provider", "status", "blocks", "truncated"}`` for a helper this chat spawned.
 
   ``None`` when the chat never recorded ``task_id`` or the provider's record
   of the conversation is gone.
@@ -64,12 +65,22 @@ def read_helper_conversation(
   helper = _recorded_helper(db, chat_id, task_id)
   if helper is None:
     return None
-  if helper.provider == "claude":
+  # The event names the engine; the run that owns it names the provider, whose
+  # engine home holds the transcript (an app provider runs either engine).
+  from app.providers import PROVIDERS, provider_runtime_kind
+  kind = provider_runtime_kind(helper.provider)
+  run = db.get(models.ChatRun, helper.chat_run_id) if helper.chat_run_id else None
+  provider = PROVIDERS.get((run.provider if run is not None else None) or helper.provider)
+  home = (
+    provider.engine_home(get_settings().data_dir)
+    if provider is not None and provider_runtime_kind(provider) == kind else None
+  )
+  if kind == "claude_sdk" and home is not None:
     path = _claude_sidechain_path(
-      helper.provider_session_id, helper.provider_agent_id,
+      helper.provider_session_id, helper.provider_agent_id, home,
     )
-  elif helper.provider == "codex":
-    path = _codex_rollout_path(helper.provider_agent_id)
+  elif kind == "codex_sdk" and home is not None:
+    path = _codex_rollout_path(helper.provider_agent_id, home)
   else:
     path = None
   if path is None:
@@ -78,13 +89,14 @@ def read_helper_conversation(
     records, skipped = _tail_records(path)
   except OSError:
     return None
-  if helper.provider == "claude":
+  if kind == "claude_sdk":
     blocks = _claude_blocks(records)
   else:
     blocks = _codex_blocks(records, from_start=not skipped)
   dropped = len(blocks) > MAX_BLOCKS
   return {
     "provider": helper.provider,
+    "status": _recorded_status(db, helper),
     "blocks": blocks[-MAX_BLOCKS:],
     "truncated": skipped or dropped,
   }
@@ -99,6 +111,7 @@ def _delegation_conversation(db: Session, delegation: models.Delegation) -> dict
   its conversation. A running turn's live steps are included.
   """
   from app.chat_transcript import materialized_messages
+  from app.delegations import derived_status
 
   child = db.query(models.Chat).filter(
     models.Chat.id == delegation.child_chat_id,
@@ -129,8 +142,11 @@ def _delegation_conversation(db: Session, delegation: models.Delegation) -> dict
         blocks.append(block)
       elif block.get("type") == "text" and str(block.get("content") or "").strip():
         blocks.append({"role": "assistant", "content": block["content"]})
+  # Failed attempts can require review based on a saved result marker. Use
+  # the result-aware projection, but never expose that result as conversation.
   return {
     "provider": delegation.provider,
+    "status": derived_status(db, delegation)[0],
     "child_chat_id": delegation.child_chat_id,
     "blocks": blocks[-MAX_BLOCKS:],
     "truncated": len(blocks) > MAX_BLOCKS,
@@ -179,35 +195,44 @@ def _recorded_helper(
   )
 
 
+# A provider helper's lifecycle states, as the delegation statuses rows show.
+_LIFECYCLE_STATUSES = {
+  "running": "running", "done": "completed", "failed": "failed", "stopped": "stopped",
+}
+
+
+def _recorded_status(db: Session, helper: models.AgentLifecycleEvent) -> str | None:
+  """The status of this helper activation's newest recorded lifecycle fact."""
+  events = models.AgentLifecycleEvent
+  state = db.query(events.state).filter(
+    events.chat_id == helper.chat_id, events.source == "runner",
+    events.activation_id == helper.activation_id,
+  ).order_by(events.id.desc()).limit(1).scalar()
+  return _LIFECYCLE_STATUSES.get(state)
+
+
 def _provider_home(name: str) -> Path:
   # The same directories providers.build_env hands the provider CLIs.
   return Path(get_settings().data_dir) / "cli-auth" / name
 
 
-def _claude_sidechain_path(session_id: str | None, agent_id: str) -> Path | None:
+def _claude_sidechain_path(
+  session_id: str | None, agent_id: str, home: Path | None = None,
+) -> Path | None:
   """Claude writes ``projects/<cwd>/<session>/subagents/agent-<id>.jsonl``."""
   if not session_id or not _SAFE_ID.match(session_id) or not _SAFE_ID.match(agent_id):
     return None
   matches = glob.glob(str(
-    _provider_home("claude") / "projects" / "*" / session_id / "subagents"
+    (home or _provider_home("claude")) / "projects" / "*" / session_id / "subagents"
     / f"agent-{agent_id}.jsonl"
   ))
   return Path(matches[0]) if matches else None
 
 
-def _codex_rollout_path(thread_id: str) -> Path | None:
-  """Codex writes ``sessions/YYYY/MM/DD/rollout-<time>-<thread>.jsonl``."""
-  if not _SAFE_ID.match(thread_id):
-    return None
-  home = _provider_home("codex")
-  for pattern in (
-    home / "sessions" / "*" / "*" / "*" / f"rollout-*-{thread_id}.jsonl",
-    home / "archived_sessions" / f"rollout-*-{thread_id}.jsonl",
-  ):
-    matches = glob.glob(str(pattern))
-    if matches:
-      return Path(matches[0])
-  return None
+def _codex_rollout_path(thread_id: str, home: Path | None = None) -> Path | None:
+  """The child thread's rollout, live or archived."""
+  matches = rollout_paths(home or _provider_home("codex"), thread_id, archived=True)
+  return matches[0] if matches else None
 
 
 def _tail_records(

@@ -12,6 +12,7 @@
 import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
 import { runtimeSnapshot } from './_chatTestPrerequisites.mjs'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -59,17 +60,18 @@ for (const scenario of SCENARIOS) {
   test(`${scenario.name} nudge clears the composer and lands at the physical tail`, async ({ page }) => {
     await page.setViewportSize({ width: 1512, height: 861 })
     await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(
-      () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-        || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-        || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-      { timeout: 10000 },
-    )
+    await waitForChatShell(page)
 
     const chat = await createTaggedChat(page, scenario.label)
     expect(chat?.id).toBeTruthy()
 
     const goalObjective = 'Keep the guarded service boundary stable'
+    // Runtime and detail reads own the Goal presentation: the rail follows
+    // `goal`, as the server sends it, not the /goal message text.
+    const goal = {
+      id: `${scenario.label}-goal`, revision: 1, objective: goalObjective,
+      status: 'active', resumable: false,
+    }
     const paragraphs = Array.from({ length: 42 }, (_, i) => ({
       type: 'text',
       content: `Attention history ${i + 1}. ${'Enough content to overflow the viewport. '.repeat(8)}`,
@@ -110,6 +112,7 @@ for (const scenario of SCENARIOS) {
           // its stream, so its active goal owns the same progress rail.
           ...runtimeSnapshot({ running: true, pending_question_id: pendingQuestionId }),
           active_goal_objective: goalObjective,
+          goal,
         }),
       })
     })
@@ -121,6 +124,7 @@ for (const scenario of SCENARIOS) {
         body: JSON.stringify({
           ...runtimeSnapshot({ running: true, pending_question_id: pendingQuestionId }),
           active_goal_objective: goalObjective,
+          goal,
         }),
       })
     })
@@ -153,7 +157,7 @@ for (const scenario of SCENARIOS) {
     await page.waitForFunction(() => {
       const scroll = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
       return !!scroll && scroll.scrollHeight > scroll.clientHeight + 1000
-    }, { timeout: 5000 })
+    }, undefined, { timeout: 5000 })
 
     // Put the attention card well below the viewport with the same gesture
     // signal the controller receives from a human scroll.
@@ -188,7 +192,7 @@ for (const scenario of SCENARIOS) {
 
     // Measure the tail from fractional rects: the distance between the end of
     // the scroller's content and its bottom edge. scrollHeight and clientHeight
-    // are whole numbers, so under the desktop shell's 90% root zoom their
+    // are whole numbers, so under any author zoom their
     // difference can sit more than 1px from the true maximum scrollTop even
     // when the scroller is exactly at its tail.
     await page.waitForFunction(nudgeSelector => {
@@ -232,12 +236,7 @@ for (const scenario of SCENARIOS) {
 test('jump-to-latest appears only away from the physical tail and resumes follow', async ({ page }) => {
   await page.setViewportSize({ width: 1512, height: 861 })
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(
-    () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-      || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-      || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-    { timeout: 10000 },
-  )
+  await waitForChatShell(page)
 
   const chat = await createTaggedChat(page, 'jump-to-latest-tail')
   expect(chat?.id).toBeTruthy()
@@ -294,7 +293,7 @@ test('jump-to-latest appears only away from the physical tail and resumes follow
   await page.waitForFunction(() => {
     const scroll = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
     return !!scroll && scroll.scrollHeight > scroll.clientHeight + 1000
-  }, { timeout: 5000 })
+  }, undefined, { timeout: 5000 })
 
   // R4's fallback lands the restored chat at the latest content. Wait for the
   // settled near-tail restore, then require the control absent: at the end of
@@ -304,7 +303,7 @@ test('jump-to-latest appears only away from the physical tail and resumes follow
     const scroll = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
     return !!scroll
       && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 200
-  }, { timeout: 5000 })
+  }, undefined, { timeout: 5000 })
   await expect(jump).toHaveCount(0)
 
   // Scroll well above the tail with the same gesture signal the controller
@@ -329,7 +328,7 @@ test('jump-to-latest appears only away from the physical tail and resumes follow
     const scroll = document.querySelector('[data-chat-surface="painted"] .chat__scroll')
     if (!scroll || document.querySelector('.chat__jump-latest')) return false
     return Math.abs(scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop) <= 1
-  }, { timeout: 5000 })
+  }, undefined, { timeout: 5000 })
 
   const modeKind = await page.evaluate(chatId => {
     try {

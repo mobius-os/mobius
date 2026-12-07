@@ -3,8 +3,8 @@
 // TRUST BOUNDARY: notification rows are writable by app-scoped tokens
 // (POST /api/notifications/send), and the backend does not validate `target`,
 // so every consumer must treat it as hostile input. This parser is consumed by
-// BOTH the NotificationsView row click and Shell's warm-tap notification-click
-// handler, so the two can never drift; the push worker keeps its own
+// BOTH the NotificationsView row click and shellLaunchTargets' installed-app /
+// worker-message delivery, so they cannot drift; the push worker keeps its own
 // `_safeTarget` copy (public/sw-push.js is served unbundled and cannot import
 // this) with the same posture. Never navigate a raw target.
 //
@@ -18,6 +18,7 @@
 //   /shell/?app=<id-or-slug>[&intent=...]  → { view: 'canvas', app, intent }
 //   /shell/?chat=<id>[&focus=question]      → { view: 'chat', chatId, focusQuestion }
 //   /shell/?settings[=<section>]            → { view: 'settings', section }
+//   /shell/?projects=1                      → { view: 'projects' }
 //
 // A settings target only navigates. Its section is narrowed to the known ids
 // (settingsSections.js); an unknown one opens Settings with no focus, so a
@@ -29,6 +30,13 @@
 import { settingsSectionOrNull } from './settingsSections.js'
 
 const ID_RE = /^[A-Za-z0-9_-]+$/
+
+/** Whether a link-supplied chat/app id is one safe path segment. Every shell
+ * link entry point (notification, cold deep link, in-chat link, restore)
+ * shares this so none can carry `../` into /api/chats/<id>. */
+export function isShellLinkId(value) {
+  return typeof value === 'string' && ID_RE.test(value)
+}
 // Ids plus the ':' and '.' that namespace an intent's target (see sw.js).
 const INTENT_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 
@@ -73,11 +81,13 @@ export function parseNotificationTarget(target) {
       }
     }
     if (chat && ID_RE.test(chat)) {
-      return { view: 'chat', chatId: chat, focusQuestion: params.get('focus') === 'question' }
+      return { view: 'chat', chatId: chat, focusQuestion: params.get('focus') === 'question',
+        ...(params.get('focus') === 'question' && params.get('question') ? { questionId: params.get('question') } : {}) }
     }
     if (!app && !chat && params.has('settings')) {
       return { view: 'settings', section: settingsSectionOrNull(params.get('settings')) }
     }
+    if (params.get('projects') === '1') return { view: 'projects' }
     return null
   }
 

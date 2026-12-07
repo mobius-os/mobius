@@ -1,18 +1,23 @@
 """Password hashing and JWT utilities."""
 
 import hashlib
+import hmac
 import os
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import bcrypt
 import jwt
 from jwt.exceptions import InvalidTokenError
 
+from app import launcher_side
 from app.browser_access import BrowserLineage
 from app.config import get_settings
+
+# The launcher a token's sign-in belongs to (launcher_side.session_issuer).
+ISSUER_CLAIM = "idp"
 
 
 # A tool-using turn can legitimately stay alive for many hours: long builds,
@@ -94,6 +99,7 @@ def create_access_token(
   payload["exp"] = expire
   if token_epoch is not None:
     payload["epoch"] = token_epoch
+  payload[ISSUER_CLAIM] = launcher_side.session_issuer()
   return jwt.encode(
     payload, settings.secret_key, algorithm="HS256"
   )
@@ -134,6 +140,7 @@ def create_agent_token(
   delegation_chat: str | None = None,
   expires_delta: timedelta = AGENT_RUN_TOKEN_TTL,
   browser: BrowserLineage | None = None,
+  grant: dict[str, Any] | None = None,
 ) -> str:
   """Create the owner bearer used by one ordinary interactive chat agent.
 
@@ -160,6 +167,10 @@ def create_agent_token(
     # calls back into /api/delegations.
     claims["delegation_id"] = delegation_id
     claims["delegation_chat"] = delegation_chat
+  if grant is not None:
+    # A confined project room's grant (agent_roles.AgentKey): the key
+    # allow-list and the Agent Gateway hold this bearer to it.
+    claims.update({k: v for k, v in grant.items() if k not in claims})
   return create_access_token(
     claims,
     expires_delta=expires_delta,
@@ -179,12 +190,13 @@ def create_app_token(
   token_epoch: int,
   app_nonce: str | None = None,
   *,
+  consent: str | None = None,
   expires_delta: timedelta = timedelta(hours=8),
   delegation_id: str | None = None,
   delegation_chat: str | None = None,
   service: str | None = None,
-  job_secrets: list[str] | None = None,
   browser: BrowserLineage | None = None,
+  via_agent_chat: str | None = None,
 ) -> str:
   """Creates a short-lived JWT scoped to a specific mini-app.
 
@@ -199,16 +211,16 @@ def create_app_token(
   only by callers without the row; the resolver then falls back to
   row-existence.
 
-  `job_secrets` is set only by the owner-authorized job-token endpoint. It
-  records the reviewed names at mint time, not a blanket service credential.
-  Every secret read also intersects the current accepted permission.
+  `via_agent_chat` is the chat of the agent bearer that asked for this token. It
+  is provenance, not identity: the token stays an app credential, but a route
+  that wants the owner's own tap (``_require_owner_hands``) refuses it, so an
+  agent cannot turn its bearer into a clean app token for that route.
 
   `service` marks a token minted only for one invocation of the app's own
   server-side service (see app_services.service_environment), never for the
   browser frame. `"private"` is an invocation by an authenticated caller: the
   token keeps the app's authority and additionally lets deps.Principal tell the
-  app's reviewed backend from its untrusted frame, which is what allows a
-  service to read back its own secrets (routes/secrets.get_secret). `"public"`
+  app's reviewed backend from its untrusted frame. `"public"`
   is an invocation by an anonymous visitor: the token gets its own scope, which
   every principal resolver refuses except
   deps.get_principal_or_public_service, so it can reach only the few routes a
@@ -218,23 +230,63 @@ def create_app_token(
   claims = {"sub": owner_username, "scope": scope, "app_id": app_id}
   if app_nonce is not None:
     claims["app_nonce"] = app_nonce
+  if consent is not None:
+    # The acceptance this credential was issued under (app_consent.session_id).
+    claims["consent"] = consent
   if service == "private":
     claims["service"] = True
-  if job_secrets is not None:
-    # Only the owner-authorized supervised-job mint sets this distinct claim.
-    # Snapshot names prevent a running older job gaining newly approved access.
-    claims["job_secrets"] = job_secrets
   if (delegation_id is None) != (delegation_chat is None):
     raise ValueError("delegation identity and chat must be supplied together")
   if delegation_id is not None:
     claims["delegation_id"] = delegation_id
     claims["delegation_chat"] = delegation_chat
+  if via_agent_chat is not None:
+    claims["via_agent_chat"] = via_agent_chat
   return create_access_token(
     claims,
     expires_delta=expires_delta,
     token_epoch=token_epoch,
     browser=browser,
   )
+
+
+def create_app_agent_token(
+  app_id: int,
+  owner_username: str,
+  token_epoch: int,
+  *,
+  app_nonce: str | None,
+  consent: str | None,
+  chat_id: str,
+  run_id: str,
+  grant: dict[str, Any],
+  browser: BrowserLineage | None = None,
+) -> str:
+  """The key of one confined app agent run (``agent_roles.AgentKey``).
+
+  It is the app's own credential, with nonce and consent checked like the
+  app's frame token, bound to the run like ``create_agent_token`` so it
+  expires with the physical run. ``grant`` names the role, tools and provider
+  the run's room was built for; the key allow-list and the Agent Gateway
+  enforce them.
+  """
+  claims = {
+    "sub": owner_username, "scope": "app", "app_id": app_id,
+    "agent_chat": chat_id, "agent_run": run_id, **grant,
+  }
+  if app_nonce is not None:
+    claims["app_nonce"] = app_nonce
+  if consent is not None:
+    claims["consent"] = consent
+  return create_access_token(
+    claims,
+    expires_delta=AGENT_RUN_TOKEN_TTL,
+    token_epoch=token_epoch,
+    browser=browser,
+  )
+
+
+PROJECT_COLLABORATOR_TTL = timedelta(days=30)
 
 
 def create_project_collaborator_token(
@@ -244,7 +296,7 @@ def create_project_collaborator_token(
   project_id: str,
   member_id: str,
   member_epoch: int,
-  expires_delta: timedelta = timedelta(days=30),
+  expires_delta: timedelta = PROJECT_COLLABORATOR_TTL,
 ) -> str:
   """Mint a bearer confined to one revocable Project membership."""
   return create_access_token(
@@ -356,8 +408,8 @@ def create_chat_embed_media_token(
   *,
   owner_username: str,
   token_epoch: int,
-  app_id: int,
-  app_nonce: str,
+  app_id: int | None,
+  app_nonce: str | None,
   chat_id: str,
   session_id: str,
   expires_delta: timedelta = timedelta(minutes=15),
@@ -383,8 +435,8 @@ def create_chat_embed_session_token(
   *,
   owner_username: str,
   token_epoch: int,
-  app_id: int,
-  app_nonce: str,
+  app_id: int | None,
+  app_nonce: str | None,
   chat_id: str,
   instance_id: str,
   session_id: str,
@@ -398,8 +450,9 @@ def create_chat_embed_session_token(
   The one-time bootstrap grant is a random opaque secret stored hashed in the
   database; after exchange, this signed session is what ChatView presents on
   API requests. It is deliberately narrower than an app token: exact app
-  installation, chat, embed instance, role and operation set are claims, and
-  the dependency layer re-checks the live grant/app/chat rows on every use.
+  installation (none for a project member's grant), chat, embed instance,
+  role and operation set are claims, and the dependency layer re-checks the
+  live grant and its app or member and chat on every use.
   """
   return create_access_token(
     {
@@ -420,11 +473,25 @@ def create_chat_embed_session_token(
 
 
 def decode_access_token(token: str) -> Optional[dict]:
-  """Decodes a JWT and returns the payload, or None if invalid."""
+  """Decodes a JWT and returns the payload, or None if invalid.
+
+  A token issued under another launcher is invalid here, whatever else it
+  says: switching an instance between production and staging must never let
+  a session from one side in on the other. A token from before tokens named
+  their launcher is accepted only on an instance that has one launcher.
+  """
   settings = get_settings()
   try:
-    return jwt.decode(
+    payload = jwt.decode(
       token, settings.secret_key, algorithms=["HS256"]
     )
   except InvalidTokenError:
     return None
+  issuer = payload.get(ISSUER_CLAIM)
+  if issuer is None:
+    return None if launcher_side.is_developer_instance() else payload
+  if not isinstance(issuer, str) or not hmac.compare_digest(
+    issuer, launcher_side.session_issuer(),
+  ):
+    return None
+  return payload

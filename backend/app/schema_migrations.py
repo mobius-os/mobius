@@ -1452,6 +1452,54 @@ def _add_app_connect_manage(eng) -> None:
     ))
 
 
+def _add_app_accepted_consent(eng) -> None:
+  """Add the first-open consent record and grandfather every installed app.
+
+  Existing apps keep exactly what they hold today: their current contract
+  becomes their accepted copy, marked as coming from this migration, so an
+  upgrade never asks anything about an app the owner already runs.
+  """
+  import json
+  from sqlalchemy import inspect as sa_inspect, text
+
+  columns = {
+    column["name"] for column in sa_inspect(eng).get_columns("apps")
+  }
+  if "accepted_consent" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE apps ADD COLUMN accepted_consent JSON"))
+  columns |= {"accepted_consent"}
+  if "capability_contract" not in columns:
+    return
+  templates_column = (
+    "project_templates_json" if "project_templates_json" in columns else "NULL"
+  )
+  now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+  with eng.begin() as conn:
+    rows = conn.execute(text(
+      f"SELECT id, capability_contract, {templates_column} FROM apps "
+      "WHERE accepted_consent IS NULL AND capability_contract IS NOT NULL"
+    )).fetchall()
+    for app_id, contract, templates in rows:
+      try:
+        parsed = json.loads(contract) if isinstance(contract, str) else contract
+      except ValueError:
+        continue
+      if not isinstance(parsed, dict):
+        continue
+      record = {
+        "contract": parsed,
+        "project_builders": bool(templates) and templates not in ("null", "[]", "{}"),
+        "digest": None,
+        "at": now,
+        "via": "migration",
+      }
+      conn.execute(
+        text("UPDATE apps SET accepted_consent = :record WHERE id = :id"),
+        {"record": json.dumps(record), "id": app_id},
+      )
+
+
 def _add_owner_auth_mode(eng) -> None:
   """Add the durable owner login mode (models.Owner.auth_mode).
 
@@ -5556,6 +5604,51 @@ def _record_schedule_provenance(eng) -> None:
     os.replace(tmp, target)
 
 
+def _move_schedule_state_out_of_app_data(eng) -> None:
+  """Move each app's schedule declaration out of the app's own data tree.
+
+  ``choice.json`` and ``init-cron.sh`` lived in ``apps/<id>/schedule/``, which
+  the app's storage token, its Edit-role agents and Clear data all reach.
+  Reconciliation trusts them, so they now live in the platform-owned
+  ``app-schedules/<id>/`` (``app_cron.schedule_state_dir``). This runs once
+  from the ledger, never at every boot: afterwards the old folder is ordinary
+  app data, and adopting what an app wrote there would undo the move.
+
+  Each file is copied before the old one is removed, so an interrupted run
+  repeats safely. The data-folder copy replaces one already in
+  ``app-schedules/``: both exist only when an older backup was restored over
+  this layout, and the backup is the schedule being restored. Symlinks are
+  never followed, and anything else in the old folder stays as app data.
+  """
+  import shutil
+
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "apps" not in sa_inspect(eng).get_table_names():
+    return
+  data_dir = Path(os.environ.get("DATA_DIR", "/data"))
+  with eng.connect() as conn:
+    app_ids = conn.execute(text("SELECT id FROM apps")).scalars().all()
+  for app_id in app_ids:
+    old_dir = data_dir / "apps" / str(int(app_id)) / "schedule"
+    new_dir = data_dir / "app-schedules" / str(int(app_id))
+    if old_dir.is_symlink() or not old_dir.is_dir():
+      continue
+    for name in ("choice.json", "init-cron.sh"):
+      old = old_dir / name
+      if old.is_symlink() or not old.is_file():
+        continue
+      new_dir.mkdir(parents=True, exist_ok=True)
+      tmp = new_dir / f".{name}.migration.tmp"
+      shutil.copy2(old, tmp)
+      os.replace(tmp, new_dir / name)
+      old.unlink()
+    try:
+      old_dir.rmdir()
+    except OSError:
+      pass
+
+
 def _add_notification_seen_at(eng) -> None:
   """Keep old history, but do not count pre-upgrade rows as new arrivals."""
   from sqlalchemy import inspect as sa_inspect, text
@@ -6553,6 +6646,966 @@ def _add_chat_compaction_drafts(eng) -> None:
     )
 
 
+def _add_wait_result_receipts(eng) -> None:
+  """Separate receipt from retirement without inventing old receiving runs."""
+  from sqlalchemy import inspect, text
+
+  inspector = inspect(eng)
+  tables = set(inspector.get_table_names())
+  with eng.begin() as conn:
+    # Minimal historical databases may not have either table yet. Production
+    # create_all owns missing tables; this migration upgrades existing ones.
+    if "chat_runs" in tables:
+      columns = {column["name"] for column in inspector.get_columns("chat_runs")}
+      for name, sql_type in (
+        ("admitted_wait_results_json", "JSON"),
+        ("owner_superseded_by_run_id", "VARCHAR(64)"),
+      ):
+        if name not in columns:
+          conn.execute(text(f"ALTER TABLE chat_runs ADD COLUMN {name} {sql_type}"))
+    if "chat_waits" in tables:
+      columns = {column["name"] for column in inspector.get_columns("chat_waits")}
+      for name, sql_type in (
+        ("result_disposition", "VARCHAR(32)"),
+        ("result_disposed_at", "TIMESTAMP"),
+        ("received_run_id", "VARCHAR(64)"),
+      ):
+        if name not in columns:
+          conn.execute(text(f"ALTER TABLE chat_waits ADD COLUMN {name} {sql_type}"))
+      # A timestamp previously meant either provider success, scheduling, or
+      # Goal retirement. Preserve that uncertainty and suppress historic wakes.
+      conn.execute(text("UPDATE chat_waits SET result_disposition='legacy_consumed', "
+                        "result_disposed_at=resume_delivered_at "
+                        "WHERE result_disposition IS NULL AND resume_delivered_at IS NOT NULL"))
+      conn.execute(text("UPDATE chat_waits SET result_disposition='withdrawn', "
+                        "result_disposed_at=cancelled_at "
+                        "WHERE result_disposition IS NULL AND status='cancelled'"))
+
+
+def _add_goal_dependencies(eng) -> None:
+  """Create native Goal follows without converting legacy interest history.
+
+  AgentWorkInterest has no durable acquisition or receiving-run identity.
+  Even a persisted ``running`` source may be interrupted by startup recovery,
+  so old interests must never become newly owed results during upgrade.
+  """
+  from sqlalchemy import inspect, text
+
+  inspector = inspect(eng)
+  tables = set(inspector.get_table_names())
+  with eng.begin() as conn:
+    if "chat_runs" in tables and "admitted_dependency_results_json" not in {
+      col["name"] for col in inspector.get_columns("chat_runs")
+    }:
+      conn.execute(text("ALTER TABLE chat_runs ADD COLUMN admitted_dependency_results_json JSON"))
+    if "agent_work_claims" in tables:
+      columns = {col["name"] for col in inspector.get_columns("agent_work_claims")}
+      if "acquisition_id" not in columns:
+        conn.execute(text("ALTER TABLE agent_work_claims ADD COLUMN acquisition_id VARCHAR(64)"))
+      for (claim_id,) in conn.execute(text(
+        "SELECT id FROM agent_work_claims WHERE acquisition_id IS NULL"
+      )):
+        conn.execute(text(
+          "UPDATE agent_work_claims SET acquisition_id=:acquisition_id "
+          "WHERE id=:id AND acquisition_id IS NULL"
+        ), {"id": claim_id, "acquisition_id": uuid.uuid4().hex})
+      conn.execute(text("CREATE INDEX IF NOT EXISTS ix_agent_work_claims_acquisition_id "
+                        "ON agent_work_claims (acquisition_id)"))
+
+    conn.execute(text("""
+      CREATE TABLE IF NOT EXISTS goal_dependencies (
+        id VARCHAR(64) PRIMARY KEY,
+        waiting_goal_id VARCHAR(64) NOT NULL,
+        waiting_chat_id VARCHAR(64) NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        created_by_run_id VARCHAR(64), task_id VARCHAR(64),
+        target_kind VARCHAR(32) NOT NULL, target_key VARCHAR(160) NOT NULL,
+        target_claim_id VARCHAR(64), target_acquisition_id VARCHAR(64),
+        target_chat_id VARCHAR(64), target_question_id VARCHAR(64),
+        outcome_json JSON, resolved_at TIMESTAMP,
+        result_disposition VARCHAR(32), result_disposed_at TIMESTAMP,
+        received_run_id VARCHAR(64), withdrawn_at TIMESTAMP,
+        owner_suppressed_at TIMESTAMP, created_at TIMESTAMP NOT NULL,
+        CONSTRAINT uq_goal_dependency_target UNIQUE (waiting_goal_id, target_key)
+      )
+    """))
+    # create_all may have supplied the table already; repair partially created
+    # draft schemas without changing any existing follow or legacy interest.
+    if "goal_dependencies" in tables and "owner_suppressed_at" not in {
+      col["name"] for col in inspector.get_columns("goal_dependencies")
+    }:
+      conn.execute(text(
+        "ALTER TABLE goal_dependencies ADD COLUMN owner_suppressed_at TIMESTAMP"
+      ))
+    for name, columns in (
+      ("ix_goal_dependencies_waiting_goal_id", "waiting_goal_id"),
+      ("ix_goal_dependencies_waiting_chat_id", "waiting_chat_id"),
+      ("ix_goal_dependencies_target_claim_id", "target_claim_id"),
+      ("ix_goal_dependencies_owed", "waiting_goal_id, resolved_at, result_disposition"),
+      ("ix_goal_dependencies_source", "target_kind, target_acquisition_id, resolved_at"),
+    ):
+      conn.execute(text(f"CREATE INDEX IF NOT EXISTS {name} ON goal_dependencies ({columns})"))
+
+
+def _add_saved_decision_cards(eng) -> None:
+  """Schema only: no ambiguous old cancellation or historical wakes invented."""
+  from sqlalchemy import text
+  with eng.begin() as conn:
+    conn.execute(text("""
+      CREATE TABLE IF NOT EXISTS saved_decision_cards (
+        chat_id VARCHAR(64) NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        question_id VARCHAR(64) NOT NULL,
+        source_goal_id VARCHAR(64), family VARCHAR(16) NOT NULL,
+        summary TEXT NOT NULL, outcome_json JSON, resolved_at TIMESTAMP,
+        PRIMARY KEY (chat_id, question_id)
+      )
+    """))
+
+
+def _add_transfer_notice_revision(eng) -> None:
+  """Transfer identity must survive later completion/release revisions."""
+  from sqlalchemy import inspect, text
+  inspector = inspect(eng)
+  if "agent_work_claims" not in inspector.get_table_names():
+    return
+  has_revision = "transfer_notice_revision" in {
+    column["name"] for column in inspector.get_columns("agent_work_claims")
+  }
+  with eng.begin() as conn:
+    if not has_revision:
+      conn.execute(text("ALTER TABLE agent_work_claims ADD COLUMN transfer_notice_revision INTEGER"))
+    # SQLite may retain the column after an interrupted backfill. Retry from
+    # data state, preserving event identities already captured by this migration
+    # or runtime transfers even when the claim revision has since advanced.
+    # An open pending transfer has a known event revision. Do not guess one
+    # from older settled rows whose later revisions erased that distinction.
+    conn.execute(text(
+      "UPDATE agent_work_claims SET transfer_notice_revision=revision "
+      "WHERE transfer_notice_revision IS NULL AND previous_owner_chat_id IS NOT NULL "
+      "AND completed_at IS NULL AND released_at IS NULL "
+      "AND notification_revision < revision"
+    ))
+
+
+def _index_pending_goal_dependencies(eng) -> None:
+  """Seek live claim sources and owed results without scanning follow history."""
+  from sqlalchemy import text
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_goal_dependencies_pending_claims "
+      "ON goal_dependencies (id) WHERE target_kind='claim_acquisition' "
+      "AND resolved_at IS NULL AND result_disposition IS NULL "
+      "AND withdrawn_at IS NULL AND owner_suppressed_at IS NULL"
+    ))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_goal_dependencies_pending_delivery "
+      "ON goal_dependencies (waiting_chat_id, id) WHERE resolved_at IS NOT NULL "
+      "AND result_disposition IS NULL AND withdrawn_at IS NULL "
+      "AND owner_suppressed_at IS NULL"
+    ))
+
+
+def _retire_legacy_claim_notice_carriers(eng) -> None:
+  """One-time retirement of proven terminal claim wakes, not peer receipts.
+
+  A transfer can share the claim-notice kind, so only the current terminal
+  revision is authoritative. Repeated execution is safe if ledger recording
+  was interrupted after this transaction committed.
+  """
+  from sqlalchemy import JSON, bindparam, inspect, text
+
+  # Partial historical schemas without these sources cannot hold old carriers.
+  if not {"agent_work_claims", "agent_coordination_messages", "chats"} <= set(
+      inspect(eng).get_table_names()):
+    return
+
+  with eng.begin() as conn:
+    terminal = conn.execute(text(
+      "SELECT n.id, n.to_chat_id, n.send_id, n.delivery, c.revision "
+      "FROM agent_coordination_messages n JOIN agent_work_claims c "
+      "ON n.from_run_id = ('work-claim:' || c.id) "
+      "WHERE c.completed_at IS NOT NULL OR c.released_at IS NOT NULL"
+    )).mappings().all()
+    terminal_ids = set()
+    chat_ids = set()
+    for notice in terminal:
+      if notice["send_id"] != f"revision:{notice['revision']}":
+        continue
+      terminal_ids.add(notice["id"])
+      if notice["to_chat_id"]:
+        chat_ids.add(notice["to_chat_id"])
+      if notice["delivery"] == "interrupt":
+        conn.execute(text(
+          "UPDATE agent_coordination_messages SET delivery='next_turn' "
+          "WHERE id=:id AND delivery='interrupt'"
+        ), {"id": notice["id"]})
+
+    # The saved note stays readable on the next authorized turn. Only its
+    # stale wake reservation is removed; peer cursors are never advanced.
+    update_pending = text(
+      "UPDATE chats SET pending_messages=:pending WHERE id=:chat_id"
+    ).bindparams(bindparam("pending", type_=JSON))
+    for chat_id in chat_ids:
+      pending = conn.execute(text(
+        "SELECT pending_messages FROM chats WHERE id=:chat_id"
+      ), {"chat_id": chat_id}).scalar_one_or_none()
+      if isinstance(pending, str):
+        pending = json.loads(pending)
+      if not isinstance(pending, list) or not pending:
+        continue
+      saved = {row["id"]: row for row in conn.execute(text(
+        "SELECT id, to_chat_id, delivery FROM agent_coordination_messages "
+        "WHERE to_chat_id=:chat_id"
+      ), {"chat_id": chat_id}).mappings()}
+
+      def obsolete(message):
+        if not isinstance(message, dict) or not (
+          message.get("kind") == "peer_message" and message.get("hidden") is True
+          and isinstance(message.get("peer_message_through"), dict)
+        ):
+          return False
+        content = message.get("content")
+        if not isinstance(content, str):
+          return False
+        _, marker, tail = content.partition("<agent_coordination>")
+        if not marker:
+          return False
+        encoded, close, _ = tail.partition("</agent_coordination>")
+        if not close:
+          return False
+        try:
+          data = json.loads(encoded)
+          entries = data["messages"]
+        except (ValueError, TypeError, KeyError):
+          return False
+        if not isinstance(entries, list) or not entries or data.get("self_chat_id") != chat_id:
+          return False
+        ids = [item.get("id") for item in entries if isinstance(item, dict)]
+        if len(ids) != len(entries) or any(not isinstance(value, str) for value in ids):
+          return False
+        if ids[-1] != message["peer_message_through"].get("id"):
+          return False
+        retired = False
+        for identity in ids:
+          note = saved.get(identity)
+          if note is None or note["to_chat_id"] != chat_id:
+            return False
+          if identity in terminal_ids:
+            retired = True
+          elif note["delivery"] == "interrupt":
+            return False
+        return retired
+
+      kept = [message for message in pending if not obsolete(message)]
+      if len(kept) != len(pending):
+        conn.execute(update_pending, {"chat_id": chat_id, "pending": kept})
+
+
+def _enforce_unique_live_claim_follows(eng) -> None:
+  """A Goal may have one live subscription to each claim acquisition."""
+  from sqlalchemy import inspect, text
+
+  if "goal_dependencies" not in inspect(eng).get_table_names():
+    return
+  live = ("target_kind = 'claim_acquisition' "
+          "AND result_disposition IS NULL AND withdrawn_at IS NULL")
+  with eng.begin() as conn:
+    # Before this index only the owner fence prevented a second live follow
+    # of one acquisition, so an owner database may already hold duplicates.
+    # Keep one per Goal (an owed result first, then the newest) and withdraw
+    # the rest exactly as Stop following would; never fail the upgrade.
+    groups = conn.execute(text(
+      "SELECT waiting_goal_id, target_acquisition_id FROM goal_dependencies "
+      f"WHERE {live} GROUP BY waiting_goal_id, target_acquisition_id "
+      "HAVING count(*) > 1"
+    )).all()
+    for goal_id, acquisition_id in groups:
+      rows = conn.execute(text(
+        "SELECT id FROM goal_dependencies "
+        f"WHERE {live} AND waiting_goal_id = :goal AND target_acquisition_id = :acq "
+        "ORDER BY CASE WHEN resolved_at IS NULL THEN 1 ELSE 0 END, created_at DESC, id DESC"
+      ), {"goal": goal_id, "acq": acquisition_id}).scalars().all()
+      for row_id in rows[1:]:
+        conn.execute(text(
+          "UPDATE goal_dependencies SET withdrawn_at = CURRENT_TIMESTAMP, "
+          "result_disposition = 'withdrawn' WHERE id = :id"
+        ), {"id": row_id})
+    conn.execute(text(
+      "CREATE UNIQUE INDEX IF NOT EXISTS uq_goal_dependencies_live_claim_acquisition "
+      "ON goal_dependencies (waiting_goal_id, target_acquisition_id) "
+      "WHERE target_kind = 'claim_acquisition' "
+      "AND result_disposition IS NULL AND withdrawn_at IS NULL"
+    ))
+
+
+def _allow_core_contribution_review_runs(eng) -> None:
+  """Allow app-less review runs without weakening app-scoped request identity."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "contribution_review_runs" not in inspector.get_table_names():
+    return
+  columns = {c["name"]: c for c in inspector.get_columns("contribution_review_runs")}
+  needs_rebuild = (
+    eng.dialect.name == "sqlite"
+    and (not columns["app_id"]["nullable"] or not columns["app_nonce"]["nullable"])
+  )
+  if needs_rebuild:
+    # SQLite cannot drop NOT NULL. Keep the original table definition and all
+    # explicit indexes/triggers, changing only the two ownership columns.
+    raw = eng.raw_connection()
+    cursor = raw.cursor()
+    foreign_keys = cursor.execute("PRAGMA foreign_keys").fetchone()[0]
+    try:
+      cursor.execute("PRAGMA foreign_keys=OFF")
+      cursor.execute("BEGIN IMMEDIATE")
+      original = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' "
+        "AND name='contribution_review_runs'"
+      ).fetchone()[0]
+      changed = original
+      for name, width in (("app_id", "INTEGER"), ("app_nonce", "VARCHAR(64)")):
+        if columns[name]["nullable"]:
+          continue
+        changed, count = re.subn(
+          rf'("{name}"|\b{name}\b)(\s+{re.escape(width)})\s+NOT\s+NULL',
+          r'\1\2', changed, count=1, flags=re.IGNORECASE,
+        )
+        if count != 1:
+          raise RuntimeError(f"Cannot identify review-run {name} column")
+      objects = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='contribution_review_runs' "
+        "AND type IN ('index','trigger') AND sql IS NOT NULL"
+      ).fetchall()
+      names = ", ".join(
+        '"' + row[1].replace('"', '""') + '"'
+        for row in cursor.execute("PRAGMA table_info(contribution_review_runs)")
+      )
+      cursor.execute(
+        "CREATE TABLE contribution_review_runs__core_0097 ("
+        + changed.partition("(")[2]
+      )
+      cursor.execute(
+        f"INSERT INTO contribution_review_runs__core_0097 ({names}) "
+        f"SELECT {names} FROM contribution_review_runs"
+      )
+      cursor.execute("DROP TABLE contribution_review_runs")
+      cursor.execute(
+        "ALTER TABLE contribution_review_runs__core_0097 "
+        "RENAME TO contribution_review_runs"
+      )
+      for (sql,) in objects:
+        cursor.execute(sql)
+      raw.commit()
+    except BaseException:
+      raw.rollback()
+      raise
+    finally:
+      cursor.execute(f"PRAGMA foreign_keys={int(foreign_keys)}")
+      cursor.close()
+      raw.close()
+  with eng.begin() as conn:
+    if eng.dialect.name != "sqlite":
+      for name in ("app_id", "app_nonce"):
+        if not columns[name]["nullable"]:
+          conn.execute(text(
+            f"ALTER TABLE contribution_review_runs ALTER COLUMN {name} DROP NOT NULL"
+          ))
+    if "options_json" not in columns:
+      conn.execute(text(
+        "ALTER TABLE contribution_review_runs ADD COLUMN options_json JSON NULL"
+      ))
+    conn.execute(text(
+      "CREATE UNIQUE INDEX IF NOT EXISTS uq_contribution_review_runs_core_request "
+      "ON contribution_review_runs (owner_id, request_id) WHERE app_id IS NULL"
+    ))
+
+
+def _add_run_end_reason(eng) -> None:
+  """Record why a run was interrupted; historical rows stay unexplained (NULL)."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chat_runs" not in inspector.get_table_names():
+    return
+  if "end_reason" not in {c["name"] for c in inspector.get_columns("chat_runs")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE chat_runs ADD COLUMN end_reason VARCHAR(32)"))
+
+
+def _add_app_chat_scope_starts(eng) -> None:
+  """Give each app's scoped first turn a durable identity outside its chat.
+
+  Scoped chats created before this table are bound lazily by the next start or
+  cancel of their scope, as ``POST /api/app-chats`` grouped chats are.
+  """
+  from sqlalchemy import text
+
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS app_chat_scope_starts ("
+      "app_id INTEGER NOT NULL REFERENCES apps(id), "
+      "scope VARCHAR(160) NOT NULL, "
+      "chat_id VARCHAR(64), "
+      "cancelled_at TIMESTAMP, "
+      "admitted_at TIMESTAMP, "
+      "created_at TIMESTAMP NOT NULL, "
+      "PRIMARY KEY (app_id, scope), "
+      "CONSTRAINT ck_app_chat_scope_starts_outcome "
+      "CHECK (chat_id IS NOT NULL OR cancelled_at IS NOT NULL), "
+      "CONSTRAINT ck_app_chat_scope_starts_admitted "
+      "CHECK (admitted_at IS NULL OR "
+      "(chat_id IS NOT NULL AND cancelled_at IS NULL)))"
+    ))
+
+
+def _add_chat_branch_origin(eng) -> None:
+  """Where a branched chat came from (``chat_branches``); NULL for every other chat."""
+  from sqlalchemy import inspect as sa_inspect
+
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  if "branch_origin" in {c["name"] for c in inspector.get_columns("chats")}:
+    return
+  with eng.begin() as connection:
+    connection.exec_driver_sql("ALTER TABLE chats ADD COLUMN branch_origin JSON")
+
+
+def _add_claim_revocation_outbox(eng) -> None:
+  """Preserve every future transfer and recover the last known legacy notice.
+
+  The old claim row cannot recover earlier overwritten recipients. Do not
+  infer them, or treat settlement as a receipt for a pending transfer.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS agent_work_claim_revocations ("
+      "claim_id VARCHAR(64) NOT NULL REFERENCES agent_work_claims(id) ON DELETE CASCADE, "
+      "revision INTEGER NOT NULL, acquisition_id VARCHAR(64), "
+      "owner_id INTEGER NOT NULL REFERENCES owner(id) ON DELETE CASCADE, "
+      "sender_chat_id VARCHAR(64) NOT NULL, recipient_chat_id VARCHAR(64) NOT NULL, "
+      "body TEXT NOT NULL, created_at TIMESTAMP NOT NULL, "
+      "outcome VARCHAR(32), closed_at TIMESTAMP, "
+      "PRIMARY KEY (claim_id, revision))"
+    ))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_agent_work_claim_revocations_outcome "
+      "ON agent_work_claim_revocations (outcome)"
+    ))
+  if "agent_work_claims" not in sa_inspect(eng).get_table_names():
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "INSERT INTO agent_work_claim_revocations "
+      "(claim_id, revision, acquisition_id, owner_id, sender_chat_id, "
+      "recipient_chat_id, body, created_at) "
+      "SELECT c.id, c.transfer_notice_revision, c.acquisition_id, c.owner_id, "
+      "c.owner_chat_id, c.previous_owner_chat_id, "
+      "'Work claim ' || c.work_key || ' transferred to ' || c.owner_chat_id || "
+      "': ' || COALESCE(c.takeover_reason, 'ownership changed'), c.updated_at "
+      "FROM agent_work_claims c "
+      "WHERE c.previous_owner_chat_id IS NOT NULL AND c.owner_chat_id IS NOT NULL "
+      "AND c.transfer_notice_revision IS NOT NULL "
+      "AND c.notification_revision < c.transfer_notice_revision "
+      "AND NOT EXISTS (SELECT 1 FROM agent_work_claim_revocations r "
+      "WHERE r.claim_id = c.id AND r.revision = c.transfer_notice_revision)"
+    ))
+
+
+def _widen_work_claim_text(eng) -> None:
+  """Let work-claim summaries, takeover reasons and outcomes hold any length.
+
+  SQLite does not enforce VARCHAR lengths, so only PostgreSQL changes. TEXT
+  still reads and writes as before for a rolled-back release.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+  if eng.dialect.name != "postgresql":
+    return
+  if "agent_work_claims" not in sa_inspect(eng).get_table_names():
+    return
+  with eng.begin() as conn:
+    for column in ("summary", "takeover_reason", "outcome"):
+      conn.execute(text(
+        f"ALTER TABLE agent_work_claims ALTER COLUMN {column} TYPE TEXT"
+      ))
+
+
+def _add_shared_peer_note_bodies(eng) -> None:
+  """Let one peer-note body be stored once and referenced by each recipient.
+
+  Expand only: a new table and a nullable reference, so a release that knows
+  neither reads every row's own body as before.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if "agent_coordination_messages" not in tables:
+    return
+  columns = {c["name"] for c in inspector.get_columns("agent_coordination_messages")}
+  with eng.begin() as conn:
+    if "agent_coordination_note_bodies" not in tables:
+      conn.execute(text(
+        "CREATE TABLE agent_coordination_note_bodies ("
+        "id VARCHAR(64) NOT NULL PRIMARY KEY, body TEXT NOT NULL, "
+        "created_at TIMESTAMP NOT NULL)"
+      ))
+    if "body_id" not in columns:
+      conn.execute(text(
+        "ALTER TABLE agent_coordination_messages ADD COLUMN body_id VARCHAR(64)"
+      ))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_agent_coordination_messages_body_id "
+      "ON agent_coordination_messages (body_id)"
+    ))
+
+
+def _repair_claude_session_costs(eng) -> None:
+  """Repair only historical costs whose token snapshots prove their scope.
+
+  A row proves it when one model's counters advanced by exactly the turn's
+  usage while the rest stayed put. Later rows of a proven session follow it
+  when every counter and the total are non-decreasing and cover the turn.
+  No transcript changes or provider-file reads. Preserve original totals and
+  a labelled baseline in usage_json; ambiguous or old per-call data stays as is.
+  The marker makes retry after a crash before the ledger insert idempotent.
+  """
+  import json
+  from sqlalchemy import inspect as sa_inspect, text
+  import math
+
+  # Migration behavior is frozen here, not imported from mutable runtime code.
+  def amount(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+      return None
+    return float(value) if math.isfinite(value) and value >= 0 else None
+
+  def snapshot(usage, cost):
+    recorded = usage.get("provider_cost")
+    if isinstance(recorded, dict) and recorded.get("scope") == "session":
+      return amount(recorded.get("total_usd"))
+    models = usage.get("provider_model_usage")
+    if not isinstance(models, dict) or not models or amount(cost) is None:
+      return None
+    values = [amount(m.get("costUSD")) if isinstance(m, dict) else None
+              for m in models.values()]
+    if any(value is None for value in values):
+      return None
+    total = sum(values)
+    return total if math.isclose(total, cost, rel_tol=1e-9, abs_tol=1e-9) else None
+
+  fields = (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"),
+            ("cacheReadInputTokens", "cache_read_input_tokens"),
+            ("cacheCreationInputTokens", "cache_creation_input_tokens"))
+
+  def baseline_basis(usage, previous_usage):
+    models = usage.get("provider_model_usage") or {}
+    current = usage.get("provider_usage") or {}
+    previous = (previous_usage or {}).get("provider_model_usage") or {}
+    if not all(isinstance(v, dict) for v in (models, current, previous)):
+      return None
+    if not all(isinstance(current.get(raw), int) and not isinstance(current[raw], bool)
+               and current[raw] >= 0 for _, raw in fields):
+      return None
+    per_call = any(isinstance(model, dict) and all(
+      model.get(key) == current[raw] for key, raw in fields
+    ) for model in models.values())
+    evidence_keys = ("costUSD",) + tuple(key for key, _ in fields)
+    for name, model in models.items():
+      before = previous.get(name)
+      if isinstance(model, dict) and isinstance(before, dict) and all(
+        isinstance(model.get(key), int) and isinstance(before.get(key), int)
+        and model[key] - before[key] == current[raw] for key, raw in fields
+      ):
+        # A primary-model delta cannot justify subtracting other models' spend.
+        # Require the rest of the breakdown to be unchanged; when both per-call
+        # and cumulative interpretations fit, preserve the original record.
+        if per_call:
+          return None
+        model_cost, before_cost = amount(model.get("costUSD")), amount(before.get("costUSD"))
+        if models.keys() == previous.keys() and all(
+          isinstance(other, dict) and isinstance(previous[other_name], dict)
+          and all(other.get(key) == previous[other_name].get(key)
+                  for key in evidence_keys)
+          for other_name, other in models.items() if other_name != name
+        ) and model_cost is not None and before_cost is not None and model_cost >= before_cost:
+          return "previous"
+        return None
+    return "zero" if per_call else None
+
+  def count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+  def counters(usage):
+    models = (usage or {}).get("provider_model_usage")
+    if not isinstance(models, dict) or not models:
+      return None
+    result = {}
+    for name, model in models.items():
+      values = tuple(count(model.get(key)) if isinstance(model, dict) else None
+                     for key, _ in fields)
+      if None in values:
+        return None
+      result[name] = values
+    return result
+
+  def covers_turn(usage, previous_usage):
+    # Subagent requests and Claude Code's background calls add to model_usage
+    # but not to the turn's main-loop usage, so cumulative counters only need
+    # to cover it. Same rule as the live writer (app.claude_costs).
+    now, before = counters(usage), counters(previous_usage)
+    turn = usage.get("provider_usage")
+    if now is None or before is None or not isinstance(turn, dict):
+      return False
+    own = tuple(count(turn.get(raw)) for _, raw in fields)
+    if None in own or any(
+      name not in now or any(a < b for a, b in zip(now[name], values))
+      for name, values in before.items()
+    ):
+      return False
+    zero = (0,) * len(fields)
+    return any(
+      all(a - b >= spent for a, b, spent in zip(values, before.get(name, zero), own))
+      for name, values in now.items()
+    )
+
+  if "chat_runs" not in sa_inspect(eng).get_table_names():
+    return
+  columns = {column["name"] for column in sa_inspect(eng).get_columns("chat_runs")}
+  if not {"id", "chat_id", "provider", "provider_session_id", "started_at",
+          "cost_usd", "usage_json"}.issubset(columns):
+    # Pre-telemetry tables have no cost evidence to repair. Their historical
+    # migrations and the ordinary schema-readiness check still own upgrades.
+    return
+  previous_key = None
+  previous_usage = None
+  previous_total = None
+  # The CLI only upgrades forward, so a session proven cumulative never goes
+  # back to per-call totals. Later rows there need only consistent counters.
+  proven_cumulative = False
+  with eng.begin() as conn:
+    rows = conn.execute(text(
+      "SELECT id, chat_id, provider_session_id, cost_usd, usage_json "
+      "FROM chat_runs WHERE provider = 'claude' "
+      "AND provider_session_id IS NOT NULL "
+      "ORDER BY chat_id, provider_session_id, started_at, id"
+    )).mappings()
+    for row in rows:
+      key = (row["chat_id"], row["provider_session_id"])
+      if key != previous_key:
+        previous_usage = previous_total = None
+        previous_key = key
+        proven_cumulative = False
+      try:
+        usage = json.loads(row["usage_json"] or "null")
+      except (TypeError, ValueError):
+        usage = None
+      if not isinstance(usage, dict):
+        previous_usage = previous_total = None
+        continue
+      total = snapshot(usage, row["cost_usd"])
+      basis = baseline_basis(usage, previous_usage)
+      if basis is None and proven_cumulative and covers_turn(usage, previous_usage):
+        basis = "previous"
+      if total is not None and "provider_cost" not in usage:
+        baseline = previous_total if basis == "previous" else 0.0
+        cost = (max(0.0, total - baseline) if basis is not None
+                and baseline is not None and total >= baseline else None)
+        if cost is not None:
+          usage["provider_cost"] = {
+            "scope": "session", "total_usd": total,
+            "baseline_usd": baseline, "historical_repair": True,
+          }
+          conn.execute(text(
+            "UPDATE chat_runs SET cost_usd = :cost, usage_json = :usage "
+            "WHERE id = :id"
+          ), {"id": row["id"], "cost": cost, "usage": json.dumps(usage)})
+          proven_cumulative = proven_cumulative or basis == "previous"
+      previous_usage, previous_total = usage, total
+
+
+def _add_autopilot_push_mode(eng) -> None:
+  """Every existing follow-up grant keeps pushing by itself ("auto")."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "contribution_autopilot" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("contribution_autopilot")}
+  if "push_mode" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE contribution_autopilot "
+        "ADD COLUMN push_mode VARCHAR(8) NOT NULL DEFAULT 'auto'"
+      ))
+
+
+def _add_browser_grant_full_access(eng) -> None:
+  """Per-recipient Full access for shared browser grants; existing grants stay off."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "browser_access_grants" not in inspector.get_table_names():
+    return
+  if "full_access" not in {c["name"] for c in inspector.get_columns("browser_access_grants")}:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE browser_access_grants ADD COLUMN full_access BOOLEAN NOT NULL DEFAULT 0"
+      ))
+
+
+def _add_app_install_ids(eng) -> None:
+  """Give every app row its own never-changing installation id.
+
+  Each existing row, a trashed one included, gets a fresh random value; a
+  retry after a crash fills only the rows still without one. The key vault
+  adopts these ids for its existing grants at the server's next start.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "install_id" not in {c["name"] for c in sa_inspect(eng).get_columns("apps")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE apps ADD COLUMN install_id VARCHAR(32)"))
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE UNIQUE INDEX IF NOT EXISTS ix_apps_install_id ON apps (install_id)"
+    ))
+    missing = conn.execute(text("SELECT id FROM apps WHERE install_id IS NULL")).scalars().all()
+    for app_id in missing:
+      conn.execute(
+        text("UPDATE apps SET install_id = :install WHERE id = :id"),
+        {"install": secrets.token_hex(16), "id": app_id},
+      )
+
+
+def _add_chat_pending_revision(eng) -> None:
+  """Order queue snapshots: every existing chat's queue starts at revision 0."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  if "pending_revision" not in {c["name"] for c in inspector.get_columns("chats")}:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE chats ADD COLUMN pending_revision INTEGER NOT NULL DEFAULT 0"
+      ))
+
+
+def _add_channel_feeds(eng) -> None:
+  """Choose what reaches an outside channel: notification copies, posts, or both.
+
+  Every existing channel was made to copy notifications and keeps doing so;
+  on-demand posts start off until the owner allows them.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "notification_channels" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("notification_channels")}
+  with eng.begin() as conn:
+    if "copy_notifications" not in columns:
+      conn.execute(text(
+        "ALTER TABLE notification_channels ADD COLUMN copy_notifications "
+        "BOOLEAN NOT NULL DEFAULT 1"
+      ))
+    if "accept_posts" not in columns:
+      conn.execute(text(
+        "ALTER TABLE notification_channels ADD COLUMN accept_posts "
+        "BOOLEAN NOT NULL DEFAULT 0"
+      ))
+
+def _add_claim_work_report(eng) -> None:
+  """Keep legacy evidence unchanged; only new reports have reader summaries."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "agent_work_claims" not in inspector.get_table_names():
+    return
+  if "work_report" not in {c["name"] for c in inspector.get_columns("agent_work_claims")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE agent_work_claims ADD COLUMN work_report JSON"))
+
+
+def _add_project_trust_and_repository(eng) -> None:
+  """Keep a project that has been shared confined until the owner trusts it
+  again, and pin the GitHub repository its owner chose.
+
+  ``trusted_at`` starts empty: every project with a member, current or past,
+  stays confined until its owner trusts it again. A repository imported from
+  GitHub already recorded its owner/name when it was imported, so that becomes
+  its pinned repository; a repository connected later is pinned when the owner
+  next connects it."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  # GitHub's owner/name form, as imports validated it.
+  slug_form = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?/"
+    r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?$"
+  )
+  inspector = sa_inspect(eng)
+  if "projects" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("projects")}
+  with eng.begin() as conn:
+    if "trusted_at" not in columns:
+      conn.execute(text("ALTER TABLE projects ADD COLUMN trusted_at TIMESTAMP"))
+    if "github_repository" not in columns:
+      conn.execute(text("ALTER TABLE projects ADD COLUMN github_repository VARCHAR(256)"))
+    rows = conn.execute(text(
+      "SELECT id, template_snapshot_json FROM projects "
+      "WHERE project_type = 'github:repository' AND github_repository IS NULL"
+    )).all()
+    for project_id, raw in rows:
+      try:
+        template = json.loads(raw) if isinstance(raw, str) else raw
+      except (TypeError, ValueError):
+        continue
+      repository = template.get("repository") if isinstance(template, dict) else None
+      slug = repository.get("slug") if isinstance(repository, dict) else None
+      if isinstance(slug, str) and slug_form.fullmatch(slug):
+        conn.execute(text(
+          "UPDATE projects SET github_repository = :slug WHERE id = :id"
+        ), {"id": project_id, "slug": slug})
+
+def _add_project_change_base_revision(eng) -> None:
+  """Change rows name the revision a write replaced; older rows stay NULL."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_changes" not in inspector.get_table_names():
+    return
+  if "base_revision" not in {c["name"] for c in inspector.get_columns("project_changes")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE project_changes ADD COLUMN base_revision VARCHAR(64)"))
+
+
+def _add_live_copy_columns(eng) -> None:
+  """Live copies: change rows name their write-path transaction and what an
+  edit was typed on when the writer combined it with a newer save first;
+  members name the @handle they joined by; a received invitation says
+  whether it works in a live copy. Older rows: NULL or false."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  wanted = {
+    "project_changes": (("txn_id", "VARCHAR(64)"), ("opened_revision", "VARCHAR(64)")),
+    "project_members": (("handle", "VARCHAR(32)"),),
+    "received_project_invites": (("live_copy", "BOOLEAN NOT NULL DEFAULT 0"),),
+  }
+  with eng.begin() as conn:
+    for table, columns in wanted.items():
+      if table not in tables:
+        continue
+      have = {c["name"] for c in inspector.get_columns(table)}
+      for name, kind in columns:
+        if name not in have:
+          conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {kind}"))
+    if "project_changes" in tables:
+      conn.execute(text("CREATE INDEX IF NOT EXISTS ix_project_changes_txn_id ON project_changes (txn_id)"))
+
+
+def _add_owner_block_projection(eng) -> None:
+  """Existing chats and secure receipts gain durable owner projection state.
+
+  The owner_input_requests table is new in this proposal, so create_all
+  supplies its shown-spec columns; the pre-existing chats and secure-receipt
+  tables need additive upgrades. Safe to retry after an interrupted migration.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if "chats" not in tables:
+    return
+  have = {column["name"] for column in inspector.get_columns("chats")}
+  receipt_columns = ({column["name"] for column in inspector.get_columns("saved_secure_inputs")}
+                     if "saved_secure_inputs" in tables else set())
+  with eng.begin() as conn:
+    if "saved_secure_inputs" in tables and "settlement_json" not in receipt_columns:
+      conn.execute(text("ALTER TABLE saved_secure_inputs ADD COLUMN settlement_json JSON"))
+    if "owner_block_run_id" not in have:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN owner_block_run_id VARCHAR(64)"))
+    if "owner_requests_version" not in have:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN owner_requests_version INTEGER NOT NULL DEFAULT 0"))
+
+
+def _add_autopilot_owner_choices(eng) -> None:
+  """Room for the owner's answers to a hand-back; every existing grant has none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "contribution_autopilot" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("contribution_autopilot")}
+  if "owner_choices_json" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE contribution_autopilot ADD COLUMN owner_choices_json JSON"
+      ))
+
+
+def _let_project_members_embed_chats(eng) -> None:
+  """Chat embed grants may name a project member instead of an app: the
+  app columns become optional and the member columns appear. Its rows are
+  short-lived embed sessions, so the table is rebuilt empty rather than
+  copied; an open embedded chat simply authorizes again."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chat_embed_grants" not in set(inspector.get_table_names()):
+    return
+  if "project_member_id" in {c["name"] for c in inspector.get_columns("chat_embed_grants")}:
+    return
+  key = "SERIAL PRIMARY KEY" if eng.dialect.name == "postgresql" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+  with eng.begin() as conn:
+    conn.execute(text("DROP TABLE chat_embed_grants"))
+    conn.execute(text(
+      "CREATE TABLE chat_embed_grants ("
+      f"id {key}, "
+      "token_hash VARCHAR(64) NOT NULL, "
+      "app_id INTEGER REFERENCES apps (id), "
+      "app_nonce VARCHAR(64), "
+      "project_member_id VARCHAR(64) REFERENCES project_members (id) ON DELETE CASCADE, "
+      "chat_id VARCHAR(64) NOT NULL REFERENCES chats (id), "
+      "instance_id VARCHAR(160) NOT NULL, "
+      "owner_epoch INTEGER NOT NULL, "
+      "browser_grant_id VARCHAR(64), "
+      "browser_session_id VARCHAR(64), "
+      "role VARCHAR(32) NOT NULL, "
+      "operations_json JSON NOT NULL, "
+      "created_at TIMESTAMP NOT NULL, "
+      "expires_at TIMESTAMP NOT NULL, "
+      "consumed_at TIMESTAMP, "
+      "session_id VARCHAR(64), "
+      "session_expires_at TIMESTAMP, "
+      "revoked_at TIMESTAMP)"
+    ))
+    for column, unique in (
+      ("token_hash", True), ("session_id", True), ("app_id", False),
+      ("project_member_id", False), ("chat_id", False), ("instance_id", False),
+      ("expires_at", False), ("session_expires_at", False), ("revoked_at", False),
+    ):
+      conn.execute(text(
+        f"CREATE {'UNIQUE ' if unique else ''}INDEX ix_chat_embed_grants_{column} "
+        f"ON chat_embed_grants ({column})"
+      ))
+
+
+def _add_chat_agent_access(eng) -> None:
+  """Let an app start one chat with narrower access; existing chats keep their app's."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  if "agent_access" not in {c["name"] for c in inspector.get_columns("chats")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN agent_access JSON NULL"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -6663,6 +7716,36 @@ _SCHEMA_MIGRATIONS = (
   # Released to instances under this id; kept unique and appended after
   # main's ledger so it runs once wherever it has not run.
   ("0086_goal_execution_identity", _goal_execution_identity),
+  ("0089_wait_result_receipts", _add_wait_result_receipts),
+  ("0090_goal_dependencies", _add_goal_dependencies),
+  ("0091_saved_decision_cards", _add_saved_decision_cards),
+  ("0092_transfer_notice_revision", _add_transfer_notice_revision),
+  ("0093_pending_goal_dependency_indexes", _index_pending_goal_dependencies),
+  ("0094_retire_legacy_claim_notice_carriers", _retire_legacy_claim_notice_carriers),
+  ("0095_unique_live_claim_follows", _enforce_unique_live_claim_follows),
+  ("0096_app_accepted_consent", _add_app_accepted_consent),
+  ("0097_core_contribution_review_runs", _allow_core_contribution_review_runs),
+  ("0098_run_end_reason", _add_run_end_reason),
+  ("0099_app_chat_scope_starts", _add_app_chat_scope_starts),
+  ("0100_chat_branch_origin", _add_chat_branch_origin),
+  ("0101_claim_revocation_outbox", _add_claim_revocation_outbox),
+  ("0102_work_claim_text", _widen_work_claim_text),
+  ("0103_shared_peer_note_bodies", _add_shared_peer_note_bodies),
+  ("0104_claude_session_costs", _repair_claude_session_costs),
+  ("0105_autopilot_push_mode", _add_autopilot_push_mode),
+  ("0106_browser_grant_full_access", _add_browser_grant_full_access),
+  ("0107_app_install_id", _add_app_install_ids),
+  ("0108_chat_pending_revision", _add_chat_pending_revision),
+  ("0109_channel_feeds", _add_channel_feeds),
+  ("0110_schedule_state_out_of_app_data", _move_schedule_state_out_of_app_data),
+  ("0111_project_trust_and_repository", _add_project_trust_and_repository),
+  ("0112_project_change_base_revision", _add_project_change_base_revision),
+  ("0113_live_copy_columns", _add_live_copy_columns),
+  ("0114_autopilot_owner_choices", _add_autopilot_owner_choices),
+  ("0115_owner_block_projection", _add_owner_block_projection),
+  ("0116_chat_embed_member_grants", _let_project_members_embed_chats),
+  ("0117_chat_agent_access", _add_chat_agent_access),
+  ("0118_claim_work_report", _add_claim_work_report),
 )
 
 

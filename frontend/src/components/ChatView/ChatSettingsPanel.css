@@ -51,8 +51,14 @@
   flex: 0 0 auto;
 }
 
-.csp__usage-key-line--provider { background: var(--accent); }
-.csp__usage-key-line--context { background: #d97757; }
+.csp__usage-key-line--provider { background: var(--brain-provider); }
+/* Outlined: listed in the key but not drawn in the brain. */
+.csp__usage-key-line--provider-reference {
+  box-sizing: border-box;
+  border: 1px solid var(--brain-provider);
+  opacity: 0.6;
+}
+.csp__usage-key-line--context { background: var(--brain-context); }
 .csp__usage-key-line--extra { background: #2b9e83; }
 
 .csp__automation {
@@ -95,71 +101,66 @@
 .csp-row {
   display: flex;
   align-items: center;
-  gap: 12px;
   width: 100%;
-  padding: 8px 10px;
-  border: 0;
-  background: none;
   border-radius: 8px;
-  cursor: pointer;
-  font: inherit;
   color: var(--text);
-  text-align: left;
-  transition: background 0.12s ease, border-color 0.12s ease;
+  transition: background 0.12s ease;
 }
-
+.csp-row--selected { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); }
 @media (hover: hover) and (pointer: fine) {
   .csp-row:hover { background: var(--surface); }
+  .csp-row--selected:hover { background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
 }
-
-.csp-row--selected {
-  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+.csp-row__icon-button,
+.csp-row__model-button {
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
-
-.csp-row:focus-visible,
-.csp__confirm-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-@media (hover: hover) and (pointer: fine) {
-  .csp-row--selected:hover {
-    background: color-mix(in srgb, var(--accent) 12%, var(--surface));
-  }
-}
-
-.csp-row--locked {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-@media (hover: hover) and (pointer: fine) {
-  .csp-row--locked:hover { background: none; }
-}
+.csp-row__icon-slot { display: flex; align-items: center; }
+.csp-row__icon-button,
+.csp-row__icon-slot { flex: none; padding: 8px 0 8px 10px; border-radius: 8px; }
+.csp-row__model-button { flex: 1; min-width: 0; gap: 12px; padding: 8px 10px 8px 12px; text-align: left; border-radius: 8px; }
+.csp-row__model-button:disabled { opacity: 0.4; cursor: not-allowed; }
+.csp-row__icon-button:focus-visible,
+.csp-row__model-button:focus-visible,
+.csp__confirm-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .csp-row__icon {
   width: 30px;
   height: 30px;
   border-radius: 8px;
   background: var(--surface);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
   display: grid;
   place-items: center;
   color: var(--text);
   flex-shrink: 0;
 }
-[data-theme="light"] .csp-row__icon { border-color: rgba(15, 18, 25, 0.10); }
 
+/* Möbius shows its own colour logo wherever provider marks appear, as Claude
+   shows its brand orange; only OpenAI's mark is monochrome by brand. */
 .csp__mobius-logo {
   display: block;
   width: 23px;
   height: 23px;
-  background: currentColor;
-  -webkit-mask: url('/icons/notification-badge.svg') center / contain no-repeat;
-  mask: url('/icons/notification-badge.svg') center / contain no-repeat;
+  background: url('/moebius.png') center / contain no-repeat;
+}
+/* The model sheet's small icon boxes are sized for 15px glyphs; the logo takes
+   the same size there instead of overflowing them. */
+.model-sheet__group-icon .csp__mobius-logo,
+.model-trigger__icon .csp__mobius-logo {
+  width: 15px;
+  height: 15px;
 }
 
 /* Claude's own mark color (matches the composer's usage-gauge icon, which
-   uses the same orange for Claude's hemisphere) instead of the plain
-   theme-text tint every other provider logo uses. */
+   uses the same orange for Claude's hemisphere) instead of the theme-text
+   tint; OpenAI's mark keeps the text colour and Möbius shows its colour logo. */
 .csp-row__icon--claude { color: #d97757; }
 
 .csp-row--selected .csp-row__icon {
@@ -220,7 +221,7 @@
   top: 2px;
   width: 5px;
   height: 8px;
-  border: 1.5px solid var(--accent-fg, #fff);
+  border: 1.5px solid var(--accent-fg);
   border-top: 0;
   border-left: 0;
   transform: rotate(45deg);
@@ -274,7 +275,7 @@
   min-height: 44px;
   padding: 6px 4px;
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-text, var(--accent));
   font: inherit;
   cursor: pointer;
   display: inline-flex;
@@ -286,20 +287,6 @@
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 2px;
-}
-
-.csp__loading-spinner {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 2px solid var(--border);
-  border-top-color: var(--accent);
-  flex-shrink: 0;
-  animation: csp-loading-spin 0.8s linear infinite;
-}
-
-@keyframes csp-loading-spin {
-  to { transform: rotate(360deg); }
 }
 
 /* Skeleton placeholder rendered while the registry + prefs queries
@@ -327,7 +314,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .csp__loading-spinner,
   .csp__skeleton-row {
     animation: none;
   }
@@ -349,11 +335,10 @@
     margin-top: 3px;
   }
 
-  .csp-row {
-    min-height: 44px;
-    gap: 10px;
-    padding: 7px 8px;
-  }
+  .csp-row { min-height: 44px; }
+  .csp-row__icon-button,
+  .csp-row__icon-slot { padding: 7px 0 7px 8px; }
+  .csp-row__model-button { padding: 7px 8px 7px 10px; }
 
   .csp-row__icon {
     width: 28px;
@@ -421,9 +406,16 @@
 }
 
 .csp__confirm-btn--primary {
-  color: var(--accent-fg, #ffffff);
-  border-color: var(--accent);
-  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent-fill, var(--accent));
+  background: var(--accent-fill, var(--accent));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .csp__confirm-btn--primary:not(:disabled):hover {
+    border-color: var(--accent-fill-hover, var(--accent-hover));
+    background: var(--accent-fill-hover, var(--accent-hover));
+  }
 }
 
 .csp__confirm-btn--ghost {

@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { advanceChatRunSignal, chatRunSignalDelta, EMPTY_CHAT_RUN_SIGNAL } from '../../../lib/chatRunSignal.js'
+import { chatDetailCacheValue, shouldRefetchTranscriptForRuntime } from '../../../lib/chatDetailCache.js'
+import { chatPath } from '../../../api/client.js'
 import {
   canResumeGoal, goalStatusLabel, compactGoalObjective, draftGoalObjective,
   goalMessageObjectiveFromText, goalPresentationFromRuntime, goalTaskDisplayStatus,
@@ -38,6 +40,11 @@ test('runtime is authoritative including explicit clear and ordinary absence', (
   assert.equal(goalPresentationFromRuntime({ goal: null }), null)
   assert.equal(goalPresentationFromRuntime({ running: true, active_goal_objective: 'obsolete' }), null)
   assert.doesNotMatch(chatView, /goal_activated|goal_plan_updated|goal_cleared|activeGoalPlan|newestGoalPlan|planForGoal|\/goal-plan/)
+})
+
+test('claim follow presentation preserves its exact work and source', () => {
+  const dependency = { id: 'dep', condition: 'Host repair', source_chat_title: 'Watch platform update', automatic: true }
+  assert.deepEqual(goalPresentationFromRuntime({ goal: { ...goal, dependencies: [dependency] } }).dependencies, [dependency])
 })
 
 test('same Goal reattachment keeps its plan and disclosure identity until a new snapshot arrives', () => {
@@ -157,7 +164,7 @@ test('ChatView retains settled goals independently of transport liveness', () =>
   )
   assert.match(
     chatView,
-    /if \(endingGoal \|\| pendingQueue\.pendingMessagesRef\.current\.length > 0\) \{\s*fetchMessages\(\{ force: true, authoritative: true \}\)/,
+    /if \(endingGoal \|\| \(pendingQueue\.pendingMessagesRef\.current\.length > 0\s*&& !handlingStopRef\.current\)\) \{\s*fetchMessages\(\{ force: true, authoritative: true \}\)/,
     'the existing authoritative refresh owns completed versus paused Goal status',
   )
   assert.match(
@@ -224,7 +231,7 @@ test('ChatView retains settled goals independently of transport liveness', () =>
   )
   assert.match(
     chatCss,
-    /\.chat__foot \.chat__progress-step--toggle,[\s\S]*?\.chat__foot \.chat__progress-action,[\s\S]*?\.chat__foot \.chat__progress-clear,[\s\S]*?\{ pointer-events: auto; \}/,
+    /\.chat__foot \.chat__progress-step--toggle,[\s\S]*?\.chat__foot \.chat__progress-action,[\s\S]*?\.chat__foot \.chat__row-dismiss,[\s\S]*?\{ pointer-events: auto; \}/,
     'the Goal action siblings must opt back into pointer input with the expandable step',
   )
   assert.doesNotMatch(progressRail, /goal|build/i,
@@ -275,7 +282,7 @@ test('draftGoalObjective keeps the goal visual open while typing the objective',
 test('the goal rail confirms and clears directly, sourced domain-neutrally', () => {
   assert.match(
     chatView,
-    /handleClearGoal\s*=\s*useCallback\(async \(item\)[\s\S]*?apiFetch\(`\/chats\/\$\{chatId\}\/goal`[\s\S]*?method:\s*'DELETE'[\s\S]*?goal_id:\s*goalId/,
+    /handleClearGoal\s*=\s*useCallback\(async \(item\)[\s\S]*?apiFetch\(`\$\{chatPath\(chatId\)\}\/goal`[\s\S]*?method:\s*'DELETE'[\s\S]*?goal_id:\s*goalId/,
     'the confirmed clear must call the exact-id lifecycle route directly',
   )
   assert.doesNotMatch(
@@ -288,12 +295,12 @@ test('the goal rail confirms and clears directly, sourced domain-neutrally', () 
   assert.match(chatView, /onClearItem=\{handleClearGoal\}/,
     'ChatView must wire the clear handler into the rail')
   // The rail itself stays domain-neutral: the label text comes from item data.
-  assert.match(progressRail, /className=\{`chat__progress-clear\$\{clearConfirmed/,
-    'the rail must render the clear button')
-  assert.match(progressRail, /if \(clearConfirmed\) onClear\(item\)[\s\S]*?else setClearConfirmed\(true\)/,
-    'the first click must arm confirmation and only the second may clear')
-  assert.match(progressRail, /clearConfirmed[\s\S]*?<Check width=\{14\} height=\{14\}/,
-    'the armed clear control must turn into a confirm check')
+  // Clearing uses the shared two-tap × (RowDismissButton, useTwoTapConfirm):
+  // the first tap arms it, only a second tap within its window clears.
+  assert.match(progressRail, /<RowDismissButton[\s\S]*?resetKey=\{item\.clearConfirmationKey\}[\s\S]*?onConfirm=\{\(\) => onClear\(item\)\}/,
+    'the rail must render the clear × through the shared two-tap control')
+  assert.doesNotMatch(progressRail, /setClearConfirmed|chat__progress-clear/,
+    'the rail keeps no second two-tap of its own')
   assert.match(progressRail, /item\.clearConfirmLabel \|\| 'Confirm clear'/,
     'the confirmation label must be item-supplied with a neutral fallback')
   assert.match(
@@ -340,7 +347,7 @@ test('a /goal draft renders the composer goal chip', () => {
     'the draft chip must render only for an actual /goal draft')
   assert.match(chatCss, /\.chat__goal-draft\s*\{/,
     'the draft chip needs its frosted-card styling')
-  assert.match(chatCss, /\.chat__progress-clear\s*\{/,
+  assert.match(chatCss, /\.chat__row-dismiss\s*\{/,
     'the clear X needs its button styling')
 })
 
@@ -391,6 +398,101 @@ test('idle invalidation reads runtime and its embedded plan without a turn or re
   assert.equal(displayed.plan.tasks[0].status, 'completed')
 })
 
+test('idle invalidation re-downloads the transcript only when the runtime read could not prove it current', async () => {
+  // Every reconnect and wait/Goal change signals each visible chat. The
+  // runtime read owns the durable-version check (and its own detail reread
+  // when that version moved); only its proof lets the drain skip the page.
+  const owner = invalidationHarness()
+  let detailReads = 0
+  owner.state.readDetail = async () => { detailReads++ }
+  const drainWith = async runtime => {
+    owner.state.readRuntime = async () => runtime
+    owner.invalidate()
+    await owner.drain()
+  }
+  await drainWith({ running: false, transcriptCurrent: true })
+  assert.equal(detailReads, 0, 'a proven-current transcript is not fetched again')
+  await drainWith({ running: false, transcriptCurrent: false })
+  assert.equal(detailReads, 1, 'an adopted read without proof still falls back')
+  await drainWith(null)
+  assert.equal(detailReads, 2, 'a failed, superseded, or unadopted read still falls back')
+})
+
+// Runs the real refreshRuntimeState against a fake server, so the drain sees
+// the same transcript proof the mounted chat would.
+function runtimeRefreshHarness(owner, server) {
+  const callback = chatView.match(/const refreshRuntimeState = useCallback\((async \(\{ shared = false \} = \{\}\) => \{[\s\S]*?\n  \}), \[/)[1]
+  const noop = () => {}
+  const harness = { cache: chatDetailCacheValue(server.detail()), detailReads: 0 }
+  const scope = {
+    provisionalNewChatRef: { current: false }, chatIdStaleRef: { current: false },
+    activationSettledRef: { current: true }, resumeRequestRef: { current: null },
+    handlingStopRef: { current: false }, messagesRef: { current: [] },
+    parkedQuestionHydrationRef: { current: null }, fetchGenRef: owner.state.fetchGenRef,
+    localStartRequestRef: owner.state.localStartRequestRef, isStreamingRef: owner.state.isStreamingRef,
+    sendingRef: owner.state.sendingRef, chatId: owner.state.chatId, CHAT_FETCH_TIMEOUT_MS: 1,
+    apiFetch: async () => ({ json: async () => server.runtime() }), jsonOrThrow: res => res.json(), chatPath,
+    sharedRuntimeRead: (_chatId, read) => read(), inspectRuntimeSnapshot: () => ({ adopt: true, settled: null }),
+    shouldAdoptRuntimeAssistantOwner: () => false, shouldRecoverSettledRuntime: () => false,
+    shouldRetireSettledRunMarker: () => false, shouldRefetchTranscriptForRuntime,
+    queryClient: { getQueryData: () => harness.cache }, chatMessagesQueryKey: chatId => ['chat', chatId],
+    goalPresentationFromRuntime, normalizeBackgroundHelpers: value => value,
+    hasPendingQuestionMessage: () => true, pendingQueue: { hydrate: noop },
+    fetchMessages: (...args) => owner.state.fetchMessages(...args),
+    commitRuntimeSnapshot: noop, updateChatRuntimeCache: noop, onRuntimeSettledIdle: noop,
+    setActiveAssistantMessageId: noop, setRecoveryRunId: noop, setContinuationWait: noop,
+    setSending: noop, setServerRunningLocalState: noop, setGoalPresentationLocalState: noop,
+    setLiveQuestionId: noop, applyOwnerProjection: noop, ownerRequestsOf: () => [], setArmedWaits: noop, setServerHandoff: noop,
+    setChatCompacting: noop, setBackgroundHelpers: noop,
+  }
+  harness.refreshRuntimeState = new Function(...Object.keys(scope), `return ${callback}`)(...Object.values(scope))
+  owner.state.readRuntime = harness.refreshRuntimeState
+  owner.state.readDetail = async () => {
+    harness.detailReads++
+    // fetchMessages commits a composite page, which drops the version proof.
+    harness.cache = { ...chatDetailCacheValue(server.detail()), updated_at: null }
+    return { running: false }
+  }
+  return harness
+}
+
+test('an idle Wait cancelled with an unchanged transcript still refreshes its card', async () => {
+  const owner = invalidationHarness()
+  const server = {
+    lifecycleKey: 'armed', waitSummaries: [],
+    detail() {
+      return {
+        ...this.runtime(), offset: 0, total: 1,
+        messages: [{ role: 'assistant', id: 'answer', content: 'Waiting on CI.',
+          ...(this.waitSummaries.length ? { wait_summaries: this.waitSummaries } : {}) }],
+      }
+    },
+    runtime() {
+      return { running: false, updated_at: '2026-11-04T10:00:00',
+        lifecycle_projection_key: this.lifecycleKey, pending_messages: [] }
+    },
+  }
+  const harness = runtimeRefreshHarness(owner, server)
+  assert.equal((await harness.refreshRuntimeState())?.transcriptCurrent, true)
+  owner.state.isStreamingRef.current = true
+  assert.equal((await harness.refreshRuntimeState())?.transcriptCurrent, false,
+    'a locally owned stream proves nothing about the durable page')
+  owner.state.isStreamingRef.current = false
+
+  // A reconnect signals every visible chat; nothing changed for this one.
+  owner.state.externalSignalRef.current = advanceChatRunSignal(owner.state.externalSignalRef.current, 'chat_run_reconcile')
+  await owner.drain()
+  assert.equal(harness.detailReads, 0, 'a proven-current page is not downloaded again')
+
+  // POST /api/chat-waits/{id}/cancel leaves Chat.updated_at alone.
+  server.lifecycleKey = 'cancelled'
+  server.waitSummaries = [{ id: 'ci-wait', status: 'cancelled' }]
+  owner.invalidate()
+  await owner.drain()
+  assert.equal(harness.detailReads, 1, 'the runtime proof reads the page once, and the drain trusts it')
+  assert.deepEqual(harness.cache.messages[0].wait_summaries, [{ id: 'ci-wait', status: 'cancelled' }])
+})
+
 test('nested live invalidations arriving during a read drain again and keep the same Goal attached', async () => {
   const owner = invalidationHarness({ running: true })
   const snapshot = { running: true, goal: structuredClone(goal) }
@@ -438,4 +540,12 @@ test('parallel helpers and retries label their work once, not their execution ro
   }
   assert.deepEqual(visibleGoalTasks(plan).map(task => task.id), ['check'])
   assert.deepEqual(visibleGoalTasks({ tasks: [], delegations: plan.delegations }), [])
+})
+
+test('foreign card is purple Waiting rather than local owner-input attention', () => {
+  const dependency = { id: 'card-dep', target_kind: 'owner_card', condition: 'Which release?', source_chat_title: 'Repair', automatic: true }
+  const waiting = goalPresentationFromRuntime({ goal: { ...goal, status: 'paused', dependencies: [dependency], handoff: { kind: 'automatic', reason: 'dependency' } } })
+  assert.equal(goalStatusLabel(waiting), 'Waiting')
+  const history = [{ ...dependency, disposition: 'delivered', outcome: { kind: 'answered' } }]
+  assert.deepEqual(goalPresentationFromRuntime({ goal: { ...goal, dependency_history: history } }).dependency_history, history)
 })

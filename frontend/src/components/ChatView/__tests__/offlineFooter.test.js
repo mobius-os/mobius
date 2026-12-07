@@ -69,6 +69,19 @@ test('only transient nudges float above the measured rail → connection → que
   )
 })
 
+test('desktop pointers keep the composer clear of the screen edge while the embed keeps its gutter', () => {
+  assert.match(
+    chatCss,
+    /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.chat__foot \{ padding-bottom: 20px; \}\s*\}/,
+    'an auto-hiding dock or taskbar must not be one overshoot away from the composer',
+  )
+  assert.match(
+    chatCss,
+    /\.chat-embed \.chat__foot\s*\{[^}]*padding-bottom:\s*8px;/,
+    'the more specific embedded-composer rule keeps its flat 8px gutter',
+  )
+})
+
 test('the shell is the one persistent connection owner while send failures stay contextual', () => {
   assert.match(shell, /connectionStatusState = restartPending \? 'restarting'/)
   assert.match(shell, /connectionStatusState === 'restarting' \? 'Restarting…'/)
@@ -80,7 +93,7 @@ test('the shell is the one persistent connection owner while send failures stay 
   assert.match(shell, /\{connectionStatusLabel && \([\s\S]*?className="shell__connection-status"[\s\S]*?data-state=\{connectionStatusState\}[\s\S]*?tabIndex=\{0\}[\s\S]*?shell__sr-only">\{connectionStatusLabel\}/)
   assert.match(
     shellCss,
-    /\.shell__connection-status\s*\{[\s\S]*?width:\s*28px;[\s\S]*?flex:\s*0 0 28px;[\s\S]*?\}[\s\S]*?\.shell__connection-status-icon\s*\{[\s\S]*?background:\s*var\(--accent,[\s\S]*?animation:\s*shell-connection-pulse 1\.4s ease-in-out infinite;/,
+    /\.shell__connection-status\s*\{[\s\S]*?width:\s*28px;[\s\S]*?flex:\s*0 0 28px;[\s\S]*?\}[\s\S]*?\.shell__connection-status-icon\s*\{[\s\S]*?background:\s*var\(--accent\)[\s\S]*?animation:\s*shell-connection-pulse 1\.4s ease-in-out infinite;/,
     'every connection interruption uses the same compact pulsing accent dot',
   )
   assert.match(
@@ -139,14 +152,18 @@ test('retained sends move into the tray while authoritative failures restore the
   const freshSend = chatView.slice(freshStart, silentStart)
   assert.match(
     freshSend,
-    /const keepQueued = shouldKeepQueuedAfterSendFailure[\s\S]*?pendingQueue\.add\(\{ \.\.\.queuedUserMsg, queued: true \}, \{ inFlight: false \}\)[\s\S]*?clearFailedAttempt\(\)/,
+    /const keepQueued = shouldKeepQueuedAfterSendFailure[\s\S]*?pendingQueue\.add\(\{ \.\.\.queuedUserMsg, queued: true \}, \{ inFlight: false \}\)[\s\S]*?clearComposerFailedAttempt\(\)/,
     'a retained fresh send must leave the composer empty and own one queued cid row',
   )
   assert.match(
     freshSend,
-    /else \{[\s\S]*?rememberFailedAttempt\(failedAttempt\)[\s\S]*?restoreComposerAfterFailedSend\(\)/,
+    /else \{[\s\S]*?keepFailedDraft\(failedAttempt, err\)/,
     'only the non-retained branch may restore the composer',
   )
+  // A helper's chat refuses every owner send, so that refusal settles any
+  // remembered attempt instead of keeping one to reconcile; the draft still
+  // comes back.
+  assert.match(chatView, /function keepFailedDraft\(failedAttempt, error\) \{\n\s+if \(!fromComposer\) return\n(?:\s+\/\/.*\n)*\s+if \(isHelperChatSendFailure\(error\)\) clearFailedAttempt\(\)\n\s+else rememberFailedAttempt\(failedAttempt\)\n\s+restoreComposerAfterFailedSend\(\)/)
   assert.match(chatView, /if \(keepQueued\) \{[\s\S]*?status: 'locally_queued', cid: silentCid/,
     'a retained answer must return a local receipt, not pretend server acceptance')
   assert.doesNotMatch(chatView, /queuedAnswerMsg|const silentUserMsg/,
@@ -183,11 +200,16 @@ test('credential expiry preserves principal-bound intent while explicit logout w
   )
   assert.match(
     apiClient,
-    /status === 401[\s\S]*?await clearExpiredOwnerSession\(\)/,
+    /async function endExpiredOwnerSession\([^)]*\) \{\s*await clearExpiredOwnerSession\(\)/,
+    'every expiry must retire the credential through the outbox-preserving cleanup',
+  )
+  assert.match(
+    apiClient,
+    /status === 401[\s\S]*?await endExpiredOwnerSession\(\{ credential: ownerTokenAtSend \}\)/,
   )
   assert.match(
     systemStream,
-    /res\.status === 401[\s\S]*?await clearExpiredOwnerSession\(\)/,
+    /res\.status === 401[\s\S]*?await endExpiredOwnerSession\(\{ credential \}\)/,
   )
   assert.match(
     settingsView,
@@ -280,4 +302,23 @@ test('Retry is a keyboard-safe non-submitting button with a visible focus ring',
     chatCss,
     /\.connection-status__retry:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--accent\);/,
   )
+})
+
+
+test('handoff motion is isolated from connection, queued input and the composer', () => {
+  const start = chatView.indexOf('<div ref={footHandoffsRef} className="chat__foot-handoffs">')
+  const end = chatView.indexOf('</div>', start)
+  const layer = chatView.slice(start, end)
+  assert.ok(start >= 0 && end > start)
+  assert.match(layer, /<ProgressRail/)
+  assert.match(layer, /<WaitingChip/)
+  assert.doesNotMatch(layer, /<ConnectionStatus|<QueuedMessages|<ChatInputBar/)
+  assert.match(chatView, /useFootReveal\(scrollRef, footRef, footHandoffsRef, !showEmpty && !showLoadError\)/)
+  const rule = chatCss.match(/\.chat__foot-handoffs\s*\{([^}]+)\}/)[1]
+  assert.match(rule, /transform:\s*translateY\(var\(--foot-hide\)\)/)
+  assert.match(rule, /z-index:\s*-1/)
+  assert.doesNotMatch(rule, /opacity:|clip-path:|height:/,
+    'the viewport clips the rows; hiding must not collapse their layout clearance')
+  assert.match(chatCss, /transform:\s*translateY\(min\(var\(--foot-hide, 0px\), var\(--foot-rows-travel, 0px\)\)\)/,
+    'floating navigation shares the motion but stops above input')
 })

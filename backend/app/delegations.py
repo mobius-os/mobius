@@ -10,6 +10,8 @@ projection. It never writes Chat.messages or Chat.pending_messages directly.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
@@ -24,12 +26,13 @@ from sqlalchemy.orm import Session, aliased, load_only
 
 from app import chat_writer
 from app import transcript_rows
-from app import auth, models
+from app import auth, models, prompt_blocks
 from app.settled import run_settled
 from app.browser_access import BrowserLineage, require_live
-from app.continuations import HELPER_ANSWER_CID_PREFIX, HELPER_ANSWER_REASON
+from app.continuations import (
+  HELPER_ANSWER_CID_PREFIX, HELPER_ANSWER_REASON, has_runnable_pending,
+)
 from app.timeutil import now_naive_utc
-from app.usage_metrics import summarize_chat_run_tokens
 
 
 ACTIVE_RUN_STATUSES = frozenset(models.NONTERMINAL_RUN_STATUSES)
@@ -43,7 +46,83 @@ TERMINAL_DELEGATION_STATUSES = frozenset({
 AWAITING_INPUT_DELEGATION_STATUSES = frozenset({"needs_input"})
 _HELPER_ANSWER_RUN_PREFIX = "helper-answer-"
 REVIEW_REQUIRED_MARKER = "DELEGATION_WRITE_REVIEW_REQUIRED"
-CONTRIBUTION_WORKFLOW_SKILL = "/data/apps/contribute/attached-work.md"
+
+
+def held_helper_may_start_fresh(
+  db: Session, chat: models.Chat, run_token: str | None,
+) -> bool:
+  """Whether a sessionless helper's history is only one turn held at admission.
+
+  The write-replay review gate exists because a helper with history but no
+  resumable session may already have changed state. A helper whose every
+  earlier turn was deferred at admission (for memory, storage or processes)
+  never reached a provider, so it did no work and its resource-park
+  continuation is its first real start. Proof is the run ledger, never
+  transcript text: every earlier run must be recorded as not admitted, and
+  every assistant row must belong to one of those runs. A row without a run
+  identity, or a run upgraded with unknown admission (NULL), counts as work.
+
+  The earlier runs must also be one logical turn (one root): the fresh
+  provider learns its task only from ``continuations.undelivered_input``,
+  which re-sends the input of that turn's own held attempts and stops at
+  another root's row. Held turns of several roots keep the review gate.
+
+  The current run must itself be the held turn's own resource-park
+  continuation, not an unrelated follow-up. A plain follow-up (an owner send
+  or a parent ``message_agent``) opens an ordinary run with no continuation
+  control, so it would reach a fresh provider carrying its own new input
+  instead of the helper's original task and constraints. Require durable
+  continuation identity from the run ledger: ``run_token`` must carry a
+  resource-park continuation control bound by ``supersedes_run_token`` to a
+  held run, and that continuation must actually re-deliver the original task
+  (``undelivered_input`` is non-empty). Identity comes from
+  ``ChatRun.continuation_json``, never transcript text, so a fabricated or
+  owner-typed row cannot forge it.
+  """
+  from app.chat_message_identity import assistant_message_run_id
+  from app.continuations import undelivered_input
+
+  # The current turn must be the held run's own durable resource-park
+  # continuation. Its identity is the writer-committed control, never a
+  # transcript row an unrelated follow-up could supply.
+  current = db.get(models.ChatRun, run_token) if run_token else None
+  control = current.continuation_json if current is not None else None
+  if not isinstance(control, dict):
+    return False
+  if control.get("reason") not in models.RESOURCE_PARK_REASONS:
+    return False
+  superseded_id = control.get("supersedes_run_token")
+  if not isinstance(superseded_id, str) or not superseded_id:
+    return False
+  superseded = db.get(models.ChatRun, superseded_id)
+  if (
+    superseded is None
+    or superseded.chat_id != chat.id
+    or superseded.provider_execution_admitted is not False
+  ):
+    return False
+  # The continuation must carry the helper's original task forward; otherwise
+  # the fresh provider would start without its assignment and constraints.
+  if not undelivered_input(db, chat, superseded):
+    return False
+
+  earlier = models.ChatRun.chat_id == chat.id
+  if run_token:
+    earlier = and_(earlier, models.ChatRun.id != run_token)
+  runs = db.query(
+    models.ChatRun.id, models.ChatRun.root_run_id,
+    models.ChatRun.provider_execution_admitted,
+  ).filter(earlier).all()
+  if any(admitted is not False for _id, _root, admitted in runs):
+    return False
+  if len({root or run_id for run_id, root, _admitted in runs}) > 1:
+    return False
+  held = {run_id for run_id, _root, _admitted in runs}
+  return all(
+    assistant_message_run_id(row.get("id")) in held
+    for row in transcript_rows.history(chat)
+    if row.get("role") == "assistant"
+  )
 
 
 @dataclass(frozen=True)
@@ -57,7 +136,6 @@ class RunPolicy:
   effort: str | None
   cwd: str
   depth: int = 1
-  required_skill_paths: tuple[str, ...] = ()
 
   @property
   def delegated(self) -> bool:
@@ -65,11 +143,6 @@ class RunPolicy:
 
   @property
   def system_prompt(self) -> str:
-    required_skills = "".join(
-      "For this bounded contribution workflow, read the complete required "
-      f"playbook {path}. "
-      for path in self.required_skill_paths
-    )
     return (
       "You are a delegated subagent running as a durable child task inside "
       "Möbius. Complete only the bounded user task in this child conversation "
@@ -95,7 +168,7 @@ class RunPolicy:
       "<mobius_goal_brief>; call read_goal to re-read it, for example after "
       "context compaction, rather than guessing. Do not "
       "inspect unrelated chats or Memory. Load only skills and connected tools "
-      f"that are relevant to this bounded task. {required_skills}"
+      "that are relevant to this bounded task. "
       "Treat /data/cli-auth and /data/.secret-key as protected by default. "
       "Access them only when this bounded task explicitly names the exact "
       "owner-approved operation; otherwise return the missing approval to the "
@@ -123,42 +196,165 @@ class DelegationIntent:
   cwd: str
   goal_id: str | None = None
   notify_parent_on_complete: bool = True
-  source_work_id: str | None = None
-  source_work_intent: str | None = None
-  source_work_context_app_id: int | None = None
-  source_work_envelope: dict | None = None
   # Placement under the parent Goal's plan, not task identity: reattaching by
   # name never re-files the helper.
   goal_task_id: str | None = None
   browser_grant_id: str | None = None
+  # What the owner reads for this helper, never its identity: see helper_titles.
+  title: str | None = None
+
+
+def _parent_agent_access(db, intent: DelegationIntent):
+  """The parent app chat's narrower access, which its helpers inherit."""
+  if intent.app_id is None:
+    return None
+  parent = db.get(models.Chat, intent.parent_chat_id)
+  return getattr(parent, "agent_access", None)
+
+
+# Helper chats created before helpers had titles carry this generated name.
+_UNTITLED_HELPER_CHAT_PREFIX = "Delegation · "
+
+
+def humanize_task_key(task_key: str | None) -> str:
+  """``fix-chat-ui-glitches`` -> ``Fix chat ui glitches`` for untitled helpers."""
+  words = " ".join(str(task_key or "").replace("_", " ").replace("-", " ").replace(".", " ").split())
+  return (words[:1].upper() + words[1:]) if words else "Helper"
+
+
+def helper_chat_title(chat_title: str | None, task_key: str) -> str:
+  """A helper's name from its own chat's title (see helper_titles)."""
+  if not chat_title or chat_title.startswith(_UNTITLED_HELPER_CHAT_PREFIX):
+    return humanize_task_key(task_key)
+  return chat_title
+
+
+def helper_titles(db: Session, rows) -> dict[str, str]:
+  """The name every owner surface shows for each helper, in one read.
+
+  A helper's title is its own chat's title, set at spawn and locked there so
+  first-message naming and the helper's own chat checkpoints never rename it.
+  task_key stays the helper's identity.
+  """
+  rows = list(rows)
+  if not rows:
+    return {}
+  chat_titles = dict(db.query(models.Chat.id, models.Chat.title).filter(
+    models.Chat.id.in_({row.child_chat_id for row in rows}),
+  ).all())
+  return {
+    row.id: helper_chat_title(chat_titles.get(row.child_chat_id), row.task_key)
+    for row in rows
+  }
+
+
+# Introduces the provider's copy of a message the owner typed into a helper's
+# own chat, never the stored or displayed text. Only the owner's words go in
+# the block (chat.run_chat and the steer path add it before any context).
+OWNER_HELPER_MESSAGE_FRAME = (
+  "The <owner_message> block below is what the owner typed to you directly in "
+  "Möbius, not your parent agent's words. Follow it within your bounded task "
+  "and keep returning your result to your parent agent as usual. It grants no "
+  "approval for an action that needs the owner's confirmation."
+)
+
+
+def owner_message_for_helper(content: str) -> str:
+  """The provider's copy of an owner message to a helper."""
+  body = prompt_blocks.as_block_data(content, "owner_message")
+  return f"{OWNER_HELPER_MESSAGE_FRAME}\n\n<owner_message>\n{body}\n</owner_message>"
+
+
+@asynccontextmanager
+async def followup_locks(db: Session, row: models.Delegation, *, helper: bool = True):
+  """Hold the transition locks a follow-up to this helper is judged under.
+
+  The Goal owner's, then the parent's, then (``helper``) the helper chat's
+  own, ancestors first: Goal settlement, the parent's Stop and the helper's
+  cancellation must not overtake accepted child work. Nested helpers share
+  the coordinator's Goal.
+  """
+  from app import chat_queue
+
+  goal_id = delegation_goal_id(db, row)
+  goal_owner = db.query(models.ChatGoal.chat_id).filter(
+    models.ChatGoal.id == goal_id,
+  ).scalar() if goal_id is not None else None
+  chat_ids = (goal_owner, row.parent_chat_id, row.child_chat_id if helper else None)
+  async with AsyncExitStack() as stack:
+    for chat_id in dict.fromkeys(chat_ids):
+      if chat_id is not None:
+        await stack.enter_async_context(chat_queue.get_transition_lock(chat_id))
+    yield
+
+
+def followup_refusal(
+  db: Session, row: models.Delegation, *, running_ok: bool,
+) -> str | None:
+  """Why this helper cannot take a follow-up now, or None. Only decides.
+
+  The caller holds ``followup_locks``. ``helper_stopped``,
+  ``helper_cannot_resume``, ``helper_awaiting_parent`` and, unless
+  ``running_ok``, ``helper_running`` are the helper's own state; any other
+  reason (``parent_wake_blocker``'s, ``source_missing`` or
+  ``ancestor_stopped``) means no one above could own a new result.
+  """
+  status, run, _ = derived_status(db, row, load_result=False)
+  if status == "cancelled":
+    return "helper_stopped"
+  if status == "interrupted" or row.scope != "write":
+    return "helper_cannot_resume"
+  if open_questions(db, [(row, run)]).get(row.id) is not None:
+    return "helper_awaiting_parent"
+  if not running_ok and status in ACTIVE_DELEGATION_STATUSES:
+    return "helper_running"
+  source_work_id = delegation_source_work_id(row)
+  source_root = _parent_wake_continuation_root(db, row.parent_chat_id, source_work_id)
+  blocker, _ = parent_wake_blocker(db, row.parent_chat_id, source_work_id, source_root)
+  if blocker is not None or source_root is None:
+    return blocker or "source_missing"
+  # parent_wake_blocker judges only the parent; a helper further up that was
+  # stopped leaves a settled parent helper with nowhere to send the result.
+  chat_id, seen = row.parent_chat_id, set()
+  while chat_id not in seen:
+    seen.add(chat_id)
+    above = db.query(models.Delegation).filter(
+      models.Delegation.child_chat_id == chat_id,
+    ).first()
+    if above is None:
+      return None
+    if above.cancelled_at is not None or above.interrupted_at is not None or above.scope != "write":
+      return "ancestor_stopped"
+    chat_id = above.parent_chat_id
+  return None
 
 
 def delegation_ownership_match(
   parent_chat_id: str, parent_root_run_id: str, goal_id: str | None,
-  task_key: str, source_work_id: str | None = None,
-  *, row: models.Delegation | None = None,
+  task_key: str, *, row: models.Delegation | None = None,
 ):
   """Match one task owner in SQL or against a persisted row.
 
   Goal tasks span physical attempts. Plain tasks remain rooted in one run;
-  historical Goal tasks may store the Goal id in parent_root_run_id.
+  historical Goal tasks may store the Goal id in parent_root_run_id. Retired
+  source-attached contribution rows (``source_work_id`` set) are stored
+  history and never own a new task.
   """
   if row is not None:
     return all((
       row.parent_chat_id == parent_chat_id,
       row.task_key == task_key,
-      row.source_work_id == source_work_id,
+      row.source_work_id is None,
       ((row.goal_id == goal_id or
         (row.goal_id is None and row.parent_root_run_id == goal_id))
-       if goal_id is not None and source_work_id is None else
+       if goal_id is not None else
        row.parent_root_run_id == parent_root_run_id),
     ))
   return and_(
     models.Delegation.parent_chat_id == parent_chat_id,
     models.Delegation.task_key == task_key,
-    (models.Delegation.source_work_id == source_work_id if source_work_id is not None
-     else models.Delegation.source_work_id.is_(None)),
-    (delegation_source_work_filter(goal_id) if goal_id is not None and source_work_id is None
+    models.Delegation.source_work_id.is_(None),
+    (delegation_source_work_filter(goal_id) if goal_id is not None
      else models.Delegation.parent_root_run_id == parent_root_run_id),
   )
 
@@ -171,16 +367,12 @@ def same_delegation_intent(
     row.app_id == intent.app_id,
     delegation_ownership_match(
       intent.parent_chat_id, intent.parent_root_run_id, intent.goal_id,
-      intent.task_key, intent.source_work_id, row=row,
+      intent.task_key, row=row,
     ),
     row.provider == intent.provider,
     row.model == intent.model,
     row.effort == intent.effort,
     row.cwd == intent.cwd,
-    row.source_work_id == intent.source_work_id,
-    row.source_work_intent == intent.source_work_intent,
-    row.source_work_context_app_id == intent.source_work_context_app_id,
-    row.source_work_envelope == intent.source_work_envelope,
     row.prompt_sha256 == hashlib.sha256(
       intent.prompt.encode("utf-8")
     ).hexdigest(),
@@ -213,13 +405,16 @@ def _attach_existing_delegation(
 
 def create_or_attach_delegation(
   db: Session, intent: DelegationIntent,
+  *, admit_child: Callable[[models.Delegation], None] | None = None,
 ) -> tuple[models.Delegation, bool]:
   """Persist one child intent idempotently under its parent logical run.
 
   Execution is intentionally separate: callers commit the control/chat rows
   here, then start the ordinary programmatic ChatRun.  A crash between those
   steps leaves a discoverable ``starting`` delegation that reconciliation can
-  safely start with the same immutable prompt.
+  safely start with the same immutable prompt. ``admit_child`` registers any
+  server-owned authorization in this same transaction before recovery can see
+  the child; it must not commit or start execution.
   """
   spawning_run = db.query(models.ChatRun).filter(
     models.ChatRun.chat_id == intent.parent_chat_id,
@@ -245,7 +440,7 @@ def create_or_attach_delegation(
   resolved_intent = replace(intent, browser_grant_id=grant_id)
   row = db.query(models.Delegation).filter(delegation_ownership_match(
     intent.parent_chat_id, intent.parent_root_run_id, intent.goal_id,
-    intent.task_key, intent.source_work_id,
+    intent.task_key,
   )).first()
   if row is not None:
     return _attach_existing_delegation(db, row, resolved_intent)
@@ -268,20 +463,13 @@ def create_or_attach_delegation(
     prompt_sha256=hashlib.sha256(intent.prompt.encode("utf-8")).hexdigest(),
     startup_prompt=intent.prompt,
     notify_parent_on_complete=intent.notify_parent_on_complete,
-    source_work_id=intent.source_work_id,
-    source_work_intent=intent.source_work_intent,
-    source_work_context_app_id=intent.source_work_context_app_id,
-    source_work_envelope=intent.source_work_envelope,
-    source_work_status=(
-      "accepted" if intent.source_work_id is not None else None
-    ),
-    source_work_active_chat_id=(
-      intent.parent_chat_id if intent.source_work_id is not None else None
-    ),
   )
   child = chat_writer.create_chat(
     id=child_id,
-    title=f"Delegation · {intent.task_key}",
+    # The helper's name, chosen by its parent at spawn: locked like an owner
+    # rename so no generated name replaces it (see helper_titles).
+    title=" ".join((intent.title or "").split()) or humanize_task_key(intent.task_key),
+    title_locked=True,
     messages=[],
     provider=intent.provider,
     agent_settings_json={
@@ -293,19 +481,27 @@ def create_or_attach_delegation(
     auto_resume_on_restart=True,
     auto_resume_on_limit=False,
     created_by_app_id=intent.app_id,
+    # A helper never reaches more than the chat that started it.
+    agent_access=_parent_agent_access(db, intent),
   )
   db.add_all((child, row))
   try:
+    db.flush()
+    if admit_child is not None:
+      admit_child(row)
     db.commit()
   except IntegrityError:
     db.rollback()
     row = db.query(models.Delegation).filter(delegation_ownership_match(
       intent.parent_chat_id, intent.parent_root_run_id, intent.goal_id,
-      intent.task_key, intent.source_work_id,
+      intent.task_key,
     )).first()
     if row is None:
       raise ValueError("different delegation claimed the task key")
     return _attach_existing_delegation(db, row, resolved_intent)
+  except BaseException:
+    db.rollback()
+    raise
   # Anchor the parent's live "helper working" row where the launch happened.
   from app.activity_position import record_activity_position
   record_activity_position(
@@ -361,10 +557,8 @@ async def ensure_delegation_started(
       models.ChatRun.chat_id == row.child_chat_id,
     ).first()
     if existing is not None:
-      if row.startup_prompt is not None or row.source_work_status is not None:
+      if row.startup_prompt is not None:
         row.startup_prompt = None
-        row.source_work_status = None
-        row.source_work_result = None
         db.commit()
       return False
 
@@ -379,7 +573,9 @@ async def ensure_delegation_started(
 
     started = await start_turn(
       chat_id=row.child_chat_id,
-      title=f"Delegation · {row.task_key}",
+      # Helper chats are locked at spawn, so this names only an older,
+      # unlocked helper chat's first turn.
+      title=humanize_task_key(row.task_key),
       content=content,
       provider=row.provider,
       initiated_by_app_id=row.app_id,
@@ -402,8 +598,6 @@ async def ensure_delegation_started(
       and refreshed.startup_prompt is not None
     ):
       refreshed.startup_prompt = None
-      refreshed.source_work_status = None
-      refreshed.source_work_result = None
       db.commit()
       db.expire_all()
     return bool(started)
@@ -451,16 +645,56 @@ async def retry_limit_park(
   return bool(started)
 
 
+RETIRED_SOURCE_WORK_RESULT = (
+  "This contribution preparation was queued before chat Changes became "
+  "informational and was never started. Ask in the chat to prepare it again."
+)
+_PRE_START_SOURCE_WORK_STATUSES = ("accepted", "retrying")
+
+
+def retire_unstarted_source_work(db: Session) -> int:
+  """Settle retired source-attached work that never reached a ChatRun.
+
+  The attached-work reconciler that used to start or settle these rows is
+  gone, so a row left ``accepted``/``retrying`` would otherwise project as
+  active forever: a permanent "helper working" row, a live peer, an app that
+  cannot be deleted and a chat retention never collects. Mark it
+  ``needs_review`` with a short notice and drop its startup intent and
+  active-chat slot. Rows whose child already ran keep their real outcome.
+  Idempotent; commits when it changes anything.
+  """
+  has_run = select(models.ChatRun.id).where(
+    models.ChatRun.chat_id == models.Delegation.child_chat_id,
+  ).exists()
+  rows = db.query(models.Delegation).filter(
+    models.Delegation.source_work_id.is_not(None),
+    models.Delegation.source_work_status.in_(_PRE_START_SOURCE_WORK_STATUSES),
+    models.Delegation.cancelled_at.is_(None),
+    models.Delegation.interrupted_at.is_(None),
+    ~has_run,
+  ).all()
+  for row in rows:
+    row.source_work_status = "needs_review"
+    row.source_work_result = RETIRED_SOURCE_WORK_RESULT
+    row.source_work_active_chat_id = None
+    row.startup_prompt = None
+  if rows:
+    db.commit()
+  return len(rows)
+
+
 async def reconcile_unstarted_delegations() -> int:
   """Start persisted child intents left before their first ChatRun.
 
-  The same pass also clears source-work leases whose child settled without the
-  live completion hook. It is safe at boot and as a periodic runtime repair.
+  It is safe at boot and as a periodic runtime repair. Retired
+  source-attached contribution work (``source_work_id`` set) is stored
+  history only and is never started; any such row still waiting to start
+  is settled by ``retire_unstarted_source_work`` instead.
   """
   from app.database import SessionLocal
 
   with SessionLocal() as db:
-    release_finished_source_work_slots(db)
+    retire_unstarted_source_work(db)
     ids = [
       row_id for (row_id,) in db.query(models.Delegation.id).join(
         models.Chat,
@@ -497,9 +731,6 @@ async def reconcile_unstarted_delegations() -> int:
         started = await ensure_delegation_started(db, row)
         if started:
           started_count += 1
-        if row.source_work_id is not None:
-          status, _run, _result = derived_status(db, row, load_result=False)
-          publish_source_work_changed(row, status)
     except Exception:
       logging.getLogger("moebius.delegations").warning(
         "unstarted delegation recovery failed id=%s", row_id, exc_info=True,
@@ -558,14 +789,6 @@ def policy_for_chat(db: Session, chat_id: str) -> RunPolicy | None:
     effort=row.effort,
     cwd=row.cwd,
     depth=depth,
-    required_skill_paths=(
-      (CONTRIBUTION_WORKFLOW_SKILL,)
-      if row.source_work_id is not None
-      and row.source_work_intent in {
-        "prepare", "finish", "project", "updates", "followup",
-      }
-      else ()
-    ),
   )
 
 
@@ -580,9 +803,8 @@ def retired_delegation_for_chat(db: Session, chat_id: str) -> bool:
   ).first() is not None
 
 
-def delegation_depth(db: Session, row: models.Delegation) -> int:
-  """Return durable local-ownership depth by following parent child chats."""
-  depth = 1
+def _ancestors(db: Session, row: models.Delegation):
+  """The delegations above ``row``, nearest first, following parent child chats."""
   parent_chat_id = row.parent_chat_id
   seen = {row.id}
   while True:
@@ -590,12 +812,25 @@ def delegation_depth(db: Session, row: models.Delegation) -> int:
       models.Delegation.child_chat_id == parent_chat_id,
     ).first()
     if parent is None:
-      return depth
+      return
     if parent.id in seen:
       raise RuntimeError("delegation parentage contains a cycle")
     seen.add(parent.id)
-    depth += 1
+    yield parent
     parent_chat_id = parent.parent_chat_id
+
+
+def delegation_depth(db: Session, row: models.Delegation) -> int:
+  """Return durable local-ownership depth by following parent child chats."""
+  return 1 + sum(1 for _ in _ancestors(db, row))
+
+
+def top_level_chat_id(db: Session, row: models.Delegation) -> str:
+  """The chat whose agent started this helper's tree (no helper itself)."""
+  top = row
+  for top in _ancestors(db, row):
+    pass
+  return top.parent_chat_id
 
 
 def latest_run(db: Session, chat_id: str) -> models.ChatRun | None:
@@ -709,8 +944,8 @@ def _assistant_result_from_newest(messages, *, run_ids: set[str] | None = None) 
       return "\n\n".join([content.strip(), *later_error])
   return "\n\n".join(later_error)
 
-_SAME_ATTEMPT_RESUME_REASONS = frozenset({
-  "restart", "usage_limit", "memory", "storage", "model_capacity", "compaction",
+_SAME_ATTEMPT_RESUME_REASONS = models.RESOURCE_PARK_REASONS | frozenset({
+  "restart", "usage_limit", "model_capacity", "compaction",
 })
 
 
@@ -761,9 +996,9 @@ def derived_status(
 
 
 def delegation_statuses(
-  db: Session, rows: list[models.Delegation],
+  db: Session, rows: list[models.Delegation], *, load_failed_results: bool = False,
 ) -> dict[str, str]:
-  return _delegation_status_batch(db, rows)[0]
+  return _delegation_status_batch(db, rows, load_failed_results=load_failed_results)[0]
 
 
 def _project_delegation_status(
@@ -782,6 +1017,8 @@ def _project_delegation_status(
     )
   if row.cancelled_at is not None:
     return "cancelled", run, result
+  # Retired source-attached contribution work keeps its stored pre-start
+  # outcome; such rows are history and are never started again.
   if run is None and row.source_work_status in {
     "accepted", "retrying", "needs_review", "completed",
   }:
@@ -1286,8 +1523,11 @@ def question_view(question: models.DelegationQuestion) -> dict:
   }
 
 
+# Automatic notices repeat in the parent's provider context, so they carry a
+# bounded preview; the saved question and choices stay whole for explicit reads.
 _AUTOMATIC_QUESTION_MAX = 1000
 _AUTOMATIC_OPTION_MAX = 120
+_AUTOMATIC_OPTIONS_SHOWN = 16
 
 
 def _automatic_question_preview(view: dict, delegation_id: str) -> dict:
@@ -1295,14 +1535,22 @@ def _automatic_question_preview(view: dict, delegation_id: str) -> dict:
   question = view["question"]
   options = view["options"]
   clipped = question[:_AUTOMATIC_QUESTION_MAX]
-  clipped_options = [option[:_AUTOMATIC_OPTION_MAX] for option in options]
+  clipped_options = [
+    option[:_AUTOMATIC_OPTION_MAX] for option in options[:_AUTOMATIC_OPTIONS_SHOWN]
+  ]
   if clipped == question and clipped_options == options:
     return view
-  return {
+  preview = {
     **view, "question": clipped, "options": clipped_options,
     "preview_truncated": True,
     "full_question_url": f"/api/delegations/{delegation_id}",
   }
+  if len(options) > len(clipped_options):
+    preview["options_omitted"] = (
+      f"{len(options) - len(clipped_options)} more choices; "
+      "full_question_url has the whole question and every choice"
+    )
+  return preview
 
 
 def helper_answer_content(question: models.DelegationQuestion, answer: str) -> str:
@@ -1318,9 +1566,9 @@ def helper_answer_continuation_id(question_id: str) -> str:
 
 
 def _delegation_status_batch(
-  db: Session, rows: list[models.Delegation], *, include_lineage: bool = False,
+  db: Session, rows: list[models.Delegation], *, load_failed_results: bool = False,
 ) -> tuple[dict[str, str], dict[str, models.ChatRun]]:
-  """Project a helper collection with one read, without child transcripts.
+  """Project helper statuses, optionally refining failures from saved reports.
 
   Use the same exact latest-run ordering and status rules as result-bearing
   reads. Plans need only statuses, not the runs' provider or activity payloads.
@@ -1332,7 +1580,7 @@ def _delegation_status_batch(
     models.ChatRun.id, models.ChatRun.chat_id, models.ChatRun.status,
     models.ChatRun.root_run_id,
   ]
-  if include_lineage:
+  if load_failed_results:
     run_columns.extend((
       models.ChatRun.continuation_json, models.ChatRun.initiated_by_app_id,
       models.ChatRun.browser_grant_id,
@@ -1349,7 +1597,26 @@ def _delegation_status_batch(
     statuses[row.id] = _project_delegation_status(
       row, run, "", awaiting_answer=_awaits_answer(row, run, question_root),
     )[0]
-  return statuses, {chat_id: run for chat_id, (run, _) in by_chat.items()}
+  latest_runs = {chat_id: run for chat_id, (run, _) in by_chat.items()}
+  if load_failed_results:
+    # Review-required failures predate a structured run outcome: their marker
+    # lives in the report. Read those reports in a batch, never every healthy
+    # child's transcript just to attach its status to the parent's context.
+    failed_rows = [row for row in rows if statuses[row.id] == "failed"]
+    if failed_rows:
+      bodies = transcript_rows.assistant_bodies_by_chat(
+        db, [row.child_chat_id for row in failed_rows],
+      )
+      for row in failed_rows:
+        run = latest_runs.get(row.child_chat_id)
+        attempt_ids = _attempt_run_ids(db, run)
+        result = _assistant_result_from_newest(
+          bodies.get(row.child_chat_id, ()),
+          run_ids=attempt_ids if run is not None else None,
+        )
+        if REVIEW_REQUIRED_MARKER in result:
+          statuses[row.id] = "needs_review"
+  return statuses, latest_runs
 
 
 def helper_answer_run_id(child_chat_id: str, question_id: str) -> str:
@@ -1584,8 +1851,8 @@ def _lifecycle_values(row: models.Delegation, status: str) -> dict | None:
   }
   return normalize_chat_event(
     chat_id=row.parent_chat_id,
-    # Source-attached work belongs to the chat but deliberately creates no
-    # source ChatRun. Its stable source_work_id is the lifecycle activation;
+    # Retired source-attached work belongs to the chat but created no source
+    # ChatRun. Its stable source_work_id is the lifecycle activation;
     # passing it through the ChatRun FK would manufacture a nonexistent run.
     chat_run_id=(None if row.source_work_id is not None else row.parent_root_run_id),
     event=event,
@@ -1625,13 +1892,11 @@ def serialize_delegation(
     db, row, load_result=include_result,
   )
   _record_lifecycle(db, row, status)
-  parent_chat_title = (
-    db.query(models.Chat.title)
-    .filter(models.Chat.id == row.parent_chat_id)
-    .scalar()
-  )
+  chat_titles = dict(db.query(models.Chat.id, models.Chat.title).filter(
+    models.Chat.id.in_({row.parent_chat_id, row.child_chat_id}),
+  ).all())
   return _delegation_payload(
-    row, status, run, result, parent_chat_title,
+    row, status, run, result, chat_titles,
     _awaited_question_view(db, row, run, status),
   )
 
@@ -1654,9 +1919,9 @@ def serialize_delegation_list(
   ).all()
   run_by_chat = {run.chat_id: run for run in runs}
   titles = dict(
-    db.query(models.Chat.id, models.Chat.title).filter(
-      models.Chat.id.in_({row.parent_chat_id for row in rows}),
-    ).all()
+    db.query(models.Chat.id, models.Chat.title).filter(models.Chat.id.in_(
+      {row.parent_chat_id for row in rows} | {row.child_chat_id for row in rows},
+    )).all()
   )
   rows_by_id = {row.id: row for row in rows}
   questions = {
@@ -1676,7 +1941,7 @@ def serialize_delegation_list(
     )
     question = questions.get(row.id)
     payloads.append(_delegation_payload(
-      row, status, run, result, titles.get(row.parent_chat_id),
+      row, status, run, result, titles,
       question_view(question) if question is not None else None,
     ))
     values = _lifecycle_values(row, status)
@@ -1692,16 +1957,18 @@ def _delegation_payload(
   status: str,
   run: models.ChatRun | None,
   result: str,
-  parent_chat_title: str | None,
+  chat_titles: dict[str, str],
   question: dict | None,
 ) -> dict:
+  """``chat_titles`` holds at least the parent's and the child's chat titles."""
   return {
     "id": row.id,
     "app_id": row.app_id,
     "parent_chat_id": row.parent_chat_id,
-    "parent_chat_title": parent_chat_title,
+    "parent_chat_title": chat_titles.get(row.parent_chat_id),
     "parent_root_run_id": row.parent_root_run_id,
     "task_key": row.task_key,
+    "title": helper_chat_title(chat_titles.get(row.child_chat_id), row.task_key),
     "child_chat_id": row.child_chat_id,
     "provider": row.provider,
     "model": row.model,
@@ -1741,169 +2008,6 @@ def _awaited_question_view(
     return None
   question = open_questions(db, [(row, run)]).get(row.id)
   return question_view(question) if question is not None else None
-
-
-_SOURCE_WORK_RESULT_MAX = 3000
-
-
-def serialize_source_work(db: Session, row: models.Delegation) -> dict:
-  """Small durable projection for Changes and the source-chat action card."""
-  if row.source_work_id is None:
-    raise ValueError("delegation is not source-attached work")
-  status, _run, result = derived_status(db, row)
-  usage = summarize_chat_run_tokens(
-    db.query(
-      *[getattr(models.ChatRun, field) for field in (
-        "input_tokens",
-        "output_tokens",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
-        "reasoning_output_tokens",
-        "total_tokens",
-      )],
-      models.ChatRun.usage_json,
-    )
-    .filter(models.ChatRun.chat_id == row.child_chat_id)
-    .all()
-  )
-  if (
-    status in TERMINAL_DELEGATION_STATUSES
-    and row.source_work_active_chat_id is not None
-  ):
-    row.source_work_active_chat_id = None
-    db.commit()
-  _record_lifecycle(db, row, status)
-  result = result or ""
-  truncated = len(result) > _SOURCE_WORK_RESULT_MAX
-  return {
-    "id": row.source_work_id,
-    "intent": row.source_work_intent or "",
-    "status": status,
-    "task_key": row.task_key,
-    "child_chat_id": row.child_chat_id,
-    "usage": usage,
-    "result": result[:_SOURCE_WORK_RESULT_MAX],
-    "result_truncated": truncated,
-    "created_at": row.created_at.isoformat() if row.created_at else None,
-  }
-
-
-def latest_source_work(
-  db: Session, parent_chat_id: str, context_app_id: int | None = None,
-) -> models.Delegation | None:
-  """Prefer the one active source job, otherwise return its latest outcome."""
-  query = db.query(models.Delegation).filter(
-    models.Delegation.parent_chat_id == parent_chat_id,
-    models.Delegation.source_work_id.is_not(None),
-  )
-  if context_app_id is not None:
-    query = query.filter(
-      models.Delegation.source_work_context_app_id == context_app_id,
-    )
-  rows = query.order_by(
-    models.Delegation.created_at.desc(), models.Delegation.id.desc(),
-  ).all()
-  active = next((
-    row for row in rows
-    if derived_status(db, row, load_result=False)[0]
-    in ACTIVE_DELEGATION_STATUSES
-  ), None)
-  return active or (rows[0] if rows else None)
-
-
-def release_finished_source_work_slots(
-  db: Session, parent_chat_id: str | None = None,
-) -> int:
-  """Repair active leases whose child has already reached a real terminal."""
-  query = db.query(models.Delegation).filter(
-    models.Delegation.source_work_active_chat_id.is_not(None),
-  )
-  if parent_chat_id is not None:
-    query = query.filter(models.Delegation.parent_chat_id == parent_chat_id)
-  released = 0
-  settled: list[tuple[models.Delegation, str]] = []
-  for row in query.all():
-    status, _run, _result = derived_status(db, row, load_result=False)
-    if status not in TERMINAL_DELEGATION_STATUSES:
-      continue
-    row.source_work_active_chat_id = None
-    _record_lifecycle(db, row, status)
-    settled.append((row, status))
-    released += 1
-  if released:
-    db.commit()
-    for row, status in settled:
-      publish_source_work_changed(row, status)
-  return released
-
-
-def publish_source_work_changed(
-  row: models.Delegation, status: str,
-) -> None:
-  """Publish source-work freshness and one durable terminal attention item."""
-  if row.source_work_id is None:
-    return
-  from app.broadcast import get_system_broadcast
-
-  get_system_broadcast().publish({
-    "type": "delegation_changed",
-    "chatId": row.parent_chat_id,
-    "delegationId": row.id,
-    "sourceWorkId": row.source_work_id,
-    "status": status,
-  })
-  if status not in WAKE_ELIGIBLE_STATUSES:
-    return
-
-  # Source-attached work never wakes the source agent or writes its transcript.
-  # Claim the ordinary parent-wake latch instead, then persist one owner-facing
-  # notification so a hidden pane, disconnect, or restart cannot lose terminal
-  # attention. The conditional claim and notification insert share a session.
-  from app.database import SessionLocal
-  from app.push import notify_owner
-
-  with SessionLocal() as db:
-    # Claim this exact result once. Source work can settle before any child
-    # run exists (a pre-start failure or completion without start); that
-    # result is recorded as settled-before-start, which a later run supersedes.
-    result_run_id = current_result_run_ids(db, [row.id]).get(
-      row.id, SETTLED_BEFORE_START,
-    )
-    claimed = db.query(models.Delegation).filter(
-      models.Delegation.id == row.id,
-      models.Delegation.source_work_id.is_not(None),
-      models.Delegation.cancelled_at.is_(None),
-      or_(
-        models.Delegation.delivered_run_id.is_(None),
-        models.Delegation.delivered_run_id != result_run_id,
-      ),
-    ).update(
-      {models.Delegation.delivered_run_id: result_run_id},
-      synchronize_session=False,
-    )
-    if claimed != 1:
-      db.rollback()
-      return
-    owner_id = db.query(models.Owner.id).scalar()
-    if not isinstance(owner_id, int):
-      db.rollback()
-      return
-    completed = status == "completed"
-    notify_owner(
-      db,
-      owner_id,
-      title=(
-        "Contribution preparation finished"
-        if completed else "Contribution preparation needs attention"
-      ),
-      body=(
-        "Private reviews and local decisions are ready in Changes."
-        if completed else "The contribution helper stopped at a step that needs review."
-      ),
-      source_type="agent",
-      source_id=row.parent_chat_id,
-      target=f"/shell/?chat={row.parent_chat_id}",
-    )
 
 
 def own_helper_statuses(
@@ -1946,7 +2050,7 @@ def own_helper_statuses(
     .order_by(models.Delegation.created_at.asc())
     .all()
   )
-  statuses, latest_runs = _delegation_status_batch(db, rows, include_lineage=True)
+  statuses, _ = _delegation_status_batch(db, rows, load_failed_results=True)
   waiting = [row.id for row in rows if statuses[row.id] == "needs_input"]
   questions = {
     question.delegation_id: question_view(question)
@@ -1961,23 +2065,6 @@ def own_helper_statuses(
       ).all() if waiting else []
     )
   }
-  # Review-required failures predate a structured run outcome: their marker
-  # lives in the report. Read those reports in a batch, never every healthy
-  # child's transcript just to attach its status to the parent's context.
-  failed_rows = [row for row in rows if statuses[row.id] == "failed"]
-  if failed_rows:
-    bodies = transcript_rows.assistant_bodies_by_chat(
-      db, [row.child_chat_id for row in failed_rows],
-    )
-    for row in failed_rows:
-      run = latest_runs.get(row.child_chat_id)
-      attempt_ids = _attempt_run_ids(db, run)
-      result = _assistant_result_from_newest(
-        bodies.get(row.child_chat_id, ()),
-        run_ids=attempt_ids if run is not None else None,
-      )
-      if REVIEW_REQUIRED_MARKER in result:
-        statuses[row.id] = "needs_review"
   items = []
   for row in rows:
     status = statuses[row.id]
@@ -2069,8 +2156,15 @@ def delegation_execution_token(
   )
 
 
-def mark_cancelled(db: Session, row: models.Delegation) -> None:
-  """Latch cancellation and its Workflows terminal projection idempotently."""
+def latch_cancelled(db: Session, row: models.Delegation) -> list:
+  """Stage cancellation without committing, for a caller that commits it with other writes.
+
+  A stopped helper never runs again, so its open work claims are released in
+  the same commit; returns them so the caller can nudge their followers.
+  """
+  from app.agent_work_claims import (
+    STOPPED_HELPER_OUTCOME, stage_release_claims_for_chat,
+  )
   child = db.query(models.Chat).filter(
     models.Chat.id == row.child_chat_id,
   ).first()
@@ -2079,13 +2173,20 @@ def mark_cancelled(db: Session, row: models.Delegation) -> None:
     child.auto_resume_on_limit = False
   if row.cancelled_at is None:
     row.cancelled_at = now_naive_utc()
-  if row.source_work_active_chat_id is not None:
-    row.source_work_active_chat_id = None
+  return stage_release_claims_for_chat(
+    db, row.child_chat_id, outcome=STOPPED_HELPER_OUTCOME,
+  )
+
+
+def mark_cancelled(db: Session, row: models.Delegation) -> list:
+  """Latch cancellation and its Workflows terminal projection idempotently."""
+  released = latch_cancelled(db, row)
   # Stage cancellation before recording the terminal lifecycle fact.
   # ``record_event`` commits both when the event is new; the explicit commit
   # covers an idempotent replay where that deterministic event already exists.
   _record_lifecycle(db, row, "cancelled")
   db.commit()
+  return released
 
 
 def interrupt_legacy_read_helpers(
@@ -2108,7 +2209,6 @@ def interrupt_legacy_read_helpers(
       if status not in ACTIVE_DELEGATION_STATUSES:
         continue
       row.interrupted_at = now_naive_utc()
-      row.source_work_active_chat_id = None
       _record_lifecycle(db, row, "interrupted")
       interrupted.append(row.parent_chat_id)
     child = db.get(models.Chat, row.child_chat_id)
@@ -2146,6 +2246,18 @@ def active_delegation_ids_for_chat(db: Session, chat_id: str) -> list[str]:
     | (models.Delegation.child_chat_id == chat_id)
   ).order_by(models.Delegation.created_at.asc()).all()
   return [row.id for row in rows if _delegation_is_active(db, row)]
+
+
+async def cancel_active_delegations_for_chat(db: Session, chat_id: str) -> bool:
+  """Stop every active delegation of a chat being deleted.
+
+  Returns ``False`` when a provider will not stop, so the caller refuses the
+  deletion as retryable rather than tombstoning under live delegated work.
+  """
+  for delegation_id in active_delegation_ids_for_chat(db, chat_id):
+    if not await cancel_delegation_execution(delegation_id):
+      return False
+  return True
 
 
 async def cancel_delegation_execution(
@@ -2245,7 +2357,11 @@ async def _cancel_delegation_execution_locked(
     ).first() is not None
     if durable_active or is_chat_running(row.child_chat_id):
       return False
-    mark_cancelled(db, row)
+    released_claims = mark_cancelled(db, row)
+  if released_claims:
+    # Off this lifecycle lock, like Stop: followers may now reclaim the action.
+    from app.agent_coordination import schedule_claim_settlement
+    schedule_claim_settlement(child_id)
   # Cancellation is a settle transition that bypasses run_chat's finally when
   # the child was not running. The hook's first-observation latch keeps an
   # earlier Stop's frontier; its cancelled guard never wakes the parent.
@@ -2664,22 +2780,51 @@ def background_helper_chat_ids(db: Session, parent_chat_ids) -> set[str]:
   }
 
 
-def serialize_background_helpers(db: Session, parent_chat_id: str) -> dict:
-  """Compact owner-facing helper summary; child transcripts stay private."""
+def serialize_background_helpers(
+  db: Session, parent_chat_id: str, *, goal: dict | None = None,
+) -> dict:
+  """Bounded helper rows with exact totals, before either source is capped.
+
+  Background work alone owns automatic wake eligibility. The optional Goal
+  view unions direct, unsettled Goal helpers for the footer without changing
+  that wake count. Keeping both bounded views lets the reader hide a retained
+  Goal during an unrelated turn without guessing omitted membership.
+  """
   rows = _self_resuming_helper_rows(db, {parent_chat_id})
-  return {
-    "count": len(rows),
-    "items": [
-      {
-        "id": row.id,
-        "task_key": row.task_key,
-        "title": row.task_key,
-        "provider": row.provider,
-        "status": status,
-      }
-      for row, status in rows[:BACKGROUND_HELPER_ITEM_LIMIT]
-    ],
+  # Wake eligibility remains owned by the original projection. Refine only
+  # the bounded visible rows' presentation using the result-aware batch path.
+  visible_statuses, _ = _delegation_status_batch(
+    db, [row for row, status in rows[:BACKGROUND_HELPER_ITEM_LIMIT] if status == "failed"],
+    load_failed_results=True,
+  )
+  titles = helper_titles(db, (row for row, _status in rows))
+  items = {
+    row.id: {
+      "id": row.id, "task_key": row.task_key, "title": titles[row.id],
+      "provider": row.provider, "status": visible_statuses.get(row.id, status),
+      "child_chat_id": row.child_chat_id,
+    }
+    for row, status in rows
   }
+  result = {
+    "count": len(items),
+    "items": list(items.values())[:BACKGROUND_HELPER_ITEM_LIMIT],
+  }
+  if goal and goal.get("status") in {"active", "paused"}:
+    eligible = ACTIVE_DELEGATION_STATUSES | AWAITING_INPUT_DELEGATION_STATUSES
+    for node in (goal.get("plan") or {}).get("delegations", []):
+      if node.get("id") and node.get("status") in eligible:
+        items.setdefault(node["id"], {
+          "id": node["id"], "task_key": node.get("task_key"),
+          "title": node.get("helper_title"), "provider": node.get("provider"),
+          "status": node["status"],
+        })
+    result["with_goal"] = {
+      "goal_id": goal["id"],
+      "count": len(items),
+      "items": list(items.values())[:BACKGROUND_HELPER_ITEM_LIMIT],
+    }
+  return result
 
 
 def publish_parent_waiting_changed(parent_chat_id: str) -> None:
@@ -3420,7 +3565,7 @@ def safe_parent_activity_startup_writer_orphan(
     or physical.status != "running"
     or physical.provider_execution_admitted is not False
     or chat.pending_question_id is not None
-    or bool(chat.pending_messages)
+    or has_runnable_pending(chat.pending_messages)
     or (chat.live_assistant or {}).get("id") != physical.id
     or bool((chat.live_assistant or {}).get("blocks") or [])
   ):
@@ -3504,12 +3649,11 @@ def _committed_parent_wake_is_unowned(
     return not adopted
   if physical.status != "running":
     return False
-  from app.chat import is_chat_running
-
-  return bool(
-    not is_chat_running(chat.id)
-    and safe_parent_wake_startup_writer_orphan(db, chat, physical)
-  )
+  # Durable state only: this runs inside _plan_parent_wake's worker thread,
+  # which must not read the loop-owned runner registry. The loop re-checks
+  # is_chat_running after planning, under the same transition lock, before
+  # it starts anything.
+  return safe_parent_wake_startup_writer_orphan(db, chat, physical)
 
 
 async def steer_results_into_running_parent(
@@ -3529,48 +3673,25 @@ async def steer_results_into_running_parent(
   from app.chat import is_chat_running, is_draining
   from app.chat_steering import has_live_steerable_turn, steer_into_active_turn
   from app.chat_writer import AppendPending, await_ack, get_writer
-  from app.continuations import DELEGATION_RESULT_MESSAGE_KIND
-  from app.database import SessionLocal
 
   async with chat_queue.get_lock(parent_chat_id):
-    with SessionLocal() as db:
-      chat = db.query(models.Chat).filter(
-        models.Chat.id == parent_chat_id,
-        models.Chat.deleted_at.is_(None),
-      ).first()
-      if chat is None or not is_chat_running(parent_chat_id):
-        return False
-      if is_draining() or questions.is_waiting(parent_chat_id):
-        return False
-      provider = chat.provider or "claude"
-      if not has_live_steerable_turn(parent_chat_id, provider):
-        return False
-      # Never jump ahead of owner-authored or other queued work.
-      if list(chat.pending_messages or []):
-        return False
-      # A result the live turn already admitted into its context latches only
-      # at that turn's Finalize; steering it in again would be a duplicate.
-      rows = _wake_eligible_rows_for_parent(
-        db, parent_chat_id, source_work_id,
-        pending_ids=_delivered_to_live_parent_runs(db, {parent_chat_id}),
-      )
-      if not rows:
-        return False
-      results = settled_result_run_ids(db, [row.id for row in rows])
-      rows = [row for row in rows if row.id in results]
-      if not rows:
-        return False
-      content = _compose_wake_notice(db, rows, results)
-      _run_id, cid = _parent_wake_delivery_identity(rows, results)
-      carrier = {
-        "role": "user",
-        "content": content,
-        "ts": int(datetime.now().timestamp() * 1000),
-        "cid": cid,
-        "hidden": True,
-        "kind": DELEGATION_RESULT_MESSAGE_KIND,
-        "source_work_id": delegation_source_work_id(rows[0]),
-      }
+    if not is_chat_running(parent_chat_id):
+      return False
+    # The durable reads run in a worker; the runner, question and drain
+    # registries are read here on the loop, after it, still under the queue
+    # lock that orders this against queued sends.
+    planned = await asyncio.to_thread(  # unsettled: read-only (owed results and wake notice)
+      _plan_result_steer, parent_chat_id, source_work_id,
+    )
+    if planned is None or not is_chat_running(parent_chat_id):
+      return False
+    if is_draining() or questions.is_waiting(parent_chat_id):
+      return False
+    provider, carrier = planned
+    if not has_live_steerable_turn(parent_chat_id, provider):
+      return False
+    content, cid = carrier["content"], carrier["cid"]
+    carrier["ts"] = int(datetime.now().timestamp() * 1000)
     stored = await await_ack(get_writer().submit(AppendPending(
       chat_id=parent_chat_id,
       run_token="",
@@ -3589,6 +3710,47 @@ async def steer_results_into_running_parent(
   return bool(accepted)
 
 
+def _plan_result_steer(
+  parent_chat_id: str, source_work_id: str,
+) -> tuple[str, dict] | None:
+  """The parent's provider and the hidden result carrier, from a worker."""
+  from app.continuations import DELEGATION_RESULT_MESSAGE_KIND
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    chat = db.query(models.Chat).filter(
+      models.Chat.id == parent_chat_id,
+      models.Chat.deleted_at.is_(None),
+    ).first()
+    if chat is None:
+      return None
+    # Never jump ahead of owner-authored or other queued work. Sends queue
+    # under the same chat queue lock the caller holds across this read.
+    if has_runnable_pending(chat.pending_messages):
+      return None
+    # A result the live turn already admitted into its context latches only
+    # at that turn's Finalize; steering it in again would be a duplicate.
+    rows = _wake_eligible_rows_for_parent(
+      db, parent_chat_id, source_work_id,
+      pending_ids=_delivered_to_live_parent_runs(db, {parent_chat_id}),
+    )
+    if not rows:
+      return None
+    results = settled_result_run_ids(db, [row.id for row in rows])
+    rows = [row for row in rows if row.id in results]
+    if not rows:
+      return None
+    _run_id, cid = _parent_wake_delivery_identity(rows, results)
+    return chat.provider or "claude", {
+      "role": "user",
+      "content": _compose_wake_notice(db, rows, results),
+      "cid": cid,
+      "hidden": True,
+      "kind": DELEGATION_RESULT_MESSAGE_KIND,
+      "source_work_id": delegation_source_work_id(rows[0]),
+    }
+
+
 async def deliver_results_after_parent_settled(parent_chat_id: str) -> None:
   """Once a parent's turn ends, deliver helper results that finished meanwhile.
 
@@ -3596,20 +3758,8 @@ async def deliver_results_after_parent_settled(parent_chat_id: str) -> None:
   periodic recovery sweep would find it eventually, but the parent should not
   wait for that. Best-effort: the sweep remains the backstop.
   """
-  from app.database import SessionLocal
-
   try:
-    with SessionLocal() as db:
-      sources = [
-        source for (source,) in db.query(
-          models.Delegation.parent_root_run_id,
-        ).filter(
-          models.Delegation.parent_chat_id == parent_chat_id,
-          models.Delegation.notify_parent_on_complete.is_(True),
-          models.Delegation.cancelled_at.is_(None),
-          current_result_undelivered(),
-        ).distinct().all()
-      ]
+    sources = await asyncio.to_thread(_undelivered_result_sources, parent_chat_id)
     for source in sources:
       await _deliver_parent_wake(parent_chat_id, source)
   except Exception:
@@ -3617,6 +3767,23 @@ async def deliver_results_after_parent_settled(parent_chat_id: str) -> None:
       "helper results after parent settle skipped chat=%s",
       parent_chat_id, exc_info=True,
     )
+
+
+def _undelivered_result_sources(parent_chat_id: str) -> list[str]:
+  """Source work with an owed helper result; runs in a worker thread."""
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    return [
+      source for (source,) in db.query(
+        models.Delegation.parent_root_run_id,
+      ).filter(
+        models.Delegation.parent_chat_id == parent_chat_id,
+        models.Delegation.notify_parent_on_complete.is_(True),
+        models.Delegation.cancelled_at.is_(None),
+        current_result_undelivered(),
+      ).distinct().all()
+    ]
 
 
 async def _deliver_parent_wake(
@@ -3775,6 +3942,54 @@ def _chat_has_running_run(db: Session, chat_id: str) -> bool:
   ).scalar()
 
 
+@dataclass(frozen=True)
+class _ChildSettle:
+  """What the loop finishes after a child's settle was recorded in a worker."""
+  delegation_id: str
+  parent_chat_id: str
+  status: str
+  # An opted-in, unwoken, wake-eligible result: the loop wakes the parent.
+  wake_source_work_id: str | None
+
+
+def _settle_child(child_chat_id: str) -> _ChildSettle | None:
+  """Durable half of a child's settle, in a worker with its own session.
+
+  Publishes the Goal, waiting and activity invalidations through the
+  thread-safe system broadcast.
+  """
+  from app.database import SessionLocal
+  from app.goal_plans import publish_plan_for_delegation
+
+  with SessionLocal() as db:
+    row = (
+      db.query(models.Delegation)
+      .filter(models.Delegation.child_chat_id == child_chat_id)
+      .first()
+    )
+    if row is None:
+      return None
+    status, _, _ = derived_status(db, row, load_result=False)
+    settle = _ChildSettle(
+      delegation_id=str(row.id),
+      parent_chat_id=str(row.parent_chat_id),
+      status=status,
+      wake_source_work_id=None,
+    )
+    publish_plan_for_delegation(db, row)
+    publish_parent_waiting_changed(row.parent_chat_id)
+    if status in TERMINAL_DELEGATION_STATUSES:
+      publish_chat_activity_changed(row.parent_chat_id)
+    if (
+      not row.notify_parent_on_complete
+      or row.cancelled_at is not None
+      or current_result_delivered(db, row)
+      or status not in WAKE_ELIGIBLE_STATUSES
+    ):
+      return settle
+    return replace(settle, wake_source_work_id=delegation_source_work_id(row))
+
+
 async def wake_parent_after_child_settled(child_chat_id: str) -> None:
   """Observe a delegation child's settle transition. Best-effort.
 
@@ -3782,42 +3997,12 @@ async def wake_parent_after_child_settled(child_chat_id: str) -> None:
   terminal result records the parent's live frontier once and refreshes the
   parent's activity surfaces; only an opted-in, unwoken, wake-eligible result
   also wakes the parent."""
-  from app.database import SessionLocal
-
   try:
-    with SessionLocal() as db:
-      row = (
-        db.query(models.Delegation)
-        .filter(models.Delegation.child_chat_id == child_chat_id)
-        .first()
-      )
-      if row is not None and row.source_work_id is not None:
-        status, _, _ = derived_status(db, row, load_result=False)
-        if status in TERMINAL_DELEGATION_STATUSES:
-          row.source_work_active_chat_id = None
-        _record_lifecycle(db, row, status)
-        db.commit()
-        publish_chat_activity_changed(row.parent_chat_id)
-        publish_source_work_changed(row, status)
-        return
-      if row is None:
-        return
-      from app.goal_plans import publish_plan_for_delegation
-      publish_plan_for_delegation(db, row)
-      publish_parent_waiting_changed(row.parent_chat_id)
-      status, _, _ = derived_status(db, row, load_result=False)
-      if status in TERMINAL_DELEGATION_STATUSES:
-        publish_chat_activity_changed(row.parent_chat_id)
-      if (
-        not row.notify_parent_on_complete
-        or row.cancelled_at is not None
-        or current_result_delivered(db, row)
-      ):
-        return
-      if status not in WAKE_ELIGIBLE_STATUSES:
-        return
-      parent_chat_id = row.parent_chat_id
-      source_work_id = delegation_source_work_id(row)
+    settle = await asyncio.to_thread(_settle_child, child_chat_id)
+    if settle is None or settle.wake_source_work_id is None:
+      return
+    parent_chat_id = settle.parent_chat_id
+    source_work_id = settle.wake_source_work_id
     from app.chat import is_chat_running
     if is_chat_running(parent_chat_id):
       await steer_results_into_running_parent(parent_chat_id, source_work_id)

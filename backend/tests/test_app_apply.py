@@ -9,7 +9,7 @@ from unittest.mock import call, patch
 
 import pytest
 
-from app import app_apply, app_git, applied_app_runtime, icon_assets, models
+from app import app_apply, app_consent, app_git, applied_app_runtime, icon_assets, models
 from app.config import get_settings
 from app.database import SessionLocal
 
@@ -118,9 +118,9 @@ def test_new_app_compile_does_not_hold_sqlite_write_lock(
   concurrent_chat_id = "chat-created-during-app-compile"
 
   async def compile_while_chat_is_created(
-    _source, *, out_path, source_path=None,
+    _source, *, out_path, source_path=None, source_root=None,
   ):
-    del source_path
+    del source_path, source_root
     concurrent = SessionLocal()
     try:
       # A regression should fail promptly instead of waiting out the live
@@ -671,6 +671,7 @@ def test_store_managed_apply_refreshes_only_previously_approved_skills(
   contract = dict(row.capability_contract or {})
   contract["agent"] = {**(contract.get("agent") or {}), "skills": ["guide.md"]}
   row.capability_contract = contract
+  row.accepted_consent = app_consent.platform_acceptance(contract)  # the owner answered
   db.commit()
   (source / "guide.md").write_text("# Locally revised guidance\n")
 
@@ -704,6 +705,7 @@ def test_store_managed_apply_keeps_every_member_of_an_approved_folder_skill(
   contract = dict(row.capability_contract or {})
   contract["agent"] = {**(contract.get("agent") or {}), "skills": ["guide/"]}
   row.capability_contract = contract
+  row.accepted_consent = app_consent.platform_acceptance(contract)  # the owner answered
   db.commit()
   (source / "guide" / "publish.md").write_text("# Publish, revised\n")
   (source / "guide" / "notes.md").write_text("# Notes\n")
@@ -1364,6 +1366,28 @@ def test_local_manifest_does_not_grant_live_server_permissions(
   assert row.connect_manage is False
 
 
+def test_local_manifest_names_each_privileged_grant_it_cannot_hold(client, auth):
+  source = _source()
+  manifest = json.loads((source / "mobius.json").read_text())
+  # identity_manage has no App column and github_connect is declared false:
+  # neither is a grant a local apply silently drops.
+  manifest["permissions"] = {
+    "manage_apps": True, "github_access": True, "github_connect": False,
+    "identity_manage": True,
+  }
+  (source / "mobius.json").write_text(json.dumps(manifest))
+
+  created = _apply(client, auth, source)
+
+  assert created.status_code == 200, created.text
+  ignored = "permissions.{} is ignored for a local app; only a Store-installed app can hold it"
+  expected = [ignored.format("manage_apps"), ignored.format("github_access")]
+  assert created.json()["warnings"] == expected
+  repeated = _apply(client, auth, source)
+  assert repeated.json()["mode"] == "unchanged"
+  assert repeated.json()["warnings"] == expected
+
+
 def test_local_package_flag_requires_an_installed_store_app(client, auth, db):
   source = _source()
 
@@ -1597,6 +1621,11 @@ def test_store_local_package_apply_explicitly_accepts_manifest_authority(
 
   # Ordinary Store apply must recover the approved skill list from the durable
   # contract rather than treating the absent manifest authority as no skills.
+  # The widened package is dormant until the owner answers its first-open
+  # request; its skills stay aside until then.
+  assert not (Path(get_settings().data_dir) / "shared" / "skills" / "guide.md").exists()
+  from test_app_fixtures import accept_app_consent
+  accept_app_consent(client, auth, app_id)
   (source / "guide.md").write_text("# Locally revised guidance\n")
   ordinary = _apply(client, auth, source)
 

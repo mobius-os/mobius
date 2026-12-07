@@ -23,11 +23,13 @@ from pathlib import Path
 DATA_GITIGNORE = """\
 cli-auth/
 app-secrets/
+credits-client/
 push/*.pem
 push/*.json
 push/*.txt
 service-token.txt
 .secret-key
+setup-code
 # Legacy recovery credentials and chat fragments may remain after an update.
 # They are inert, but must never become safety-repository content.
 .recovery-secret
@@ -85,8 +87,12 @@ platform.crashloop-prev.*
 .platform-restart-needed
 .platform-apply-in-progress
 .platform-restart-requested
+# Which launcher the next boot uses is this instance's runtime choice, not owner content.
+launcher-side
 .platform-rolled-back
 .platform-update-progress.json
+# Boot's count of starts that never became ready, and its atomic staging file.
+.platform-unready-boots.json*
 # Server-owned App Store update batch receipts are runtime progress.
 /app-update-batches/
 .platform-reconcile-pre

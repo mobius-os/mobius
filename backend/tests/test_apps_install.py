@@ -31,7 +31,7 @@ from app import (
   transcript_rows,
 )
 from app.config import get_settings
-from test_app_fixtures import create_local_app
+from test_app_fixtures import accept_app_consent, create_local_app
 from tests.cancel_helpers import assert_cancellation_drains_worker_under_lock
 
 
@@ -654,7 +654,8 @@ def test_register_cron_passes_job_name_to_scaffold(tmp_path):
   fake_scaffold.write_text("#!/bin/bash\n")
 
   with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
-       patch("app.app_cron.subprocess.run") as mock_run:
+       patch("app.app_cron.subprocess.run") as mock_run, \
+       patch("app.app_cron._install_declared_entry") as install_live:
     mock_run.return_value = MagicMock(returncode=0, stderr="")
     app_cron.register_cron(
       "reflection", "0 6 * * *", job_path, 42, scaffold=fake_scaffold,
@@ -672,6 +673,11 @@ def test_register_cron_passes_job_name_to_scaffold(tmp_path):
   assert mock_run.call_args.kwargs["env"]["MOBIUS_APP_JOB_RUNNER"].endswith(
     "scripts/app-job-runner.py"
   )
+  # The scaffold only declares; the backend then installs that declaration.
+  assert mock_run.call_args.kwargs["env"]["MOBIUS_CRON_DECLARE_ONLY"] == "1"
+  install_live.assert_called_once_with(
+    app_cron.schedule_state_dir(42) / "init-cron.sh",
+  )
 
 
 def test_cron_scaffold_prefers_the_served_checkout():
@@ -685,7 +691,7 @@ def test_cron_scaffold_prefers_the_served_checkout():
 
 
 def test_register_cron_gives_scaffold_the_complete_zone_identity(tmp_path):
-  """The scaffold owns durable declaration + live update as one ordered unit."""
+  """The scaffold's durable declaration carries the whole zone identity."""
   from app import app_cron
 
   app_dir = tmp_path / "reflection"
@@ -695,7 +701,8 @@ def test_register_cron_gives_scaffold_the_complete_zone_identity(tmp_path):
   fake_scaffold.write_text("#!/bin/bash\n")
 
   with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
-       patch("app.app_cron.subprocess.run") as mock_run:
+       patch("app.app_cron.subprocess.run") as mock_run, \
+       patch("app.app_cron._install_declared_entry"):
     mock_run.return_value = MagicMock(returncode=0, stderr="")
     app_cron.register_cron(
       "reflection", "* * * * *", job_path, 42,
@@ -754,6 +761,8 @@ def test_register_cron_omits_app_id_when_none(tmp_path):
   assert mock_run.call_args.args[0] == [
     str(fake_scaffold), "selfcontained", "0 6 * * *", "job.sh",
   ]
+  # With no app identity the scaffold still installs its own live entry.
+  assert "MOBIUS_CRON_DECLARE_ONLY" not in mock_run.call_args.kwargs["env"]
 
 
 def test_register_cron_refuses_real_subprocess_in_test_runtime(
@@ -4005,6 +4014,8 @@ def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
   apps = _prepare_conflict_resolver_apps(client, auth, ("one", "two"))
   app_ids = [app_id for app_id, _path, _name in apps]
 
+  from app import providers
+  monkeypatch.setattr(providers.CodexProvider, "check_auth", lambda self, data_dir: None)
   starts = []
 
   async def fake_start_turn(db, chat_id, title, content, provider):
@@ -4027,7 +4038,8 @@ def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
   response = client.post(
     "/api/apps/conflict-resolver-batch",
     headers=auth,
-    json={"app_ids": app_ids, "resolution_policy": "preserve_local"},
+    json={"app_ids": app_ids, "resolution_policy": "preserve_local",
+          "agent": {"provider": "codex", "model": "gpt-5.5", "effort": "high"}},
   )
   assert response.status_code == 200, response.text
   body = response.json()
@@ -4055,13 +4067,16 @@ def test_conflict_resolver_batch_uses_one_chat_for_every_selected_app(
     }
     resolver = db.get(models.Chat, body["chat_id"])
     assert resolver.provider == "codex"
+    assert resolver.agent_settings_json["model"] == "gpt-5.5"
+    assert resolver.agent_settings_json["effort"] == "high"
   finally:
     db.close()
 
   repeated = client.post(
     "/api/apps/conflict-resolver-batch",
     headers=auth,
-    json={"app_ids": [*reversed(app_ids), app_ids[0]]},
+    json={"app_ids": [*reversed(app_ids), app_ids[0]],
+          "agent": {"provider": "codex", "model": "gpt-5.4", "effort": "low"}},
   )
   assert repeated.status_code == 200, repeated.text
   assert repeated.json() == {
@@ -4100,9 +4115,11 @@ def test_conflict_resolver_cannot_displace_a_running_batch(
       db.get(models.Chat, chat_id).pending_question_id = "resolver-owner-question"
     db.commit()
   if running_check == "queued_owner":
-    from app.chat_writer import AppendPending, ClearPending, get_writer
+    from app.chat_writer import AppendPending, CancelPending, get_writer
     get_writer().submit(AppendPending(
-      chat_id=chat_id, user_msg={"role": "user", "content": "Please continue", "ts": 1},
+      chat_id=chat_id, user_msg={
+        "role": "user", "content": "Please continue", "ts": 1, "cid": "queued-owner",
+      },
     )).result(timeout=5)
   monkeypatch.setattr(
     "app.questions.is_waiting",
@@ -4163,7 +4180,7 @@ def test_conflict_resolver_cannot_displace_a_running_batch(
 
   running = False
   if running_check == "queued_owner":
-    get_writer().submit(ClearPending(chat_id=chat_id)).result(timeout=5)
+    get_writer().submit(CancelPending(chat_id=chat_id, cid="queued-owner")).result(timeout=5)
   with SessionLocal() as db:
     db.query(models.ChatRun).filter_by(chat_id=chat_id).one().status = "completed"
     db.get(models.Chat, chat_id).pending_question_id = None
@@ -4303,13 +4320,13 @@ def test_successful_install_is_not_failed_by_pending_cleanup(
   assert opened.status_code == 200, opened.text
   clear_pending = install.clear_pending_conflict_update
 
-  async def fail_cleanup(db, app):
+  async def fail_cleanup(db, app, *, completed=False):
     if failure == "commit":
       with patch.object(db, "commit", side_effect=SQLAlchemyError("cleanup commit failed")):
-        await clear_pending(db, app)
+        await clear_pending(db, app, completed=completed)
     else:
       with patch.object(pending_update, "_drop_pending_update_worktree", side_effect=OSError("cleanup failed")):
-        await clear_pending(db, app)
+        await clear_pending(db, app, completed=completed)
 
   monkeypatch.setattr(install, "clear_pending_conflict_update", fail_cleanup)
   updated = _update_v2(
@@ -4464,6 +4481,8 @@ def test_conflict_resolver_reuses_remaining_batch_after_app_leaves(
       app = db.get(models.App, app_ids[0])
       assert app.conflict_resolver_chat_id is None
       assert app.conflict_resolver_upstream_commit is None
+      # The other app still owns this batch: one successful finish cannot file it.
+      assert db.get(models.Chat, opened.json()["chat_id"]).archived_at is None
 
   retry = client.post(
     "/api/apps/conflict-resolver-batch", headers=auth,
@@ -4473,6 +4492,26 @@ def test_conflict_resolver_reuses_remaining_batch_after_app_leaves(
   assert retry.json() == {
     "chat_id": opened.json()["chat_id"], "created": False, "started": False,
   }
+  if completion == "finish":
+    second_dir = apps[1][1]
+    _resolve_in(pending_update.pending_update_worktree(second_dir), {
+      "index.jsx": JSX_MULTI.replace("ORIGINAL TITLE", "RESOLVED SECOND"),
+    })
+    base = "https://batch-conflict-two.test/repo/"
+    replay = {
+      base + "index.jsx": (200, JSX_MULTI.replace(
+        "ORIGINAL TITLE", "UPSTREAM TWO",
+      ).encode()),
+      base + "icon.png": (200, _png_bytes()),
+      base + "prompt.md": (200, b"v2 prompt"),
+      base + "fetch.sh": (200, b""),
+    }
+    finished = _finish(client, auth, second_dir, replay)
+    assert finished.status_code == 200, finished.text
+    with SessionLocal() as db:
+      archived = db.get(models.Chat, opened.json()["chat_id"])
+      assert archived.archived_at is not None
+      assert archived.deleted_at is None
 
 
 @pytest.mark.parametrize("selection", ["overlap", "subset"])
@@ -6664,6 +6703,7 @@ def test_service_rename_requires_and_routes_one_reviewed_transition_alias(
   assert unsafe.status_code == 409
   assert "previous identity" in unsafe.text
   assert transition.status_code == 201, transition.text
+  accept_app_consent(client, auth, transition.json()["id"])
   assert client.get("/api/app-services/social/status").status_code == 200
   assert client.get("/api/app-services/common/status").status_code == 200
   app = db.query(models.App).filter_by(package_id="app.example.social").one()
@@ -7287,6 +7327,7 @@ def test_catalog_rename_adopts_trusted_checkout_with_unrelated_git_history(
     Path(get_settings().data_dir) / "apps" / "social" / "index.jsx"
   ).read_text() == new_index
   assert storage.read_text() == '{"kept": true}'
+  accept_app_consent(client, auth, app_id)
   assert client.get("/api/app-services/social/status").status_code == 200
   assert client.get("/api/app-services/common/status").status_code == 200
 
@@ -9105,6 +9146,41 @@ def _update_check(
 
 
 
+def test_repeat_update_checks_reuse_one_fetch_until_the_recorded_upstream_moves(
+  client, auth, bypass_url_validation,
+):
+  """Store opens re-check every app; only discovery reuses a recent fetch.
+
+  A changed recorded upstream (install, update, reinstall) fetches afresh,
+  and the candidate preview the owner acts on always fetches.
+  """
+  base = "https://uc-reuse.test/repo/"
+  manifest_v1 = {**MANIFEST_NEWS, "id": "uc-reuse"}
+  installed = _install_v1(client, auth, base, manifest_v1, JSX_MULTI)
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  repo = Path(get_settings().data_dir) / "apps" / "uc-reuse"
+  manifest_v2 = {**manifest_v1, "version": "2.0.0"}
+  upstream_v2 = JSX_MULTI.replace("ORIGINAL TITLE", "UPSTREAM TITLE")
+
+  with _git_update_source(_git_candidate(manifest_v2, upstream_v2)) as fetch:
+    for _ in range(2):
+      res = client.get(f"/api/apps/{app_id}/update-check", headers=auth)
+      assert res.status_code == 200, res.text
+      assert res.json()["update_available"] is True
+    assert fetch.await_count == 1
+
+    client.get(f"/api/apps/{app_id}/update-candidate-preview", headers=auth)
+    assert fetch.await_count == 2
+
+    app_git.record_upstream(
+      repo, {"index.jsx": upstream_v2.encode()}, base + "mobius.json", "2.0.0",
+    )
+    res = client.get(f"/api/apps/{app_id}/update-check", headers=auth)
+    assert res.status_code == 200, res.text
+    assert fetch.await_count == 3
+
+
 def test_known_origin_check_never_falls_back_to_http(tmp_path):
   """An origin outage cannot silently change the source being reviewed."""
   from app.routes.apps import _fetch_update_commit
@@ -9517,6 +9593,29 @@ def test_update_check_changed_file_is_true(
   assert res.json()["update_available"] is True
 
 
+def test_update_check_highlights_widening_without_applying_the_release(
+  client, auth, bypass_url_validation,
+):
+  base = "https://uc-access-change.test/repo/"
+  manifest = {**MANIFEST_NEWS, "id": "uc-access-change"}
+  installed = _install_v1(client, auth, base, manifest, JSX)
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+
+  proposed = {
+    **manifest, "version": "2.0.0",
+    "permissions": {**manifest.get("permissions", {}), "chat_log_access": "summary"},
+  }
+  response = _update_check(client, auth, base, app_id, proposed, JSX)
+  assert response.status_code == 200, response.text
+  assert response.json()["update_available"] is True
+  assert response.json()["access_change"] == "widens"
+
+  current = client.get(f"/api/apps/{app_id}", headers=auth).json()
+  assert current["version"] == manifest["version"]
+  assert current["chat_log_access"] != "summary"
+
+
 def test_update_check_version_unchanged_content_changed_is_true(
   client, auth, bypass_url_validation,
 ):
@@ -9535,6 +9634,7 @@ def test_update_check_version_unchanged_content_changed_is_true(
   payload = res.json()
   assert payload["update_available"] is True
   assert payload["upstream_version"] == payload["local_version"] == "1.0.0"
+  assert payload["access_change"] == "unchanged"
 
 
 def test_update_check_added_file_is_true(
@@ -10563,7 +10663,7 @@ async def test_ancillary_bundle_comparison_uses_same_root_and_upstream_deletions
   tree = {"index.jsx": JSX.encode(), "README.md": b"owner", "bundle.js": b"source"}
   entries = []
 
-  async def compile_tree(source, *, source_path, out_path):
+  async def compile_tree(source, *, source_path, source_root, out_path):
     entries.append(source_path)
     assert (source_path.parent / "bundle.js").read_bytes() == b"source"
     assert (source_path.parent / "README.md").exists() is (len(entries) == 1)
@@ -10901,7 +11001,7 @@ async def test_ancillary_source_check_and_tree_writes_leave_event_loop(monkeypat
       writes.append(threading.get_ident())
     return write_bytes(path, data)
 
-  async def compile_tree(source, *, source_path, out_path):
+  async def compile_tree(source, *, source_path, source_root, out_path):
     assert threading.get_ident() == event_loop_thread
     entries.append(source_path)
     expected = b"owner" if len(entries) == 1 else b"upstream"
@@ -11256,6 +11356,232 @@ def test_install_preview_resolves_its_row_off_the_event_loop(
   assert preview.status_code == 200, preview.text
   assert preview.json()["installed_contract"] is not None
   assert on_loop == [False]
+
+
+# MANIFEST_NEWS minus its icon, job and seed files, so a test names every file.
+_MANIFEST_WITHOUT_FILES = {
+  key: value for key, value in MANIFEST_NEWS.items()
+  if key not in ("icon", "schedule", "storage_seeds")
+}
+
+
+def _intercepting_client(responses: dict, intercept):
+  """`_fake_async_client` whose requests first pass through `intercept`.
+
+  `intercept(method, url, headers)` returns a response context to answer that
+  request itself, or None to leave it to the canned `responses`.
+  """
+  make = _fake_async_client(responses)
+
+  def factory(*args, **kwargs):
+    client = make()
+    canned_stream = client.stream
+
+    def stream(method, url, **kw):
+      answer = intercept(method, url, dict(kw.get("headers") or {}))
+      return answer if answer is not None else canned_stream(method, url, **kw)
+
+    client.stream = stream
+    return client
+
+  return factory
+
+
+def _recording_client(responses: dict, requests: list):
+  """`_fake_async_client`, also recording each request's method, url and headers."""
+  def record(method, url, headers):
+    requests.append((method, url, headers))
+
+  return _intercepting_client(responses, record)
+
+
+class _StalledResponse:
+  """A response that never arrives; counts the lookups that get cancelled."""
+
+  def __init__(self, cancelled: list):
+    self._cancelled = cancelled
+
+  async def __aenter__(self):
+    try:
+      await asyncio.sleep(30)
+    except asyncio.CancelledError:
+      self._cancelled.append(1)
+      raise
+
+  async def __aexit__(self, *exc):
+    return False
+
+
+@pytest.fixture
+def empty_size_cache(monkeypatch):
+  """File sizes learned by one test must not answer another's lookups."""
+  monkeypatch.setattr(install, "_FILE_SIZE_CACHE", {})
+
+
+def test_install_preview_reports_download_size_without_fetching_app_code(
+  client, auth, bypass_url_validation, empty_size_cache,
+):
+  """The Store shows this before install, so only headers are read."""
+  base = "https://preview-size.test/repo/"
+  manifest = {
+    **_MANIFEST_WITHOUT_FILES, "id": "preview-size", "entry": "index.jsx",
+    "source_files": ["lib.js"], "static_assets": {"a.png": "static/a.png"},
+  }
+  sized = lambda size: (200, b"", {"Content-Length": str(size)})
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": sized(1000),
+    base + "lib.js": sized(200),
+    base + "static/a.png": sized(30),
+  }
+  requests: list = []
+  with patch("app.install.httpx.AsyncClient", side_effect=_recording_client(responses, requests)):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["download_bytes"] == 1230
+  file_requests = [r for r in requests if not r[1].endswith("mobius.json")]
+  assert {method for method, _url, _h in file_requests} == {"HEAD"}
+  assert all(h["Accept-Encoding"] == "identity" for _m, _u, h in file_requests)
+
+
+def test_install_preview_omits_download_size_when_a_file_size_is_unknown(
+  client, auth, bypass_url_validation, empty_size_cache,
+):
+  """A missing size hides the number instead of showing a wrong one."""
+  base = "https://preview-size-unknown.test/repo/"
+  manifest = {
+    **_MANIFEST_WITHOUT_FILES, "id": "preview-size-unknown", "entry": "index.jsx",
+    "source_files": ["lib.js"],
+  }
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, b"", {"Content-Length": "1000"}),
+    # lib.js is absent: the fake answers 404.
+  }
+  with patch("app.install.httpx.AsyncClient", side_effect=_fake_async_client(responses)):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["download_bytes"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [
+  {"Content-Length": "40", "Content-Encoding": "gzip"},
+  {},
+])
+async def test_remote_file_size_never_reports_a_compressed_or_missing_length(
+  headers, bypass_url_validation, empty_size_cache,
+):
+  class _Client:
+    def stream(self, method, url, **kwargs):
+      return _StreamCtx(200, b"", headers=headers)
+
+  assert await install._remote_file_size(_Client(), "https://x.test/a.js") is None
+
+
+def test_install_preview_gives_up_on_stalled_size_lookups_instead_of_waiting(
+  client, auth, bypass_url_validation, empty_size_cache, monkeypatch,
+):
+  """Install waits on this preview, so optional sizes get a bounded wait."""
+  monkeypatch.setattr(install, "_SIZE_LOOKUP_DEADLINE", 0.2)
+  base = "https://preview-size-stalled.test/repo/"
+  manifest = {
+    **_MANIFEST_WITHOUT_FILES, "id": "preview-size-stalled", "entry": "index.jsx",
+    "source_files": ["lib.js"],
+  }
+  responses = {base + "mobius.json": (200, json.dumps(manifest).encode())}
+  cancelled: list = []
+  stall_heads = lambda method, url, headers: (
+    _StalledResponse(cancelled) if method == "HEAD" else None
+  )
+  started = time.monotonic()
+  with patch("app.install.httpx.AsyncClient", side_effect=_intercepting_client(responses, stall_heads)):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest_url": base + "mobius.json",
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["download_bytes"] is None
+  assert preview.json()["capability_digest"]
+  assert time.monotonic() - started < 10
+  assert len(cancelled) == 2
+
+
+def test_install_preview_sizes_files_while_reading_the_installed_contract(
+  client, auth, bypass_url_validation, empty_size_cache,
+):
+  """Hides the size lookup's latency behind the database read."""
+  import threading
+
+  base = "https://preview-size-overlap.test/repo/"
+  manifest = {**_MANIFEST_WITHOUT_FILES, "id": "preview-size-overlap"}
+  sizing_started = threading.Event()
+
+  async def sizing(_manifest, _raw_base):
+    sizing_started.set()
+    return 1234
+
+  def read_installed_contract(_manifest, _source):
+    # Awaited one after the other, the lookup would only start once this returns.
+    assert sizing_started.wait(timeout=5)
+    return None, False
+
+  with patch.object(install, "package_download_bytes", sizing), patch(
+    "app.routes.apps._installed_contract_for_preview", read_installed_contract,
+  ):
+    preview = client.post("/api/apps/preview", headers=auth, json={
+      "manifest": manifest, "raw_base": base,
+    })
+  assert preview.status_code == 200, preview.text
+  assert preview.json()["download_bytes"] == 1234
+
+
+def test_install_preview_reuses_file_sizes_it_learned_moments_ago(
+  client, auth, bypass_url_validation, empty_size_cache, monkeypatch,
+):
+  """Reopening a listing must not spend the request budget installs share."""
+  base = "https://preview-size-cached.test/repo/"
+  manifest = {
+    **_MANIFEST_WITHOUT_FILES, "id": "preview-size-cached", "entry": "index.jsx",
+    "source_files": ["lib.js"],
+  }
+  responses = {
+    base + "mobius.json": (200, json.dumps(manifest).encode()),
+    base + "index.jsx": (200, b"", {"Content-Length": "1000"}),
+    base + "lib.js": (200, b"", {"Content-Length": "200"}),
+  }
+  requests: list = []
+
+  def preview_download_bytes():
+    with patch("app.install.httpx.AsyncClient", side_effect=_recording_client(responses, requests)):
+      preview = client.post("/api/apps/preview", headers=auth, json={
+        "manifest_url": base + "mobius.json",
+      })
+    assert preview.status_code == 200, preview.text
+    return preview.json()["download_bytes"]
+
+  heads = lambda: [r for r in requests if r[0] == "HEAD"]
+  assert preview_download_bytes() == 1200
+  assert len(heads()) == 2
+  assert preview_download_bytes() == 1200
+  assert len(heads()) == 2
+  monkeypatch.setattr(install, "_FILE_SIZE_TTL", 0.0)
+  assert preview_download_bytes() == 1200
+  assert len(heads()) == 4
+
+
+def test_file_size_cache_forgets_the_oldest_size_past_its_bound(
+  empty_size_cache, monkeypatch,
+):
+  monkeypatch.setattr(install, "_FILE_SIZE_CACHE_MAX", 2)
+  for name, size in (("a", 1), ("b", 2), ("a", 3), ("c", 4)):
+    install._remember_file_size(f"https://x.test/{name}", size)
+  assert {url.rsplit("/", 1)[1]: size for url, (_t, size) in install._FILE_SIZE_CACHE.items()} == {
+    "a": 3, "c": 4,
+  }
 
 
 def test_staged_clone_binds_identity_before_its_one_package_read(

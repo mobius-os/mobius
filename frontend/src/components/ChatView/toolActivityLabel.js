@@ -2,6 +2,7 @@ import { imagePathFromInput } from './toolImageResult.js'
 import { peerMessageCardModel } from './peerMessageCard.js'
 import { appActivityLabel } from './appActivityCard.js'
 import { runningBackgroundTask } from './toolTasks.js'
+import { toolBlockFailed } from './toolResultFormat.js'
 
 // Owner-facing activity labels for raw tool names. Collapsed summary lines
 // (the activity-group header, a running tool's header) speak in activities —
@@ -36,6 +37,9 @@ const ACTIVITY_LABELS = new Map([
   // image file, mapped here by extension via effectiveToolName. Plural here —
   // the summary swaps to the singular "Viewing an image" for a lone one.
   ['ViewImage', 'Viewing images'],
+  // Codex's built-in image generator; each picture shows after its step.
+  ['ImageGen', 'Generating images'],
+  ['ImageGenFailed', 'Generating images'],
   // Consulting the Memory app. A Bash call to its search script, classified by
   // the `recall` marker the backend stamps from the command — see
   // effectiveToolName. Uncountable, so it has no singular twin.
@@ -84,6 +88,9 @@ const PAST_LABELS = new Map([
   ['AskUserQuestion', 'Asked you'],
   ['Skill', 'Used skills'],
   ['ViewImage', 'Viewed images'],
+  ['ImageGen', 'Generated images'],
+  // Generation failed, or the picture could not be attached: never claim it.
+  ['ImageGenFailed', 'Tried to generate images'],
   ['MemoryRecall', 'Recalled from Memory'],
   ['PeerMessage', 'Exchanged messages'],
   ['HelperSpawn', 'Started helpers'],
@@ -117,6 +124,7 @@ const PRESENT_SINGULAR = new Map([
   ['Running commands', 'Running a command'],
   ['Reading files', 'Reading a file'],
   ['Viewing images', 'Viewing an image'],
+  ['Generating images', 'Generating an image'],
   ['Using skills', 'Using a skill'],
 ])
 const PAST_SINGULAR = new Map([
@@ -126,6 +134,8 @@ const PAST_SINGULAR = new Map([
   ['Ran commands', 'Ran a command'],
   ['Read files', 'Read a file'],
   ['Viewed images', 'Viewed an image'],
+  ['Generated images', 'Generated an image'],
+  ['Tried to generate images', 'Tried to generate an image'],
   ['Used skills', 'Used a skill'],
 ])
 
@@ -150,6 +160,8 @@ const ACTIVITY_ICONS = new Map([
   ['AskUserQuestion', 'dot'],
   ['Skill', 'skill'],
   ['ViewImage', 'image'],
+  ['ImageGen', 'image'],
+  ['ImageGenFailed', 'image'],
   ['MemoryRecall', 'search'],
   ['AppActivity', 'sparkle'],
   ['PeerMessage', 'agents'],
@@ -185,15 +197,19 @@ const CONTROL_TOOLS = new Map([
   ['update_goal', 'GoalControl'],
   ['declare_wait', 'WaitControl'],
   ['cancel_wait', 'WaitControl'],
+  ['owner_input', 'AskControl'],
   ['request_question', 'AskControl'],
   ['request_approval', 'AskControl'],
   ['claim_agent_work', 'WorkClaim'],
   ['finish_agent_work', 'WorkClaim'],
+  ['read_work_claim', 'WorkClaim'],
   ['list_agent_peers', 'PeerControl'],
   ['send_agent_message', 'PeerControl'],
+  ['read_agent_message', 'PeerControl'],
   ['notify_owner', 'NotifyControl'],
   ['open_item', 'OpenControl'],
   ['request_secret', 'AskControl'],
+  ['request_key', 'AskControl'],
   ['list_apps', 'AppControl'],
   ['apply_app', 'AppControl'],
   ['checkpoint_chat', 'NoteControl'],
@@ -204,10 +220,12 @@ const CONTROL_TOOLS = new Map([
 const CATEGORY_ONLY = new Set([
   'HelperList', 'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'PeerControl',
   'NotifyControl', 'OpenControl', 'AppControl', 'NoteControl', 'ScreenControl',
+  // The input is the image prompt; the step reads as the activity alone.
+  'ImageGen', 'ImageGenFailed',
 ])
 
 // The bare control name (`update_goal`) for either provider's spelling.
-function bareControlName(name) {
+export function bareControlName(name) {
   if (typeof name !== 'string') return null
   const prefix = CONTROL_PREFIXES.find(p => name.startsWith(p))
   return prefix ? name.slice(prefix.length) : null
@@ -231,11 +249,14 @@ const CONTROL_CALLS = new Map([
   ['request_question', ['Asking you', 'Asked you']],
   ['request_approval', ['Asking for approval:', 'Asked for approval:', 'question']],
   ['request_secret', ['Asking for a secret:', 'Asked for a secret:', 'title']],
+  ['request_key', ['Asking to use a key:', 'Asked to use a key:', 'key']],
   ['request_restart', ['Asking to restart Möbius', 'Asked to restart Möbius']],
   ['claim_agent_work', ['Claiming:', 'Claimed:', 'summary']],
   ['finish_agent_work', ['Settling a claim:', 'Settled a claim:', 'outcome']],
+  ['read_work_claim', ['Reading a claim in full', 'Read a claim in full']],
   ['send_agent_message', ['Messaging another chat:', 'Messaged another chat:', 'body']],
   ['list_agent_peers', ['Checking other chats', 'Checked other chats']],
+  ['read_agent_message', ['Reading a peer note in full', 'Read a peer note in full']],
   ['checkpoint_chat', ['Saving chat notes', 'Saved chat notes']],
   ['notify_owner', ['Notifying you:', 'Notified you:', 'title']],
   ['open_item', ['Opening it for you', 'Opened it for you']],
@@ -256,6 +277,86 @@ function controlInputValue(input, key) {
   } catch { /* A provider's plain-text summary is not JSON. */ }
   const match = input.match(new RegExp(`(?:^|, )${key}=([\\s\\S]*?)(?=, [a-z_]+=|$)`))
   return match ? match[1].trim() : undefined
+}
+
+/**
+ * What an `owner_input` call asked, read from its input for the row's
+ * detail: `{ op, key, kind, prompt, context, options: [{ label,
+ * description }] }`, or null for any other tool.
+ */
+export function ownerInputAsked(tool) {
+  if (bareControlName(tool?.tool) !== 'owner_input') return null
+  const text = key => {
+    const value = controlInputValue(tool.input, key)
+    return typeof value === 'string' ? value.trim() : ''
+  }
+  let options = controlInputValue(tool.input, 'options')
+  if (typeof options === 'string') {
+    try { options = JSON.parse(options) } catch { options = [{ label: options }] }
+  }
+  return {
+    op: text('op'), key: text('key'), kind: text('kind'), prompt: text('prompt'), context: text('context'),
+    options: (Array.isArray(options) ? options : [])
+      .map(option => (typeof option === 'string' ? { label: option } : option))
+      .filter(option => typeof option?.label === 'string')
+      .map(option => ({ label: option.label, description: typeof option.description === 'string' ? option.description : '' })),
+  }
+}
+
+// What an owner_input call did, in the owner's terms: by its op and the kind
+// of request, never its op name or key. A call records one request; rows a
+// stretch groups are counted per kind (ownerInputGroupLabels).
+const OWNER_INPUT_KINDS = ['question', 'approval', 'restart', 'secret']
+const OWNER_ASKS = {
+  question: [['Asking a question', 'Asked a question'], ['Asking {n} questions', 'Asked {n} questions']],
+  approval: [['Asking for approval', 'Asked for approval'], ['Asking for {n} approvals', 'Asked for {n} approvals']],
+  restart: [['Asking for a restart', 'Asked for a restart'], ['Asking for {n} restarts', 'Asked for {n} restarts']],
+  secret: [['Asking for a secure input', 'Asked for a secure input'], ['Asking for {n} secure inputs', 'Asked for {n} secure inputs']],
+}
+const OWNER_NOUNS = {
+  question: ['a question', 'questions'],
+  approval: ['an approval request', 'approval requests'],
+  restart: ['a restart request', 'restart requests'],
+  secret: ['a secure input request', 'secure input requests'],
+}
+const OWNER_EDITS = {
+  update: ['Updating', 'Updated', ''],
+  withdraw: ['Withdrawing', 'Withdrew', ''],
+  resolve: ['Marking', 'Marked', ' answered'],
+}
+
+function ownerInputPhrase(op, kind, count, running) {
+  const k = OWNER_INPUT_KINDS.includes(kind) ? kind : 'question'
+  const tense = running ? 0 : 1
+  if (op === 'list') return running ? 'Checking open questions' : 'Checked open questions'
+  const edit = OWNER_EDITS[op]
+  if (!edit) return OWNER_ASKS[k][count > 1 ? 1 : 0][tense].replace('{n}', count)
+  const noun = count > 1 ? `${count} ${OWNER_NOUNS[k][1]}` : OWNER_NOUNS[k][0]
+  return `${edit[tense]} ${noun}${edit[2]}`
+}
+
+/** One owner_input call's row label: "Asked a question", "Asked for approval",
+ * "Withdrew a question", "Marked a question answered". */
+export function ownerInputLabel(tool) {
+  const asked = ownerInputAsked(tool)
+  return asked && ownerInputPhrase(asked.op, asked.kind, 1, tool?.status === 'running')
+}
+
+/** The labels a stretch's owner_input calls add to its summary, counted per
+ * op and kind in first-seen order: "Asked 2 questions", "Asked for approval". */
+export function ownerInputGroupLabels(tools, running) {
+  const groups = new Map()
+  for (const tool of tools) {
+    const asked = ownerInputAsked(tool)
+    if (!asked) continue
+    const kind = OWNER_INPUT_KINDS.includes(asked.kind) ? asked.kind : 'question'
+    const op = OWNER_EDITS[asked.op] || asked.op === 'list' ? asked.op : 'add'
+    const key = op === 'list' ? 'list' : `${op}:${kind}`
+    const group = groups.get(key) || { op, kind, count: 0 }
+    group.count += 1
+    groups.set(key, group)
+  }
+  return [...groups.values()].map(({ op, kind, count }) => ownerInputPhrase(op, kind, count, running))
 }
 
 function summaryValue(input, key) {
@@ -371,6 +472,8 @@ export function toolCallLabel(tool) {
   if (name === 'AppActivity') return appActivityLabel(tool)
   if (name === 'MemoryRecall') return memoryRecallLabel(tool)
   if (name === 'PeerMessage') return peerMessageLabel(tool)
+  const ownerInput = ownerInputLabel(tool)
+  if (ownerInput) return ownerInput
   const controlCall = controlCallLabel(tool)
   if (controlCall) return controlCall
   if (CATEGORY_ONLY.has(name)) {
@@ -436,6 +539,10 @@ export function effectiveToolName(tool) {
       && peerMessageCardModel(tool.peer_message)) return 'PeerMessage'
   if (Array.isArray(tool?.skills) && tool.skills.length > 0) return 'Skill'
   if (IMAGE_TOOL_NAMES.has(name)) return 'ViewImage'
+  // A nonzero exit is the only failure signal a step carries (see
+  // toolBlockFailed); a failed generation must not read "Generated".
+  if (name === 'ImageGen' && Number.isInteger(tool?.output_exit_code)
+      && tool.output_exit_code !== 0) return 'ImageGenFailed'
   const control = controlToolName(name)
   if (control) return control
   if (name === 'Read') {
@@ -459,7 +566,7 @@ export function effectiveToolName(tool) {
 // effectiveToolName still gives them an honest label and expandable details,
 // while the ordinary activity stretch folds them beside reads and commands.
 const DISTINCTIVE_ACTIVITIES = new Set([
-  'ViewImage', 'MemoryRecall', 'AppActivity',
+  'ViewImage', 'ImageGen', 'ImageGenFailed', 'MemoryRecall', 'AppActivity',
 ])
 
 // The one-line story of a peer-network exchange: who the agent messaged or
@@ -544,5 +651,18 @@ export function memoryRecallLabel(tool) {
   return `Recalled ${count} note${count === 1 ? '' : 's'} from Memory`
 }
 export function isDistinctiveActivityTool(item) {
-  return item?.type === 'tool' && DISTINCTIVE_ACTIVITIES.has(effectiveToolName(item))
+  return item?.type === 'tool' && !isRoutineTool(item)
+    && DISTINCTIVE_ACTIVITIES.has(effectiveToolName(item))
+}
+
+// A tool's owner declares routine bookkeeping (the platform for its controls,
+// an app with `tools[].routine` in its manifest); the backend stamps `routine`
+// on each call. Such a call never stands as its own beat or names an activity
+// line beside other work. A failed, warned or receipt-less call reads like any
+// other tool.
+export function isRoutineTool(item) {
+  if (item?.type !== 'tool' || item.routine !== true || item.status === 'failed') return false
+  const activity = item.app_activity
+  return !toolBlockFailed(item) && activity?.status !== 'failed'
+    && !activity?.warning && !activity?.receipt_missing
 }

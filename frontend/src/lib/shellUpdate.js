@@ -154,10 +154,23 @@ export function releaseWaitingShellUpdate(registration) {
   try { registration?.waiting?.postMessage({ type: 'SKIP_WAITING' }) } catch { /* unavailable */ }
 }
 
+// A sandboxed frame without allow-same-origin keeps navigator.serviceWorker
+// PRESENT while making its getter throw, so a bare read turns a crash a
+// boundary is handling into a second, uncatchable page error. Recovery simply
+// has no worker to consult there.
+export function safeServiceWorker() {
+  try {
+    return typeof navigator !== 'undefined' ? navigator.serviceWorker : null
+  } catch {
+    return null
+  }
+}
+
 // Error recovery reloads only when worker inspection proves this document is
 // stale. Network-first shell navigation makes the reload itself ordinary.
 //
-// Reloads ONLY when inspection finds a newer generation; returns whether it did.
+// Reloads only when inspection finds a newer generation and the caller allows
+// the reload; returns whether it did.
 // The auto-heal caller keeps a
 // false as "genuine bug on the newest build → show the recovery panel, never
 // reload-loop"; the manual-refresh caller treats a false as "already newest →
@@ -166,9 +179,10 @@ export function releaseWaitingShellUpdate(registration) {
 export async function reloadIfGenerationStale({
   serviceWorker,
   reload,
+  beforeReload = () => true,
 } = {}) {
   const { registration, updateAvailable } = await inspectShellUpdate({ serviceWorker })
-  if (!updateAvailable) return false
+  if (!updateAvailable || !beforeReload()) return false
   releaseWaitingShellUpdate(registration)
   reload()
   return true

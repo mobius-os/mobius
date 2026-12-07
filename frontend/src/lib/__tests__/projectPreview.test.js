@@ -75,6 +75,71 @@ test('project HTML preview keeps JavaScript replacement tokens literal', async (
   assert.match(result, /window\.previewReady = true/)
 })
 
+test('project HTML preview keeps module and defer scripts running after parsing, in order', async () => {
+  const files = new Map([
+    ['mod.js', 'window.lib = "ready"'],
+    ['use.js', 'var used = window.lib'],
+    ['app.js', 'document.getElementById("app").textContent = "</script>"'],
+    ['now.js', 'window.now = true'],
+    ['late.js', 'window.late = true'],
+  ])
+  const result = await assembleProjectHtmlPreview(
+    '<!doctype html><html><head>'
+    + '<script type="module" src="mod.js"></script>'
+    + '<script defer src="use.js"></script>'
+    + '<script src="app.js" defer></script>'
+    + '<script type="Text/JavaScript" defer src="late.js"></script>'
+    + '<script src="now.js"></script>'
+    + '</head><body><div id="app"></div></body></html>',
+    'index.html',
+    async path => files.get(path),
+  )
+  const page = result.slice(result.indexOf('<!doctype html>'))
+  const deferred = (path, source) => `<script type="module" data-project-file="${path}">`
+    + `{const s=document.createElement('script');s.textContent=${source};document.body.append(s)}</script>`
+
+  // An inline module script is deferred by the browser, so keeping its type is
+  // enough. An inline classic script ignores defer, so a deferred one becomes
+  // an inline module in its place: it runs after parsing, in document order
+  // with the real modules, and appends the classic script it carries.
+  assert.equal(
+    page,
+    '<!doctype html><html><head>'
+    + '<script type="module" data-project-file="mod.js">window.lib = "ready"</script>'
+    + deferred('use.js', '"var used = window.lib"')
+    + deferred('app.js', '"document.getElementById(\\"app\\").textContent = \\"<\\/script>\\""')
+    + deferred('late.js', '"window.late = true"')
+    + '<script data-project-file="now.js">window.now = true</script>'
+    + '</head><body><div id="app"></div></body></html>',
+  )
+  // The carried classic script is the file's exact source.
+  const wrapper = /data-project-file="app\.js">([\s\S]*?)<\/script>/.exec(page)[1]
+  const appended = []
+  new Function('document', wrapper)({
+    createElement: () => ({}),
+    body: { append: element => appended.push(element) },
+  })
+  assert.equal(appended[0].textContent, files.get('app.js'))
+})
+
+test('project HTML preview runs only one script of a module/nomodule pair', async () => {
+  const files = new Map([
+    ['app.js', 'window.ran = "module"'],
+    ['app-legacy.js', 'window.ran = "legacy"'],
+  ])
+  const result = await assembleProjectHtmlPreview(
+    '<script type="module" src="app.js"></script>'
+    + '<script nomodule defer src="app-legacy.js"></script>',
+    'index.html',
+    async path => files.get(path),
+  )
+
+  // A browser that runs modules skips an inline nomodule script, so the legacy
+  // bundle keeps that attribute and is never turned into a deferred module.
+  assert.match(result, /<script type="module" data-project-file="app\.js">window\.ran = "module"<\/script>/)
+  assert.match(result, /<script nomodule data-project-file="app-legacy\.js">window\.ran = "legacy"<\/script>/)
+})
+
 test('project HTML preview leaves remote dependencies blocked by CSP', async () => {
   const result = await assembleProjectHtmlPreview(
     '<script src="https://tracker.invalid/x.js"></script>',
@@ -101,6 +166,39 @@ test('project HTML preview inlines local images and CSS url() as data URIs', asy
   )
   assert.match(result, /<img src="data:image\/png;base64,AAAA">/)
   assert.match(result, /url\(data:image\/jpeg;base64,BBBB\)/)
+})
+
+test('project preview resolves each stylesheet URL from its own source directory', async () => {
+  const stylesheets = new Map([
+    ['site/one/theme.css', '.one{background:url("./badge.png")} .abs{background:url("/badge.png")}'],
+    ['site/two/theme.css', '.two{background:url("./badge.png")} .missing{background:url("./missing.png")}'],
+  ])
+  const assets = new Map([
+    ['site/badge.png', 'data:image/png;base64,AAAA'],
+    ['site/missing.png', 'data:image/png;base64,BBBB'],
+    ['site/one/badge.png', 'data:image/png;base64,CCCC'],
+    ['site/two/badge.png', 'data:image/png;base64,DDDD'],
+  ])
+  const fetched = []
+  const result = await assembleProjectHtmlPreview(
+    '<style>.inline{background:url("./badge.png")}</style>'
+      + '<link rel="stylesheet" href="one/theme.css"><link rel="stylesheet" href="two/theme.css">',
+    'site/index.html',
+    async path => stylesheets.get(path),
+    async path => {
+      fetched.push(path)
+      if (!assets.has(path)) throw new Error('missing')
+      return assets.get(path)
+    },
+  )
+  assert.ok(result.includes('.inline{background:url(data:image/png;base64,AAAA)}'))
+  assert.ok(result.includes('.one{background:url(data:image/png;base64,CCCC)}'))
+  assert.ok(result.includes('.two{background:url(data:image/png;base64,DDDD)}'))
+  assert.ok(result.includes('.missing{background:url("./missing.png")}'))
+  assert.ok(result.includes('.abs{background:url("/badge.png")}'))
+  assert.deepEqual(fetched.sort(), [
+    'site/badge.png', 'site/one/badge.png', 'site/two/badge.png', 'site/two/missing.png',
+  ])
 })
 
 test('project HTML preview leaves remote images untouched (CSP-blocked)', async () => {

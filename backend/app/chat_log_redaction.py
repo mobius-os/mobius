@@ -19,7 +19,8 @@ What gets stripped, and why each matters (design §2 "Redaction"):
     contents, API responses; the richest leak surface.
   - `thinking` blocks — model chain-of-thought, may quote secrets.
   - `question` / `error` blocks — AskUserQuestion option text + raw
-    error strings (often include paths/tokens).
+    error strings (often include paths/tokens). A card's closing `message`
+    is reply prose and is kept like a text block.
   - attachment and media metadata — filenames, paths, mime.
   - hidden + pending messages — internal answer-delivery + not-yet-run
     queue; never part of the visible conversation.
@@ -39,6 +40,7 @@ caps + pagination bound how much survives per response.
 from __future__ import annotations
 
 import re
+from typing import Callable, NamedTuple
 
 from app.continuations import (
   SIDE_QUESTION_LABEL,
@@ -76,13 +78,43 @@ def _join_text_parts(parts: list[str]) -> str:
   return out
 
 
+# A secret-bearing assignment name: any short prefix (STRIPE_, stripe-, or a
+# camelCase stripe) before a secret stem. The stem must be followed by the
+# assignment, so primary_key, max_tokens and secretary stay untouched. The name
+# starts where an identifier starts and its prefix is bounded, so each
+# character is scanned a bounded number of times; a nested quantifier, or a
+# start at every hyphen, would rescan long hyphenated runs. The browser's
+# diagnostic redactor uses the same names (SECRET_NAMES in
+# frontend/src/lib/diagnosticRedaction.js), and test_chat_log_redaction keeps
+# the two identical so a new name lands in both.
+SECRET_NAME_PATTERN = (
+  r"(?<![a-z0-9_-])[a-z0-9_-]{0,64}?(?:access[_-]?key[_-]?id|secret[_-]?access[_-]?key"
+  r"|api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token"
+  r"|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key"
+  r"|token|password|passwd|pwd|secret)"
+)
+
+# key=value / key: value, with the key optionally quoted as in JSON. A quoted
+# value ends at its closing quote so neighbouring JSON fields survive; an
+# unquoted value runs to the next whitespace.
+_SECRET_ASSIGNMENT = re.compile(
+  rf"""(?i)(["']?)({SECRET_NAME_PATTERN})\1(\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|\S+)"""
+)
+
+
+def _redact_assignment(match: re.Match[str]) -> str:
+  quote, name, separator, value = match.groups()
+  value_quote = value[0] if value[0] in "\"'" else ""
+  return f"{quote}{name}{quote}{separator}{value_quote}[redacted]{value_quote}"
+
+
 # Secret-scrub patterns. These catch SHAPES, not a fixed key list, so a
 # new provider's token format is covered as long as it rhymes with one
 # of these. Ordered longest/most-specific first so e.g. a JWT isn't
 # half-eaten by the generic long-token rule. The replacement keeps the
 # label so a reader knows something was removed (observability) without
 # leaking the value.
-_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+_SECRET_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
   # JWTs: three base64url segments separated by dots. The Möbius owner
   # token itself is one of these — the single most important thing to
   # never echo back to an app.
@@ -97,8 +129,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
   (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._-]{12,}"),
    r"\1 [redacted-token]"),
   # key=value / key: value assignments whose key names a secret.
-  (re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd|pwd)\b\s*[:=]\s*\S+"),
-   r"\1=[redacted]"),
+  (_SECRET_ASSIGNMENT, _redact_assignment),
   # Generic high-entropy long token: 32+ chars of base64url/hex with no
   # whitespace. Last so the labelled rules above win on overlap. Bounded
   # length keeps it from eating an entire pasted paragraph that happens
@@ -123,19 +154,23 @@ def scrub_secrets(text: str) -> str:
 
 
 def _assistant_text(blocks: list, content: str) -> str:
-  """Concatenates ONLY type=="text" assistant blocks.
+  """Concatenates ONLY the assistant's prose: text blocks and card messages.
 
-  Whitelist by construction: tool / thinking / question / error blocks
-  are dropped because they aren't `text`. Falls back to the message-level
-  `content` string (which `build_assistant_message` fills from the same
-  text blocks) when `blocks` is absent — legacy rows predate the blocks
-  shape.
+  Whitelist by construction: tool / thinking / error blocks and a question
+  card's prompts and options are dropped; only the closing `message` a card
+  carries counts, because it is the reply prose shown above the card. Falls
+  back to the message-level `content` string (which `build_assistant_message`
+  fills from the same prose) when `blocks` is absent — legacy rows predate
+  the blocks shape.
   """
   if blocks:
     parts = [
-      b.get("content", "")
+      b.get("content", "") if b.get("type") == "text" else b.get("message")
       for b in blocks
-      if isinstance(b, dict) and b.get("type") == "text"
+      if isinstance(b, dict) and (
+        b.get("type") == "text"
+        or (b.get("type") == "question" and isinstance(b.get("message"), str))
+      )
     ]
     return _join_text_parts(parts)
   return content or ""
@@ -204,28 +239,31 @@ def redact_messages(messages, *, newest: int = MAX_MESSAGES_PER_CHAT,
   return out
 
 
-def excerpt_for_chat(messages: list, *, char_cap: int = EXCERPT_CHARS) -> str:
-  """A short, redacted teaser for the list view.
+class ListPreview(NamedTuple):
+  """The list view's per-chat summary fields."""
 
-  Uses the FIRST surviving user/assistant text (chronological) so the
-  excerpt reads like the start of the conversation, scrubbed + truncated.
-  Empty string when nothing survives redaction.
+  message_count: int
+  excerpt: str
+
+
+def list_preview(messages, *, char_cap: int = EXCERPT_CHARS) -> ListPreview:
+  """Visible-message count and excerpt from ONE pass over a transcript.
+
+  ``message_count`` counts the same whitelist `redact_messages` keeps, so it
+  matches what a detail fetch would return (modulo the newest cap). The
+  excerpt is the FIRST surviving text (chronological), so it reads like the
+  start of the conversation, scrubbed and truncated; empty when nothing
+  survives. One pass matters: the list pages through every chat, and each
+  extra walk re-reads and re-decodes a whole transcript.
   """
+  count = 0
+  excerpt = None
   for msg in messages or []:
     red = redact_message(msg)
     if red is None:
       continue
-    text = red["text"]
-    return text[:char_cap] + "…" if len(text) > char_cap else text
-  return ""
-
-
-def count_visible_messages(messages: list) -> int:
-  """How many messages survive redaction — the message_count surfaced in
-  the list view. Counts the same whitelist `redact_messages` keeps so the
-  number matches what a detail fetch would return (modulo the newest cap)."""
-  n = 0
-  for msg in messages or []:
-    if redact_message(msg) is not None:
-      n += 1
-  return n
+    count += 1
+    if excerpt is None:
+      text = red["text"]
+      excerpt = text[:char_cap] + "…" if len(text) > char_cap else text
+  return ListPreview(count, excerpt or "")

@@ -56,7 +56,10 @@ admin_router = _load("admin")
 agent_coordination_router = _load("agent_coordination")
 apps_router = _load("apps")
 app_services_router = _load("app_services")
+app_consent_router = _load("app_consent")
 app_tools_router = _load("app_tools")
+agent_gateway_router = _load("agent_gateway")
+app_agent_router = _load("agent_gateway", "app_agent_router")
 auth_router = _load("auth")
 chat_router = _load("chat")
 chat_continuity_router = _load("chat_continuity")
@@ -65,34 +68,43 @@ chats_router = _load("chats")
 app_chat_router = _load("chats", "app_chat_router")
 chats_stream_router = _load("chats_stream")
 secure_inputs_router = _load("secure_inputs")
+model_relay_router = _load("model_relay")
 chat_logs_router = _load("chat_logs")
 connectors_router = _load("connectors")
 connectors_public_router = _load("connectors", "public_router")
+google_connection_router = _load("google_connection")
+connector_confirmations_router = _load("connector_confirmations")
 proxy_router = _load("proxy")
 public_apps_router = _load("public_apps")
 public_storage_router = _load("public_storage")
 local_services_router = _load("local_services")
+location_router = _load("location")
 notify_router = _load("notify")
 screen_control_router = _load("screen_control")
+shared_folders_router = _load("shared_folders")
 settings_router = _load("settings")
 storage_router = _load("storage")
 fs_router = _load("fs")
 uploads_router = _load("uploads")
 generated_files_router = _load("generated_files")
 media_router = _load("media")
-secrets_router = _load("secrets")
 github_router = _load("github")
 github_access_router = _load("github_access")
 reviewer_router = _load("reviewer")
 contribution_reviews_router = _load("contribution_reviews")
+owner_grants_router = _load("contribution_owner_grants")
 identity_router = _load("identity")
+credits_router = _load("credits")
 push_router = _load("push")
+channels_router = _load("channels")
 notifications_router = _load("notifications")
 debug_router = _load("debug")
 delegations_router = _load("delegations")
 chat_waits_router = _load("chat_waits")
 goal_plans_router = _load("goal_plans")
-owner_approvals_router = _load("owner_approvals")
+turn_end_router = _load("turn_end")
+key_requests_router = _load("key_requests")
+owner_input_requests_router = _load("owner_input_requests")
 theme_router = _load("theme")
 self_reminders_router = _load("self_reminders")
 skills_router = _load("skills")
@@ -104,9 +116,19 @@ contribution_relay_router = _load("contribution_relay")
 platform_router = _load("platform")
 published_router = _load("published")
 connect_router = _load("connect")
+connect_offers_router = _load("connect_offers")
+keys_router = _load("keys")
+app_secrets_compat_router = _load("app_secrets_compat")
 browser_access_router = _load("browser_access")
 projects_router = _load("projects")
 project_copies_router = _load("project_copies")
+project_handle_invites_router = _load("project_handle_invites")
+project_clashes_router = _load("project_clashes")
+project_agent_router = _load("project_agent")
+live_copy_source_router = _load("live_copy_source")
+project_change_stream_router = _load("project_change_stream")
+project_guest_chats_router = _load("project_guest_chats")
+live_copies_router = _load("live_copies")
 shared_apps_router = _load("shared_apps")
 
 __all__ = [
@@ -115,7 +137,10 @@ __all__ = [
   "auth_router",
   "apps_router",
   "app_services_router",
+  "app_consent_router",
   "app_tools_router",
+  "agent_gateway_router",
+  "app_agent_router",
   "storage_router",
   "fs_router",
   "chat_router",
@@ -124,32 +149,41 @@ __all__ = [
   "app_chat_router",
   "chats_stream_router",
   "secure_inputs_router",
+  "model_relay_router",
   "chat_logs_router",
   "connectors_router",
   "connectors_public_router",
+  "google_connection_router",
+  "connector_confirmations_router",
   "proxy_router",
   "public_apps_router",
   "public_storage_router",
   "local_services_router",
+  "location_router",
   "notify_router",
   "screen_control_router",
+  "shared_folders_router",
   "settings_router",
   "uploads_router",
   "generated_files_router",
   "media_router",
-  "secrets_router",
   "github_router",
   "github_access_router",
   "reviewer_router",
   "contribution_reviews_router",
+  "owner_grants_router",
   "identity_router",
+  "credits_router",
   "push_router",
+  "channels_router",
   "notifications_router",
   "debug_router",
   "delegations_router",
   "chat_waits_router",
   "goal_plans_router",
-  "owner_approvals_router",
+  "turn_end_router",
+  "key_requests_router",
+  "owner_input_requests_router",
   "theme_router",
   "self_reminders_router",
   "skills_router",
@@ -161,8 +195,18 @@ __all__ = [
   "platform_router",
   "published_router",
   "connect_router",
+  "keys_router",
+  "app_secrets_compat_router",
   "browser_access_router",
   "projects_router",
   "project_copies_router",
+  "project_handle_invites_router",
+  "project_clashes_router",
+  "project_agent_router",
+  "live_copy_source_router",
+  "project_change_stream_router",
+  "project_guest_chats_router",
+  "live_copies_router",
+  "connect_offers_router",
   "shared_apps_router",
 ]

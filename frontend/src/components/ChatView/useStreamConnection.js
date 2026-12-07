@@ -1,6 +1,6 @@
 import { questionAnswerPatch } from './questionSubmission.js'
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { getAuthHeaders, getToken, BASE } from '../../api/client.js'
+import { getAuthHeaders, getToken, BASE, chatPath } from '../../api/client.js'
 import {
   isChatStreamSystemEvent,
   shouldForwardChatStreamSystemEvent,
@@ -19,6 +19,7 @@ import {
   replaceThinkingContent,
   anchorReplayedThinking,
   attachToolSources,
+  attachViewedImage,
   attachGeneratedFile,
   reconcileStreamItems,
   applyTaskEvent,
@@ -57,6 +58,7 @@ import { sendWithAmbiguityRecovery } from './sendTransportRecovery.js'
 import {
   TEXT_REVEAL_MIN_COMMIT_MS,
   textRevealBudget,
+  TextRevealPacer,
 } from './streamCadence.js'
 import {
   QUICK_WAKE_HIDDEN_MS,
@@ -134,6 +136,8 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   tool_sources          WebSearch source metadata
  *                         { sources }. Stamps source chips onto block.
  *   tool_end              Marks the running tool done (status flip).
+ *   viewed_image          A finished ViewImage's chat snapshot, bound at
+ *                         turn end { tool_use_id, viewed_image_media }.
  *   skill_loaded          Agent loaded a skill { skill }. Adds a receipt to
  *                         the running tool; the transcript derives a quiet,
  *                         standalone skill-read activity from it.
@@ -184,8 +188,8 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  * @param {string} chatId
  * @param {object} callbacks
  * @param {(info?: {continues: boolean, promotedTs: number|null}) => void} [callbacks.onStreamEnd]
- *   Fired one rAF after the `done` event so React commits before the
- *   caller promotes streamItems to messages.
+ *   Fired after pending text has finished revealing; promotion and stream
+ *   shutdown share the same commit so the final row never flashes.
  * @param {() => void} [callbacks.onConnectionLost]
  *   Fired when this browser exhausts its reconnect attempts but the backend
  *   turn may still be running. Callers may preserve the last-good payload,
@@ -205,12 +209,15 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   Fired when the backend is about to promote queued follow-ups; `ts`
  *   identifies the first pending entry in the promoted group and `message`
  *   is the backend-authoritative combined user message when available.
- * @param {(info: {ts: number|null, content: string}) => void} [callbacks.onSteeredIntoTurn]
+ * @param {(info: {ts: number|null, content: string, pendingRevision?: number}) => void} [callbacks.onSteeredIntoTurn]
  *   Fired when the steer's transcript split has COMMITTED. The caller seals the
  *   live stream into its own message, drops the queued-tray entry, and renders
  *   the steered message inline.
  * @param {(questionId: string|null) => void} [callbacks.onLiveQuestion]
  *   Fired when the stream shows the currently-live AskUserQuestion card.
+ * @param {(requests: Array<object>) => void} [callbacks.onOwnerRequests]
+ *   Fired with the chat's whole current `owner_requests` projection
+ *   (`owner_requests_changed`), once the reply text above it has revealed.
  * @param {(questionKey: string) => void} [callbacks.onQuestionResponseStart]
  *   Fired in the same React commit as the first renderable assistant activity
  *   after an answer. The answer patch itself is not response activity.
@@ -261,8 +268,10 @@ export default function useStreamConnection(chatId, {
   onSteeredIntoTurn,
   onSteerDeliveryFailed,
   onLiveQuestion,
+  onOwnerRequests,
   onQuestionResponseStart,
   onContextUsage,
+  onOwnerSendAccepted,
 }) {
   // sessionStorage reads and JSON parsing are synchronous. Lazy initialization
   // keeps them off every frame-paced render while a reply is revealing.
@@ -507,6 +516,9 @@ export default function useStreamConnection(chatId, {
   const drainingRef = useRef(false)
   const lastDrainAtRef = useRef(null)
   const drainCarryRef = useRef(0)
+  const revealPacerRef = useRef(null)
+  if (revealPacerRef.current === null) revealPacerRef.current = new TextRevealPacer()
+  const finishRevealRef = useRef(null)
   // Set by `text_boundary`: the next text chunk must create a new text item
   // instead of appending to the previous text item. This preserves provider
   // assistant-message boundaries even when the separator was hidden/internal
@@ -546,6 +558,8 @@ export default function useStreamConnection(chatId, {
         drainingRef.current = false
         lastDrainAtRef.current = null
         drainCarryRef.current = 0
+        rafRef.current = null
+        finishRevealRef.current?.()
         return
       }
 
@@ -561,14 +575,17 @@ export default function useStreamConnection(chatId, {
         elapsedMs,
         carry: drainCarryRef.current,
         bufferLength: buf.length,
+        charsPerSecond: revealPacerRef.current.rate(buf.length, elapsedMs, frameAt),
       })
+      // Fractional credit must advance even when a slow stream has not earned
+      // a full character yet; otherwise a fresh sub-60 chars/sec burst can stall.
+      lastDrainAtRef.current = frameAt
+      drainCarryRef.current = budget.carry
       if (budget.count === 0) {
         rafRef.current = requestAnimationFrame(drain)
         return
       }
 
-      lastDrainAtRef.current = frameAt
-      drainCarryRef.current = budget.carry
       const chunk = buf.slice(0, budget.count)
       const textItemId = textBufferItemIdRef.current
       textBufferRef.current = buf.slice(budget.count)
@@ -598,7 +615,10 @@ export default function useStreamConnection(chatId, {
     drainCarryRef.current = 0
 
     const remaining = textBufferRef.current
-    if (!remaining) return
+    if (!remaining) {
+      finishRevealRef.current?.()
+      return
+    }
     const textItemId = textBufferItemIdRef.current
     textBufferRef.current = ''
     textBufferItemIdRef.current = null
@@ -606,7 +626,30 @@ export default function useStreamConnection(chatId, {
     commitRenderableStreamItems(
       prev => appendTextChunk(prev, remaining, textItemId),
     )
+    finishRevealRef.current?.()
   }, [commitRenderableStreamItems])
+
+  // Normal completion drains at the same pace as live text. A hidden document
+  // cannot run rAF reliably; Stop/chat replacement also settle through flushBuffer.
+  const finishTextReveal = useCallback(() => {
+    if (!textBufferRef.current) return Promise.resolve()
+    if (document.visibilityState === 'hidden') {
+      flushBuffer()
+      return Promise.resolve()
+    }
+    return new Promise(resolve => {
+      const onVisibility = () => {
+        if (document.visibilityState === 'hidden') flushBuffer()
+      }
+      finishRevealRef.current = () => {
+        document.removeEventListener('visibilitychange', onVisibility)
+        finishRevealRef.current = null
+        resolve()
+      }
+      document.addEventListener('visibilitychange', onVisibility)
+      startDraining()
+    })
+  }, [flushBuffer, startDraining])
 
   const disconnect = useCallback(({ clearStreaming = false } = {}) => {
     connectionGenerationRef.current += 1
@@ -618,11 +661,10 @@ export default function useStreamConnection(chatId, {
     // gets to push them. promoteStreamToMessages reads latestItemsRef
     // — if the buffer didn't land, those chars are gone forever.
     //
-    // flushBuffer is also called by the `done` event handler before
-    // teardown, so this is redundant on the happy path but
-    // load-bearing on abort/Stop. Idempotent — does nothing if the
-    // buffer is empty.
+    // Normal completion waits for the drain instead. Abort/Stop must salvage
+    // immediately and release any pending completion before replacing its owner.
     flushBuffer()
+    revealPacerRef.current = new TextRevealPacer()
     if (abortRef.current) {
       abortRef.current.abort()
       abortRef.current = null
@@ -721,10 +763,14 @@ export default function useStreamConnection(chatId, {
   onQueuedTurnStartingRef.current = onQueuedTurnStarting
   const onSteeredIntoTurnRef = useRef(onSteeredIntoTurn)
   onSteeredIntoTurnRef.current = onSteeredIntoTurn
+  const onOwnerSendAcceptedRef = useRef(onOwnerSendAccepted)
+  onOwnerSendAcceptedRef.current = onOwnerSendAccepted
   const onSteerDeliveryFailedRef = useRef(onSteerDeliveryFailed)
   onSteerDeliveryFailedRef.current = onSteerDeliveryFailed
   const onLiveQuestionRef = useRef(onLiveQuestion)
   onLiveQuestionRef.current = onLiveQuestion
+  const onOwnerRequestsRef = useRef(onOwnerRequests)
+  onOwnerRequestsRef.current = onOwnerRequests
   const onContextUsageRef = useRef(onContextUsage)
   onContextUsageRef.current = onContextUsage
   const queuedContinuationRef = useRef(false)
@@ -797,7 +843,7 @@ export default function useStreamConnection(chatId, {
 
     try {
       const res = await fetch(
-        `${BASE}/api/chats/${chatIdRef.current}/stream`,
+        `${BASE}/api${chatPath(chatIdRef.current)}/stream`,
         {
           headers: {
             ...getAuthHeaders(),
@@ -1086,20 +1132,44 @@ export default function useStreamConnection(chatId, {
                 textBufferItemIdRef.current = textItemId
               }
               textBufferRef.current += content
-              startDraining()
+              revealPacerRef.current.receive(content.length, performance.now())
+              if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) flushBuffer()
+              else startDraining()
             }
           } else if (event.type === 'text_final') {
-            // Authoritative full text of a completed assistant item. Apply it
-            // live as well as during catch-up: Codex can interleave a question
-            // between this item's deltas, and the final is what repairs that
-            // legacy prefix/question/suffix ordering immediately.
-            flushBuffer()
             const content = event.content || ''
-            if (content) {
-              applyStreamItems(
-                prev => replaceLastText(
-                  prev, content, event.text_item_id || null,
-                ),
+            const textItemId = event.text_item_id || null
+            const items = latestItemsRef.current
+            const trailing = items[items.length - 1]
+            const target = forceNewTextBlockRef.current ? null
+              : (textItemId && items.findLast(item =>
+                item.type === 'text' && item.text_item_id === textItemId))
+                || (trailing?.type === 'text'
+                  && (!textItemId || !trailing.text_item_id) ? trailing : null)
+            const visible = target?.content || ''
+            const pending = textBufferRef.current
+            const sameBuffer = !pending || textBufferItemIdRef.current === textItemId
+            const newItem = forceNewTextBlockRef.current || !items.length
+              || (trailing?.type !== 'text' && trailing?.type !== 'question')
+              || (textItemId && trailing?.type === 'text'
+                && trailing.text_item_id && trailing.text_item_id !== textItemId)
+            if (!isCatchUp && content && sameBuffer && (target || newItem)
+                && content.startsWith(visible + pending)) {
+              // A normal final confirms the prefix already received; reveal its
+              // remaining suffix, including providers that deliver only a final.
+              textBufferItemIdRef.current = textItemId
+              textBufferRef.current = content.slice(visible.length)
+              revealPacerRef.current.receive(
+                textBufferRef.current.length - pending.length, performance.now(),
+              )
+              if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) flushBuffer()
+              else startDraining()
+            } else {
+              // Corrections and legacy question interleaves remain authoritative;
+              // do not mistake them for append-only text or duplicate a prefix.
+              flushBuffer()
+              if (content) applyStreamItems(
+                prev => replaceLastText(prev, content, textItemId),
               )
             }
           } else if (event.type === 'thinking') {
@@ -1166,6 +1236,8 @@ export default function useStreamConnection(chatId, {
             applyStreamItems(
               prev => attachToolSources(prev, event.sources, event.tool_use_id),
             )
+          } else if (event.type === 'viewed_image') {
+            applyStreamItems(prev => attachViewedImage(prev, event))
           } else if (event.type === 'generated_file') {
             // Append the turn-owned download block. Idempotent under catch-up
             // replay and identical to the durable reducer's event shape.
@@ -1215,6 +1287,8 @@ export default function useStreamConnection(chatId, {
               if (event.response_mode) incoming.response_mode = event.response_mode
               if (event.secure_input) incoming.secure_input = event.secure_input
               if (event.platform_action) incoming.platform_action = event.platform_action
+              if (event.key_request) incoming.key_request = event.key_request
+              if (event.message) incoming.message = event.message
               if (event.question_id) incoming.question_id = event.question_id
               // Re-arm the replayed event with any answer the user already
               // submitted this turn. After a reconnect wipe upsertQuestionItem
@@ -1269,6 +1343,16 @@ export default function useStreamConnection(chatId, {
                   ? { ...item, secure_input: { ...item.secure_input, status } }
                   : item
             )))
+          } else if (event.type === 'owner_requests_changed') {
+            // The panel under the reply appears only once the text above it
+            // has finished revealing; later events wait behind it in order,
+            // as they do behind done.
+            if (!isCatchUp) {
+              await finishTextReveal()
+              if (!isCurrent()) return
+            }
+            onOwnerRequestsRef.current?.(Array.isArray(event.requests) ? event.requests : [],
+              Boolean(event.hidden), event.block_run_id ?? null, event.requests_version)
           } else if (event.type === 'answers_applied') {
             // The question was answered (by this tab, another tab, or the
             // in-process answer delivery). Patch the in-flight card to
@@ -1307,6 +1391,10 @@ export default function useStreamConnection(chatId, {
               message: event.message || null,
             })
           } else if (event.type === 'steered_into_turn') {
+            // The writer committed the selected durable rows and their model
+            // use together. HTTP steer acceptance alone can still fail at
+            // provider delivery, so refresh only at this exact cut.
+            onOwnerSendAcceptedRef.current?.()
             // THE CUT. The backend has committed the split — the pre-steer
             // assistant segment is sealed and the user message is in the
             // transcript — so the caller drops the queued-tray entry and
@@ -1374,6 +1462,7 @@ export default function useStreamConnection(chatId, {
                 items: Array.isArray(event.items)
                   ? event.items.filter(Boolean)
                   : [],
+                pendingRevision: event.pending_revision,
               })
               // The callback seals A1 synchronously. Re-base the hook onto the
               // server's A2 snapshot before any later deltas are reduced.
@@ -1395,8 +1484,10 @@ export default function useStreamConnection(chatId, {
                 : [],
             })
           } else if (event.type === 'done') {
-            flushBuffer()
             commitCatchUp()
+            clearKeptSocketDeadman()
+            await finishTextReveal()
+            if (!isCurrent()) return
             // Null the controller so visibility/online handlers know the
             // connection is closed and can trigger a reconnect if the user
             // backgrounds and returns.  Without this, abortRef stays
@@ -1423,12 +1514,14 @@ export default function useStreamConnection(chatId, {
             // must not inherit a stale answer for a re-used question key).
             answerReceiptsByQuestionKeyRef.current.clear()
             clearQuestionResponseTracking()
-            // Promote before flipping `isStreaming` false. `flushBuffer()`,
+            // Promote before flipping `isStreaming` false. The reveal drain,
             // `commitCatchUp()`, and setStreamItems keep latestItemsRef
             // synchronous, so the old rAF delay was unnecessary and created a
             // visible terminal flash: React could paint the stream shutdown
             // before ChatView copied streamItems into the final assistant row.
-            onStreamEndRef.current?.({ continues, promotedTs, promotedMessage })
+            // `run_ended_ts`: when the turn's run ended, for the promoted
+            // reply's footer (chat detail reads carry the same time).
+            onStreamEndRef.current?.({ continues, promotedTs, promotedMessage, runEndedTs: event.run_ended_ts })
             setIsStreaming(false)
             if (continues) {
               scheduleReconnect(() => connectRef.current?.(true), 150)
@@ -1522,6 +1615,7 @@ export default function useStreamConnection(chatId, {
     clearQuestionResponseTracking,
     commitRenderableStreamItems,
     disconnect,
+    finishTextReveal,
     flushBuffer,
     setStreamAssistantMessageId,
     setStreamItems,
@@ -1573,6 +1667,29 @@ export default function useStreamConnection(chatId, {
     connectRef.current?.(true)
   }, [disconnect])
 
+  // An accepted answer started a new turn: its stream starts from nothing.
+  const resetForStartedTurn = useCallback(() => {
+    wantsReconnectRef.current = true
+    justSentAtRef.current = Date.now()
+    clearStoredStreamSnapshot(activeStreamChatIdRef.current)
+    lastGoodItemsRef.current = []
+    setStreamItems([])
+    setStreamAssistantMessageId(null)
+    textBufferRef.current = ''
+    textBufferItemIdRef.current = null
+    forceNewTextBlockRef.current = false
+    setIsStreaming(true)
+    setConnectionError(null)
+  }, [setStreamAssistantMessageId, setStreamItems])
+
+  // Owner answers sent through their own endpoint (OwnerRequestsPanel) that
+  // started a turn attach to it as a recovered card answer's send does.
+  const attachStartedTurn = useCallback(() => {
+    resetForStartedTurn()
+    disconnect()
+    connectRef.current?.(true)
+  }, [disconnect, resetForStartedTurn])
+
   const sendMessage = useCallback(async (
     text,
     attachments,
@@ -1590,6 +1707,7 @@ export default function useStreamConnection(chatId, {
       selected_options = undefined,
       continuation = undefined,
       resumeRunId = undefined,
+      allowLowStorage = false,
       resumeGoalId = undefined,
       resumeGoalRevision = undefined,
     } = {},
@@ -1609,7 +1727,10 @@ export default function useStreamConnection(chatId, {
     // answered. If the backend reports `started` instead, it recovered a
     // restarted question as a fresh hidden continuation and we reset below.
     const isAnswerSubmission = !!answers
-    const isManualResume = continuation === 'manual'
+    // Resume and an empty Send of the held queue start a turn only if the
+    // server accepts one (it may queue them behind other work instead), so
+    // the stream is reset on acceptance, not before the POST.
+    const startsOnAcceptance = continuation === 'manual' || continuation === 'queue'
     // force_steer and direct_steer inject into the LIVE turn — neither starts
     // a new turn on the expected path.
     // The fresh-send reset below (setStreamItems([]) + setIsStreaming +
@@ -1647,6 +1768,7 @@ export default function useStreamConnection(chatId, {
       if (selected_options && Object.keys(selected_options).length) body.selected_options = selected_options
       if (continuation) body.continuation = continuation
       if (resumeRunId) body.resume_run_id = resumeRunId
+      if (allowLowStorage) body.allow_low_storage = true
       if (resumeGoalId != null) body.resume_goal_id = resumeGoalId
       if (resumeGoalRevision != null) body.resume_goal_revision = resumeGoalRevision
       if (attachments && attachments.length > 0) {
@@ -1704,7 +1826,7 @@ export default function useStreamConnection(chatId, {
         }
         throw new Error('Möbius is unavailable and this device could not save the message. Your draft is unchanged.')
       }
-      if (!queueOnly && !isAnswerSubmission && !isManualResume && !forceSteer && !directSteer) {
+      if (!queueOnly && !isAnswerSubmission && !startsOnAcceptance && !forceSteer && !directSteer) {
         wantsReconnectRef.current = true
         clearQuestionResponseTracking()
         justSentAtRef.current = Date.now()
@@ -1791,6 +1913,11 @@ export default function useStreamConnection(chatId, {
       }
       const data = await res.json()
       responseData = data
+      if (!hidden && !forceSteer && !answers && !selected_options
+        && continuation !== 'manual' && continuation !== 'queue'
+        && (data.status === 'started' || data.started === true)) {
+        onOwnerSendAccepted?.()
+      }
       // Any parsed 2xx response is authoritative acceptance (including
       // duplicate/queued/answer-delivered). A lost response instead leaves the
       // record in place for the shell-wide reconnect drain.
@@ -1855,22 +1982,10 @@ export default function useStreamConnection(chatId, {
       // That is a NEW stream, unlike the in-process answer_delivered path
       // above, so initialize the same reconnect state a visible fresh send
       // would use.
-      if (isAnswerSubmission && data.status === 'started') {
-        wantsReconnectRef.current = true
-        justSentAtRef.current = Date.now()
-        clearStoredStreamSnapshot(activeStreamChatIdRef.current)
-        lastGoodItemsRef.current = []
-        setStreamItems([])
-        setStreamAssistantMessageId(null)
-        textBufferRef.current = ''
-        textBufferItemIdRef.current = null
-        forceNewTextBlockRef.current = false
-        setIsStreaming(true)
-        setConnectionError(null)
-      }
+      if (isAnswerSubmission && data.status === 'started') resetForStartedTurn()
       // Resume acknowledges an existing interrupted turn, not a new message.
       // Retain its visible answer until the successor catch-up can replace it.
-      if (isManualResume && data.status === 'started') {
+      if (startsOnAcceptance && data.status === 'started') {
         wantsReconnectRef.current = true
         justSentAtRef.current = Date.now()
         setIsStreaming(true)
@@ -1902,7 +2017,7 @@ export default function useStreamConnection(chatId, {
       if (err?.code === 'OUTBOX_SETTLED') {
         // A concurrent local cancellation or another tab's receipt owns this
         // cid now. Neither absence nor retirement authorizes another POST.
-        if (!queueOnly && !isAnswerSubmission && !isManualResume) {
+        if (!queueOnly && !isAnswerSubmission && !startsOnAcceptance) {
           wantsReconnectRef.current = false
           setIsStreaming(false)
         }
@@ -1927,7 +2042,7 @@ export default function useStreamConnection(chatId, {
       // they target, so their POST failures must not tear down that turn's
       // stream. The caller keeps the queued/direct-steer fallback or retryable
       // question intact while the existing connection remains authoritative.
-      if (ownsPresentation() && !forceSteer && !directSteer && !isAnswerSubmission && !isManualResume) {
+      if (ownsPresentation() && !forceSteer && !directSteer && !isAnswerSubmission && !startsOnAcceptance) {
         wantsReconnectRef.current = false
         setIsStreaming(false)
       }
@@ -1953,6 +2068,8 @@ export default function useStreamConnection(chatId, {
   }, [
     clearQuestionResponseTracking,
     disconnect,
+    onOwnerSendAccepted,
+    resetForStartedTurn,
     setStreamAssistantMessageId,
     setStreamItems,
   ])
@@ -2117,6 +2234,7 @@ export default function useStreamConnection(chatId, {
     disconnect,
     clearStreamItems,
     patchQuestionAnswers,
+    attachStartedTurn,
     lastReadAtRef,
   }
 }

@@ -1,3 +1,6 @@
+import { retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
+import { RESOURCE_PAUSE_KINDS } from './waitingPresentation.js'
+
 function samePendingMessages(current, next) {
   if (current === next) return true
   if (!Array.isArray(current) || !Array.isArray(next)) return false
@@ -20,8 +23,9 @@ export function normalizeBackgroundHelpers(value) {
   const count = Number.isInteger(value.count) && value.count >= items.length
     ? value.count
     : items.length
-  if (count === 0 && items.length === 0) return EMPTY_BACKGROUND_HELPERS
-  return { count, items }
+  const withGoal = value.with_goal
+  if (count === 0 && items.length === 0 && !withGoal) return EMPTY_BACKGROUND_HELPERS
+  return { count, items, ...(withGoal ? { with_goal: withGoal } : {}) }
 }
 
 /** Distinguish an eligible automatic handoff from an owner barrier or recovery. */
@@ -43,11 +47,11 @@ export function classifyChatHandoff({
   if (blockers.some(blocker => ['manual_resume', 'resume_failed', 'restart'].includes(blocker))) return 'recovery'
   const eligibleWait = (Array.isArray(waits) ? waits : []).some(wait =>
     !wait?.delivery_pending || [
-      null, 'platform_restart', 'restoring_edits', 'provider_park', 'live_turn',
+      null, 'provider_park', 'live_turn',
     ].includes(wait.resume_blocker),
   )
   const kind = resourcePause?.pause?.kind
-  const eligibleResource = ['memory', 'storage'].includes(kind)
+  const eligibleResource = RESOURCE_PAUSE_KINDS.has(kind)
     || (['rate_limit', 'usage_limit', 'limit'].includes(kind) && autoResumeEnabled)
   if (eligibleWait || eligibleResource) {
     return 'automatic'
@@ -73,10 +77,11 @@ function runtimeFieldMatches(current, field, value) {
     if (currentValue === nextValue) return true
     return JSON.stringify(currentValue) === JSON.stringify(nextValue)
   }
-  // Waits arrive as a fresh array every response, so a reference compare
-  // would defeat the skip guard and persist the whole chat again.
-  if (field === 'waits') {
-    const currentValue = current?.waits || []
+  // Waits and owner requests arrive as a fresh array every response, so a
+  // reference compare would defeat the skip guard and persist the whole chat
+  // again.
+  if (field === 'waits' || field === 'owner_requests') {
+    const currentValue = current?.[field] || []
     const nextValue = value || []
     if (currentValue === nextValue) return true
     return JSON.stringify(currentValue) === JSON.stringify(nextValue)
@@ -94,17 +99,18 @@ function runtimeFieldMatches(current, field, value) {
  * rely on structural sharing—when the server repeats the same state.
  */
 export function updateChatRuntimeCache(queryClient, queryKey, patch) {
-  const fields = Object.keys(patch)
   const current = queryClient.getQueryData(queryKey)
+  const merged = retainNewerOwnerEnvelope(current, { ...(current || {}), ...patch })
+  const fields = Object.keys(merged).filter(field => field in patch || field.startsWith('owner_'))
   if (
     current
-    && fields.every(field => runtimeFieldMatches(current, field, patch[field]))
+    && fields.every(field => runtimeFieldMatches(current, field, merged[field]))
   ) {
     return
   }
 
   queryClient.setQueryData(queryKey, existing => ({
     ...(existing || {}),
-    ...patch,
+    ...merged,
   }))
 }

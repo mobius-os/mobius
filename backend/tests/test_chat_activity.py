@@ -163,6 +163,7 @@ def test_activity_route_merges_same_time_events_without_sibling_direct_leaks(
     "created_at": stamp.isoformat(),
     "delegation_id": "helper-same-time",
     "task_key": "task-same-time",
+    "title": "Child same-time",
     "provider": "claude",
     "model": "claude-sonnet-4-6",
     "started_at": stamp.isoformat(),
@@ -272,6 +273,7 @@ def test_source_only_activity_uses_the_derived_status_terminal_contract(
     "created_at": stamp.isoformat(),
     "delegation_id": "helper-source-review",
     "task_key": "task-source-review",
+    "title": "Child source-review",
     "provider": "claude",
     "model": "claude-sonnet-4-6",
     "started_at": stamp.isoformat(),
@@ -283,7 +285,8 @@ def test_source_only_activity_uses_the_derived_status_terminal_contract(
     "consumption": "unknown",
     "display_position": None,
   }
-  assert events["helper-source-fake-terminal"]["status"] == "starting"
+  # Retired source work settled without a run keeps its stored outcome.
+  assert events["helper-source-fake-terminal"]["status"] == "completed"
 
 
 def test_activity_route_requires_exact_chat_access_and_valid_cursor(
@@ -348,3 +351,79 @@ def test_a_helper_settled_before_launch_rows_keeps_its_recorded_place(db):
   assert event['id'] == 'delegation:helper-legacy:running'
   assert event['display_position'] == {'assistant_message_id': 'old-answer', 'block_index': 2}
 
+
+def test_unstarted_retired_source_work_settles_on_startup_repair(db):
+  import asyncio
+
+  from app import chat_activity, delegations
+
+  stamp = datetime(2026, 9, 9, 3, 30)
+  db.add(create_chat(id="retired-source-parent", title="Source", messages=[]))
+  for status in ("accepted", "retrying"):
+    _helper(
+      db,
+      suffix=f"retired-{status}",
+      parent_chat_id="retired-source-parent",
+      created_at=stamp,
+      attached_source_work_id=f"retired-{status}-work",
+      child_status=None,
+      source_work_status=status,
+    )
+  db.commit()
+  rows = db.query(models.Delegation).filter(
+    models.Delegation.parent_chat_id == "retired-source-parent",
+  ).all()
+  for row in rows:
+    row.startup_prompt = "prepare the contribution"
+  # The active-chat slot is unique, so only one row can hold it.
+  rows[0].source_work_active_chat_id = "retired-source-parent"
+  db.commit()
+  assert all(
+    delegations.derived_status(db, row)[0] in delegations.ACTIVE_DELEGATION_STATUSES
+    for row in rows
+  )
+
+  assert asyncio.run(delegations.reconcile_unstarted_delegations()) == 0
+  db.expire_all()
+
+  for row in rows:
+    status, run, result = delegations.derived_status(db, row)
+    assert (status, run) == ("needs_review", None)
+    assert result == delegations.RETIRED_SOURCE_WORK_RESULT
+    assert row.startup_prompt is None and row.source_work_active_chat_id is None
+    assert delegations.active_delegation_ids_for_app(db, row.app_id) == []
+  page = chat_activity.chat_activity_page(db, "retired-source-parent")
+  statuses = {e["delegation_id"]: e["status"] for e in page["events"]}
+  assert statuses == {
+    "helper-retired-accepted": "needs_review",
+    "helper-retired-retrying": "needs_review",
+  }
+  # Idempotent: a second repair pass changes nothing.
+  assert delegations.retire_unstarted_source_work(db) == 0
+
+
+def test_retired_source_work_completed_without_start_stays_settled(db):
+  """The old reconciler's no-run "completed" is history, not a working helper."""
+  from app import chat_activity, delegations
+
+  stamp = datetime(2026, 9, 9, 3, 40)
+  db.add(create_chat(id="retired-done-parent", title="Source", messages=[]))
+  _helper(
+    db,
+    suffix="retired-done",
+    parent_chat_id="retired-done-parent",
+    created_at=stamp,
+    attached_source_work_id="retired-done-work",
+    child_status=None,
+    source_work_status="completed",
+  )
+  db.commit()
+  row = db.get(models.Delegation, "helper-retired-done")
+
+  assert delegations.derived_status(db, row)[0] == "completed"
+  assert delegations.active_delegation_ids_for_app(db, row.app_id) == []
+  page = chat_activity.chat_activity_page(db, "retired-done-parent")
+  event = page["events"][0]
+  assert (event["status"], event["delegation_id"]) == ("completed", "helper-retired-done")
+  # Startup repair leaves a settled outcome alone.
+  assert delegations.retire_unstarted_source_work(db) == 0

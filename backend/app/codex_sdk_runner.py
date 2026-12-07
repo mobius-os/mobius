@@ -13,8 +13,8 @@ in the shared runner registry, keyed by `(chat_id, RunnerKind.CODEX_SDK)`,
 so Stop and queued-message steering can reach it.
 
 Owner questions have one lifecycle: the provider-neutral Möbius
-`request_question` control saves a durable terminal card, ends the
-current turn, and starts exactly one continuation when answered.
+`owner_input` control records them without ending the turn, a durable card
+shows them when the turn ends, and an answer starts exactly one continuation.
 Codex's provider-native `request_user_input` tool is deliberately
 disabled at tool registration, because it waits inside the current provider
 turn and cannot safely share that terminal-card contract. The legacy approval
@@ -26,9 +26,12 @@ advertise it.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import concurrent.futures as _cf
+import enum
 import functools
+import io
 import logging
 import tomllib
 import shlex
@@ -36,12 +39,16 @@ import json
 import os
 import shutil
 import time
+import uuid
 from collections.abc import Awaitable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from app import generated_files, settled
+from PIL import Image
+
+from app import generated_files, settled, viewed_images
+from app.chat_branches import with_resumed_context
 from app.codex_sdk_contract import (
   app_server_exit_code,
   app_server_pid,
@@ -74,9 +81,6 @@ from app.codex_events import (
   _agent_message_phase,
   _codex_terminal_error,
   _codex_size_failure,
-  # Compatibility import for existing internal callers; implementation lives
-  # beside the Codex event/observability code it supports.
-  _skill_names_in_command,
   _observe_skill_reads,
   _file_change_patch_summary,
   _file_change_edit_preview,
@@ -92,7 +96,7 @@ from app.question_bridge import (
   QuestionPersistenceError,
   park_question,
 )
-from app.runtime_types import RunnerResult
+from app.runtime_types import RunnerResult, prompt_not_sent_result
 from app.usage_metrics import (
   codex_call_input_tokens,
   codex_cost_usd,
@@ -121,11 +125,176 @@ _PROCESS_GROUP_CAPTURE_POLL_SECONDS = 0.01
 # How often a running Codex helper row re-reads its child rollout for the
 # owner-facing "currently doing" line. The read is a small tail of one file.
 HELPER_PROGRESS_INTERVAL_S = 3.0
+MAX_GENERATED_IMAGE_PIXELS = 32_000_000
 
 
 def _ensure_codex_home(env: dict[str, str], data_dir: str) -> None:
   """Supply the configured-data fallback without overriding provider setup."""
   env.setdefault("CODEX_HOME", str(Path(data_dir) / "cli-auth" / "codex"))
+
+
+def _generated_png_bytes(result: str) -> tuple[bytes, dict[str, int]]:
+  """Decode a native image result, proving it is one bounded, decodable PNG.
+
+  PNG is the provider's format: Codex's image-generation extension saves each
+  result as ``.png`` and shows it as ``data:image/png;base64`` (codex-cli
+  0.162). Anything else is refused rather than stored under a wrong type.
+  Returns the bytes and their pixel size.
+  """
+  limit = generated_files.MAX_RECORDED_BYTES
+  try:
+    if len(result) > ((limit + 2) // 3) * 4:
+      raise ValueError("generated image exceeds the deliverable size limit")
+    content = base64.b64decode(result, validate=True)
+    if len(content) > limit:
+      raise ValueError("generated image exceeds the deliverable size limit")
+    with Image.open(io.BytesIO(content), formats=["PNG"]) as image:
+      # Size comes from the header; check it before decoding any pixels. An
+      # animated PNG is rejected because load() decodes only its first frame.
+      if (
+        not 0 < image.width * image.height <= MAX_GENERATED_IMAGE_PIXELS
+        or getattr(image, "n_frames", 1) != 1
+      ):
+        raise ValueError("generated image is not one bounded frame")
+      image.verify()  # Chunk checksums and a complete file, without pixels.
+    with Image.open(io.BytesIO(content), formats=["PNG"]) as image:
+      image.load()
+      size = {"width": image.width, "height": image.height}
+  except (TypeError, ValueError, OSError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
+    raise ValueError(f"generated image result is not a valid bounded PNG: {exc}") from exc
+  return content, size
+
+
+def _stage_codex_generated_image(
+  data_dir: str, chat_id: str, result: str,
+) -> tuple[str, dict[str, int]]:
+  """Write a proven PNG into the inbox; return its name and pixel size."""
+  content, size = _generated_png_bytes(result)
+  name = f"generated-image-{uuid.uuid4().hex}.png"
+  generated_files.add_inbox_file(data_dir, chat_id, name, content)
+  return name, size
+
+
+class ImageDelivery(enum.Enum):
+  """What the tool step can truthfully say once a native image completes."""
+
+  SHOWN = "shown"
+  # Staged but not yet published, and an attempt can still succeed: a commit
+  # timed out and may yet land, or the chat still has room. The turn-end
+  # settlement retries it and rewrites the step with the final outcome.
+  PENDING = "pending"
+  # Nothing to show and nothing queued: the result is not a usable PNG, or
+  # the chat has no room, in which case any staged copy is discarded.
+  NOT_ATTACHED = "not_attached"
+
+
+_IMAGE_DELIVERY_OUTPUT = {
+  ImageDelivery.SHOWN: ("Image generated.", 0),
+  ImageDelivery.PENDING: (
+    "Image generated. Attaching it has not finished yet; Möbius tries again "
+    "when this turn ends.",
+    0,
+  ),
+  ImageDelivery.NOT_ATTACHED: (
+    "The image was generated, but Möbius could not attach it.",
+    1,
+  ),
+}
+
+
+async def _image_can_still_attach(sink) -> bool:
+  """Whether an unpublished capture has a real chance before the turn ends."""
+  return sink.generated_file_commit_unresolved() or await sink.generated_file_capacity() > 0
+
+
+async def _deliver_codex_generated_image(
+  sink, data_dir: str, chat_id: str, result: str,
+  *, tool_use_id: str, staged: dict[str, dict[str, object]],
+) -> ImageDelivery:
+  """Attach a native image through the deliverable inbox.
+
+  Use the typed result bytes, never the provider's saved path inside the
+  protected credentials tree. Each staged name is recorded in ``staged`` with
+  its tool step and size, so a capture that the turn-end settlement recovers
+  still lands beside that step in a correctly sized frame.
+  """
+  name = None
+  published: set[str] = set()
+  try:
+    # Never stage bytes that cannot become an attachment. A full reading
+    # behind a timed-out commit is not final: that commit may free nothing,
+    # but it may also be the only thing in the way.
+    if not await _image_can_still_attach(sink):
+      return ImageDelivery.NOT_ATTACHED
+    name, size = await asyncio.to_thread(
+      _stage_codex_generated_image, data_dir, chat_id, result,
+    )
+    staged[name] = {"source_tool_use_id": tool_use_id, **size}
+    published = await generated_files.publish_inbox_files(
+      sink, data_dir=data_dir, chat_id=chat_id, names=[name],
+      known_attributes=staged,
+    )
+  except (OSError, ValueError):
+    log.warning("Codex generated-image capture failed chat_id=%s", chat_id, exc_info=True)
+    if name is None:
+      return ImageDelivery.NOT_ATTACHED
+  if name in published:
+    return ImageDelivery.SHOWN
+  if await _image_can_still_attach(sink):
+    return ImageDelivery.PENDING
+  # A full chat cannot take it this turn or the next: never leave it queued.
+  await asyncio.to_thread(generated_files.discard_inbox_file, data_dir, chat_id, name)
+  staged.pop(name, None)
+  return ImageDelivery.NOT_ATTACHED
+
+
+async def _settle_pending_codex_images(
+  sink, data_dir: str, chat_id: str,
+  *, staged: dict[str, dict[str, object]], pending_steps: set[str],
+) -> None:
+  """Give every step that promised a turn-end retry its final outcome.
+
+  Settle timed-out commits, retry only the pending captures, then rewrite
+  each such step: shown if its picture is now attached, otherwise discard the
+  capture and say it could not be attached. A capture whose commit is still
+  unresolved (the writer is unavailable) keeps its pending step; Finalize
+  settles that commit.
+  """
+  pending = {
+    name: attributes["source_tool_use_id"] for name, attributes in staged.items()
+    if attributes.get("source_tool_use_id") in pending_steps
+  }
+  if not pending:
+    return
+  try:
+    await sink.settle_uncertain_generated_files()
+  except Exception:
+    log.warning("generated-image commit settlement failed chat_id=%s", chat_id, exc_info=True)
+  try:
+    published = await generated_files.publish_inbox_files(
+      sink, data_dir=data_dir, chat_id=chat_id, names=list(pending),
+      known_attributes=staged,
+    )
+  except (OSError, ValueError):
+    log.warning("generated-image retry failed chat_id=%s", chat_id, exc_info=True)
+    published = set()
+  unresolved = sink.generated_file_commit_unresolved()
+  for name, tool_use_id in pending.items():
+    if name in published:
+      outcome = ImageDelivery.SHOWN
+    elif unresolved:
+      continue
+    elif await asyncio.to_thread(generated_files.discard_inbox_file, data_dir, chat_id, name):
+      outcome = ImageDelivery.NOT_ATTACHED
+    else:
+      # Only a committed publication consumes the inbox copy.
+      outcome = ImageDelivery.SHOWN
+    staged.pop(name, None)
+    content, exit_code = _IMAGE_DELIVERY_OUTPUT[outcome]
+    sink.publish({
+      "type": "tool_output", "tool_use_id": tool_use_id, "content": content,
+      "output_complete": True, "output_exit_code": exit_code,
+    })
 
 
 def _process_group_capture_delay(elapsed: float) -> float:
@@ -154,7 +323,7 @@ def _codex_config_overrides() -> list[str]:
   grow a provider-specific second constitution.
 
   Owner questions are deliberately absent here: the Möbius control MCP's
-  durable ``request_question`` is the sole owner-facing question capability.
+  durable ``owner_input`` is the sole owner-facing question capability.
 
   Helpers are Möbius's too: agents delegate with ``spawn_agent`` on the
   Möbius control server, whose helpers run on any provider, outlive the turn,
@@ -191,12 +360,14 @@ def _codex_owner_card_hook_override() -> str:
 
 
 def _codex_goal_brief_hook_override() -> str:
-  """Restore the Goal brief in the same turn, right after Codex compacts.
+  """Restore the turn's context in the same turn, right after Codex compacts.
 
   Codex runs SessionStart hooks matching source "compact" after compaction,
   including automatic compaction mid-turn, and gives their additionalContext
-  to the immediate continuation request. The hook adds no model call. Its
-  spill limit is off so the brief stays inline, as at turn start.
+  to the immediate continuation request. The hook adds no model call. It
+  carries the Goal brief and, on a top-level turn, the open owner requests
+  (app/compaction_context.py). Its spill limit is off so they stay inline,
+  as at turn start.
   """
   import sys
   script = Path(__file__).resolve().parents[1] / "scripts" / "codex_goal_brief_hook.py"
@@ -222,7 +393,7 @@ async def _codex_platform_hook_thread_config(
   that hash session-scoped trust. Other discovered hooks keep their own trust.
   Codex never runs an untrusted hook, so trust is what installs one for the
   thread. ``hook_overrides`` must be found (owner cards end top-level turns);
-  an ``optional`` hook (the Goal brief restore) that cannot be discovered is
+  an ``optional`` hook (the compaction restore) that cannot be discovered is
   left untrusted, and the turn runs without in-turn restore.
   """
   try:
@@ -232,7 +403,7 @@ async def _codex_platform_hook_thread_config(
   except Exception:
     if hook_overrides:
       raise
-    log.warning("Codex hook discovery failed; no in-turn Goal brief restore",
+    log.warning("Codex hook discovery failed; no in-turn compaction restore",
                 exc_info=True)
     return config
   # Newer SDKs wrap each hook variant in HookMetadata.root; older ones
@@ -656,10 +827,12 @@ class ActiveCodexTurn:
     sink: Any | None = None,
     run_marker: str | None = None,
     shared_host: bool = False,
-    goal_brief_refresh: Any | None = None,
+    compaction_refresh: Any | None = None,
+    model: str | None = None,
   ):
     self.chat_id = chat_id
-    self._goal_brief_refresh = goal_brief_refresh
+    self.model = model
+    self._compaction_refresh = compaction_refresh
     self.kind = RunnerKind.CODEX_SDK
     self.thread = thread
     self.turn = turn
@@ -684,12 +857,12 @@ class ActiveCodexTurn:
     # validation distinguish them without treating a deliberate Stop as an
     # error.
     self._interrupt_requested = False
-    # Set synchronously by begin_finish_after_owner_card(). A
-    # continuation owner-input card ends the turn on our initiative — like Stop,
-    # terminal validation must read it as "we did this to ourselves" (a clean
-    # TurnStatus.interrupted, not a provider failure) — but it is NOT Stop: it
-    # never clears the pending queue or bumps the chat generation, because the
-    # chat is meant to resume from the owner's answer.
+    # Set synchronously by begin_finish_after_owner_card(). A turn-ending
+    # receipt (a recorded helper question or a saved key card) ends the turn
+    # on our initiative — like Stop, terminal validation must read it as "we
+    # did this to ourselves" (a clean TurnStatus.interrupted, not a provider
+    # failure) — but it is NOT Stop: it never clears the pending queue or bumps the chat
+    # generation, because the chat is meant to resume from the answer.
     self._owner_card_requested = False
     self._owner_card_interrupt_task: asyncio.Task[None] | None = None
     self._finished: asyncio.Future[None] = (
@@ -714,12 +887,13 @@ class ActiveCodexTurn:
   def interrupt_requested(self) -> bool:
     return self._interrupt_requested
 
-  async def goal_brief_after_compaction(self, thread_id: str) -> str:
-    """The fresh brief for this thread's post-compaction hook.
+  async def context_after_compaction(self, thread_id: str) -> str:
+    """The fresh restorable context for this thread's post-compaction hook.
 
     Codex runs the hook only after it compacts, so the call is itself the
     compaction signal: mark the need and take it, once per compaction. If the
-    hook fails, the next turn's brief and read_goal cover it.
+    hook fails, the next turn's context, read_goal and owner_input list
+    cover it.
     """
     if (
       str(getattr(self.thread, "id", "")) != thread_id
@@ -727,27 +901,28 @@ class ActiveCodexTurn:
       or self._interrupt_requested
     ):
       raise LookupError("This Codex turn does not own that thread or is ending.")
-    if self._goal_brief_refresh is None:
+    if self._compaction_refresh is None:
       return ""
-    self._goal_brief_refresh.mark_compacted()
-    return await self._goal_brief_refresh.take()
+    self._compaction_refresh.mark_compacted()
+    return await self._compaction_refresh.take()
 
   @property
   def owner_card_requested(self) -> bool:
-    """Whether a continuation owner-input card ended this turn on our side."""
+    """Whether a turn-ending receipt ended this turn on our side."""
     return self._owner_card_requested
 
   def begin_finish_after_owner_card(self) -> Awaitable[None] | None:
-    """End the turn after a continuation owner-input receipt is delivered.
+    """End the turn after a turn-ending receipt (a recorded helper question
+    or a saved key card) is delivered.
 
-    The event sink calls this only after Codex emits the completed card tool
-    result. Interrupt the live turn now to stop further generation. Events
+    The event sink calls this only after Codex emits the completed receipt
+    tool result. Interrupt the live turn now to stop further generation. Events
     already emitted while that interrupt takes effect still drain through the
     sink and remain visible and durable.
     Distinct from Stop: it marks only `_owner_card_requested`
     (folded into `stop_requested()` so terminal validation treats the resulting
     TurnStatus.interrupted as a clean, error-free completion) and never runs
-    Stop's queue-clear / generation-bump, so the owner's saved answer resumes the
+    Stop's queue-clear / generation-bump, so the recorded answer resumes the
     chat normally. Claim ownership synchronously before returning the interrupt
     awaitable: a terminal already queued behind the tool result must classify
     this as our clean end even before the event loop runs that awaitable.
@@ -776,20 +951,19 @@ class ActiveCodexTurn:
       raise
 
   async def interrupt(self) -> None:
-    """Signals the live turn and waits for runner-side drain."""
+    """Signals the live turn and waits for runner-side drain.
+
+    The `_finished` wait has no bound of its own: ``stop(timeout)`` is the
+    only budget, so a wedged runner makes ``stop`` time out and report the
+    turn as not stopped.
+    """
     self._interrupt_requested = True
     self._reject_pending_steer()
     try:
       await self.turn.interrupt()
     except Exception as exc:
       log.warning("codex interrupt() raised: %s", exc)
-    try:
-      await asyncio.wait_for(asyncio.shield(self._finished), timeout=5.0)
-    except asyncio.TimeoutError:
-      log.warning(
-        "codex active_turn._finished never resolved within 5s; runner is wedged"
-      )
-      return
+    await asyncio.shield(self._finished)
 
   async def clear_goal(self) -> None:
     """Stop this attempt; the platform writer owns Goal dismissal."""
@@ -1037,6 +1211,46 @@ async def _codex_thread_goal(client: Any, sdk: dict[str, Any], thread_id: str):
   return response.goal
 
 
+async def _fork_codex_thread(codex, sdk, fork_from: dict, thread_options: dict):
+  """A new thread holding ``fork_from["session_id"]`` through its turn ``fork_from["at"]``.
+
+  The SDK's ``thread_fork`` cannot name a last turn yet, so this sends the
+  app-server request itself, as backend/scripts/fork_session.py does, with the
+  wire forms of the same ``thread_options`` a new thread starts with. The
+  SDK's own option-to-wire mapping (``_approval_mode``, ``_sandbox``) is
+  private, so the few modes an owner thread uses are spelled out here; an
+  option without a wire form raises, and the caller starts fresh instead.
+  Personality is inherited from the source thread; a native goal the source
+  thread saved is the source's, so it is cleared before any turn can start it,
+  as the resume path clears a retired one.
+  """
+  from openai_codex import AsyncThread
+
+  client = control_client(codex)
+
+  approval = {
+    sdk["ApprovalMode"].auto_review: {"approvalPolicy": "on-request", "approvalsReviewer": "auto_review"},
+    sdk["ApprovalMode"].deny_all: {"approvalPolicy": "never"},
+  }[thread_options["approval_mode"]]
+  sandbox = {sdk["Sandbox"].full_access: "danger-full-access"}[thread_options["sandbox"]]
+  params = {
+    "lastTurnId": fork_from["at"],
+    **approval,
+    "sandbox": sandbox,
+    "baseInstructions": thread_options.get("base_instructions"),
+    "developerInstructions": thread_options.get("developer_instructions"),
+    "config": thread_options.get("config"),
+    "cwd": thread_options.get("cwd"),
+    "model": thread_options.get("model"),
+  }
+  forked = await client.thread_fork(
+    fork_from["session_id"], {k: v for k, v in params.items() if v is not None},
+  )
+  if await _codex_thread_goal(client, sdk, forked.thread.id) is not None:
+    await client.thread_goal_clear(forked.thread.id)
+  return AsyncThread(codex, forked.thread.id)
+
+
 def _sdk_imports() -> dict[str, Any]:
   """Imports the SDK lazily so this module stays importable without it.
 
@@ -1071,6 +1285,7 @@ def _sdk_imports() -> dict[str, Any]:
     ErrorNotification,
     FileChangePatchUpdatedNotification,
     FileChangeThreadItem,
+    ImageGenerationThreadItem,
     ImageViewThreadItem,
     HooksListResponse,
     ItemCompletedNotification,
@@ -1082,7 +1297,6 @@ def _sdk_imports() -> dict[str, Any]:
     AccountRateLimitsUpdatedNotification,
     ReasoningSummaryTextDeltaNotification,
     ReasoningTextDeltaNotification,
-    SubAgentActivityKind,
     SubAgentActivityThreadItem,
     ThreadStartedNotification,
     ThreadStatusChangedNotification,
@@ -1093,14 +1307,11 @@ def _sdk_imports() -> dict[str, Any]:
     TurnStatus,
     WebSearchThreadItem,
   )
-  # The exact rust-v0.153.3 SDK pin includes the complete collab, sub-agent,
-  # status, and rate-limit surface above. Import it as one contract: accepting
+  # The pinned SDK includes the complete collab, sub-agent, status, and
+  # rate-limit surface above. Import it as one contract: accepting
   # an older partial SDK here would only defer an image mismatch into missing
   # lifecycle events at runtime. test_codex_sdk_contract locks the symbols and
   # fields that this runner consumes.
-  _enable_completed_subagent_activity(
-    activity_kind_type=SubAgentActivityKind,
-  )
 
   return {
     "CollabAgentToolCallThreadItem": CollabAgentToolCallThreadItem,
@@ -1128,6 +1339,7 @@ def _sdk_imports() -> dict[str, Any]:
     "ErrorNotification": ErrorNotification,
     "FileChangePatchUpdatedNotification": FileChangePatchUpdatedNotification,
     "FileChangeThreadItem": FileChangeThreadItem,
+    "ImageGenerationThreadItem": ImageGenerationThreadItem,
     "ImageViewThreadItem": ImageViewThreadItem,
     "Personality": Personality,
     "ReasoningEffort": ReasoningEffort,
@@ -1157,39 +1369,6 @@ def _sdk_imports() -> dict[str, Any]:
     "TurnStatus": TurnStatus,
     "WebSearchThreadItem": WebSearchThreadItem,
   }
-
-
-def _enable_completed_subagent_activity(*, activity_kind_type: Any) -> None:
-  """Accept the completion marker emitted by the matching Codex app-server.
-
-  Codex 0.153.3 persists ``subAgentActivity(kind=completed)`` but the Python
-  models generated from that same tag omit ``completed`` from the enum. That
-  makes ``thread/resume`` fail while parsing otherwise valid history. Keep the
-  compatibility seam at the provider boundary and limited to this known wire
-  value; arbitrary future values must still fail loudly. Once the generated
-  enum includes ``completed`` natively this becomes a no-op.
-  """
-  if activity_kind_type is None:
-    return
-  try:
-    activity_kind_type("completed")
-    return
-  except ValueError:
-    pass
-
-  previous_missing = getattr(activity_kind_type, "_missing_", None)
-
-  def _missing(cls: Any, value: Any) -> Any | None:
-    if value == "completed":
-      member = object.__new__(cls)
-      member._name_ = "completed"
-      member._value_ = value
-      return member
-    if previous_missing is not None:
-      return previous_missing(value)
-    return None
-
-  activity_kind_type._missing_ = classmethod(_missing)
 
 
 # Owner-facing wording for an unexpected session death. The exception's
@@ -1524,15 +1703,18 @@ async def _run_codex_sdk_turn(
   agent_settings: dict | None = None,
   system_prompt: str | None = None,
   resumed_context: str | None = None,
+  fork_from: dict | None = None,
   should_abort: Callable[[], bool] | None = None,
   retire_native_goal: bool = False,
   run_policy=None,
   connector_plan=None,
   provider_id: str = "codex",
+  provider_config_overrides: list[str] | None = None,
   data_dir: str | None = None,
   coordination_enabled: bool = True,
   helper_host_key=None,
-  goal_brief_refresh=None,
+  compaction_refresh=None,
+  app_room=None,
 ) -> RunnerResult:
   """Runs one Codex SDK turn and publishes Möbius-shaped events.
 
@@ -1633,6 +1815,7 @@ async def _run_codex_sdk_turn(
         base_instructions = skill.read_text(encoding="utf-8")
       except OSError:
         base_instructions = None
+  # A confined app agent's room reaches the deliverables inbox too (Room.outbox).
   deliverable_instruction = generated_files.delivery_instruction(generated_dir)
   base_instructions = (
     f"{base_instructions.rstrip()}\n\n{deliverable_instruction}\n"
@@ -1668,25 +1851,40 @@ async def _run_codex_sdk_turn(
   restricted = delegated
   from app.app_tools import live_app_tools
   from app.platform_tools import codex_turn_mcp_config
-  connector_thread_config = codex_turn_mcp_config(
-    connector_plan,
-    control_enabled=True,
-    top_level=not delegated,
-    coordination_enabled=coordination_enabled,
-    app_tool_names=tuple(
-      tool.exposed_name for tool in (live_app_tools(db) if db is not None else ())
-    ),
+  # A turn may bring its own provider settings (a Möbius models snapshot).
+  provider_overrides = (
+    provider_config_overrides if provider_config_overrides is not None
+    else get_provider(provider_id, data_dir=runtime_data_dir).codex_config_overrides()
   )
   config_overrides = _codex_config_overrides()
-  config_overrides.extend(
-    get_provider(provider_id, data_dir=runtime_data_dir).codex_config_overrides()
-  )
-  config_overrides.extend(_codex_platform_hook_overrides())
-  # Keep the app-server in its own process group for turn-end cleanup.
-  launch_args = _codex_app_server_launch_args(
-    codex_bin,
-    config_overrides,
-  )
+  if app_room is not None:
+    # A confined app agent: only its declared control tools, no platform
+    # hooks, and the model reached through the gateway (agent_roles.Room).
+    connector_thread_config = codex_turn_mcp_config(
+      None, control_enabled=app_room.offers_tools,
+      app_agent_tools=app_room.control_tools, app_tool_names=app_room.app_tools,
+    )
+    config_overrides.extend(app_room.codex_overrides(provider_overrides))
+    if codex_bin is None:
+      raise RuntimeError("Codex is not installed, so this app's agent cannot start.")
+    launch_args = app_room.codex_launch_args(codex_bin, config_overrides)
+  else:
+    connector_thread_config = codex_turn_mcp_config(
+      connector_plan,
+      control_enabled=True,
+      top_level=not delegated,
+      coordination_enabled=coordination_enabled,
+      app_tool_names=tuple(
+        tool.exposed_name for tool in (live_app_tools(db) if db is not None else ())
+      ),
+    )
+    config_overrides.extend(provider_overrides)
+    config_overrides.extend(_codex_platform_hook_overrides())
+    # Keep the app-server in its own process group for turn-end cleanup.
+    launch_args = _codex_app_server_launch_args(
+      codex_bin,
+      config_overrides,
+    )
   config_kwargs: dict[str, Any] = dict(
     codex_bin=codex_bin,
     cwd=cwd,
@@ -1736,6 +1934,9 @@ async def _run_codex_sdk_turn(
   first_token_usage: Any | None = None
   final_token_usage: Any | None = None
   call_token_usages: list[Any] = []
+  # Set only from this turn's own model output (see RunnerResult). The turn
+  # stream is routed to this turn, so a resumed thread's history is not it.
+  provider_responded = False
   process_group_id: int | None = None
   task_host_open = False
   task_host_tool_use_id: str | None = None
@@ -1745,6 +1946,11 @@ async def _run_codex_sdk_turn(
   # completed item. Retain them only for the lifetime of this turn so a Codex
   # path that omits that aggregate can still publish one authoritative result.
   command_output_deltas: dict[str, list[str]] = {}
+  completed_image_ids: set[str] = set()
+  # Inbox name -> its ImageGen step and size, for the turn-end publication.
+  staged_images: dict[str, dict[str, object]] = {}
+  # ImageGen steps that promised a turn-end retry; settlement rewrites them.
+  pending_image_steps: set[str] = set()
   helper_host = None
   codex_context = (
     sdk["AsyncCodex"](config=config) if helper_host_key is None else None
@@ -1779,11 +1985,11 @@ async def _run_codex_sdk_turn(
     `active_turn` exists, which is deliberate — a teardown during startup is
     no more the provider's fault than one mid-stream.
 
-    Also includes a continuation owner-input card ending the turn: that too is
-    Möbius, not the provider, ending the turn, so its TurnStatus.interrupted is
-    a clean completion rather than a failure. Unlike Stop, the card path does
-    not clear the pending queue or bump the generation — the chat resumes from
-    the owner's saved answer.
+    Also includes a turn-ending receipt (a recorded helper question or a saved
+    key card): that too is Möbius, not the provider, ending the turn, so its
+    TurnStatus.interrupted is a clean completion rather than a failure. Unlike
+    Stop, the receipt path does not clear the pending queue or bump the
+    generation — the chat resumes from the recorded answer.
     """
     return bool(
       (active_turn is not None and active_turn.interrupt_requested)
@@ -1792,7 +1998,10 @@ async def _run_codex_sdk_turn(
     )
 
   def with_usage(result: RunnerResult) -> RunnerResult:
-    """Attaches whatever the turn spent before it ended, however it ended."""
+    """Attaches what the turn spent, and whether the provider answered it,
+    however it ended."""
+    if provider_responded:
+      result["provider_responded"] = True
     if final_token_usage is not None:
       result["usage"] = _model_dump(final_token_usage)
       metrics = normalize_codex_usage(
@@ -1852,9 +2061,12 @@ async def _run_codex_sdk_turn(
       # keyed without per-turn facts); this thread trusts only the ones it
       # uses. Every turn needs its recorded-result end hook; a lazy Goal
       # refresher also covers coordinator promotion after provider entry.
-      required_hooks = [_codex_owner_card_hook_override()]
+      # A room has no Goals and no turn-ending result: asking the owner
+      # (owner_input) never ends a turn, and it has no helper or key request.
+      required_hooks = [_codex_owner_card_hook_override()] if app_room is None else []
       brief_hooks = (
-        [_codex_goal_brief_hook_override()] if goal_brief_refresh is not None else []
+        [_codex_goal_brief_hook_override()]
+        if compaction_refresh is not None and app_room is None else []
       )
       if required_hooks or brief_hooks:
         connector_thread_config = await _codex_platform_hook_thread_config(
@@ -1870,7 +2082,7 @@ async def _run_codex_sdk_turn(
       # the kwarg natively) keeps ~100 lines of SDK glue out of this
       # module.
       # New turns do not advertise the provider-native tool; durable owner
-      # questions use the Möbius request_question MCP control. If a resumed
+      # questions use the Möbius owner_input MCP control. If a resumed
       # provider session already knows the old tool, the app-server sends an
       # `item/tool/requestUserInput`
       # JSON-RPC request to our handler; we park on the shared
@@ -1959,6 +2171,17 @@ async def _run_codex_sdk_turn(
             "Codex session %s has no rollout for chat %s; starting a fresh "
             "thread", session_id, chat_id,
           )
+      if session_id is None and fork_from is not None:
+        # A branch's first turn: continue from an exact copy of the source
+        # thread through the chosen reply's turn (chat_branches.codex_fork_point).
+        try:
+          thread = await _fork_codex_thread(codex, sdk, fork_from, thread_options)
+        except Exception as exc:
+          log.warning(
+            "Codex branch fork of %s failed for chat %s (%s); starting fresh "
+            "with the copied history", fork_from["session_id"], chat_id, exc,
+          )
+          user_message = with_resumed_context(user_message, resumed_context)
       if thread is None:
         thread = await codex.thread_start(**thread_options)
       record_memory_checkpoint_once(
@@ -1972,7 +2195,7 @@ async def _run_codex_sdk_turn(
       current_session_id = thread.id
       if abort_requested():
         log.info("Codex turn aborted before turn setup chat_id=%s", chat_id)
-        return {**aborted_result(), "prompt_sent": False}
+        return prompt_not_sent_result(current_session_id)
       if session_id is not None and current_session_id != session_id:
         # The requested Codex session is gone (rollout cleaned up, or a phantom
         # id) — Codex returned a fresh thread instead of resuming. Rather than
@@ -2017,13 +2240,18 @@ async def _run_codex_sdk_turn(
             "codex session reseed activity log failed chat_id=%s",
             chat_id, exc_info=True,
           )
-        if resumed_context:
-          user_message = f"{resumed_context}\n\n{user_message}"
+        user_message = with_resumed_context(user_message, resumed_context)
       bc.publish({
         "type": "session_init",
         "session_id": current_session_id,
       })
 
+      # Codex records each view's model-bound image in the rollout after the
+      # view item completes; bind those views once the turn has completed.
+      view_mark = await asyncio.to_thread(
+        viewed_images.TurnMark.capture, env["CODEX_HOME"], current_session_id,
+      )
+      image_view_ids: list[str] = []
       turn = await thread.turn(
         user_message,
         cwd=cwd,
@@ -2050,7 +2278,8 @@ async def _run_codex_sdk_turn(
         sink=bc,
         run_marker=base_env.get(RUN_MARKER_ENV),
         shared_host=helper_host is not None,
-        goal_brief_refresh=goal_brief_refresh,
+        compaction_refresh=compaction_refresh,
+        model=model,
       )
       registry.register(active_turn)
       record_memory_checkpoint_once(
@@ -2130,6 +2359,7 @@ async def _run_codex_sdk_turn(
           if item_id and item_id in abandoned_agent_message_item_ids:
             continue
           if payload.delta:
+            provider_responded = True
             event = {"type": "text", "content": payload.delta}
             if item_id:
               event["text_item_id"] = item_id
@@ -2152,6 +2382,7 @@ async def _run_codex_sdk_turn(
           ),
         ):
           if payload.delta:
+            provider_responded = True
             bc.publish(_thinking_event(
               payload.delta,
               _codex_thinking_segment_id(payload),
@@ -2163,7 +2394,12 @@ async def _run_codex_sdk_turn(
           sdk["CommandExecutionOutputDeltaNotification"],
         ):
           if payload.delta:
-            event = {"type": "tool_output", "content": payload.delta}
+            # A delta is the next piece of output, not the text so far; the
+            # marker tells the reducers to append it rather than replace.
+            event = {
+              "type": "tool_output", "content": payload.delta,
+              "output_delta": True,
+            }
             _stamp_notification_item_id(event, payload)
             tool_use_id = event.get("tool_use_id")
             if isinstance(tool_use_id, str):
@@ -2176,6 +2412,7 @@ async def _run_codex_sdk_turn(
         if isinstance(payload, sdk["ItemStartedNotification"]):
           item = payload.item.root if hasattr(payload.item, "root") else payload.item
           if isinstance(item, sdk["AgentMessageThreadItem"]):
+            provider_responded = True
             item_id = str(getattr(item, "id", None) or "")
             event = {"type": "text_boundary"}
             if (
@@ -2199,10 +2436,14 @@ async def _run_codex_sdk_turn(
             # this turn. Codex may announce ThreadStarted before or after its
             # collab item, so opening it here is a fallback while the lifecycle
             # path below can also open it on demand.
+            provider_responded = True
             ensure_task_host()
           else:
             event = _tool_start_event(item, sdk)
             if event is not None:
+              # Every tool item classified here is a call the model requested;
+              # user messages, hook prompts and compaction markers are not.
+              provider_responded = True
               _stamp_tool_use_id(event, item)
               bc.publish(event)
           _observe_skill_reads(item, sdk, bc=bc, chat_id=chat_id)
@@ -2264,6 +2505,21 @@ async def _run_codex_sdk_turn(
 
         if isinstance(payload, sdk["ItemCompletedNotification"]):
           item = payload.item.root if hasattr(payload.item, "root") else payload.item
+          image_delivery_output = None
+          image_generation_cls = sdk.get("ImageGenerationThreadItem")
+          if image_generation_cls is not None and isinstance(item, image_generation_cls):
+            if item.id in completed_image_ids:
+              continue  # A repeated completion must not attach a second image.
+            completed_image_ids.add(item.id)
+            if item.status == "completed" and item.failure is None:
+              delivery = await _deliver_codex_generated_image(
+                bc, runtime_data_dir, chat_id, item.result,
+                tool_use_id=item.id, staged=staged_images,
+              )
+              if delivery is ImageDelivery.PENDING:
+                pending_image_steps.add(item.id)
+              if delivery is not ImageDelivery.SHOWN:
+                image_delivery_output = _IMAGE_DELIVERY_OUTPUT[delivery]
           if isinstance(item, sdk["ContextCompactionThreadItem"]):
             _publish_codex_context_compaction(bc, chat_id)
             continue
@@ -2285,8 +2541,12 @@ async def _run_codex_sdk_turn(
             for event in _tool_completed_events(
               item, sdk, streamed_command_output=streamed_command_output,
             ):
+              if image_delivery_output and event["type"] == "tool_output":
+                event["content"], event["output_exit_code"] = image_delivery_output
               image_view_cls = sdk.get("ImageViewThreadItem")
               if image_view_cls is not None and isinstance(item, image_view_cls):
+                if event.get("type") == "tool_end" and getattr(item, "id", None):
+                  image_view_ids.append(item.id)
                 # Bind the completed view to its bytes without retaining a
                 # copy. An empty value prevents later same-name substitution.
                 event["viewed_image_sha256"] = await asyncio.to_thread(
@@ -2394,6 +2654,17 @@ async def _run_codex_sdk_turn(
 
         if isinstance(payload, sdk["TurnCompletedNotification"]):
           completed_turn = payload.turn
+          if image_view_ids:
+            snapshots = await asyncio.to_thread(
+              viewed_images.bind_turn_views,
+              runtime_data_dir, chat_id, view_mark, image_view_ids,
+            )
+            for view_id, snapshot in snapshots.items():
+              bc.publish({
+                "type": "viewed_image",
+                "tool_use_id": view_id,
+                "viewed_image_media": snapshot,
+              })
           break
 
         if (
@@ -2504,10 +2775,19 @@ async def _run_codex_sdk_turn(
     # A cancellation landing in any step below is deferred, so it cannot skip
     # the reap, unregister and executor close that follow.
     await teardown.step(
+      _settle_pending_codex_images(
+        bc, runtime_data_dir, chat_id,
+        staged=staged_images, pending_steps=pending_image_steps,
+      ),
+      "generated-image settlement",
+      level=logging.DEBUG,
+    )
+    await teardown.step(
       generated_files.publish_inbox_files(
         bc,
         data_dir=runtime_data_dir,
         chat_id=chat_id,
+        known_attributes=staged_images,
       ),
       "generated-file capture",
       level=logging.DEBUG,
@@ -2611,15 +2891,18 @@ async def run_codex_sdk_turn(
   agent_settings: dict | None = None,
   system_prompt: str | None = None,
   resumed_context: str | None = None,
+  fork_from: dict | None = None,
   should_abort: Callable[[], bool] | None = None,
   retire_native_goal: bool = False,
   run_policy=None,
   connector_plan=None,
   provider_id: str = "codex",
+  provider_config_overrides: list[str] | None = None,
   data_dir: str | None = None,
   coordination_enabled: bool = True,
   helper_host_key=None,
-  goal_brief_refresh=None,
+  compaction_refresh=None,
+  app_room=None,
 ) -> RunnerResult:
   """Hold cross-process rollout ownership around one strict Codex call.
 
@@ -2636,28 +2919,49 @@ async def run_codex_sdk_turn(
 
   ownership = await acquire_codex_session_activity_async(data_dir)
   try:
-    return await _run_codex_sdk_turn(
-      user_message=user_message,
-      session_id=session_id,
-      base_env=base_env,
-      cwd=cwd,
-      chat_id=chat_id,
-      bc=bc,
-      pending_questions=pending_questions,
-      db=db,
-      agent_settings=agent_settings,
-      system_prompt=system_prompt,
-      resumed_context=resumed_context,
-      should_abort=should_abort,
-      retire_native_goal=retire_native_goal,
-      run_policy=run_policy,
-      connector_plan=connector_plan,
-      provider_id=provider_id,
-      data_dir=data_dir,
-      coordination_enabled=coordination_enabled,
-      helper_host_key=helper_host_key,
-      goal_brief_refresh=goal_brief_refresh,
-    )
+    async with contextlib.AsyncExitStack() as runtime:
+      if provider_id == "mobius":
+        from app.providers import mobius_runtime_snapshot
+        agent_settings = dict(agent_settings or {})
+        snapshot = await runtime.enter_async_context(mobius_runtime_snapshot(
+          data_dir, agent_settings.get("model"), agent_settings.get("effort"),
+        ))
+        if not snapshot.model:
+          return {**prompt_not_sent_result(session_id),
+                  "error": "This Möbius model is unavailable. Refresh models and choose a current model."}
+        if helper_host_key is not None:
+          from app.helper_hosts import setup_digest
+          helper_host_key = replace(helper_host_key, setup=setup_digest(
+            helper_host_key.setup, snapshot.declaration,
+          ))
+        agent_settings.update(model=snapshot.model, effort=snapshot.effort)
+        base_env = {**base_env, "MOBIUS_AGENT_MODEL": snapshot.model}
+        provider_config_overrides = snapshot.config_overrides
+      return await _run_codex_sdk_turn(
+        user_message=user_message,
+        session_id=session_id,
+        base_env=base_env,
+        cwd=cwd,
+        chat_id=chat_id,
+        bc=bc,
+        pending_questions=pending_questions,
+        db=db,
+        agent_settings=agent_settings,
+        system_prompt=system_prompt,
+        resumed_context=resumed_context,
+        fork_from=fork_from,
+        should_abort=should_abort,
+        retire_native_goal=retire_native_goal,
+        run_policy=run_policy,
+        connector_plan=connector_plan,
+        provider_id=provider_id,
+        provider_config_overrides=provider_config_overrides,
+        data_dir=data_dir,
+        coordination_enabled=coordination_enabled,
+        helper_host_key=helper_host_key,
+        compaction_refresh=compaction_refresh,
+        app_room=app_room,
+      )
   finally:
     ownership.release()
     from app.file_cache import reclaim_provider_cache

@@ -21,6 +21,9 @@ scripts every response and records every request. The environment handed to
 the CLI is rebuilt from an allowlist (no inherited credentials), with HOME and
 CLAUDE_CONFIG_DIR in a temp dir and nonessential traffic disabled.
 
+It also proves how the CLI applies a PreToolUse matcher written as a list of
+exact MCP tool names, the form the runner's card check registers.
+
 Run:  python -m pytest -q -s test_claude_subagent_hook_stop_e2e.py
 Set PROBE_VERBOSE=1 to print the request/event timelines.
 """
@@ -49,6 +52,7 @@ DISPATCHER_SYS = "PROBE-DISPATCHER: you launch helpers."
 HELPER_SYS = "PROBE-HELPER-SYS: you are a probe helper."
 AGENT_TYPE = "probe-helper"
 MCP_TOOL = "mcp__probe__ask_parent"  # stands in for mobius_control ask_parent
+CARD_SYS = "PROBE-CARD: you work, then save an owner card."
 STOP_MARKER = "marker-1"
 VERBOSE = bool(os.environ.get("PROBE_VERBOSE"))
 
@@ -129,6 +133,8 @@ class FakeAnthropic:
     system = _system_text(body)
     messages = body.get("messages") or []
     last = next((msg for msg in reversed(messages) if msg.get("role") == "user"), {})
+    if CARD_SYS in system:
+      return "card", self._card(last)
     if HELPER_SYS in system:
       return "helper", self._helper(messages, last)
     if DISPATCHER_SYS in system:
@@ -151,7 +157,8 @@ class FakeAnthropic:
         return [{"type": "text", "text": "SUB-AFTER-M1"}]
       if "_slow_" in tid:
         return [{"type": "text", "text": "SUB-AFTER-SLOW"}]
-    if len(messages) == 1:
+    # Newer CLIs append environment context as a role=system message.
+    if sum(m.get("role") != "system" for m in messages) == 1:
       if "TASK-MCP" in text:
         return [
           {"type": "text", "text": "SUB-PRE-M1 calling the stop tool"},
@@ -168,6 +175,19 @@ class FakeAnthropic:
         }),
       ]
     return [{"type": "text", "text": "SUB-DEFAULT"}]
+
+  def _card(self, last):
+    """Bash, then a non-card control tool, then a card, then a closing line."""
+    results = _tool_results(last)
+    if any("_card_" in tid for tid in results):
+      return [{"type": "text", "text": "CARD-DONE"}]
+    if any("_checkpoint_" in tid for tid in results):
+      return [self._tool("card", "mcp__mobius_control__request_key",
+                         {"key": "weather"})]
+    if any("_work_" in tid for tid in results):
+      return [self._tool("checkpoint", "mcp__mobius_control__checkpoint_chat",
+                         {"note": "saved"})]
+    return [self._tool("work", "Bash", {"command": "echo work", "description": "work"})]
 
   def _parent(self, body, messages, last):
     tools = {t.get("name") for t in body.get("tools") or []}
@@ -326,9 +346,9 @@ class FakeAnthropic:
 ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TERM", "TZ")
 
 
-@pytest.fixture
-def scrubbed_env(monkeypatch, tmp_path, fake_api):
-  """Rebuild os.environ from an allowlist; the SDK passes os.environ through."""
+def scrub_env(monkeypatch, tmp_path, api_url: str) -> Path:
+  """Rebuild os.environ from an allowlist, pointed at the fake API at
+  `api_url`; the SDK passes os.environ through. Returns the working dir."""
   for key in list(os.environ):
     if key not in ENV_ALLOW:
       monkeypatch.delenv(key, raising=False)
@@ -339,7 +359,7 @@ def scrubbed_env(monkeypatch, tmp_path, fake_api):
   values = {
     "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
     "TMPDIR": str(tmp_path), "ANTHROPIC_API_KEY": "sk-ant-fake-probe",
-    "ANTHROPIC_BASE_URL": fake_api.url,
+    "ANTHROPIC_BASE_URL": api_url,
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1",
     "DISABLE_ERROR_REPORTING": "1", "DISABLE_AUTOUPDATER": "1",
     "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1",
@@ -348,6 +368,11 @@ def scrubbed_env(monkeypatch, tmp_path, fake_api):
   for key, value in values.items():
     monkeypatch.setenv(key, value)
   return work
+
+
+@pytest.fixture
+def scrubbed_env(monkeypatch, tmp_path, fake_api):
+  return scrub_env(monkeypatch, tmp_path, fake_api.url)
 
 
 @pytest.fixture
@@ -421,7 +446,9 @@ class Probe:
       strict_mcp_config=True, setting_sources=None,
       mcp_servers={"probe": probe_server},
       include_partial_messages=True, forward_subagent_text=True,
-      can_use_tool=allow_all,
+      # Pin the host's mode: newer CLIs default to auto mode, whose safety
+      # classifier would replace the host's own permission callback.
+      permission_mode="default", can_use_tool=allow_all,
       disallowed_tools=["Workflow"],
       agents={AGENT_TYPE: AgentDefinition(
         description="A probe helper.", prompt=HELPER_SYS,
@@ -581,10 +608,13 @@ async def test_hook_stop_ends_only_the_subagent_and_it_resumes(scrubbed_env, fak
     flat = json.dumps(first)
     assert task in flat and STOP_MARKER in flat
     # Same prior transcript: [prompt, assistant(text + stop tool_use),
-    # user(stop tool_result + the follow-up text)].
-    assert [m["role"] for m in first] == ["user", "assistant", "user"]
-    last_user = json.dumps(first[-1])
-    assert "FOLLOWUP-1" in last_user and "hook stopped continuation" in last_user
+    # user(stop tool_result + the follow-up text)]. Newer CLIs interleave
+    # role=system context, which can also carry the hook-stop notice.
+    conversation = [m for m in first if m["role"] != "system"]
+    assert [m["role"] for m in conversation] == ["user", "assistant", "user"]
+    last_user = json.dumps(conversation[-1])
+    after_stop = json.dumps(first[first.index(conversation[1]) + 1:])
+    assert "FOLLOWUP-1" in last_user and "hook stopped continuation" in after_stop
     # The resumed run ends normally and fires SubagentStop with its own text.
     stops = [e for e in probe.events if e["ev"] == "SubagentStop"]
     assert [e["last"] for e in stops] == ["SUB-DONE-2"]
@@ -647,3 +677,75 @@ async def test_stop_task_comparison(scrubbed_env, fake_api):
     print("helper requests after follow-up:", len(resumed))
     print("SUBAGENT_STOP EVENTS:", [e for e in probe.events if e["ev"] == "SubagentStop"])
     assert not any("SUB-AFTER-SLOW" in str(r["reply"]) for r in probe.helper_requests())
+
+
+@pytest.mark.asyncio
+async def test_pretooluse_matcher_of_exact_mcp_names_reaches_only_those_tools(
+  scrubbed_env, fake_api,
+):
+  from claude_agent_sdk import (
+    ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, create_sdk_mcp_server, tool,
+  )
+  from claude_agent_sdk.types import (
+    PermissionResultAllow, ResultMessage, ToolResultBlock, UserMessage,
+  )
+
+  from app.claude_sdk_runner import _ANSWER_CHECK_KEY_TOOL
+
+  ran: list[str] = []
+  hooked: list[str] = []
+
+  @tool("checkpoint_chat", "Save a note.", {"note": str})
+  async def checkpoint_chat(args):
+    ran.append("checkpoint_chat")
+    return {"content": [{"type": "text", "text": "saved"}]}
+
+  @tool("request_key", "Ask the owner for a key.", {"key": str})
+  async def request_key(args):
+    ran.append("request_key")
+    return {"content": [{"type": "text", "text": "asked"}]}
+
+  async def before_card(data, tool_use_id, context):
+    hooked.append(data.get("tool_name"))
+    return {"continue_": True, "hookSpecificOutput": {
+      "hookEventName": "PreToolUse", "permissionDecision": "deny",
+      "permissionDecisionReason": "PROBE-CARD-DENIED",
+    }}
+
+  async def allow_all(_tool, _input, _context):
+    return PermissionResultAllow()
+
+  options = ClaudeAgentOptions(
+    system_prompt=CARD_SYS, model="haiku", cwd=str(scrubbed_env),
+    env={k: os.environ[k] for k in os.environ},
+    strict_mcp_config=True, setting_sources=None,
+    mcp_servers={"mobius_control": create_sdk_mcp_server(
+      "mobius_control", tools=[checkpoint_chat, request_key],
+    )},
+    permission_mode="default", can_use_tool=allow_all,
+    disallowed_tools=["Workflow"], cli_path=str(CLI),
+    hooks={"PreToolUse": [
+      HookMatcher(matcher=_ANSWER_CHECK_KEY_TOOL, hooks=[before_card]),
+    ]},
+    extra_args={"settings": json.dumps({"disableWorkflows": True})},
+  )
+  results: dict[str, str] = {}
+  async with ClaudeSDKClient(options) as client:
+    await client.query("WORK THEN CARD")
+    async def read():
+      async for message in client.receive_response():
+        if isinstance(message, UserMessage) and isinstance(message.content, list):
+          for block in message.content:
+            if isinstance(block, ToolResultBlock):
+              results[block.tool_use_id] = json.dumps(block.content)
+        if isinstance(message, ResultMessage):
+          return
+    await asyncio.wait_for(read(), timeout=60)
+
+  # Neither Bash nor a control tool sharing the card's server prefix reaches
+  # the hook; the card does, and its deny keeps the card tool from running.
+  assert hooked == ["mcp__mobius_control__request_key"]
+  assert ran == ["checkpoint_chat"]
+  card = next(text for tid, text in results.items() if "_card_" in tid)
+  assert "PROBE-CARD-DENIED" in card
+  assert any("CARD-DONE" in str(r["reply"]) for r in fake_api.requests)

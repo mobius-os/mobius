@@ -6,14 +6,9 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { networkSummary } from './ChatAgentNetwork.jsx'
 import { formatDateTime } from '../../lib/dateTimeFormat.js'
+import PeerNoteBody, { noteReaders } from './PeerNoteBody.jsx'
 import './ChatUsageInspector.css'
 import './ChatNetworkInspector.css'
-
-function timestamp(value) {
-  if (!value) return ''
-  const date = new Date(/(?:Z|[+-]\d\d:\d\d)$/.test(value) ? value : `${value}Z`)
-  return Number.isNaN(date.getTime()) ? '' : formatDateTime(date)
-}
 
 export function NetworkMessage({ message, chatId }) {
   const sent = message.sender_chat_id === chatId
@@ -27,9 +22,11 @@ export function NetworkMessage({ message, chatId }) {
         <strong>{sent ? audience : message.sender_name || 'Agent'}</strong>
         {message.broadcast && <span> · Broadcast{!sent && ` to ${audience}`}</span>}
       </span>
-      <time dateTime={message.created_at}>{timestamp(message.created_at)}</time>
+      <time dateTime={message.created_at}>{formatDateTime(message.created_at)}</time>
     </div>
-    <p className="cni-message__body">{message.body}</p>
+    <PeerNoteBody readers={noteReaders(chatId, message.id)} body={message.body}
+      truncated={Boolean(message.truncated)}
+      render={text => <p className="cni-message__body">{text}</p>} />
   </li>
 }
 

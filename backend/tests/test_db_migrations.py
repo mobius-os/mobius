@@ -77,6 +77,20 @@ def _migration_versions_before(target: str) -> list[str]:
   return versions[:versions.index(target)]
 
 
+def _insert_bare_chat(eng, chat_id, **values):
+  """A chats row as an earlier release writes it: the current ORM would also
+  insert (and return) columns that release's table does not have yet."""
+  row = {"id": chat_id, **values}
+  with eng.begin() as conn:
+    for _cid, name, kind, notnull, default, pk in conn.execute(text("PRAGMA table_info(chats)")):
+      if notnull and default is None and not pk and name not in row:
+        row[name] = 0 if kind.upper() in ("BOOLEAN", "INTEGER") else (
+          "[]" if kind.upper() == "JSON" else "")
+    conn.execute(text(
+      f"INSERT INTO chats ({', '.join(row)}) VALUES ({', '.join(':' + n for n in row)})"
+    ), row)
+
+
 def test_previous_release_database_upgrades_to_current_orm(tmp_path):
   """The real boot order must close every ORM gap on an existing install.
 
@@ -107,6 +121,14 @@ def test_previous_release_database_upgrades_to_current_orm(tmp_path):
   assert [row["version"] for row in first_history] == [
     version for version, _migration in migrations._SCHEMA_MIGRATIONS
   ]
+  assert "0090_goal_dependencies" in {row["version"] for row in first_history}
+  assert "acquisition_id" in {c["name"] for c in inspect(eng).get_columns("agent_work_claims")}
+  assert "admitted_dependency_results_json" in {
+    c["name"] for c in inspect(eng).get_columns("chat_runs")
+  }
+  assert "goal_dependencies" in inspect(eng).get_table_names()
+  assert "0091_saved_decision_cards" in {row["version"] for row in first_history}
+  assert "saved_decision_cards" in inspect(eng).get_table_names()
 
 
 @pytest.mark.parametrize("start", ["fresh", "schema_0013"])
@@ -137,9 +159,7 @@ def test_transcript_rows_run_after_the_chat_note_migrations(tmp_path, monkeypatc
   monkeypatch.setenv("DATA_DIR", str(tmp_path))
   assert "## Summary\nshort" in note.read_text(encoding="utf-8")
   assert not (tmp_path / "backups" / "chat-notes-before-0083").exists()
-  with Session(eng) as db:
-    db.add(create_chat(id="kept", title="Kept", messages=[{"role": "user", "content": "old"}]))
-    db.commit()
+  _insert_bare_chat(eng, "kept", title="Kept")
   with eng.begin() as conn:  # The previous release writes only the legacy value.
     conn.execute(text("UPDATE chats SET messages = :m WHERE id = 'kept'"),
                  {"m": json.dumps([{"role": "user", "content": "previous"}])})
@@ -755,9 +775,10 @@ def test_app_identity_migration_materializes_legacy_source_without_overwriting_d
 
   from app import compiler
 
-  async def fake_compile(source, *, out_path, source_path):
+  async def fake_compile(source, *, out_path, source_path, source_root):
     assert source == stored
     assert Path(source_path) == source_dir / "index.jsx"
+    assert Path(source_root) == source_dir
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text("compiled legacy app", encoding="utf-8")
 
@@ -1751,6 +1772,21 @@ def test_run_migrations_adds_read_at_and_backfills_notifications(tmp_path):
     ("n-legacy", "agent", "Old", "2026-01-02 03:04:05", "2026-01-02 03:04:05", "2026-01-02 03:04:05"),
     ("n-legacy-2", "app", "Older", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "2026-01-01 00:00:00"),
   ]
+def test_owner_block_projection_upgrades_existing_chats_idempotently(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'owner-block.db'}")
+  models.Base.metadata.create_all(eng)
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE chats DROP COLUMN owner_block_run_id"))
+    conn.execute(text("ALTER TABLE chats DROP COLUMN owner_requests_version"))
+    conn.execute(text("ALTER TABLE saved_secure_inputs DROP COLUMN settlement_json"))
+  migrations._add_owner_block_projection(eng)
+  migrations._add_owner_block_projection(eng)
+  columns = {column["name"] for column in inspect(eng).get_columns("chats")}
+  assert {"owner_block_run_id", "owner_requests_version"} <= columns
+  receipt_columns = {column["name"] for column in inspect(eng).get_columns("saved_secure_inputs")}
+  assert "settlement_json" in receipt_columns
+
+
 def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
   eng = create_engine(f"sqlite:///{tmp_path / 'migration-ledger.db'}")
   with eng.begin() as conn:
@@ -1864,8 +1900,233 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0087_transcript_rows",
     "0088_chat_compaction_drafts",
     "0086_goal_execution_identity",
+    "0089_wait_result_receipts",
+    "0090_goal_dependencies",
+    "0091_saved_decision_cards",
+    "0092_transfer_notice_revision",
+    "0093_pending_goal_dependency_indexes",
+    "0094_retire_legacy_claim_notice_carriers",
+    "0095_unique_live_claim_follows",
+    "0096_app_accepted_consent",
+    "0097_core_contribution_review_runs",
+    "0098_run_end_reason",
+    "0099_app_chat_scope_starts",
+    "0100_chat_branch_origin",
+    "0101_claim_revocation_outbox",
+    "0102_work_claim_text",
+    "0103_shared_peer_note_bodies",
+    "0104_claude_session_costs",
+    "0105_autopilot_push_mode",
+    "0106_browser_grant_full_access",
+    "0107_app_install_id",
+    "0108_chat_pending_revision",
+    "0109_channel_feeds",
+    "0110_schedule_state_out_of_app_data",
+    "0111_project_trust_and_repository",
+    "0112_project_change_base_revision",
+    "0113_live_copy_columns",
+    "0114_autopilot_owner_choices",
+    "0115_owner_block_projection",
+    "0116_chat_embed_member_grants",
+    "0117_chat_agent_access",
+    "0118_claim_work_report",
   ]
   assert second == first
+
+
+def _insert_bare_apps(eng, ids):
+  """App rows as a release without ``install_id`` writes them: every column it
+  requires filled, the installation left to the migration."""
+  with eng.begin() as conn:
+    columns = conn.execute(text("PRAGMA table_info(apps)")).all()
+    for app_id in ids:
+      row = {"id": app_id, "slug": f"app-{app_id}", "source_dir": f"/data/apps/app-{app_id}", "name": f"App {app_id}"}
+      for _cid, name, kind, notnull, default, pk in columns:
+        if notnull and default is None and not pk and name not in row:
+          row[name] = 0 if kind.upper() in ("BOOLEAN", "INTEGER") else ""
+      names = ", ".join(row)
+      conn.execute(text(f"INSERT INTO apps ({names}) VALUES ({', '.join(':' + n for n in row)})"), row)
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_app_install_ids_are_backfilled_distinct_and_never_change(tmp_path, monkeypatch, start):
+  """Every app row gets its own installation id, once: a retry fills only
+  rows still without one, and a row created afterwards gets its own."""
+  db_path = tmp_path / "install-id.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+  eng = create_engine(f"sqlite:///{db_path}")
+  previous = len(_migration_versions_before("0107_app_install_id"))
+  if start == "schema_0013":
+    models.Base.metadata.create_all(bind=eng)
+    monkeypatch.setattr(migrations, "_SCHEMA_MIGRATIONS", migrations._SCHEMA_MIGRATIONS[:previous])
+    run_migrations(eng)  # The previous release's ledger, then its apps.
+    monkeypatch.undo()
+    assert "install_id" not in {c["name"] for c in inspect(eng).get_columns("apps")}
+    _insert_bare_apps(eng, [1, 2, 3])
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  if start == "fresh":
+    with eng.begin() as conn:
+      conn.execute(text("UPDATE apps SET install_id = NULL"))
+    _insert_bare_apps(eng, [1, 2, 3])
+    migrations._add_app_install_ids(eng)
+
+  assert "0107_app_install_id" in {row["version"] for row in schema_migration_history(eng)}
+  assert migrations.mapped_schema_gaps(eng) == []
+  with eng.connect() as conn:
+    first = dict(conn.execute(text("SELECT id, install_id FROM apps")).all())
+  assert sorted(first) == [1, 2, 3] and len(set(first.values())) == 3
+  assert all(isinstance(value, str) and len(value) == 32 for value in first.values())
+  migrations._add_app_install_ids(eng)  # A crash retry changes nothing.
+  with Session(eng) as db:
+    later = models.App(name="Later", slug="later", source_dir="/data/apps/later")
+    db.add(later)
+    db.commit()
+    later_install = later.install_id
+  with eng.connect() as conn:
+    after = dict(conn.execute(text("SELECT id, install_id FROM apps")).all())
+  assert {app_id: after[app_id] for app_id in first} == first
+  assert later_install and later_install not in first.values()
+  with pytest.raises(IntegrityError):
+    with eng.begin() as conn:
+      conn.execute(text("UPDATE apps SET install_id = :taken WHERE id = 2"), {"taken": first[1]})
+  eng.dispose()
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_chat_pending_revision_starts_at_zero_after_fresh_and_frozen_upgrade(
+  tmp_path, monkeypatch, start,
+):
+  """Every chat, one written before the column existed included, starts its
+  queue revision at 0; a crash retry of the migration changes nothing."""
+  db_path = tmp_path / "pending-revision.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  if start == "schema_0013":
+    previous = len(_migration_versions_before("0108_chat_pending_revision"))
+    monkeypatch.setattr(migrations, "_SCHEMA_MIGRATIONS", migrations._SCHEMA_MIGRATIONS[:previous])
+    run_migrations(eng)  # The previous release's ledger.
+    monkeypatch.undo()
+    assert "pending_revision" not in {c["name"] for c in inspect(eng).get_columns("chats")}
+    _insert_bare_chat(eng, "earlier", title="Earlier", pending_messages='[{"cid": "q"}]')
+  run_migrations(eng)
+  migrations._add_chat_pending_revision(eng)  # Idempotent on a crash retry.
+
+  assert "0108_chat_pending_revision" in {
+    row["version"] for row in schema_migration_history(eng)
+  }
+  assert migrations.mapped_schema_gaps(eng) == []
+  with Session(eng) as db:
+    db.add(create_chat(id="later", title="Later"))
+    db.commit()
+    revisions = {chat.id: chat.pending_revision for chat in db.query(models.Chat)}
+  assert set(revisions.values()) == {0}
+  assert ("earlier" in revisions) is (start == "schema_0013")
+  eng.dispose()
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_autopilot_push_mode_exists_after_fresh_and_frozen_upgrade(tmp_path, start):
+  """A follow-up grant stamped before ask-before-push existed keeps pushing by itself."""
+  db_path = tmp_path / "push-mode-boot.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+      connection.execute(
+        "INSERT INTO contribution_autopilot "
+        "(app_id, record_id, enabled, state, rounds_used, max_rounds, consecutive_failures) "
+        "VALUES (1, 'sent-earlier', 1, 'idle', 0, 5, 0)"
+      )
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  migrations._add_autopilot_push_mode(eng)  # Idempotent on a crash retry.
+
+  assert "0105_autopilot_push_mode" in {
+    row["version"] for row in schema_migration_history(eng)
+  }
+  assert migrations.mapped_schema_gaps(eng) == []
+  with eng.begin() as conn:
+    conn.execute(text(
+      "INSERT INTO contribution_autopilot "
+      "(app_id, record_id, enabled, state, rounds_used, max_rounds, consecutive_failures) "
+      "VALUES (1, 'sent-now', 1, 'idle', 0, 5, 0)"
+    ))
+    modes = dict(conn.execute(text(
+      "SELECT record_id, push_mode FROM contribution_autopilot"
+    )).all())
+  assert set(modes.values()) == {"auto"}
+  assert ("sent-earlier" in modes) is (start == "schema_0013")
+  eng.dispose()
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_autopilot_owner_choices_exist_after_fresh_and_frozen_upgrade(tmp_path, start):
+  """A grant stamped before hand-backs carried choices starts with no owner picks."""
+  db_path = tmp_path / "owner-choices-boot.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+      connection.execute(
+        "INSERT INTO contribution_autopilot "
+        "(app_id, record_id, enabled, state, rounds_used, max_rounds, consecutive_failures) "
+        "VALUES (1, 'sent-earlier', 1, 'idle', 0, 5, 0)"
+      )
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  migrations._add_autopilot_owner_choices(eng)  # Idempotent on a crash retry.
+
+  assert "0114_autopilot_owner_choices" in {
+    row["version"] for row in schema_migration_history(eng)
+  }
+  assert migrations.mapped_schema_gaps(eng) == []
+  with eng.begin() as conn:
+    conn.execute(text(
+      "INSERT INTO contribution_autopilot "
+      "(app_id, record_id, enabled, state, rounds_used, max_rounds, consecutive_failures) "
+      "VALUES (1, 'sent-now', 1, 'idle', 0, 5, 0)"
+    ))
+    picks = dict(conn.execute(text(
+      "SELECT record_id, owner_choices_json FROM contribution_autopilot"
+    )).all())
+  assert set(picks.values()) == {None}
+  assert ("sent-earlier" in picks) is (start == "schema_0013")
+  eng.dispose()
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_app_chat_scope_starts_exist_after_fresh_and_frozen_upgrade(tmp_path, start):
+  db_path = tmp_path / "scope-starts-boot.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  migrations._add_app_chat_scope_starts(eng)  # Idempotent on a crash retry.
+
+  assert "0099_app_chat_scope_starts" in {
+    row["version"] for row in schema_migration_history(eng)
+  }
+  assert migrations.mapped_schema_gaps(eng) == []
+  # Every binding names a chat or a cancellation; admission excludes the latter.
+  for columns, values in (
+    ("app_id, scope, created_at", "1, 'neither', '2026-10-01 12:00:00'"),
+    ("app_id, scope, chat_id, cancelled_at, admitted_at, created_at",
+     "1, 'both', 'c', '2026-10-01', '2026-10-01', '2026-10-01'"),
+  ):
+    with pytest.raises(IntegrityError):
+      with eng.begin() as conn:
+        conn.execute(text(
+          f"INSERT INTO app_chat_scope_starts ({columns}) VALUES ({values})"
+        ))
+  eng.dispose()
 
 
 def test_notification_seen_migration_preserves_current_unread_history(tmp_path):
@@ -4776,3 +5037,117 @@ def test_retired_write_journal_tables_are_dropped_idempotently(tmp_path):
   tables = set(inspect(eng).get_table_names())
   assert not {"agent_write_streams", "agent_write_intents"} & tables
   assert {"chats", "chat_runs"} <= tables
+
+
+def test_work_claim_text_widens_postgres_columns_and_skips_sqlite(monkeypatch):
+  import sqlalchemy
+
+  statements = []
+
+  class RecordingEngine:
+    dialect = SimpleNamespace(name="postgresql")
+
+    def begin(self):
+      return self
+
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *_args):
+      return False
+
+    def execute(self, statement):
+      statements.append(str(statement))
+
+  monkeypatch.setattr(sqlalchemy, "inspect", lambda _eng: SimpleNamespace(
+    get_table_names=lambda: ["agent_work_claims"]))
+  migrations._widen_work_claim_text(RecordingEngine())
+  assert statements == [
+    f"ALTER TABLE agent_work_claims ALTER COLUMN {column} TYPE TEXT"
+    for column in ("summary", "takeover_reason", "outcome")
+  ]
+  statements.clear()
+  RecordingEngine.dialect = SimpleNamespace(name="sqlite")
+  migrations._widen_work_claim_text(RecordingEngine())
+  assert statements == []
+
+
+def test_shared_peer_note_bodies_migration_is_additive_and_idempotent(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'shared-bodies.db'}")
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE agent_coordination_messages (id VARCHAR(64) PRIMARY KEY, body TEXT NOT NULL)"
+    ))
+    conn.execute(text("INSERT INTO agent_coordination_messages VALUES ('old', 'Old body')"))
+  migrations._add_shared_peer_note_bodies(eng)
+  migrations._add_shared_peer_note_bodies(eng)
+  inspector = inspect(eng)
+  assert "agent_coordination_note_bodies" in inspector.get_table_names()
+  assert "body_id" in {c["name"] for c in inspector.get_columns("agent_coordination_messages")}
+  with eng.connect() as conn:
+    assert conn.execute(text(
+      "SELECT body, body_id FROM agent_coordination_messages"
+    )).one() == ("Old body", None)
+
+
+def test_existing_channels_keep_copying_notifications_after_the_feeds_upgrade(tmp_path):
+  """A channel made before feeds existed keeps copying notifications and does
+  not start accepting posts; a crash retry of the migration changes nothing."""
+  db_path = tmp_path / "channel-feeds.db"
+  with sqlite3.connect(db_path) as connection:
+    connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+    # The channel table as the previous release created it.
+    connection.executescript(
+      "CREATE TABLE notification_channels ("
+      "id VARCHAR(64) PRIMARY KEY, owner_id INTEGER NOT NULL, kind VARCHAR(16) NOT NULL, "
+      "label VARCHAR(80) NOT NULL, url_encrypted TEXT NOT NULL, url_hint VARCHAR(200) NOT NULL, "
+      "app_ids JSON, include_body BOOLEAN NOT NULL, created_at DATETIME NOT NULL, "
+      "last_sent_at DATETIME, last_error VARCHAR(300));"
+      "INSERT INTO notification_channels (id, owner_id, kind, label, url_encrypted, url_hint, "
+      "include_body, created_at) VALUES ('earlier', 1, 'slack', 'Slack', 'x', 'h', 0, "
+      "'2026-11-01 00:00:00');"
+    )
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  migrations._add_channel_feeds(eng)  # Idempotent on a crash retry.
+
+  assert "0109_channel_feeds" in {row["version"] for row in schema_migration_history(eng)}
+  assert migrations.mapped_schema_gaps(eng) == []
+  with eng.connect() as conn:
+    row = conn.execute(text(
+      "SELECT copy_notifications, accept_posts FROM notification_channels WHERE id = 'earlier'"
+    )).one()
+  assert tuple(row) == (1, 0)
+  eng.dispose()
+
+
+def test_project_trust_upgrade_pins_imported_repositories_and_trusts_none(tmp_path):
+  """Every project with a past member stays confined after the upgrade, and a
+  repository imported from GitHub keeps the owner/name it was imported from
+  as its pinned repository; a crash retry changes nothing."""
+  eng = create_engine(f"sqlite:///{tmp_path / 'project-trust.db'}")
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE projects (id VARCHAR(64) PRIMARY KEY, name VARCHAR(256) NOT NULL, "
+      "project_type VARCHAR(128) NOT NULL, root_path VARCHAR(1024) NOT NULL, "
+      "template_snapshot_json JSON NOT NULL)"
+    ))
+    for project_id, kind, template in (
+      ("imported", "github:repository", {"repository": {"slug": "owner/app"}}),
+      ("odd", "github:repository", {"repository": {"slug": "not a repository"}}),
+      ("blank", "blank", {"repository": {"slug": "owner/ignored"}}),
+    ):
+      conn.execute(text(
+        "INSERT INTO projects (id, name, project_type, root_path, template_snapshot_json) "
+        "VALUES (:id, :id, :kind, :id, :template)"
+      ), {"id": project_id, "kind": kind, "template": json.dumps(template)})
+
+  migrations._add_project_trust_and_repository(eng)
+  migrations._add_project_trust_and_repository(eng)
+
+  with eng.connect() as conn:
+    rows = dict(conn.execute(text(
+      "SELECT id, github_repository FROM projects WHERE trusted_at IS NULL"
+    )).all())
+  assert rows == {"imported": "owner/app", "odd": None, "blank": None}

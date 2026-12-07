@@ -48,8 +48,10 @@ cleanup() {
 trap cleanup EXIT
 
 fail() {
-  echo "transcript rollback: $*" >&2
+  # Diagnostics first, the reason last: it then ends the step's log, where
+  # readers and scripts/ci-failures.sh look, instead of scrolling out of view.
   docker logs "$name" --tail 80 >&2 2>&1 || true
+  echo "transcript rollback: $*" >&2
   exit 1
 }
 
@@ -80,8 +82,10 @@ start() {  # <image>
 probe() {  # <command>: runs in the tree the server runs; any error fails at once
   local backend output
   # As the server's own user: the container has no CAP_SYS_PTRACE, so root
-  # cannot read another user's /proc/<pid>/cwd.
-  backend=$(docker exec -u mobius "$name" sh -c 'readlink "/proc/$(pgrep -n -u mobius -f "/bin/uvicorn app\.main:app")/cwd"') \
+  # cannot read another user's /proc/<pid>/cwd. -o, not -n: the server is the
+  # oldest match; a child it is starting (say, a build in the frontend folder)
+  # carries the server's command line in its own cwd until it execs.
+  backend=$(docker exec -u mobius "$name" sh -c 'readlink "/proc/$(pgrep -o -u mobius -f "/bin/uvicorn app\.main:app")/cwd"') \
     && [ -n "$backend" ] || fail "cannot locate the serving uvicorn process"
   if ! output=$(docker exec -u mobius -e "PROBE_ROUND=${round:-1}" -w "$backend" -e PYTHONPATH="$backend" \
       "$name" python3 /tmp/probe.py "$1" 2>"$work/probe.err"); then

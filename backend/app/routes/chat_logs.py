@@ -25,9 +25,9 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
-from app import activity, chat_log_redaction as redact, models, transcript_rows
+from app import activity, chat_log_redaction as redact, models, project_guest_chats, transcript_rows
 from app.chat_transcript import materialized_messages
 from app.database import get_db
 from app.deps import Principal, get_principal, require_app_permission
@@ -117,7 +117,12 @@ def list_chat_logs(
   if before_recency is not None and before_recency.tzinfo is not None:
     before_recency = before_recency.astimezone(UTC).replace(tzinfo=None)
 
-  base = db.query(models.Chat)
+  # Every listed chat reads its live reply overlay; load them in one query
+  # rather than one lazy load per chat.
+  # A project member's own chats are theirs alone (project_guest_chats).
+  base = project_guest_chats.exclude(
+    db.query(models.Chat).options(selectinload(models.Chat.live_snapshot)),
+  )
   if include_deleted:
     cutoff = now_naive_utc() - SOFT_DELETE_TTL
     base = base.filter(or_(
@@ -141,7 +146,7 @@ def list_chat_logs(
 
   items = []
   for c in rows:
-    msgs = materialized_messages(c)
+    preview = redact.list_preview(materialized_messages(c))
     items.append({
       "id": c.id,
       # Title is derived from the first user message → scrub it like
@@ -154,8 +159,8 @@ def list_chat_logs(
         else c.activity_at or c.updated_at
       ),
       "deleted_at": _iso(c.deleted_at),
-      "message_count": redact.count_visible_messages(msgs),
-      "excerpt": redact.excerpt_for_chat(msgs),
+      "message_count": preview.message_count,
+      "excerpt": preview.excerpt,
     })
 
   if principal.app_id is not None:
@@ -212,7 +217,7 @@ def get_chat_log(
 
   if include_deleted:
     cutoff = now_naive_utc() - SOFT_DELETE_TTL
-    chat = db.query(models.Chat).filter(
+    chat = project_guest_chats.exclude(db.query(models.Chat)).filter(
       models.Chat.id == chat_id,
       or_(
         models.Chat.deleted_at.is_(None),

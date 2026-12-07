@@ -27,17 +27,24 @@ def test_goal_copy_guidance_separates_owner_text_from_verification_evidence():
   assert 'maxLength' not in complete
 
 
-def test_checkpoint_chat_saves_a_short_summary_and_a_cumulative_digest_uncapped():
+def test_checkpoint_guidance_names_the_layers_and_leaves_them_uncapped():
   control = _control_module()
   definition = control._TOOL_DEFINITIONS["checkpoint_chat"]
   description = definition["description"]
   properties = definition["inputSchema"]["properties"]
 
-  assert "chat_summary replaces its short Summary" in description
-  assert "digest_entry appends one entry to its cumulative Digest" in description
+  assert "chat_summary replaces the Chat summary" in description
+  assert "digest_entry appends one entry to the Full digest" in description
+  assert "two short, connected paragraphs" in description
+  assert "important earlier outcomes" in description
+  assert "recent phase and open work" in description
+  assert "not an execution diary" in description
   assert set(properties) == {"title", "chat_summary", "digest_entry"}
+  # Length is guided by the instructions, not enforced by a cap.
   assert "maxLength" not in properties["chat_summary"]
   assert "maxLength" not in properties["digest_entry"]
+  assert properties["chat_summary"]["description"].startswith("Chat summary.")
+  assert properties["digest_entry"]["description"].startswith("Full digest entry.")
   # A save written for the old plain field names is refused, not misfiled.
   with pytest.raises(ValueError, match="chat_summary, digest_entry"):
     control._call_checkpoint_chat({"summary": "Facts written for the old meaning."})
@@ -49,8 +56,8 @@ def test_notify_owner_leaves_owner_input_cards_to_their_own_notification():
   control = _control_module()
   description = control._TOOL_DEFINITIONS["notify_owner"]["description"]
   assert "question that needs them" not in description
-  assert "not for a saved question, approval, restart or secure-input card" in description
-  assert "the card sends its own notification" in description
+  assert "not for anything recorded with owner_input" in description
+  assert "showing it sends its own notification" in description
   assert "a finished long task" in description
 
 
@@ -181,6 +188,31 @@ def test_spawn_forwards_an_explicit_goal_task_without_guessing(
   assert schema["properties"]["plan_task"]["maxLength"] == 128
 
 
+def test_spawn_forwards_an_optional_title_and_lists_it(monkeypatch):
+  monkeypatch.setenv("MOBIUS_AGENT_PROVIDER", "codex")
+  monkeypatch.setenv("MOBIUS_AGENT_MODEL", "current")
+  monkeypatch.setenv("CHAT_ID", "parent")
+  control = _control_module()
+  sent = []
+  def api(method, path, body=None):
+    if path.endswith("/capabilities"):
+      return {"connections": {"codex": {"configured": True}},
+              "models": {"codex": [{"id": "current"}]}}
+    sent.append(body)
+    return {"id": "child", "task_key": "review", "title": "Reviewing the diff"}
+  monkeypatch.setattr(control, "_agent_api_call", api)
+  view = control._call_spawn_agent({
+    "name": "review", "task": "Review", "title": "  Reviewing the diff ",
+  })
+  assert sent[-1]["title"] == "Reviewing the diff"
+  assert view["title"] == "Reviewing the diff"
+  control._call_spawn_agent({"name": "review", "task": "Review", "title": " "})
+  assert "title" not in sent[-1]
+  schema = control._TOOL_DEFINITIONS["spawn_agent"]["inputSchema"]
+  assert "title" in schema["properties"] and "title" not in schema["required"]
+  assert schema["properties"]["title"]["maxLength"] == 256
+
+
 def test_claude_pointer_does_not_replace_missing_helpers_with_a_provider_cli():
   text = (Path(__file__).resolve().parents[1] / "scripts/seed-skills/claude.md").read_text()
   assert "current tool list" in text
@@ -209,9 +241,13 @@ def test_control_server_configs_share_one_script_and_no_secret_arguments():
     # Non-secret calling-turn selection and delegation identity.
     "MOBIUS_AGENT_PROVIDER", "MOBIUS_AGENT_MODEL", "MOBIUS_AGENT_EFFORT",
     "MOBIUS_DELEGATION_ID",
+    # Non-secret menu of a confined app agent's declared tools.
+    "MOBIUS_AGENT_TOOLS", "MOBIUS_AGENT_APP_TOOLS",
     # Non-secret capture context for the screenshot tool.
     "VIEWPORT_WIDTH", "VIEWPORT_HEIGHT", "VIEWPORT_PIXEL_RATIO",
-    "AGENT_BROWSER_SESSION",
+    "AGENT_BROWSER_SESSION", "AGENT_BROWSER_PROFILE", "AGENT_BROWSER_ARGS",
+    "AGENT_BROWSER_CONFIG", "AGENT_BROWSER_EXECUTABLE_PATH",
+    "MOBIUS_SCREENSHOT_REAL_BROWSER",
   }
   assert "default_tools_approval_mode" not in codex_server
   assert codex_server["tools"] == {
@@ -276,17 +312,19 @@ def _control_module():
   return module
 
 
-def test_promote_goal_tool_returns_verified_platform_identity(monkeypatch):
+@pytest.mark.parametrize("state", ["promoted", "active"])
+def test_promote_goal_tool_returns_goal_identity_not_execution_root(monkeypatch, state):
   control = _control_module()
   monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective: {
-    "state": "promoted",
+    "state": state,
     "objective": objective,
-    "root_run_id": "goal-1",
+    "goal_id": "goal-1",
+    "root_run_id": "root-1",
     "run_id": "run-1",
   })
 
-  assert control._promote_goal("Ship and verify") == {
-    "state": "promoted",
+  assert control._call_promote_goal({"objective": "Ship and verify"}) == {
+    "state": state,
     "objective": "Ship and verify",
     "goal_id": "goal-1",
     "run_id": "run-1",
@@ -299,15 +337,15 @@ def test_promote_goal_result_names_the_real_plan_tool():
   control = _control_module()
   next_action = control._GOALS.PLAN_NEXT_ACTION
   assert "update_goal" in next_action
-  assert control.UPDATE_GOAL_TOOL in control.OWNER_TOOLS
-  assert control.UPDATE_GOAL_TOOL not in control.DELEGATED_TOOLS
+  assert control.UPDATE_GOAL_TOOL in platform_tools.OWNER_CONTROL_TOOL_NAMES
+  assert control.UPDATE_GOAL_TOOL not in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
 
 
 def test_promote_goal_with_tasks_publishes_the_plan_in_the_same_call(monkeypatch):
   control = _control_module()
   monkeypatch.setattr(control._GOALS, "promote_goal", lambda objective: {
     "state": "promoted", "objective": objective,
-    "root_run_id": "goal-1", "run_id": "run-1",
+    "goal_id": "goal-1", "root_run_id": "root-1", "run_id": "run-1",
   })
   sent = []
   monkeypatch.setenv("CHAT_ID", "chat-1")
@@ -353,22 +391,43 @@ def test_update_goal_reports_compactly_and_rejects_unknown_arguments(monkeypatch
 def test_goal_report_supplies_completion_keys_without_bloating_progress_updates():
   control = _control_module()
   payload = {
-    "goal": {"status": "open", "revision": 1, "held_work_keys": ["test:verified"]},
+    "goal": {
+      "status": "open", "revision": 1,
+      "held_work_keys": ["test:verified"],
+      "completable_work_keys": ["test:before-goal", "test:verified"],
+    },
     "plan": {"tasks": [], "summary": {"can_complete": False, "completion_blockers": ["verify"]}},
   }
   compact = control._goal_report(payload, full=False)
   assert "test:verified" not in compact
+  assert "test:before-goal" not in compact
   full = control._goal_report(payload, full=True)
   assert "Completion blocked by: verify" in full
   assert "test:verified" in full
+  assert "test:before-goal" in full
+  assert "Eligible work_keys for finished_claims (name only work performed):" in full
+  assert "Held work_keys" not in full
   payload["plan"]["summary"]["can_complete"] = True
   ready = control._goal_report(payload, full=False)
   assert "Ready to complete after verification" in ready
   assert "test:verified" in ready
+  assert "test:before-goal" in ready
   payload["goal"]["status"] = "completed"
   settled = control._goal_report(payload, full=True)
   assert "Ready to complete" not in settled
   assert "test:verified" not in settled
+  assert "test:before-goal" not in settled
+
+
+def test_goal_report_lists_goal_less_completion_keys_without_goal_owned_claims():
+  control = _control_module()
+  text = control._goal_report({
+    "goal": {"status": "open", "revision": 1, "held_work_keys": [],
+             "completable_work_keys": ["test:before-goal"]},
+    "plan": {"summary": {"can_complete": True}},
+  }, full=False)
+  assert "Eligible work_keys for finished_claims" in text
+  assert "test:before-goal" in text
 
 
 def test_a_compile_refusal_carries_its_diagnostic_not_just_that_it_failed():
@@ -407,7 +466,8 @@ def test_a_long_compile_refusal_survives_the_http_error_body_read(monkeypatch):
   text = str(caught.value)
   assert text.startswith("Refused (422): Compilation failed.\n[UNRESOLVED_IMPORT] missing-0")
   assert not text.lstrip("Refused (422): ").startswith("{")
-  assert len(text) < 5200
+  # The server caps the diagnostic; the client shows what it read whole.
+  assert text.endswith(stderr)
 
 
 def test_only_a_compile_refusal_appends_stderr():
@@ -475,6 +535,8 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
   monkeypatch.delenv("MOBIUS_COORDINATION_ENABLED", raising=False)
   control = _control_module()
+  # This platform-only contract assumes a successfully empty app catalogue.
+  monkeypatch.setattr(control, "_app_tool_listings", lambda: [])
 
   initialized = control._dispatch_message({
     "jsonrpc": "2.0",
@@ -502,13 +564,20 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   assert tools[platform_tools.GOAL_TOOL_NAME]["inputSchema"]["required"] == [
     "objective",
   ]
-  restart = tools[platform_tools.RESTART_TOOL_NAME]
-  assert restart["inputSchema"] == {
-    "type": "object", "properties": {}, "additionalProperties": False,
-  }
-  assert "platform derives" in restart["description"]
-  assert "without waking an agent" in restart["description"]
-  assert "NOT approval" in restart["description"]
+  # Questions, approvals, restarts and secrets are all asked through one
+  # tool that never ends the turn; the four card-saving tools are gone.
+  assert not {
+    "request_question", "request_approval", "request_restart", "request_secret",
+  } & set(tools)
+  owner_input = tools[platform_tools.OWNER_INPUT_TOOL_NAME]
+  assert owner_input["inputSchema"]["properties"]["kind"]["enum"] == [
+    "question", "approval", "restart", "secret",
+  ]
+  properties = owner_input["inputSchema"]["properties"]
+  assert "platform derives the exact restart" in properties["kind"]["description"]
+  assert "never restart yourself" in properties["kind"]["description"]
+  assert "never to you" in properties["kind"]["description"]
+  assert "Only question requests can be resolved" in properties["source"]["description"]
   wait_schema = tools[platform_tools.WAIT_TOOL_NAME]["inputSchema"]
   assert wait_schema["required"] == ["description"]
   assert set(wait_schema["properties"]) == {
@@ -520,7 +589,7 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
     "deadline_secs",
     "github_checks",
   }
-  assert "question card" in (
+  assert "owner_input request" in (
     wait_schema["properties"]["condition_owner"]["description"]
   )
   assert wait_schema["additionalProperties"] is False
@@ -538,7 +607,8 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
     assert wait_schema["properties"][name]["maximum"] == maximum
   assert "server restarts" in tools[platform_tools.WAIT_TOOL_NAME]["description"]
   assert "silent exit 1" in tools[platform_tools.WAIT_TOOL_NAME]["description"]
-  assert "Never use a wait for an approval" in (
+  # Human decisions use saved cards, not command/timer approval polling.
+  assert "Never poll for an approval" in (
     tools[platform_tools.WAIT_TOOL_NAME]["description"]
   )
   assert "does not inherit turn-only API credentials" in (
@@ -587,6 +657,22 @@ def test_isolated_owner_control_does_not_advertise_peer_tools(monkeypatch):
   assert "agents in other Möbius chats" not in instructions
 
 
+def test_peer_tool_refusal_names_the_gate_and_the_alternative(monkeypatch):
+  """A parent without peer tools learns why and what to use instead."""
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "isolated-owner-run")
+  monkeypatch.setenv("MOBIUS_COORDINATION_ENABLED", "0")
+  control = _control_module()
+
+  refused = control._call_tool_as_caller("list_agent_peers", {})
+  assert refused["isError"] is True
+  text = refused["content"][0]["text"]
+  assert "another agent is live" in text
+  assert "message_agent" in text
+
+  other = control._call_tool_as_caller("unknown_tool", {})
+  assert "peer" not in other["content"][0]["text"].lower()
+
+
 def test_peer_tool_descriptions_cut_coordination_calls():
   """Descriptions steer agents to paths, quiet delivery, and one-call approval."""
   control = _control_module()
@@ -596,18 +682,18 @@ def test_peer_tool_descriptions_cut_coordination_calls():
   assert "never paste or chunk" in send["description"]
   assert "unreachable" in send["description"]
   assert "never paste" in send["inputSchema"]["properties"]["body"]["description"]
-  approval = tools[control.REQUEST_APPROVAL_TOOL]["description"]
+  approval = tools[control.OWNER_INPUT_TOOL]["description"]
   assert "do not call claim_agent_work first" in approval
-  assert "your turn continues" in approval
+  assert "nothing is recorded and the result (held_by_peer or completed)" in approval
   assert "needs no owner approval" in tools[control.CLAIM_AGENT_WORK_TOOL]["description"]
   finish = tools[control.FINISH_AGENT_WORK_TOOL]["description"]
   assert "Usually unnecessary" in finish and "finished_claims" in finish
   spawn = tools[control.SPAWN_AGENT_TOOL]["description"]
   assert "never poll" in spawn and "does not see this" in spawn
   for name in (
-    control.SEND_AGENT_MESSAGE_TOOL, control.REQUEST_APPROVAL_TOOL,
+    control.SEND_AGENT_MESSAGE_TOOL,
     control.CLAIM_AGENT_WORK_TOOL, control.FINISH_AGENT_WORK_TOOL,
-    control.LIST_AGENT_PEERS_TOOL, *control.HELPER_TOOLS,
+    control.LIST_AGENT_PEERS_TOOL, *platform_tools.HELPER_TOOL_NAMES,
   ):
     assert len(tools[name]["description"]) <= 1000, name
 
@@ -629,7 +715,7 @@ def test_constitution_routes_each_agent_network_to_its_owner():
   assert "ordinary chat-message API" in core
 
 
-def test_bookkeeping_batch_guidance_preserves_durability_and_card_isolation():
+def test_bookkeeping_batch_guidance_preserves_durability():
   core = (
     Path(__file__).resolve().parents[2] / "skill" / "core.md"
   ).read_text(encoding="utf-8")
@@ -637,13 +723,17 @@ def test_bookkeeping_batch_guidance_preserves_durability_and_card_isolation():
   assert "already-needed tool work in the same model step" in core
   assert "Await every\n  result and handle failures" in core
   assert "never delay a required save just to form a batch" in core
-  assert "Owner-input cards remain separate and last" in core
+  # Recording an owner request no longer ends the turn, so it may be batched
+  # like any other call; the old "separate and last" rule is retired.
+  assert "Owner-input cards remain separate and last" not in core
   assert "measure saved model calls and input/cache tokens" in core
 
 
 def test_delegated_control_server_advertises_only_peer_and_ownership_tools(monkeypatch):
   monkeypatch.delenv("MOBIUS_RUN_TOKEN", raising=False)
   control = _control_module()
+  # This platform-only contract assumes a successfully empty app catalogue.
+  monkeypatch.setattr(control, "_app_tool_listings", lambda: [])
 
   listed = control._dispatch_message({
     "jsonrpc": "2.0", "id": 1, "method": "tools/list",
@@ -657,7 +747,7 @@ def test_delegated_control_server_advertises_only_peer_and_ownership_tools(monke
   assert platform_tools.CANCEL_WAIT_TOOL_NAME not in {
     tool["name"] for tool in listed["result"]["tools"]
   }
-  assert platform_tools.RESTART_TOOL_NAME not in {
+  assert platform_tools.OWNER_INPUT_TOOL_NAME not in {
     tool["name"] for tool in listed["result"]["tools"]
   }
   denied = control._call_tool({
@@ -681,35 +771,28 @@ def test_delegated_control_server_advertises_only_peer_and_ownership_tools(monke
   assert "unavailable" in denied_cancel["content"][0]["text"]
 
 
-def test_request_restart_is_a_no_argument_owner_tool(monkeypatch):
-  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+def test_owner_input_offers_no_restart_identity_and_passes_requests_through(monkeypatch):
+  """A restart request carries only its intent: the platform derives the
+  exact action when the card is shown, so the schema has no command, commit
+  or option identity for it (the route refuses any other field for kind
+  restart). The tool forwards the request as is and never ends the turn."""
   control = _control_module()
-  receipt = {
-    "state": "waiting_for_owner",
-    "question_id": "restart-card-1",
-    "next_action": "End this turn.",
-  }
-  calls = []
-  monkeypatch.setattr(
-    control._APPROVALS,
-    "request_restart",
-    lambda: calls.append("request_restart") or receipt,
-  )
+  schema = control._TOOL_DEFINITIONS["owner_input"]["inputSchema"]
+  assert schema["additionalProperties"] is False
+  assert not {
+    "commit", "source_boot_id", "action_id", "option_id", "restart_option_id", "message",
+  } & set(schema["properties"])
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  sent = _recording_api(monkeypatch, control, reply={"open": [], "next_action": "Keep going."})
 
   response = control._call_tool({
-    "name": platform_tools.RESTART_TOOL_NAME,
-    "arguments": {},
+    "name": platform_tools.OWNER_INPUT_TOOL_NAME,
+    "arguments": {"op": "add", "key": "restart", "kind": "restart"},
   })
-  assert response["isError"] is False
-  assert json.loads(response["content"][0]["text"]) == receipt
-  assert calls == ["request_restart"]
 
-  invalid = control._call_tool({
-    "name": platform_tools.RESTART_TOOL_NAME,
-    "arguments": {"command": "restart"},
-  })
-  assert invalid["isError"] is True
-  assert "takes no arguments" in invalid["content"][0]["text"]
+  assert response["isError"] is False
+  assert sent == [("POST", "/api/chats/chat-1/input-requests",
+                   {"op": "add", "key": "restart", "kind": "restart"})]
 
 
 def test_control_protocol_returns_tool_success_without_framework_wrapping(
@@ -943,13 +1026,29 @@ def test_send_agent_message_reports_wrong_keys_and_target_shape_without_echoing_
 
   with pytest.raises(ValueError) as target:
     control._call_send_agent_message({"recipients": "secret-peer", "body": "note"})
-  assert "list of at most 24 agent/chat ids" in str(target.value)
+  assert "list of agent/chat ids" in str(target.value)
   assert "secret-peer" not in str(target.value)
 
   send = control._TOOL_DEFINITIONS["send_agent_message"]
   followup = control._TOOL_DEFINITIONS["message_agent"]
   assert "finished helper's follow-up" in send["description"]
   assert "live helper" in followup["description"]
+
+
+def test_agent_prose_fields_carry_no_guessed_length_budgets():
+  control = _control_module()
+  spawn = control._TOOL_DEFINITIONS["spawn_agent"]["inputSchema"]["properties"]
+  update = control._TOOL_DEFINITIONS["update_goal"]["inputSchema"]["properties"]
+  task = update["tasks"]["items"]["properties"]
+  assert "maxLength" not in spawn["task"]
+  assert "maxItems" not in update["tasks"]
+  assert "maxItems" not in update["finished_claims"]
+  for name in ("next_action", "cancel", "defer"):
+    assert "maxLength" not in update[name]
+  for name in ("reason", "efforts", "unmet_outcome"):
+    assert "maxLength" not in update["cannot_complete"]["properties"][name]
+  for name in ("title", "completion_condition", "note", "result"):
+    assert "maxLength" not in task[name]
 
 
 def test_mcp_send_passes_through_backend_compact_receipt(monkeypatch):
@@ -1025,40 +1124,32 @@ def test_control_stdio_process_survives_tool_errors_and_keeps_serving():
   assert completed.stderr == ""
 
 
-def test_saved_card_option_schema_exposes_explicit_quiet_outcome():
+def test_owner_input_options_offer_no_quiet_close():
+  """Every answer to a request reaches the agent, so an option cannot close
+  it without a reply."""
   control = _control_module()
-  approval = control._TOOL_DEFINITIONS[control.REQUEST_APPROVAL_TOOL]["inputSchema"]
-  question = control._TOOL_DEFINITIONS[control.REQUEST_QUESTION_TOOL]["inputSchema"]
-  for option in (
-    approval["properties"]["options"]["items"],
-    question["properties"]["questions"]["items"]["properties"]["options"]["items"],
-  ):
-    assert option["properties"]["on_answer"]["enum"] == ["resume", "close"]
-    assert "on_answer" not in option["required"]
+  schema = control._TOOL_DEFINITIONS[control.OWNER_INPUT_TOOL]["inputSchema"]
+  option = schema["properties"]["options"]["items"]
+  assert set(option["properties"]) == {"label", "description"}
 
 
-def test_question_tool_requires_only_owner_facing_meaning():
+def test_owner_input_requires_only_the_operation():
   control = _control_module()
-  definition = control._TOOL_DEFINITIONS[control.REQUEST_QUESTION_TOOL]
-  item = definition["inputSchema"]["properties"]["questions"]["items"]
-
-  assert item["required"] == ["question"]
-  assert item["properties"]["options"]["default"] == []
-  assert "supplied when omitted" in definition["description"]
+  definition = control._TOOL_DEFINITIONS[control.OWNER_INPUT_TOOL]
+  assert definition["inputSchema"]["required"] == ["op"]
 
 
-def test_saved_card_tools_instruct_the_agent_to_end_at_the_card():
-  """Every exposed saved-card tool carries the same complete instruction."""
+def test_no_control_tool_ends_the_turn_at_a_card():
+  """Asking the owner never ends a turn: requests are shown when the turn
+  ends by itself, so no tool tells the agent to stop at a card or carries a
+  closing message for one."""
   control = _control_module()
-  instruction = control.SAVED_CARD_TERMINAL_INSTRUCTION.lower()
-  for name in (
-    control.REQUEST_APPROVAL_TOOL,
-    control.REQUEST_QUESTION_TOOL,
-    control.REQUEST_RESTART_TOOL,
-    control.REQUEST_SECRET_TOOL,
-  ):
-    description = control._TOOL_DEFINITIONS[name]["description"].lower()
-    assert description.count(instruction) == 1
+  owner_input = control._TOOL_DEFINITIONS[control.OWNER_INPUT_TOOL]
+  assert "without ending your turn" in owner_input["description"]
+  assert "message" not in owner_input["inputSchema"]["properties"]
+  for name, definition in control._TOOL_DEFINITIONS.items():
+    assert "This tool call ends the turn" not in definition["description"], name
+  assert not hasattr(control, "SAVED_CARD_TERMINAL_INSTRUCTION")
 
 
 def test_control_cli_gate_and_unknown_tool(monkeypatch, capsys):
@@ -1069,7 +1160,7 @@ def test_control_cli_gate_and_unknown_tool(monkeypatch, capsys):
   """
   control = _control_module()
   monkeypatch.delenv("MOBIUS_RUN_TOKEN", raising=False)
-  result = control._call_tool({"name": "request_restart", "arguments": {}})
+  result = control._call_tool({"name": "owner_input", "arguments": {"op": "list"}})
   assert result["isError"] is True
   assert "unavailable" in result["content"][0]["text"]
 
@@ -1086,22 +1177,22 @@ def test_control_cli_usage_errors_and_success(monkeypatch, capsys):
   control = _control_module()
   monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-token")
   assert control._cli_call(["call"]) == 2
-  assert control._cli_call(["call", "request_restart", "--args-json", "{"]) == 2
+  assert control._cli_call(["call", "owner_input", "--args-json", "{"]) == 2
   assert control._cli_call(["call", "unknown_tool", "--args-json", "{}"]) == 1
   monkeypatch.setitem(
     control._TOOL_HANDLERS,
-    "request_restart",
+    "owner_input",
     lambda arguments: {"state": "saved", "arguments": arguments},
   )
   assert control._cli_call([
-    "call", "request_restart", "--args-json", "{}",
+    "call", "owner_input", "--args-json", "{}",
   ]) == 0
   assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {
     "state": "saved", "arguments": {},
   }
 
 
-@pytest.mark.parametrize("arguments", [["cal", "request_restart"], ["--help"]])
+@pytest.mark.parametrize("arguments", [["cal", "owner_input"], ["--help"]])
 def test_control_cli_unknown_subcommand_never_enters_stdio_server(arguments):
   script = (
     Path(__file__).resolve().parents[1] / "scripts" / "mobius_control_mcp.py"
@@ -1139,14 +1230,14 @@ def test_control_server_lists_installed_app_tools_beside_its_own(monkeypatch):
     "name": "reflection_log_friction", "description": "Log friction.",
     "inputSchema": {"type": "object"},
   }
-  shadow = {**app_tool, "name": "request_restart"}
+  shadow = {**app_tool, "name": "owner_input"}
   control, _calls = _control_with_app_tools(monkeypatch, [app_tool, shadow])
 
   names = [tool["name"] for tool in control._tools_list_result()["tools"]]
 
   assert names[-1] == "reflection_log_friction"
   # An app can never replace a platform primitive.
-  assert names.count("request_restart") == 1
+  assert names.count("owner_input") == 1
 
 
 def test_control_server_forwards_app_tool_calls_with_the_providers_meta(monkeypatch):
@@ -1265,34 +1356,15 @@ def test_open_item_settings_refuses_a_background_open(monkeypatch):
   assert sent == []
 
 
-def test_request_secret_saves_a_sealed_card_and_never_offers_reveal(monkeypatch):
+def test_owner_input_secret_never_offers_reveal():
+  """A secret request is always sealed: the tool offers no reveal mode (the
+  route refuses one), and its values never pass through it."""
   control = _control_module()
-  saved = []
-  monkeypatch.setattr(control._SECURE_INPUT, "_request_saved", lambda spec, command, action, cwd=None: (
-    saved.append((spec, command, action, cwd)) or {"state": "waiting_for_owner"}
-  ))
-
-  control._call_request_secret({
-    "title": "Connect service",
-    "fields": [{"name": "api_key", "type": "password", "label": "API key"}],
-    "command": ["python3", "/data/apps/x/store.py"],
-  })
-  control._call_request_secret({"preset": "owner_credentials"})
-
-  spec, command, action, cwd = saved[0]
-  assert spec["mode"] == "sealed" and action == "run" and cwd == "/data"
-  assert command == ["python3", "/data/apps/x/store.py"]
-  assert saved[1][2] == "owner-credentials"
-  assert saved[1][0] is control._SECURE_INPUT.OWNER_CREDENTIALS_SPEC
-  schema = control._TOOL_DEFINITIONS[control.REQUEST_SECRET_TOOL]["inputSchema"]
+  schema = control._TOOL_DEFINITIONS["owner_input"]["inputSchema"]
   assert "mode" not in schema["properties"]
-  with pytest.raises(ValueError, match="does not take: mode"):
-    control._call_request_secret({"mode": "reveal", "title": "x"})
-  with pytest.raises(ValueError, match="argv list"):
-    control._call_request_secret({
-      "title": "x", "fields": [{"name": "a", "type": "text", "label": "A"}],
-      "command": "python3 leak.py",
-    })
+  assert "values" not in schema["properties"]
+  assert schema["properties"]["preset"]["enum"] == ["owner_credentials"]
+  assert schema["properties"]["command"]["type"] == "array"
 
 
 def test_list_apps_narrows_by_one_exact_filter(monkeypatch):
@@ -1331,12 +1403,13 @@ def test_apply_app_publishes_the_directory_and_returns_where_to_open_it(
 
 def test_helpers_may_build_apps_but_not_reach_the_owner(monkeypatch):
   control = _control_module()
-  for name in control.APP_TOOLS:
-    assert name in control.DELEGATED_TOOLS
+  for name in platform_tools.APP_BUILD_TOOL_NAMES:
+    assert name in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
   for name in (
-    control.NOTIFY_OWNER_TOOL, control.OPEN_ITEM_TOOL, control.REQUEST_SECRET_TOOL,
+    control.NOTIFY_OWNER_TOOL, control.OPEN_ITEM_TOOL, control.OWNER_INPUT_TOOL,
   ):
-    assert name in control.OWNER_TOOLS and name not in control.DELEGATED_TOOLS
+    assert name in platform_tools.OWNER_CONTROL_TOOL_NAMES
+    assert name not in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
 
 
 def test_screenshot_returns_the_image_and_the_owner_embed_line(monkeypatch, tmp_path):
@@ -1392,8 +1465,8 @@ def test_screenshot_in_a_read_only_sandbox_says_why_it_cannot_capture(monkeypatc
 
 
 @pytest.mark.parametrize(("body", "reason"), [
-  ('{"detail":{"code":"invalid_plan","message":"note for a must be at most 1000 characters","task_id":"a"}}',
-   "note for a must be at most 1000 characters"),
+  ('{"detail":{"code":"invalid_plan","message":"depends_on for a must be a list of ids","task_id":"a"}}',
+   "depends_on for a must be a list of ids"),
   ('{"detail":"A recipient is not an addressable Möbius peer."}',
    "A recipient is not an addressable Möbius peer."),
   ('{"detail":[{"loc":["body","tasks",0,"id"],"msg":"Field required"}]}',
@@ -1404,6 +1477,184 @@ def test_refusals_read_as_their_reason_not_the_wire_envelope(body, reason):
   control = _control_module()
   assert control._refusal_message(body) == reason
   assert "{" not in control._refusal_message(body) or body.startswith("<")
+
+
+def test_a_non_json_error_page_is_shown_as_a_marked_head():
+  control = _control_module()
+  page = "<html>" + "gateway " * 5000 + "</html>"
+  rendered = control._refusal_message(page)
+  assert rendered.startswith("<html>gateway")
+  assert rendered.endswith(f"[excerpt of a {len(page)}-character non-JSON error body]")
+  assert len(rendered) < 2100
+
+
+def test_a_refusal_cut_at_the_transport_read_is_labelled_truncated(monkeypatch):
+  import io
+  import urllib.error
+
+  control = _control_module()
+  monkeypatch.setenv("API_BASE_URL", "http://backend.test")
+  monkeypatch.setenv("AGENT_TOKEN", "t")
+  body = json.dumps({"detail": "R" * 200_000}).encode()
+
+  def refuse(request, timeout=None):
+    raise urllib.error.HTTPError(request.full_url, 422, "Unprocessable", {}, io.BytesIO(body))
+
+  monkeypatch.setattr(control, "urlopen", refuse)
+  with pytest.raises(RuntimeError) as caught:
+    control._agent_api_json("POST", "/api/x")
+  assert "truncated at the 65536-byte read" in str(caught.value)
+  assert "non-JSON" not in str(caught.value)
+
+
+def _next_page(footer):
+  tail = footer.rsplit("offset=", 1)[1].rstrip(")]")
+  offset, version = tail.split(", version=")
+  return {"offset": int(offset), "version": version}
+
+
+def _read_all_pages(control, name, arguments):
+  pieces, more = [], {}
+  while True:
+    text = control._call_tool({"name": name, "arguments": {**arguments, **more}})["content"][0]["text"]
+    # The whole result, footer included, fits the smallest provider's limit.
+    assert len(text.encode("utf-8", "surrogatepass")) <= control._CONTEXT_BUDGET.READ_PAGE_BYTES
+    if not text.endswith("]") or "[Result characters" not in text.rsplit("\n", 1)[-1]:
+      return pieces + [text]
+    text, footer = text.rsplit("\n", 1)
+    pieces.append(text)
+    if "end of result" in footer:
+      return pieces
+    more = _next_page(footer)
+
+
+def test_pages_of_a_plan_that_changed_in_between_are_refused(monkeypatch):
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  tasks = [{"id": f"t{index:04d}", "status": "pending", "title": "x" * 200} for index in range(800)]
+  payload = {"goal": {"status": "open", "revision": 3, "objective": "Ship"},
+             "plan": {"tasks": tasks, "summary": {"total": 800}}}
+  monkeypatch.setattr(control, "_agent_api_call", lambda *args, **kwargs: payload)
+  first = control._call_tool({"name": "update_goal", "arguments": {}})["content"][0]["text"]
+  page = _next_page(first.rsplit("\n", 1)[1])
+  payload["goal"]["revision"] = 4
+  tasks[0]["title"] = "changed"
+  refused = control._call_tool({"name": "update_goal", "arguments": page})
+  assert refused["isError"]
+  assert "start again from offset 0" in refused["content"][0]["text"]
+
+
+def test_a_long_plan_report_reads_in_pages_and_reassembles_exactly(monkeypatch):
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  tasks = [{"id": f"t{index:04d}", "status": "pending", "title": f"Task {index} " + "x" * 200}
+           for index in range(800)]
+  payload = {"goal": {"status": "open", "revision": 3, "objective": "Ship"},
+             "plan": {"tasks": tasks, "summary": {"total": 800}}}
+  sent = []
+  monkeypatch.setattr(control, "_agent_api_call",
+                      lambda method, path, body=None: sent.append(body) or payload)
+  full = control._goal_report(payload, full=True)
+  assert len(full) > 2 * control._CONTEXT_BUDGET.READ_PAGE_BYTES
+
+  assert "".join(_read_all_pages(control, "update_goal", {})) == full
+  # Every page is the plain read: no change is ever sent or re-run for a page.
+  assert all(body == {} for body in sent)
+  refused = control._call_tool({"name": "update_goal",
+                                "arguments": {"offset": 5, "next_action": "x"}})
+  assert refused["isError"] and "pass it alone" in refused["content"][0]["text"]
+
+  small = {"goal": {"status": "open", "revision": 1, "objective": "Ship"},
+           "plan": {"tasks": tasks[:3], "summary": {"total": 3}}}
+  monkeypatch.setattr(control, "_agent_api_call", lambda *args, **kwargs: small)
+  assert control._call_tool({"name": "update_goal", "arguments": {}})["content"][0]["text"] == (
+    control._goal_report(small, full=True))
+
+
+def test_read_goal_pages_a_long_task_view_and_a_long_field(monkeypatch):
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  view = {"role": "coordinator", "helpers": [], "goal": {
+    "focus": "parent", "children": [{"id": f"c{index}", "title": "T" * 300} for index in range(400)]}}
+  note = "".join(f"{index:07d}" for index in range(30_000))
+  monkeypatch.setattr(control, "_agent_api_call", lambda method, path: (
+    {"field": "note", "task": "parent", "text": note} if "field=" in path else view))
+
+  joined = "".join(_read_all_pages(control, "read_goal", {"task": "parent"}))
+  assert json.loads(joined) == view
+  # An explicit null is not repeated into the next-page call.
+  first = control._call_tool({"name": "read_goal", "arguments": {"task": "parent", "field": None}})
+  footer = first["content"][0]["text"].rsplit("\n", 1)[1]
+  assert "None" not in footer and "task=parent" in footer
+  assert "".join(_read_all_pages(control, "read_goal", {"task": "parent", "field": "note"})) == note
+
+
+def test_a_change_reply_bounds_what_it_echoes():
+  control = _control_module()
+  running = [f"t{index:04d}" for index in range(3000)]
+  payload = {"goal": {"status": "cannot_complete", "revision": 9, "result": "R" * 100_000},
+             "plan": {"tasks": [], "summary": {"total": 3000, "running": running}}}
+  reply = control._goal_report(payload, full=False)
+  assert len(reply.encode()) < control._CONTEXT_BUDGET.READ_PAGE_BYTES
+  assert "update_goal with no arguments shows it whole" in reply
+  payload["goal"]["status"] = "open"
+  reply = control._goal_report(payload, full=False)
+  assert "and 2950 more (update_goal with no arguments lists them all)" in reply
+  # The paged full report still lists everything.
+  assert all(task in control._goal_report(payload, full=True) for task in running[-3:])
+
+
+def test_read_pages_are_sized_in_bytes_so_cjk_text_fits_one_result(monkeypatch):
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  note = "目標達成のための詳細な記録。" * 6_000  # 3 bytes per character
+  monkeypatch.setattr(control, "_agent_api_call", lambda method, path: (
+    {"field": "note", "task": "a", "text": note}))
+  pages = _read_all_pages(control, "read_goal", {"task": "a", "field": "note"})
+  assert "".join(pages) == note
+  assert len(pages) > 1
+  assert all(len(page.encode()) <= control._CONTEXT_BUDGET.READ_PAGE_BYTES for page in pages)
+
+
+def test_the_pager_carries_a_lone_surrogate_through(monkeypatch):
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  # Pages are sized and fingerprinted as surrogate-passing UTF-8, like the brief.
+  note = "half \ud800 pair"
+  monkeypatch.setattr(control, "_agent_api_call", lambda method, path: (
+    {"field": "note", "task": "a", "text": note * 20_000} if "field=" in path
+    else {"role": "coordinator", "helpers": [], "goal": {"focus": "a", "note": note}}))
+  view = control._call_tool({"name": "read_goal", "arguments": {"task": "a"}})
+  assert not view.get("isError"), view
+  pages = _read_all_pages(control, "read_goal", {"task": "a", "field": "note"})
+  assert "".join(pages) == note * 20_000
+
+
+def test_read_goal_only_adds_the_no_goal_fallback_to_whole_views(monkeypatch):
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setattr(control, "_agent_api_call", lambda method, path: (
+    {"field": "objective", "task": None, "text": "Ship it"} if "field=" in path
+    else {"role": "coordinator", "goal": None, "helpers": []}))
+  assert control._call_read_goal({"field": "objective"}) == "Ship it"
+  # field=null is the whole view, never a missing-text failure.
+  assert control._call_read_goal({"task": "a", "field": None})["goal"] == "This chat has no Goal."
+  assert control._call_read_goal({"task": "a"})["goal"] == "This chat has no Goal."
+
+
+def test_a_refusal_reason_is_shown_whole():
+  control = _control_module()
+  reason = "R" * 5000
+  assert control._refusal_message(json.dumps({"detail": reason})) == reason
+  issues = [{"loc": ["body", f"field{index}"], "msg": "Field required"} for index in range(8)]
+  rendered = control._refusal_message(json.dumps({"detail": issues}))
+  assert rendered.count("Field required") == 8
+  assert "field7: Field required" in rendered
 
 
 def test_a_settled_goal_does_not_offer_its_old_next_action(monkeypatch):
@@ -1417,20 +1668,51 @@ def test_a_settled_goal_does_not_offer_its_old_next_action(monkeypatch):
     assert ("Next action: Run the probe" in control._call_update_goal({})) is shown
 
 
-def test_restart_guidance_registers_each_chat_without_duplicating_the_executor():
+def test_owner_input_description_holds_mechanics_and_leaves_policy_to_core():
+  """The description says what each op does, returns and enforces; when to
+  ask and how to treat an open request is core.md's policy, said once."""
   control = _control_module()
-  description = control._TOOL_DEFINITIONS[control.REQUEST_RESTART_TOOL]["description"]
-  assert "Create this chat's own card even when another chat has one" in description
-  assert "One later ready restart resumes every still-registered chat" in description
-  assert "one restart per worker" in description
+  definition = control._TOOL_DEFINITIONS[control.OWNER_INPUT_TOOL]
+  tool = " ".join(definition["description"].split())
+  assert len(tool.split()) <= 160
+  assert "adding an open key revises it, so a retry never duplicates" in tool
+  assert "A refused call records nothing" in tool
+  assert "Only the owner settles approval, restart and secret requests" in tool
+  assert "withdrawing it releases the claim" in tool
+  for policy in ("never ask again", "writes instead", "do not act on", "next_action"):
+    assert policy not in tool, policy
+  properties = definition["inputSchema"]["properties"]
+  # Edits return what happened and the open list, nothing more.
+  assert "created, revised, unchanged, resolved or withdrawn" in properties["op"]["description"]
+  assert "and the open list" in properties["op"]["description"]
+  # The request is named by key only; id stays in results for sealed submits.
+  assert "id" not in properties and "header" not in properties
+  assert properties["options"]["items"]["required"] == ["label"]
+  assert "platform-maintenance" in properties["kind"]["description"]
+  assert "secure-input" in properties["kind"]["description"]
+  assert "none can be completed" in properties["blocks"]["properties"]["tasks"]["description"]
+  assert "a note, not enforced" in properties["blocks"]["properties"]["work"]["description"]
+
+
+def test_restart_guidance_registers_each_chat_without_duplicating_the_executor():
+  """Peer coordination around a restart is policy, kept in the skill; the
+  tool points there and says only that the platform runs the restart."""
+  control = _control_module()
+  kind = control._TOOL_DEFINITIONS[control.OWNER_INPUT_TOOL]["inputSchema"]["properties"]["kind"]
+  assert "never restart yourself" in kind["description"]
   root = Path(__file__).resolve().parents[2]
-  core = (root / "skill/core.md").read_text()
+  core = " ".join((root / "skill/core.md").read_text().split())
   maintenance = (root / "backend/scripts/seed-skills/platform-maintenance.md").read_text()
-  assert "Each chat whose work needs a restart publishes its own Restart card" in core
-  assert "not a second restart executor" in core
-  assert "Do not replace your\n  card with a peer handoff" in core
-  assert "Every chat that still owes activation and verification calls" in maintenance
-  assert "even if another chat already has a Restart card" in maintenance
+  flat = " ".join(maintenance.split())
+  assert "Each chat whose work needs a restart records its own request." in core
+  assert "Every chat that still owes activation and verification records its own" in maintenance
+  assert "restart request, even if another chat already shows one." in maintenance
+  assert "never a peer handoff instead" in flat
+  assert "a later ready boot resumes every still-registered chat" in flat
+  assert "admits one restart per worker" in flat
+  # A restart is shown beside every open request and never holds the chat.
+  assert "request beside every other open one" in maintenance
+  assert "own Restart card" not in maintenance and "holds the chat until" not in maintenance
   assert "not duplicate restart\n   executors" in maintenance
 
 
@@ -1549,3 +1831,248 @@ def test_helper_checklist_edits_use_the_calling_turn_identity_on_a_shared_host(
   assert not result.get('isError'), result
   assert sent == [('http://api.test/api/chats/turn-chat/goal/tasks', 'Bearer turn-token')]
   assert os.environ['CHAT_ID'] == 'host-chat'
+
+
+
+def test_read_agent_message_returns_a_note_plain_and_pages_a_long_one(monkeypatch):
+  """The backend serves one byte page at a time; the tool names the next one."""
+  import re
+  from urllib.parse import parse_qs, urlparse
+
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  note = "".join(f"{index:07d}\n" for index in range(5_000))
+  paths = []
+
+  def backend(method, path):
+    paths.append((method, path))
+    offset = int(parse_qs(urlparse(path).query).get("offset", ["0"])[0])
+    end = min(offset + 10_000, len(note))
+    return {"id": "note/1", "kind": "finding", "body": note[offset:end], "offset": offset,
+            "total_bytes": len(note), "next_offset": end if end < len(note) else None}
+
+  monkeypatch.setattr(control, "_agent_api_call", backend)
+  pieces, arguments = [], {"message_id": "note/1"}
+  while True:
+    text = control._call_tool({"name": "read_agent_message", "arguments": arguments})["content"][0]["text"]
+    body, footer = text.rsplit("\n", 1)
+    pieces.append(body)
+    found = re.search(r"next page: read_agent_message\(message_id=note/1, offset=(\d+)\)", footer)
+    if not found:
+      assert "end of note" in footer
+      break
+    arguments = {"message_id": "note/1", "offset": int(found.group(1))}
+  assert "".join(pieces) == note
+  assert paths[0] == ("GET", "/api/agent-coordination/messages/note%2F1")
+  assert paths[1] == ("GET", "/api/agent-coordination/messages/note%2F1?offset=10000")
+
+  monkeypatch.setattr(control, "_agent_api_call", lambda *_args: {
+    "id": "n", "body": "Short", "offset": 0, "total_bytes": 5, "next_offset": None})
+  assert control._call_tool({"name": "read_agent_message",
+                             "arguments": {"message_id": "n"}})["content"][0]["text"] == "Short"
+  refused = control._call_tool({"name": "read_agent_message", "arguments": {"id": "n"}})
+  assert refused["isError"] and "needs message_id" in refused["content"][0]["text"]
+  assert platform_tools.READ_MESSAGE_TOOL_NAME in platform_tools.PEER_TOOL_NAMES
+
+
+def test_a_send_keeps_one_send_id_and_bounds_what_it_returns(monkeypatch):
+  control = _control_module()
+  sent = []
+  recipients = [f"peer-{index:03d}" for index in range(120)]
+
+  def backend(method, path, body=None):
+    sent.append(body)
+    return {"messages": [], "recipient_count": 120, "recipient_names": recipients,
+            "interrupt_requested": recipients[:100], "queued": [], "unreachable": recipients[100:],
+            "unreachable_reasons": {chat_id: "the chat is deleted" for chat_id in recipients[100:]}}
+
+  monkeypatch.setattr(control, "_agent_api_call", backend)
+  result = control._call_send_agent_message({"recipients": recipients, "body": "Note"})
+  shown = control._CONTEXT_BUDGET.REPLY_IDS
+  assert result["recipient_names"] == recipients[:shown] and result["recipient_names_more"] == 70
+  assert len(result["interrupt_requested"]) == shown and result["interrupt_requested_more"] == 50
+  assert result["unreachable"] == recipients[100:] and "unreachable_more" not in result
+  assert set(result["unreachable_reasons"]) == set(recipients[100:])
+  assert sent[0]["send_id"]
+
+  def times_out(method, path, body=None):
+    sent.append(body)
+    raise control.TransportFailure("coordination request failed: request timed out")
+
+  monkeypatch.setattr(control, "_agent_api_call", times_out)
+  with pytest.raises(RuntimeError) as timed_out:
+    control._call_send_agent_message({"recipients": ["peer"], "body": "Note"})
+  send_id = sent[-1]["send_id"]
+  assert f"send_id={send_id}" in str(timed_out.value)
+  assert "may already be stored" in str(timed_out.value)
+  with pytest.raises(RuntimeError):
+    control._call_send_agent_message({"recipients": ["peer"], "body": "Note", "send_id": send_id})
+  assert sent[-1]["send_id"] == send_id
+
+  def resets(method, path, body=None):
+    sent.append(body)
+    raise control.TransportFailure("coordination request failed: Connection reset by peer")
+
+  monkeypatch.setattr(control, "_agent_api_call", resets)
+  with pytest.raises(RuntimeError) as reset:
+    control._call_send_agent_message({"recipients": ["peer"], "body": "Note"})
+  assert f"send_id={sent[-1]['send_id']}" in str(reset.value)
+
+  # A body cut short after the server answered is a transport failure too.
+  import http.client
+
+  class CutShort:
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *_args):
+      return False
+
+    def read(self):
+      raise http.client.IncompleteRead(b"{", 10)
+
+  monkeypatch.setattr(control, "urlopen", lambda *_args, **_kwargs: CutShort())
+  monkeypatch.setenv("API_BASE_URL", "http://backend.invalid")
+  monkeypatch.setenv("AGENT_TOKEN", "token")
+  with pytest.raises(control.TransportFailure):
+    control._agent_api_json("POST", "/api/agent-coordination/messages", {})
+
+  def refuses(method, path, body=None):
+    raise RuntimeError("Refused (422): body must not be blank")
+
+  monkeypatch.setattr(control, "_agent_api_call", refuses)
+  with pytest.raises(RuntimeError) as refused:
+    control._call_send_agent_message({"recipients": ["peer"], "body": "Note"})
+  assert "send_id=" not in str(refused.value)
+
+
+def test_a_lost_key_request_answer_says_how_to_recover_the_saved_card(monkeypatch):
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+
+  def times_out(method, path, payload=None, *, timeout=10):
+    raise control.TransportFailure("coordination request failed: request timed out")
+
+  monkeypatch.setattr(control, "_agent_api_json", times_out)
+  with pytest.raises(RuntimeError) as lost:
+    control._call_request_key({"key": "WEATHER_KEY", "reason": "Fetch the forecast"})
+  message = str(lost.value)
+  assert "request timed out" in message
+  assert "No key was granted" in message
+  assert "retry this exact request to recover its receipt" in message
+
+  def refuses(method, path, payload=None, *, timeout=10):
+    raise RuntimeError("Refused (422): reason must not be blank")
+
+  monkeypatch.setattr(control, "_agent_api_json", refuses)
+  with pytest.raises(RuntimeError) as refused:
+    control._call_request_key({"key": "WEATHER_KEY", "reason": " "})
+  assert "retry" not in str(refused.value)
+
+
+def test_peer_and_claim_tools_carry_no_size_or_count_caps(monkeypatch):
+  control = _control_module()
+  send = control._TOOL_DEFINITIONS["send_agent_message"]["inputSchema"]["properties"]
+  claim = control._TOOL_DEFINITIONS["claim_agent_work"]["inputSchema"]["properties"]
+  finish = control._TOOL_DEFINITIONS["finish_agent_work"]["inputSchema"]["properties"]
+  assert "maxLength" not in send["body"] and "maxItems" not in send["recipients"]
+  assert "maxLength" not in claim["summary"] and "maxLength" not in finish["outcome"]
+  assert claim["takeover_reason"] == {"type": "string", "minLength": 10}
+  sent = []
+  monkeypatch.setattr(control, "_agent_api_call",
+                      lambda method, path, body=None: sent.append(body) or {"messages": []})
+  recipients = [f"peer-{index}" for index in range(100)]
+  control._call_send_agent_message({"recipients": recipients, "body": "x" * 50_000})
+  assert sent[0]["recipients"] == recipients and len(sent[0]["body"]) == 50_000
+
+
+def test_read_work_claim_pages_one_claim_text(monkeypatch):
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  outcome = "".join(f"{index:07d}\n" for index in range(20_000))
+  paths = []
+  monkeypatch.setattr(control, "_agent_api_call", lambda method, path: (
+    paths.append(path) or {"text": outcome}))
+  arguments = {"work_key": "pr:1#merge", "field": "outcome"}
+  assert "".join(_read_all_pages(control, "read_work_claim", arguments)) == outcome
+  assert set(paths) == {"/api/agent-coordination/work-claims/text?work_key=pr%3A1%23merge&field=outcome"}
+  refused = control._call_tool({"name": "read_work_claim", "arguments": {"work_key": "pr:1"}})
+  assert refused["isError"] and "needs work_key and field" in refused["content"][0]["text"]
+  digested = {**arguments, "digest": "abc123def456"}
+  paths.clear()
+  control._call_tool({"name": "read_work_claim", "arguments": digested})
+  assert paths[0].endswith("&field=outcome&digest=abc123def456")
+  for bad in ({**arguments, "field": 3}, {**arguments, "digest": ""}):
+    refused = control._call_tool({"name": "read_work_claim", "arguments": bad})
+    assert refused["isError"] and "non-empty strings" in refused["content"][0]["text"]
+  assert platform_tools.READ_CLAIM_TOOL_NAME in platform_tools.WORK_OWNERSHIP_TOOL_NAMES
+
+
+def test_helper_uses_service_retirement_mapping_only_for_its_provider(monkeypatch):
+  control = _control_module()
+  monkeypatch.setenv('MOBIUS_AGENT_PROVIDER', 'mobius')
+  monkeypatch.setenv('MOBIUS_AGENT_MODEL', 'retired')
+  monkeypatch.setenv('MOBIUS_AGENT_EFFORT', 'low')
+  monkeypatch.setattr(control, '_agent_api_call', lambda *args: {
+    'connections': {'mobius': {'configured': True}},
+    'models': {'mobius': [{'id': 'active', 'name': 'Active'}]},
+    'replacements': {'mobius': {'retired': 'active'}},
+  })
+  assert control._helper_selection({}) == ('mobius', 'active', 'low')
+
+
+def test_work_report_tool_keeps_reader_summary_separate_from_uncapped_evidence(monkeypatch):
+  control = _control_module()
+  definition = control._TOOL_DEFINITIONS["finish_agent_work"]
+  properties = definition["inputSchema"]["properties"]
+  assert "maxLength" not in properties["outcome"]
+  report_schema = properties["work_report"]
+  assert report_schema["required"] == ["purpose", "result"]
+  assert set(report_schema["properties"]) == {"purpose", "result", "next_step"}
+  assert "does not imply installed" in definition["description"]
+  calls = []
+  monkeypatch.setattr(control, "_agent_api_call",
+    lambda method, path, body: calls.append((method, path, body)) or {"state": "completed"})
+  payload = {"work_key": "test:report", "outcome": "Technical evidence" * 1000,
+             "work_report": {"purpose": "Compare options", "result": "Three options compared."}}
+  control._call_finish_agent_work(payload)
+  assert calls == [("POST", "/api/agent-coordination/work-claims/finish", payload)]
+
+
+def test_goal_completion_exposes_the_same_exact_work_report_contract(monkeypatch):
+  control = _control_module()
+  properties = control._TOOL_DEFINITIONS['update_goal']['inputSchema']['properties']
+  report_schema = properties['claim_reports']['additionalProperties']
+  assert report_schema == control._TOOL_DEFINITIONS['finish_agent_work']['inputSchema']['properties']['work_report']
+  calls = []
+  monkeypatch.setattr(control, '_update_goal', lambda arguments: calls.append(arguments) or 'Saved')
+  payload = {'complete': True, 'finished_claims': ['test:report'],
+             'claim_reports': {'test:report': {'purpose': 'Compare routes', 'result': 'Compared.'}}}
+  control._call_update_goal(payload)
+  assert calls == [payload]
+  from app.routes.goal_plans import GoalUpdateRequest
+  assert GoalUpdateRequest.model_validate(payload).claim_reports['test:report'].result == 'Compared.'
+  with pytest.raises(ValueError):
+    GoalUpdateRequest.model_validate({**payload, 'finished_claims': []})
+
+
+@pytest.mark.parametrize("name, kind", [
+  ("request_question", "question"), ("request_approval", "approval"),
+  ("request_restart", "restart"), ("request_secret", "secret"),
+])
+def test_a_retired_card_tool_call_names_its_replacement_and_saves_nothing(monkeypatch, name, kind):
+  """A session whose instructions predate the change is told what to do instead."""
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "chat-1")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  calls = []
+  monkeypatch.setattr(control, "_agent_api_json", lambda *args, **kwargs: calls.append(args))
+
+  result = control._call_tool_as_caller(name, {})
+
+  assert result["isError"] is True
+  text = result["content"][0]["text"]
+  assert "owner_input" in text and f"kind {kind}" in text and "nothing was saved" in text
+  assert calls == []

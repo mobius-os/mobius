@@ -3,17 +3,18 @@ import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement as h } from 'react'
 import { renderToStaticMarkup as render } from 'react-dom/server'
-import { createServer } from 'vite'
+import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 const previousWindow = globalThis.window
 globalThis.window = { location: { href: 'http://localhost/' } }
 after(() => { globalThis.window = previousWindow })
-const vite = await createServer({ appType: 'custom', logLevel: 'error', server: { middlewareMode: true, hmr: false, ws: false }, ssr: { noExternal: ['@openai/apps-sdk-ui'] } })
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const load = async name => (await vite.ssrLoadModule('/src/components/ChatView/' + name + '.jsx')).default
 const Goal = await load('GoalHistoryCard')
 const Wait = await load('WaitHistoryCard')
 const Resume = await load('ContinuationCard')
 const ErrorCard = await load('ErrorCard')
+const PauseRecord = await load('PauseRecordCard')
 const icon = html => html.match(/<span class="chat__lifecycle-icon"[\s\S]*?<\/span>/)?.[0]
 
 test('Goal and Wait keep different identity icons even when both complete', () => {
@@ -81,6 +82,29 @@ test('network messages expose routing, broadcast audience and full safe text', a
  assert.match(html, /&lt;script&gt;/)
  const sent = render(h(NetworkMessage, { chatId: 'self', message: { sender_chat_id: 'self', recipient_name: 'Builder', body: 'Ready', kind: 'handoff' } }))
  assert.match(sent, /Sent to /); assert.match(sent, /Builder/); assert.doesNotMatch(sent, /This chat|<dl/)
+ assert.doesNotMatch(sent, /Show full note/)
+ const long = render(h(NetworkMessage, { chatId: 'self', message: { id: 'n1', sender_chat_id: 'peer', body: 'Head of a long note', truncated: true, kind: 'note' } }))
+ assert.match(long, /Head of a long note/)
+ assert.match(long, /<button[^>]*>Show full note<\/button>/)
+ const unreadable = render(h(NetworkMessage, { chatId: 'self', message: { sender_chat_id: 'peer', body: 'Head', truncated: true, kind: 'note' } }))
+ assert.match(unreadable, /class="peer-note-excerpt"[^>]*>Excerpt — full note not shown/)
+})
+
+test('a full note beyond the display limit is plain text revealed a page at a time', async () => {
+ const { FullNoteText } = await vite.ssrLoadModule('/src/components/ChatView/PeerNoteBody.jsx')
+ const text = '# not a heading\n' + 'x'.repeat(50_000)
+ const html = render(h(FullNoteText, { text }))
+ assert.match(html, /class="peer-note-full"># not a heading/)
+ assert.doesNotMatch(html, /<h1/)
+ assert.equal((html.match(/x/g) || []).length < 20_100, true)
+ assert.match(html, /Show more \(30,016 characters left\)/)
+})
+
+test('the transcript card reads a note by its mailbox id', async () => {
+ const { peerNoteMessageId } = await vite.ssrLoadModule('/src/components/ChatView/peerTimeline.js')
+ assert.equal(peerNoteMessageId({ id: 'peer:abc', message_id: 'abc' }), 'abc')
+ assert.equal(peerNoteMessageId({ id: 'abc' }), 'abc')
+ assert.equal(peerNoteMessageId(undefined), undefined)
 })
 
 test('expanded Goal tasks have no dependency on the agent network query', async () => {
@@ -96,4 +120,129 @@ test('provider-limit continuation reports a retry without promising availability
  assert.match(html, /Resumed automatically/)
  assert.match(html, /Retry check due — trying the provider again/)
  assert.doesNotMatch(html, /[Uu]sage available|[Ll]imit (has )?reset|[Qq]uota restored/)
+})
+
+test('foreign decision has one exact Open decision link and no answer control', async () => {
+ const Details = await load('GoalPlanDetails')
+ const dependency = { id: 'decision', target_kind: 'owner_card', condition: 'Release choice', source_chat_id: 'source', source_question_id: 'card-1', source_chat_title: 'Repair', automatic: true }
+ const html = render(h(Details, { dependencies: [dependency] }))
+ assert.match(html, /Release choice/); assert.match(html, /Open decision/)
+ assert.match(html, /href="\/shell\/\?chat=source&amp;focus=question&amp;question=card-1"/)
+ assert.match(html, />Open decision · Repair<\/a>/)
+ assert.doesNotMatch(html, /<input|<button|deadline|next check|Waiting for you/)
+ const deleted = render(h(Details, { dependencies: [{ ...dependency, source_deleted: true }] }))
+ assert.doesNotMatch(deleted, /<a /)
+ assert.match(deleted, /The chat was deleted/)
+})
+
+test('decision history preserves quiet close and never invents an answer start', async () => {
+ const Details = await load('GoalPlanDetails')
+ const dependency = { id: 'decision', target_kind: 'owner_card', condition: 'Release choice', source_chat_title: 'Repair', disposition: 'retired_by_goal_outcome', received_run_id: null, outcome: { kind: 'closed_without_reply', answers: { release: 'Not now' } } }
+ const html = render(h(Details, { dependencyHistory: [dependency] }))
+ assert.match(html, /You chose Not now/)
+ assert.doesNotMatch(html, /Continues automatically|Started|Waiting ·|resumed/)
+})
+
+// Manual and automatic recovery each leave one durable product notice.
+test('manual continuation records interrupted work without another pause card', () => {
+ const html = render(h(Resume, { msg: { continuation_reason: 'manual' } }))
+ assert.match(html, /Resumed manually/)
+ assert.match(html, /Interrupted work continued/)
+ assert.doesNotMatch(html, /Paused · Continued|automatically|>Resume</)
+})
+
+test('a settled pause names its cause and offers no recovery action', () => {
+ const record = source => render(h(PauseRecord, { block: { type: 'pause_record', source } }))
+ const update = record({ type: 'error', resumable: true, pause: { kind: 'restart' } })
+ const storage = record({ type: 'error', resumable: true, pause: { kind: 'storage' } })
+ const legacyLimit = record({ type: 'error', resumable: true, pause: { kind: 'limit' } })
+ const crash = record({ type: 'error', resumable: true, message: 'Interrupted.' })
+ assert.match(update, /Paused for a platform update/)
+ assert.match(storage, /Paused while storage was low/)
+ assert.match(legacyLimit, /Paused at a usage limit/, 'legacy notes keep the live card classification')
+ assert.match(crash, /Work interrupted/)
+ for (const html of [update, storage, legacyLimit, crash]) {
+  assert.doesNotMatch(html, /<button|role="alert"|automatically/)
+ }
+})
+
+test('every resource wait kind names its cause in pause and resume history', async () => {
+ const { RESOURCE_PAUSE_KINDS, RESOURCE_PAUSE_LABELS } = await vite.ssrLoadModule('/src/components/ChatView/waitingPresentation.js')
+ assert.ok(RESOURCE_PAUSE_KINDS.has('processes'))
+ for (const kind of RESOURCE_PAUSE_KINDS) {
+  const paused = render(h(PauseRecord, { block: { type: 'pause_record', source: { type: 'error', resumable: true, pause: { kind } } } }))
+  const resumed = render(h(Resume, { msg: { continuation_reason: kind } }))
+  assert.ok(paused.includes(RESOURCE_PAUSE_LABELS[kind].paused), kind)
+  assert.ok(resumed.includes(RESOURCE_PAUSE_LABELS[kind].resumed), kind)
+  assert.doesNotMatch(paused, />Paused</, `${kind} history must not fall back to a generic pause`)
+  assert.doesNotMatch(resumed, /Interrupted work recovered/, `${kind} resume must not fall back to a generic recovery`)
+ }
+})
+
+test('a resume marker shows when the work continued', () => {
+ const today = new Date(); today.setHours(9, 5, 0, 0)
+ const earlier = new Date(2026, 0, 3, 14, 30)
+ const html = render(h(Resume, { msg: { continuation_reason: 'restart', ts: today.getTime() } }))
+ assert.match(html, /Resumed automatically · <time dateTime="[^"]+"[^>]*>09:05<\/time>/)
+ const older = render(h(Resume, { msg: { continuation_reason: 'restart', ts: earlier.getTime() } }))
+ assert.match(older, /3rd Jan 2026, 14:30<\/time>/, 'an earlier day keeps its date')
+ assert.doesNotMatch(render(h(Resume, { msg: { continuation_reason: 'restart' } })), /<time/)
+})
+
+test('a Goal dependency whose claim text was shown in part offers its full text', async () => {
+ const GoalPlanDetails = await load('GoalPlanDetails')
+ const dependency = { id: 'dep-1', target_kind: 'claim_acquisition', condition: 'Ship the change', automatic: true, outcome: null }
+ const html = render(h(GoalPlanDetails, { plan: { tasks: [] }, dependencies: [{ ...dependency, truncated: true }] }))
+ assert.match(html, /Ship the change/)
+ assert.match(html, /<button[^>]*>Show full text<\/button>/)
+ const whole = render(h(GoalPlanDetails, { plan: { tasks: [] }, dependencies: [dependency] }))
+ assert.doesNotMatch(whole, /Show full text/)
+})
+
+test('a settled dependency receipt whose claim text was shown in part offers its full text', async () => {
+ const WaitHistoryCard = await load('WaitHistoryCard')
+ const summary = { id: 'dep-2', target_kind: 'claim_acquisition', condition: 'Ship the change', disposition: 'delivered', outcome: { kind: 'completed', outcome: 'Done' } }
+ assert.match(render(h(WaitHistoryCard, { summary: { ...summary, truncated: true } })), /<button[^>]*>Show full text<\/button>/)
+ assert.doesNotMatch(render(h(WaitHistoryCard, { summary })), /Show full text/)
+ const { dependencyFullText } = await vite.ssrLoadModule('/src/components/ChatView/DependencyFullText.jsx')
+ assert.equal(dependencyFullText({ condition: 'Ship', outcome: 'Done' }), 'Shared work:\nShip\n\nOutcome:\nDone')
+ assert.equal(dependencyFullText({ condition: 'Ship', outcome: null }), 'Shared work:\nShip')
+})
+
+test('a full text past the display limit nests validly inside an inline row', async () => {
+ const { FullNoteText } = await vite.ssrLoadModule('/src/components/ChatView/PeerNoteBody.jsx')
+ const html = render(h('span', null, h(FullNoteText, { text: 'y'.repeat(30_000) })))
+ assert.doesNotMatch(html, /<div/)
+ assert.match(html, /<span class="peer-note-full">/)
+})
+
+test('combined recovery notice keeps cause visible and offers dated history', () => {
+ const html = render(h(Resume, { msg: {
+   continuation_reason: 'manual', ts: Date.UTC(2026, 0, 1, 12),
+   recovery_events: [
+     { type: 'pause', source: { resumable: true, pause: { kind: 'restart' } } },
+     { type: 'resume', reason: 'manual', ts: Date.UTC(2026, 0, 1, 12) },
+   ],
+ } }))
+ assert.match(html, /Resumed manually/)
+ assert.match(html, /Paused for a platform update/)
+ assert.match(html, /aria-expanded="false"/)
+ assert.doesNotMatch(html, /Interrupted work continued/)
+ assert.match(html, /datetime=/i)
+})
+
+
+test('deliberate answer continuations are not described as automatic retries', async () => {
+ const { continuationTitle } = await vite.ssrLoadModule('/src/components/ChatView/ContinuationCard.jsx')
+ for (const [reason, label] of [
+   ['question_answer', 'Continued after your answer'],
+   ['helper_answer', 'Continued after parent answer'],
+ ]) {
+   assert.equal(continuationTitle(reason), label, 'history uses the same truthful title as its header')
+   const html = render(h(Resume, { msg: { continuation_reason: reason } }))
+   assert.ok(html.includes(label))
+   assert.doesNotMatch(html, /Resumed automatically/)
+ }
+ assert.equal(continuationTitle('manual'), 'Resumed manually')
+ assert.equal(continuationTitle('restart'), 'Resumed automatically')
 })

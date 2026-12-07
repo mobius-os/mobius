@@ -4,6 +4,8 @@ import assert from 'node:assert/strict'
 import {
   chatCacheEntryState,
   chatDetailCacheValue,
+  acceptReturnToLatestDetail,
+  hasUnloadedNewerMessages,
   chatSnapshotMatchesRuntime,
   shouldRefetchTranscriptForRuntime,
   mergeRecentMessagesIntoLoadedWindow,
@@ -12,6 +14,55 @@ import {
   optimisticHandoffWindow,
   hasPendingQuestionMessage,
 } from '../../../lib/chatDetailCache.js'
+import { ownerEnvelope } from '../../../lib/ownerProjectionEnvelope.js'
+
+test('return-to-latest accepts transcript pages without regressing the remount owner block', async () => {
+  const key = ['chat', 'asks']
+  let cached = chatDetailCacheValue({ messages: [{ id: 'old' }], offset: 0, total: 2,
+    owner_requests: [{ id: 'r', prompt: 'Current?' }], owner_block_run_id: 'current-anchor',
+    owner_requests_version: 9, pending_question_id: null })
+  const queryClient = {
+    setQueryData(_key, update) { cached = update(cached); return cached },
+    getQueryData() { return cached },
+  }
+  const remount = () => ownerEnvelope(chatDetailCacheValue(queryClient.getQueryData(key)))
+  const response = (version, anchor, prompt) => chatDetailCacheValue({
+    messages: [{ id: `page-${version}` }], offset: 1, total: 2,
+    owner_requests: [{ id: 'r', prompt }], owner_block_run_id: anchor,
+    owner_requests_version: version, pending_question_id: null,
+  })
+
+  let resolveDelayed
+  const delayed = new Promise(resolve => { resolveDelayed = resolve })
+  const acceptedDelayed = delayed.then(latest => acceptReturnToLatestDetail(queryClient, key, latest))
+  resolveDelayed(response(3, 'stale-anchor', 'Old?'))
+  assert.equal(ownerEnvelope(await acceptedDelayed).block_run_id, 'current-anchor')
+  assert.equal(remount().block_run_id, 'current-anchor')
+  assert.equal(remount().version, 9)
+  assert.equal(cached.messages[0].id, 'page-3', 'the returned transcript page still loads')
+
+  const equal = acceptReturnToLatestDetail(queryClient, key, response(9, 'wrong-anchor', 'Contradictory?'))
+  assert.equal(ownerEnvelope(equal).block_run_id, 'current-anchor')
+  assert.equal(remount().requests[0].prompt, 'Current?')
+
+  const newer = acceptReturnToLatestDetail(queryClient, key, response(10, 'new-anchor', 'New?'))
+  assert.equal(ownerEnvelope(newer).block_run_id, 'new-anchor')
+  assert.equal(remount().version, 10)
+  assert.equal(remount().requests[0].prompt, 'New?')
+})
+
+test('bounded historical question window is not the latest tail', () => {
+  const historical = chatDetailCacheValue({
+    offset: 9, total: 500, messages: [{ id: 'before' }, { id: 'question' }],
+  })
+  assert.equal(hasUnloadedNewerMessages(historical), true)
+  assert.equal(historical.restorationWindowComplete, false)
+  const latest = chatDetailCacheValue({
+    offset: 499, total: 500, messages: [{ id: 'latest' }],
+  })
+  assert.equal(hasUnloadedNewerMessages(latest), false)
+  assert.equal(latest.restorationWindowComplete, true)
+})
 
 test('cache first paint requires the saved reading coordinate when one exists', () => {
   assert.equal(chatCacheEntryState(null), 'missing')
@@ -117,6 +168,9 @@ test('prefetched chat detail matches the synchronous ChatView cache contract', (
     has_assistant_turns: true,
     auto_resume_on_limit: true,
     project: { id: 'p1', name: 'Site', root_path: 'projects/p1' },
+    branch_origin: { chat_id: 'source', title: 'Trip plan', through_count: 2, available: true },
+    helper_delegation_id: 'helper-a',
+    helper_parent_chat_id: 'parent-a',
   }
 
   const cached = chatDetailCacheValue(source)
@@ -142,6 +196,9 @@ test('prefetched chat detail matches the synchronous ChatView cache contract', (
     has_assistant_turns: true,
     auto_resume_on_limit: true,
     project: { id: 'p1', name: 'Site', root_path: 'projects/p1' },
+    branch_origin: { chat_id: 'source', title: 'Trip plan', through_count: 2, available: true },
+    helper_delegation_id: 'helper-a',
+    helper_parent_chat_id: 'parent-a',
   })
 })
 
@@ -274,6 +331,24 @@ test('an idle foreground runtime refetches only when it disproves the cache', ()
   }), false, 'a live run reconciles through its stream instead')
 })
 
+test('a lifecycle card that changed without a transcript write disproves the cache', () => {
+  const detail = {
+    updated_at: '2026-07-30T12:00:00Z', messages: [], total: 0, offset: 0,
+    lifecycle_projection_key: 'before-cancel',
+  }
+  const cached = chatDetailCacheValue(detail)
+  const runtime = { ...detail, running: false }
+  assert.equal(shouldRefetchTranscriptForRuntime(cached, runtime), false)
+  const cancelled = { ...runtime, lifecycle_projection_key: 'after-cancel' }
+  assert.equal(shouldRefetchTranscriptForRuntime(cached, cancelled), true,
+    'a cancelled Wait adds its card with the same updated_at')
+  assert.equal(shouldRefetchTranscriptForRuntime(
+    chatDetailCacheValue({ ...detail, lifecycle_projection_key: 'after-cancel' }), cancelled,
+  ), false)
+  assert.equal(shouldRefetchTranscriptForRuntime({ ...cached, lifecycleProjectionKey: null }, runtime), true,
+    'a cache saved before the key existed is read once to seed it')
+})
+
 test('pending question lookup requires the exact unanswered owner row', () => {
   const messages = [
     { role: 'user', content: 'choose' },
@@ -313,9 +388,33 @@ test('a tail refresh retains every verified older row needed by a saved address'
 })
 
 
-test('continuation wait is retained on reopen and cleared by a resumed snapshot', () => {
-  const cached = chatDetailCacheValue({ messages: [], continuation_wait: 'restart_required' })
-  assert.equal(cached.continuationWait, 'restart_required')
-  assert.equal(chatDetailCacheValue({ messages: [], continuation_wait: null }).continuationWait, null)
-  assert.equal(chatDetailCacheValue({ messages: [] }).continuationWait, null)
+test('exact decision coordinate matches the saved card after answer, not another pending question', () => {
+  const answered = { role: 'assistant', id: 'old', blocks: [{ type: 'question', question_id: 'choice', answers: { q: 'Not now' } }] }
+  const pending = { role: 'assistant', id: 'new', blocks: [{ type: 'question', question_id: 'new-choice' }] }
+  assert.equal(messageMatchesKey(answered, 1, 'question:choice'), true)
+  assert.equal(messageMatchesKey(pending, 2, 'question:choice'), false)
+  assert.equal(chatCacheEntryState({ restorationWindowComplete: true, messages: [answered], offset: 1 }, 'question:choice'), 'paintable')
+  assert.equal(chatCacheEntryState({ restorationWindowComplete: true, messages: [pending], offset: 2 }, 'question:choice'), 'missing')
+})
+
+test('helper retry identity survives detail caching and does not leak into an ordinary chat', () => {
+  const helper = chatDetailCacheValue({
+    messages: [], helper_delegation_id: 'delegation-a', helper_parent_chat_id: 'parent-a',
+  })
+  assert.equal(helper.chatInfo.helper_delegation_id, 'delegation-a')
+  assert.equal(helper.chatInfo.helper_parent_chat_id, 'parent-a')
+  const ordinary = chatDetailCacheValue({ messages: [] })
+  assert.equal(ordinary.chatInfo.helper_delegation_id, null)
+  assert.equal(ordinary.chatInfo.helper_parent_chat_id, null)
+})
+
+test('canonical cache round-trips the complete shown owner envelope', () => {
+  const data = { messages: [], offset: 0, total: 0,
+    owner_requests: [{ id: 'r' }], pending_question_id: 'card',
+    owner_block_run_id: 'rt-ask', owner_requests_version: 7 }
+  const cached = chatDetailCacheValue(data)
+  assert.deepEqual(cached.owner_requests, data.owner_requests)
+  assert.equal(cached.owner_requests_hidden, true)
+  assert.equal(cached.owner_block_run_id, 'rt-ask')
+  assert.equal(cached.owner_requests_version, 7)
 })

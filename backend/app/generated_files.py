@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import stat
 import uuid
+from collections.abc import Mapping
 from urllib.parse import quote
 
 log = logging.getLogger(__name__)
@@ -53,11 +54,16 @@ MAX_RECORDED_ROWS_PER_CHAT = 500
 # deleting bytes that a late durable row may reference.
 PUBLICATION_UNCERTAIN = object()
 
-def _chat_root(data_dir: str, chat_id: str) -> Path:
+def chat_folder(data_dir: str, chat_id: str) -> Path:
+  """The chat's own durable folder, purged with the chat."""
   segment = quote(str(chat_id), safe="-_")
   if not segment or segment in {".", ".."}:
-    raise ValueError("invalid chat id for deliverable directory")
-  return Path(data_dir) / "chats" / segment / "deliverables"
+    raise ValueError("invalid chat id for a chat folder")
+  return Path(data_dir) / "chats" / segment
+
+
+def _chat_root(data_dir: str, chat_id: str) -> Path:
+  return chat_folder(data_dir, chat_id) / "deliverables"
 
 
 def _open_directory(directory: Path, *, create: bool) -> int:
@@ -361,17 +367,77 @@ def _open_deliverable_file(
     os.close(directory_fd)
 
 
-async def publish_inbox_files(sink, *, data_dir: str, chat_id: str) -> None:
-  """Freeze, persist, and consume the next batch of completed deliverables."""
+def discard_inbox_file(data_dir: str, chat_id: str, name: str) -> bool:
+  """Remove one staged inbox file; return whether it was still there.
+
+  For a capture its producer has proven can never be published, so the turn's
+  final publication cannot leave it queued behind a full chat.
+  """
+  if Path(name).name != name or name in {".", ".."}:
+    return False
+  try:
+    inbox_fd = _open_directory(_chat_root(data_dir, chat_id) / "inbox", create=False)
+  except OSError:
+    return False
+  try:
+    os.unlink(name, dir_fd=inbox_fd)
+    return True
+  except FileNotFoundError:
+    return False
+  finally:
+    os.close(inbox_fd)
+
+
+def add_inbox_file(data_dir: str, chat_id: str, name: str, content: bytes) -> None:
+  """Offer runtime-produced bytes as a finished deliverable.
+
+  The inbox is published without format checks, so a partial file must never
+  appear there. Write in the private store, then rename it in whole.
+  """
+  root = _chat_root(data_dir, chat_id)
+  inbox_fd = _open_directory(root / "inbox", create=True)
+  stored_fd = None
+  temporary = f".{uuid.uuid4().hex}.tmp"
+  try:
+    stored_fd = _open_directory(root / "files", create=True)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=stored_fd)
+    with os.fdopen(fd, "wb") as stream:
+      stream.write(content)
+    os.rename(temporary, name, src_dir_fd=stored_fd, dst_dir_fd=inbox_fd)
+  finally:
+    if stored_fd is not None:
+      try:
+        os.unlink(temporary, dir_fd=stored_fd)
+      except FileNotFoundError:
+        pass
+      os.close(stored_fd)
+    os.close(inbox_fd)
+
+
+async def publish_inbox_files(
+  sink, *, data_dir: str, chat_id: str, names: list[str] | None = None,
+  known_attributes: Mapping[str, Mapping[str, object]] | None = None,
+) -> set[str]:
+  """Freeze, persist, and consume a batch; return the published inbox names.
+
+  Every inbox file is a finished candidate only once the turn has ended. A
+  mid-turn caller passes ``names`` to publish just the files it wrote whole.
+  ``known_attributes`` carries transcript facts the producer already proved
+  for a staged name (its tool step, its pixel size); the event reducer keeps
+  only the fields it recognizes.
+  """
+  published: set[str] = set()
   capacity = await sink.generated_file_capacity()
   if capacity <= 0:
-    return
-  names = (await asyncio.to_thread(_inbox_names, data_dir, chat_id))[:capacity]
-  for name in names:
+    return published
+  if names is None:
+    names = await asyncio.to_thread(_inbox_names, data_dir, chat_id)
+  for name in names[:capacity]:
     captured = await asyncio.to_thread(_freeze_file, data_dir, chat_id, name)
     if captured is None:
       continue
     event = {
+      **((known_attributes or {}).get(name) or {}),
       "type": "generated_file",
       **{key: value for key, value in captured.items() if not key.startswith("_")},
       "previewable": previewable_mime_type(captured["mime_type"]),
@@ -384,7 +450,10 @@ async def publish_inbox_files(sink, *, data_dir: str, chat_id: str) -> None:
     if outcome is PUBLICATION_UNCERTAIN:
       # Do not enqueue a later file behind an unresolved publication: its
       # snapshot cannot yet include the first file's collision-resolved name.
-      return
+      return published
     await asyncio.to_thread(
       _settle_capture, data_dir, chat_id, captured, accepted=bool(outcome),
     )
+    if outcome:
+      published.add(name)
+  return published

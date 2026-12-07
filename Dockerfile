@@ -51,35 +51,16 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 RUN useradd -m -s /bin/bash mobius
 
 # System deps and global npm packages in a single layer.
-# agent-browser downloads its own Chromium during `install`; we move it
-# to /opt/agent-browser so both root and the mobius user share a single
-# Chromium copy via the symlinks below (~/.agent-browser is where
-# agent-browser looks by default). Chrome for Testing publishes no Linux
-# ARM64 build, so arm64 images install Debian's Chromium instead; the trusted
-# agent-browser config below points agent turns at it.
-# On amd64, Chrome for Testing's chrome-headless-shell for the same version
-# goes beside full Chrome and is the agents' default (config below): full
-# Chrome's ~280 MB binary plus 12-15 processes thrash a 1 GB container until
-# startup and screenshots time out, while the shell captures in seconds. Full
-# Chrome stays for extensions and other full-browser features. The directory
-# deliberately lacks agent-browser's `chrome-` prefix so its own installed-
-# Chrome discovery never selects the shell implicitly.
-# Trust decision: neither Chrome download is integrity-checked. Pinning
-# AGENT_BROWSER_VERSION does not pin Chrome: `agent-browser install` resolves
-# the current Stable from Chrome for Testing's last-known-good feed on every
-# build, and Chrome for Testing publishes no independent checksums. Both
-# browsers therefore trust TLS to storage.googleapis.com, the same as the full
-# Chrome download already did. The `--version | grep` below only confirms that
-# the right archive was unpacked; it is not an integrity check, because a
-# tampered binary could print any version. Pinning a version and sha256 for
-# both browsers, like tectonic below, is tracked in mobius-os/mobius#1849.
+# Chrome for Testing publishes no Linux ARM64 build, so arm64 images install
+# Debian's Chromium here; the trusted agent-browser config below points agent
+# turns at it. amd64 browsers come from the pinned layer that follows.
 # Discard npm's download cache in each layer: installed packages are the
 # runtime artifact; registry tarballs only make the production image larger.
-ARG CODEX_VERSION=0.159.0
-ARG CODEX_SDK_VERSION=0.159.0
+ARG CODEX_VERSION=0.173.0
+ARG CODEX_SDK_VERSION=0.173.0
 ARG AGENT_BROWSER_VERSION=0.38.1
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    age ca-certificates cron curl git jq procps ripgrep sudo tini unzip util-linux xxd \
+    age ca-certificates cron curl git iproute2 jq libseccomp2 poppler-utils procps ripgrep sudo tini unzip util-linux xxd \
     libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
     libdrm2 libxkbcommon0 libatspi2.0-0 libxcomposite1 libxdamage1 \
     libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2t64 \
@@ -89,27 +70,66 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       "@openai/codex@${CODEX_VERSION}" \
       "agent-browser@${AGENT_BROWSER_VERSION}" \
     && if [ "$(dpkg --print-architecture)" = arm64 ]; then \
-         apt-get install -y --no-install-recommends chromium \
-         && mkdir -p /root/.agent-browser; \
-       else \
-         agent-browser install \
-         && set -- /root/.agent-browser/browsers/chrome-* \
-         && [ "$#" -eq 1 ] \
-         && chrome_version="${1##*/chrome-}" \
-         && curl -fsSL -o /tmp/chrome-headless-shell.zip \
-           "https://storage.googleapis.com/chrome-for-testing-public/${chrome_version}/linux64/chrome-headless-shell-linux64.zip" \
-         && unzip -q /tmp/chrome-headless-shell.zip -d /tmp/chrome-headless-shell \
-         && mv /tmp/chrome-headless-shell/chrome-headless-shell-linux64 \
-           /root/.agent-browser/browsers/headless-shell \
-         && rm -rf /tmp/chrome-headless-shell /tmp/chrome-headless-shell.zip \
-         && /root/.agent-browser/browsers/headless-shell/chrome-headless-shell --version \
-           | grep -F "$chrome_version"; \
+         apt-get install -y --no-install-recommends chromium; \
        fi \
-    && mv /root/.agent-browser /opt/agent-browser \
-    && chown -R mobius:mobius /opt/agent-browser \
     && git_version="$(git --version | awk '{print $3}')" \
     && [ "$(printf '%s\n' "2.38" "$git_version" | sort -V | head -n1)" = "2.38" ] \
     && rm -rf /root/.npm /var/lib/apt/lists/*
+
+# amd64 agent browsers: Chrome for Testing, pinned and sha256-verified like
+# tectonic below. Chrome for Testing publishes no checksums of its own, so
+# scripts/update-agent-runtimes.py records each archive's sha256 when it
+# proposes a version bump for review; a mismatch fails the build. Full Chrome
+# unpacks where agent-browser's installed-Chrome discovery looks
+# (browsers/chrome-<version>/chrome). chrome-headless-shell for the same
+# version goes beside it and is the agents' default (config below): full
+# Chrome's ~280 MB binary plus 12-15 processes thrash a 1 GB container until
+# startup and screenshots time out, while the shell captures in seconds. Full
+# Chrome stays for extensions and other full-browser features. The shell's
+# directory deliberately lacks the `chrome-` prefix so agent-browser's own
+# discovery never selects it implicitly. Both live in /opt/agent-browser so
+# root and the mobius user share one copy via the symlinks below. A separate
+# layer after apt/npm, so a Chrome bump does not reinstall system packages.
+ARG CHROME_VERSION=158.0.8127.107
+ARG CHROME_SHA256=6cd5523dce2a8fe69e1578f36602afcee2ddda3d89ca8030abe25d60929353f7
+ARG CHROME_HEADLESS_SHELL_SHA256=a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af
+RUN set -eu; \
+    browsers=/opt/agent-browser/browsers; \
+    mkdir -p "$browsers"; \
+    if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+      base="https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64"; \
+      curl -fsSL "${base}/chrome-linux64.zip" -o /tmp/chrome.zip; \
+      curl -fsSL "${base}/chrome-headless-shell-linux64.zip" -o /tmp/headless-shell.zip; \
+      printf '%s  %s\n' \
+        "$CHROME_SHA256" /tmp/chrome.zip \
+        "$CHROME_HEADLESS_SHELL_SHA256" /tmp/headless-shell.zip \
+        | sha256sum -c -; \
+      unzip -q /tmp/chrome.zip -d /tmp/cft; \
+      unzip -q /tmp/headless-shell.zip -d /tmp/cft; \
+      mv /tmp/cft/chrome-linux64 "${browsers}/chrome-${CHROME_VERSION}"; \
+      mv /tmp/cft/chrome-headless-shell-linux64 "${browsers}/headless-shell"; \
+      rm -rf /tmp/cft /tmp/chrome.zip /tmp/headless-shell.zip; \
+      "${browsers}/chrome-${CHROME_VERSION}/chrome" --version | grep -F "$CHROME_VERSION"; \
+      "${browsers}/headless-shell/chrome-headless-shell" --version | grep -F "$CHROME_VERSION"; \
+    fi; \
+    chown -R mobius:mobius /opt/agent-browser
+
+# Only Liberation fonts are installed, and fontconfig then resolves the generic
+# serif and sans-serif families (and system-ui, which falls back to sans-serif)
+# to Liberation Mono. Pages and app screenshots would render monospace, unlike
+# an owner's device. Pin the generics to the matching proportional faces, and
+# fail the build if they ever stop resolving that way.
+RUN printf '%s\n' \
+      '<?xml version="1.0"?>' \
+      '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">' \
+      '<fontconfig>' \
+      '  <alias binding="same"><family>sans-serif</family><prefer><family>Liberation Sans</family></prefer></alias>' \
+      '  <alias binding="same"><family>serif</family><prefer><family>Liberation Serif</family></prefer></alias>' \
+      '</fontconfig>' > /etc/fonts/conf.d/61-mobius-fonts.conf \
+    && fc-cache -f \
+    && [ "$(fc-match --format '%{family}' sans-serif)" = "Liberation Sans" ] \
+    && [ "$(fc-match --format '%{family}' system-ui)" = "Liberation Sans" ] \
+    && [ "$(fc-match --format '%{family}' serif)" = "Liberation Serif" ]
 
 # Use the pinned library for Python and other dynamically linked consumers,
 # not just the CLI. Keep Debian's package for its dependency metadata.
@@ -261,11 +281,11 @@ RUN cd ./shell-src \
 RUN mkdir -p /tmp/pdfjs-install && cd /tmp/pdfjs-install \
     && npm init -y >/dev/null \
     && npm install --no-audit --no-fund --silent \
-      --engine-strict --strict-allow-scripts pdfjs-dist@6.3.289 \
-    && mkdir -p /app/static/vendor/pdfjs@6.3.289 \
-    && cp node_modules/pdfjs-dist/build/pdf.mjs /app/static/vendor/pdfjs@6.3.289/pdf.mjs \
-    && cp node_modules/pdfjs-dist/build/pdf.worker.mjs /app/static/vendor/pdfjs@6.3.289/pdf.worker.mjs \
-    && ln -s pdfjs@6.3.289 /app/static/vendor/pdfjs \
+      --engine-strict --strict-allow-scripts pdfjs-dist@6.4.299 \
+    && mkdir -p /app/static/vendor/pdfjs@6.4.299 \
+    && cp node_modules/pdfjs-dist/build/pdf.mjs /app/static/vendor/pdfjs@6.4.299/pdf.mjs \
+    && cp node_modules/pdfjs-dist/build/pdf.worker.mjs /app/static/vendor/pdfjs@6.4.299/pdf.worker.mjs \
+    && ln -s pdfjs@6.4.299 /app/static/vendor/pdfjs \
     && cd / && rm -rf /tmp/pdfjs-install /root/.npm
 
 # KaTeX browser assets — the package's JavaScript is bundled when an app imports
@@ -280,13 +300,13 @@ RUN mkdir -p /tmp/pdfjs-install && cd /tmp/pdfjs-install \
 RUN mkdir -p /tmp/katex-install && cd /tmp/katex-install \
     && npm init -y >/dev/null \
     && npm install --no-audit --no-fund --silent \
-      --engine-strict --strict-allow-scripts katex@0.18.9 \
-    && mkdir -p /app/static/vendor/katex@0.18.9/fonts \
-    && cp node_modules/katex/dist/katex.min.js /app/static/vendor/katex@0.18.9/ \
-    && cp node_modules/katex/dist/katex.mjs    /app/static/vendor/katex@0.18.9/ \
-    && cp node_modules/katex/dist/katex.min.css /app/static/vendor/katex@0.18.9/ \
-    && cp node_modules/katex/dist/fonts/*.woff2 /app/static/vendor/katex@0.18.9/fonts/ \
-    && ln -s katex@0.18.9 /app/static/vendor/katex \
+      --engine-strict --strict-allow-scripts katex@0.19.1 \
+    && mkdir -p /app/static/vendor/katex@0.19.1/fonts \
+    && cp node_modules/katex/dist/katex.min.js /app/static/vendor/katex@0.19.1/ \
+    && cp node_modules/katex/dist/katex.mjs    /app/static/vendor/katex@0.19.1/ \
+    && cp node_modules/katex/dist/katex.min.css /app/static/vendor/katex@0.19.1/ \
+    && cp node_modules/katex/dist/fonts/*.woff2 /app/static/vendor/katex@0.19.1/fonts/ \
+    && ln -s katex@0.19.1 /app/static/vendor/katex \
     && cd / && rm -rf /tmp/katex-install /root/.npm
 
 # Frontend static files + app-frame served by FastAPI, plus the full source
@@ -447,6 +467,27 @@ data["image_inputs"] = json.loads(subprocess.run(["python3", "/app/platform-bake
 info.write_text(json.dumps(data, sort_keys=True) + "\n")'; \
     chmod a+r /app/build-info.json
 
+# Every official commit the baked source descends from (`image_lineage`), so a
+# boot can prove the release its checkout records is older than this image
+# without that checkout holding the image's own history. A commits-only fetch
+# of the whole history is a few megabytes. A local-overlay build records its
+# public base; a build with no exact commit records nothing.
+RUN set -eux; \
+    _lineage_sha="$(cat /app/platform-baked/.baked-sha)"; \
+    if [ "${MOBIUS_USE_LOCAL_PLATFORM_SOURCE:-0}" = "1" ]; then \
+      _lineage_sha="$(printf '%s' "${MOBIUS_LOCAL_PLATFORM_BASE_SHA}" | tr 'A-F' 'a-f')"; \
+    fi; \
+    : > /app/platform-lineage; \
+    if printf '%s' "$_lineage_sha" | grep -Eq '^[0-9a-f]{40}$' \
+       && [ "$(python3 -c 'import json; print(json.load(open("/app/build-info.json"))["sha"])')" != unknown ]; then \
+      _lineage_repo="$(mktemp -d)"; \
+      git -C "$_lineage_repo" init -q; \
+      git -C "$_lineage_repo" fetch -q --filter=tree:0 "$MOBIUS_PLATFORM_ORIGIN" "$_lineage_sha"; \
+      git -C "$_lineage_repo" rev-list "$_lineage_sha" > /app/platform-lineage; \
+      rm -rf "$_lineage_repo"; \
+    fi; \
+    chmod a+r /app/platform-lineage
+
 # Initialize the runtime volume paths for the non-root agent user.
 RUN mkdir -p /data/db /data/apps /data/compiled /data/shared \
     && chown -R mobius:mobius /data
@@ -456,6 +497,9 @@ RUN mkdir -p /data/db /data/apps /data/compiled /data/shared \
 COPY backend/app ./app/
 COPY backend/scripts ./scripts/
 COPY backend/runtime ./runtime/
+# The key vault program beside the scripts: /app/scripts/restore-data.py runs
+# as root and loads /app/vault/keyvault.py, never agent-editable /data code.
+COPY backend/vault ./vault/
 COPY skill/ ./skill/
 COPY protected-files.txt ./protected-files.txt
 
@@ -485,5 +529,13 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
 # reaped on every runtime, including hosts that inject no init of their own
 # (Railway). `-s` (subreaper) keeps reaping working whether tini is PID 1 or a
 # child of another init (Compose's docker-init).
-ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
+# The container supervisor reruns the boot in place for an in-app restart, so a
+# restart never depends on the host's restart policy (Railway's default
+# ON_FAILURE never revives a clean stop) and the host never sees it. Host stops
+# and crashes still end the container with their own status; see its docstring.
+# `-e 143` reports a host's SIGTERM stop (a redeploy or `docker stop`) as a
+# clean exit 0: `su` and uvicorn re-raise SIGTERM after shutting down, so
+# without the remap Railway records each one as "Deployment crashed" and emails
+# the owner. Real failures keep their own status, and SIGKILL/OOM still exits 137.
+ENTRYPOINT ["/usr/bin/tini", "-s", "-e", "143", "--", "python3", "-I", "/app/runtime/container_supervisor.py"]
 CMD ["./scripts/entrypoint.sh"]

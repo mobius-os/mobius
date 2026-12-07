@@ -16,6 +16,7 @@ import { test, expect } from '@playwright/test'
 import { installMockProviderUsage } from './_chatTestPrerequisites.mjs'
 import { attachCleanup } from './_chatTracker.mjs'
 import { createChat, sendMessage, waitForChatShell } from './_chatSession.mjs'
+import { paintedScrollGeometry } from './_paintedGeometry.mjs'
 
 attachCleanup()
 
@@ -96,7 +97,7 @@ async function installChunkedStreams(page, streams) {
 }
 
 async function waitStreamDone(page) {
-  await page.waitForFunction(() => !document.querySelector('[data-chat-surface="painted"] .chat__stop'), { timeout: 10000 })
+  await page.waitForFunction(() => !document.querySelector('[data-chat-surface="painted"] .chat__stop'), undefined, { timeout: 10000 })
   await page.evaluate(() => new Promise(r => setTimeout(r, 300)))
 }
 
@@ -299,7 +300,9 @@ test('Immediate tail-to-send follows output after the reader returns to the phys
     return !!scroll && !!spacer && spacer.offsetHeight <= 1
   })
 
-  const filled = await measure(page)
+  // The reveal may still be committing output here; judge the frame the reader
+  // sees, not geometry read between a commit and the follow that precedes paint.
+  const filled = await paintedScrollGeometry(page)
   expect(filled.spacerH).toBeLessThanOrEqual(1)
   expect(filled.scrollTop - followingReservedTail.scrollTop).toBeGreaterThan(50)
   expect(filled.scrollH - filled.scrollTop - filled.clientH).toBeLessThanOrEqual(8)

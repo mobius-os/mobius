@@ -33,15 +33,15 @@ test('chat display readiness admits only coordinate-complete cached transcripts'
     /const initialSavedAnchorKey = savedReadingAnchorKey\(chatId\)[\s\S]*const initialCacheEntryState = chatCacheEntryState\([\s\S]*savedReadingAnchorHasNestedPart\(chatId\)[\s\S]*initialCacheEntryState === 'missing'[\s\S]*'cache-validating'/,
     'mount paints a safe cache or mounts an exact-part cache behind validation')
   assert.match(chatView,
-    /const activationCacheEntryState = chatCacheEntryState\([\s\S]*setLoading\(activationCacheEntryState === 'missing'\)[\s\S]*activationCacheEntryState === 'validating'[\s\S]*'cache-validating'/,
+    /const activationCacheEntryState = chatCacheEntryState\([\s\S]*const activationShownCacheState = keepsOfflineFrame\s*\? activationLatestCacheState\s*: activationCacheEntryState[\s\S]*setLoading\(activationShownCacheState === 'missing'\)[\s\S]*activationCacheEntryState === 'validating'[\s\S]*'cache-validating'/,
     'a retained chat revalidates cache coverage on every visible activation')
   assert.match(scrollMode,
     /initialEntryPhaseRef\.current !== 'cached'[\s\S]*initialEntryPhaseRef\.current !== 'stream-catchup'[\s\S]*initialEntryPhaseRef\.current !== 'ready'[\s\S]*forceRevealRef/,
     'the reveal deadline admits only caller-validated or authoritative transcript frames')
   assert.match(
     chatView,
-    /const transcriptPaintable = \([\s\S]*\) && revealed\s*const \{ showEmpty, showLoadError, displayReady \} = chatEntryFrame\(\{[\s\S]*activationPhase,\s*activationSettled,\s*transcriptPaintable,/,
-    'a coordinate-complete frame, including a running one, publishes only after runtime confirmation (chatEntryFrame); only the composer may reveal early',
+    /const transcriptPaintable = \([\s\S]*\) && revealed\s*const \{ showEmpty, showLoadError, displayReady \} = chatEntryFrame\(\{[\s\S]*activationPhase,\s*activationSettled,\s*transcriptPaintable,[\s\S]*cachedFrame: \(initialEntryPhase === 'cached' \|\| initialEntryPhase === 'stream-catchup'\)\s*&& revealed,/,
+    'a coordinate-validated cache, idle or mid-reply, presents before runtime confirmation (chatEntryFrame); an unvalidated frame waits, and Send stays blocked either way',
   )
   assert.match(
     chatView,
@@ -108,7 +108,7 @@ test('activation presents a confirmed running transcript while stream catch-up r
   )
   assert.match(
     initialLoad,
-    /if \(!reused\) \{[\s\S]*\/chats\/\$\{chatId\}\?limit=20&compact=1/,
+    /if \(!reused\) \{[\s\S]*\$\{chatPath\(chatId\)\}\?limit=20&compact=1/,
     'missing or changed versions must fail closed to the full detail route',
   )
   assert.match(
@@ -152,7 +152,7 @@ test('activation presents a confirmed running transcript while stream catch-up r
     /runtime\.requested_anchor_found === false[\s\S]*if \(runtimeAnchorMatch\)[\s\S]*CHAT_READING_ANCHOR_NOT_FOUND[\s\S]*retireSavedReadingPosition\(chatId\)[\s\S]*anchorRetired = true/,
     'only an authoritative absent row retires the saved coordinate')
   assert.match(initialLoad,
-    /if \(activationCacheEntryState !== 'missing' && !anchorRetired\) \{[\s\S]*applyMessagesToView\(refreshed\.messages, refreshed\.offset\)[\s\S]*settleRuntime\(runtime, refreshed\.messages, msgs\)[\s\S]*return[\s\S]*const renderFrames = coldTranscriptRenderFrames/,
+    /if \(activationShownCacheState !== 'missing' && !anchorRetired\) \{[\s\S]*applyMessagesToView\(refreshed\.messages, refreshed\.offset\)[\s\S]*settleRuntime\(runtime, refreshed\.messages, msgs\)[\s\S]*return[\s\S]*const renderFrames = coldTranscriptRenderFrames/,
     'a complete warm window, including nested-coordinate validation, must settle atomically before the cold prefix scheduler')
   assert.match(chatView,
     /cacheIsSafeFallback[\s\S]*CHAT_READING_ANCHOR_NOT_FOUND[\s\S]*applyMessagesToView\(\[\], 0\)[\s\S]*setLoadError\(!cacheIsSafeFallback && retry == null\)/,
@@ -207,7 +207,7 @@ test('a staging chat cannot leave the outgoing transcript held on a wedged reque
 test('a fresh empty chat settles before interruptible transcript work', () => {
   const emptySettlement = chatView.indexOf('if (refreshed.messages.length === 0)')
   const warmTransition = chatView.indexOf(
-    "if (activationCacheEntryState !== 'missing' && !anchorRetired)",
+    "if (activationShownCacheState !== 'missing' && !anchorRetired)",
     emptySettlement,
   )
 
@@ -300,7 +300,7 @@ test('only the painted workspace world can expose its handoff layers', () => {
 
 test('app-supplied drafts update retained composers as well as remounted chats', () => {
   assert.match(shell,
-    /navToRef\.current\('chat', \{ chatId: request\.chatId \}\)[\s\S]*requestComposer\(request\.chatId, \{ draft: draftText \}\)/,
+    /navToRef\.current\('chat', \{ chatId: request\.chatId \}\)[\s\S]*if \(draft !== undefined\) requestComposer\(request\.chatId, \{ draft \}\)/,
     'the open-chat handoff must target the live composer after navigation')
   assert.match(chatView,
     /typeof composerRequest\.draft === 'string'[\s\S]*handleComposerInputChange\(composerRequest\.draft\)/,
@@ -390,13 +390,13 @@ test('direct chat actions hand focus to the destination composer', () => {
   assert.equal(selectedChatHandoffs.length, 2,
     'both active-tab and tab-switch paths in a tiled pane must focus chat composers')
   assert.match(shell,
-    /composerDraftWantsKeyboard\(saved\)[\s\S]*beginTouchComposerFocusLease\([\s\S]*initialValue: saved\.input[\s\S]*requestComposer\(chatId, \{ focus: true, restoreExistingDraft: true \}\)/,
+    /const reserveTouchComposer = useCallback[\s\S]*beginTouchComposerFocusLease\([\s\S]*initialValue: saved\?\.input[\s\S]*requestComposer\(chatId, \{ focus: true, restoreExistingDraft: true \}\)[\s\S]*composerDraftWantsKeyboard\(saved\) && reserveTouchComposer\(chatId, saved\)/,
     'a selected touch chat with an unsent draft must reserve the keyboard until its real composer takes focus')
   assert.match(shell,
     /beforeRestoreRouteRef\.current = \(route\) => \{[\s\S]*route\?\.view !== 'chat'[\s\S]*focusSelectedChatComposer\(route\.chatId\)/,
     'Back and Forward must use the same destination-composer focus handoff')
   assert.match(shell, /const beforeRestoreRouteRef = useRef\(null\)/)
-  assert.match(shell, /beforeRestoreRouteRef,\s*navigationStorage:[\s\S]*?routePath:[\s\S]*?\}\)/)
+  assert.match(shell, /beforeRestoreRouteRef,\s*beforeDrawerOpenRef,\s*navigationStorage:[\s\S]*?routePath:[\s\S]*?\}\)/)
   assert.match(
     navigationSource,
     /if \(itemRoute\) \{\s*beforeRestoreRouteRef\?\.current\?\.\(itemRoute\)\s*applyModeDestination\(itemRoute\)/,
@@ -405,7 +405,7 @@ test('direct chat actions hand focus to the destination composer', () => {
   assert.match(
     navigationSource,
     /function closeDrawer[\s\S]*beforeRestoreRouteRef\?\.current\?\.\(snapshotRoute\(\)\)[\s\S]*const userBackTraversal = !drawerClosePendingRef\.current[\s\S]*if \(drawerOpenRef\.current && drawerPushedRef\.current\)[\s\S]*beforeRestoreRouteRef\?\.current\?\.\(returnRoute\)/,
-    'both explicit and Back-driven drawer closes must reserve the restored draft keyboard',
+    'both explicit and Back-driven drawer closes must consult the prior keyboard state',
   )
 })
 
@@ -428,6 +428,8 @@ test('every outgoing chat-entry surface becomes neutral until the atomic swap', 
   )
   const openingCover = ruleBody('.shell__chat-view--held::after')
   assert.match(openingCover, /content:\s*"Opening chat\\2026"/)
+  assert.match(openingCover, /color:\s*transparent;[\s\S]*animation:\s*shell-opening-label 0s linear 400ms forwards/,
+    'a quick swap stays a quiet neutral surface; the label appears only when opening is slow')
   assert.match(openingCover, /background:\s*var\(--bg\)/,
     'the selected chat waits behind one opaque neutral surface')
   assert.match(
@@ -498,8 +500,29 @@ test('cold activation keeps one composer visible but refuses sends until runtime
     /const activationCacheReusable = \(\s*activationCacheEntryState === 'paintable'[\s\S]*activationCacheEntryState === 'stream-catchup'/,
     'only a classifier-approved complete cache may enter runtime reuse or fallback')
   assert.match(chatView,
-    /cacheIsSafeFallback = activationCacheReusable[\s\S]*err\?\.message !== 'CHAT_NOT_FOUND'/,
+    /cacheIsSafeFallback = \(\s*\(activationCacheReusable && cacheCoversSavedAnchor\) \|\| latestCacheReadableOffline\s*\)[\s\S]{0,200}err\?\.message !== 'CHAT_NOT_FOUND'/,
     'an explicit missing resource dominates stale cache history and remains non-sendable')
+  assert.match(chatView,
+    /const latestCacheReadableOffline = opensOfflineLatestFrame\(\{\s*error: err, searchActivation, latestCacheState: activationLatestCacheState,\s*\}\)/,
+    'only an unreachable server lets the cached latest window open in place of an unresolved saved address')
+  assert.match(chatView,
+    /chatId: String\(activationIdentity\), attempts: 0, timer: null,\s*\}\s*offlineLatestFallbackRef\.current = null/,
+    'another chat never inherits an offline frame')
+  assert.match(chatView,
+    /const keepsOfflineFrame = activationKeepsOfflineFrame\(\{\s*offlineFrameShown: offlineLatestFallbackRef\.current === String\(activationIdentity\),\s*searchActivation,\s*cacheState: activationCacheEntryState,\s*latestCacheState: activationLatestCacheState,\s*\}\)/,
+    'a retry recognises the offline frame its failed activation opened, but a reveal never inherits it')
+  assert.match(chatView,
+    /setLoading\(activationShownCacheState === 'missing'\)[\s\S]{0,600}keepsOfflineFrame \|\| \(activationEntryPhase === 'cache-validating' && current === 'cached'\)\s*\? current/,
+    'a retry keeps that frame visible instead of reclosing its entry gate')
+  assert.match(chatView,
+    /if \(activationShownCacheState !== 'missing' && !anchorRetired\) \{\s*startTransition/,
+    'the server answer replaces a kept frame in one commit, not cold slices')
+  assert.match(chatView,
+    /if \(activationCacheReusable && typeof activationCache\?\.updated_at === 'string'\)/,
+    'a kept frame never satisfies runtime-only reuse: the retry still reads the saved position')
+  assert.match(chatView,
+    /if \(offlineLatestFallbackRef\.current === String\(activationIdentity\)\) \{[\s\S]{0,400}offlineLatestFallbackRef\.current = null\s*if \(!searchActivation\) reenterSavedLocation\(\)/,
+    'a matching reading entry restores the saved position the offline frame could not show; a reveal does not')
 })
 
 test('only a loaded transcript lets runtime evidence attach a stream or reread history', () => {

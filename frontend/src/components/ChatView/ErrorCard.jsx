@@ -4,6 +4,8 @@ import LifecycleIcon from './LifecycleIcon.jsx'
 import { ChevronRight, Clock, Pause, Warning } from '@openai/apps-sdk-ui/components/Icon'
 import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
+import { providerInfoFor } from './providerRegistry.jsx'
+import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
 
 // The single renderer for the error/pause/park card family. MsgContent consumes
 // both persisted blocks and the converted live stream, so source selection
@@ -27,29 +29,64 @@ export function errorCardViewModel(block) {
   const resourceWait = isResourcePause(block)
   const modelCapacity = block.pause?.kind === 'model_capacity'
   const modelCapacityExhausted = block.pause?.kind === 'model_capacity_exhausted'
+  // The provider's safety check declined this conversation on this model.
+  // Time does not change that outcome, so it is never presented as a retry.
+  const providerRefusal = block.pause?.kind === 'provider_refusal'
   const { checkAt, resetAt } = pauseTiming(block.pause)
   const parked = isProviderLimitPause(block.pause) || (!!checkAt && !block.pause?.kind)
   // Old saved handoff notes lacked the pause descriptor. Recognize only
   // that exact producer's prefix; unrelated resumable errors remain errors.
-  const goalHandoff = block.pause?.kind === 'goal_handoff' || (
-    !block.pause && block.resumable === true && block.message?.startsWith(
-      'This Goal paused repeatedly without a visible owner for the next action.',
+  // `goal_settlement_unfinished` is the writer's code for the same handoff
+  // when bounded Goal settlement could not continue on its own.
+  const goalHandoff = block.pause?.kind === 'goal_handoff'
+    || block.code === 'goal_settlement_unfinished' || (
+      !block.pause && block.resumable === true && block.message?.startsWith(
+        'This Goal paused repeatedly without a visible owner for the next action.',
+      )
     )
-  )
+  const settlementRecovery = block.code === 'goal_settlement_unfinished'
   const benign = !!block.pause || goalHandoff
   return {
     credits,
     parked,
     modelCapacity,
     modelCapacityExhausted,
+    providerRefusal,
     resourceWait,
     goalHandoff,
+    settlementRecovery,
     benign,
     className: `chat__text--error${benign ? ' chat__text--parked' : ''}`,
-    label: credits ? 'Credits needed' : goalHandoff ? 'Goal paused' : modelCapacityExhausted ? 'Model still busy' : modelCapacity ? 'Model busy' : parked ? 'Rate limit' : (resourceWait ? 'Waiting' : (block.pause ? 'Paused' : 'Error')),
+    label: settlementRecovery ? 'Work interrupted' : credits ? 'Credits needed' : goalHandoff ? 'Goal paused' : providerRefusal ? 'Model declined' : modelCapacityExhausted ? 'Model still busy' : modelCapacity ? 'Model busy' : parked ? 'Rate limit' : (resourceWait ? 'Waiting' : (block.pause ? 'Paused' : 'Error')),
     checkLabel: formatResetTime(checkAt),
     resetLabel: parked ? formatResetTime(resetAt) : null,
   }
+}
+
+// Credits belong to the provider account, which may be a shared workspace
+// someone else manages, so name it and offer both routes to a refill.
+function creditsCopy(provider) {
+  const where = provider ? `Your ${providerInfoFor(provider).label} workspace` : 'Your workspace'
+  return `${where} is out of credits. Your progress is saved. Add credits, or ask whoever manages that workspace, then Resume.`
+}
+
+// The refusal card names only the moves this viewer is actually offered: the
+// model picker can be hidden, and a fresh session (the /compact handoff) is
+// owner lifecycle control that a chat embed or shared-workspace guest lacks.
+export function canStartRefusalFreshSession({
+  embedded = false,
+  ownerWorkspace = isOwnerWorkspace(),
+} = {}) {
+  return !embedded && ownerWorkspace
+}
+
+export function refusalActionSentence({ switchModel = false, freshSession = false } = {}) {
+  if (switchModel && freshSession) {
+    return 'Switch model, then Resume, or start a fresh session from a summary of this chat.'
+  }
+  if (switchModel) return 'Switch model, then Resume.'
+  if (freshSession) return 'Start a fresh session from a summary of this chat.'
+  return ''
 }
 
 // `children` is the slot for surface-specific affordances — MsgContent
@@ -59,21 +96,16 @@ export function errorCardViewModel(block) {
 export default function ErrorCard({
   block,
   autoResume = false,
-  continuationWait = null,
   manualRecovery = false,
   resetElapsed = false,
   recoveryCredit = null,
+  refusalActions = null,
   cardRef,
   children,
 }) {
   const vm = errorCardViewModel(block)
-  // A retry deadline cannot promise progress while platform recovery holds
-  // automatic admission. This live status never rewrites the original error.
-  const platformHold = !block.pause?.manual && (vm.modelCapacity || vm.parked || vm.resourceWait || block.pause?.kind === 'restart') && (
-    continuationWait === 'restart_required' || continuationWait === 'restoring_edits'
-  )
-  const recoveryTitle = platformHold
-    ? (continuationWait === 'restart_required' ? 'Waiting for a server restart' : 'Waiting for the platform update')
+  const recoveryTitle = vm.providerRefusal
+    ? 'This model declined to continue'
     : vm.modelCapacity
     ? !manualRecovery
       ? (vm.checkLabel ? `Trying again ${vm.checkLabel}` : 'Trying again shortly')
@@ -85,14 +117,8 @@ export default function ErrorCard({
         ? 'Ready to retry'
         : 'Provider limit reached'
     : null
-  const recoveryCopy = platformHold
-    ? block.pause?.kind === 'restart'
-      ? continuationWait === 'restart_required'
-        ? 'Waiting for a server restart to load the restored work. This chat will continue after those changes are loaded.'
-        : 'Waiting for the update to restore unfinished work. This chat will continue once that work is restored and loaded.'
-      : (continuationWait === 'restart_required'
-      ? 'Your work is saved. Automatic retries are paused until a server restart loads the restored work. Möbius will retry after those changes are loaded.'
-      : 'Your work is saved. Automatic retries are paused while the update restores unfinished work. Möbius will retry once that work is restored and loaded.')
+  const recoveryCopy = vm.providerRefusal
+    ? ['Its safety check stopped this turn, so retrying the same conversation on this model usually fails again. Your work is saved.', refusalActionSentence(refusalActions || {})].filter(Boolean).join(' ')
     : vm.modelCapacity
     ? !manualRecovery
       ? 'Your work is safe. Möbius will retry with increasing pauses, up to five times. If the model stays busy, you can choose another model and Resume.'
@@ -119,7 +145,7 @@ export default function ErrorCard({
         className="chat__error-status"
         role={vm.benign ? undefined : 'alert'}
       >
-        {vm.parked || vm.modelCapacity ? (
+        {vm.parked || vm.modelCapacity || vm.providerRefusal ? (
           <>
             <div className="chat__recovery-title">{recoveryTitle}</div>
             <div className="chat__recovery-copy">{recoveryCopy}</div>
@@ -147,13 +173,15 @@ export default function ErrorCard({
         ) : vm.benign ? (
           <>
             <div className="chat__recovery-title chat__recovery-title--paused">
-              {platformHold ? recoveryTitle : vm.resourceWait && manualRecovery ? 'Recovery needed' : vm.label}
+              {vm.resourceWait && manualRecovery ? 'Recovery needed' : vm.label}
             </div>
             <div className="chat__recovery-copy">
-              {platformHold ? recoveryCopy : vm.credits
-                ? 'Your workspace is out of credits. Your progress is saved. Add credits to your workspace, then Resume.'
+              {vm.credits
+                ? creditsCopy(block.pause?.provider)
                 : vm.modelCapacityExhausted
                 ? 'Five automatic retries were used. Choose another model, then Resume to continue your saved work.'
+                : vm.settlementRecovery
+                ? 'Your progress is saved. This Goal is unfinished. Resume to continue.'
                 : vm.goalHandoff
                 ? 'The agent stopped before arranging the next step. Your progress is saved. Resume to continue this Goal.'
                 : block.pause?.kind === 'restart'
@@ -179,7 +207,7 @@ export default function ErrorCard({
                 content once the message scrolls partly off-screen. */}
             <div className="chat__error-head">
               <span className="chat__error-label">{vm.label}</span>
-              {block.message && <MessageCopyButton text={block.message} />}
+              {block.message && <MessageCopyButton read={() => ({ plainText: block.message })} />}
             </div>
             <StandardMarkdown
               text={block.message || 'The agent ran into an issue.'}

@@ -1,8 +1,11 @@
-/* Settings uses the original rounded cards and spacious, two-line model rows. */
+/* Settings overview: the page frame, the header and theme switch, Updates cards, and the draggable provider rows. Shared row/section primitives live in SettingsPage.css. */
 .settings {
   height: 100%;
   overflow-y: auto;
-  padding: 28px 22px 20px;
+  /* The shell draws edge-to-edge, so the last rows must scroll clear of the
+     device's navigation bar / home indicator. --shell-bottom-inset is 0 while
+     the shell is fitted above a keyboard, which already covers the bar. */
+  padding: 28px 22px calc(20px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
   scrollbar-gutter: stable;
 }
 
@@ -13,6 +16,18 @@
   margin: 0 auto;
 }
 
+.settings__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 26px;
+}
+
+.settings__header .settings__title {
+  flex: 1;
+  margin: 0;
+}
 .settings__title {
   font-size: 25px;
   font-weight: 600;
@@ -20,65 +35,10 @@
   margin-bottom: 18px;
 }
 
-.settings__section {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 17px;
-  margin-bottom: 10px;
-  scroll-margin-top: 24px;
-}
-
-.settings__section--compact {
-  padding: 13px 17px;
-}
-
-/* Light mode: cards in light mode lose almost all visible
-   separation from the bg because the surface↔bg contrast is
-   subtle (#f8f7f5 on #f0eeeb). A soft elevation shadow restores
-   the layered card feel from earlier iterations without making
-   the surface itself darker. Dark mode leaves cards flat — dark
-   surfaces don't need elevation. */
-[data-theme="light"] .settings__section {
-  box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.04),
-    0 1px 3px rgba(0, 0, 0, 0.04);
-}
-
-/* Section titles: sentence-case, no tracking, no uppercase. The
-   previous uppercase-tracked treatment read as ornament. */
-.settings__section-title {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--muted);
-  text-transform: none;
-  letter-spacing: 0;
-  margin-bottom: 12px;
-}
-
-.settings__label {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-/* "Configured" indicator now uses the shared <StatusDot> component
-   (frontend/src/components/ui/StatusDot.jsx) — both this badge
-   AND the provider-row "Connected" / "Not connected" status pull
-   from the same source so the dot size + gap + typography never
-   drift across surfaces. */
-
 .settings__subtext {
   font-size: 13px;
   color: var(--muted);
   line-height: 1.5;
-}
-
-.settings__subtext--tight {
-  margin: 4px 0 0;
 }
 
 .settings__notice {
@@ -92,91 +52,9 @@
   line-height: 1.45;
 }
 
-.settings__notice--stacked {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
 .settings__subtext a {
-  color: var(--accent);
+  color: var(--accent-text, var(--accent));
   text-decoration: underline;
-}
-
-.settings__btn {
-  align-self: flex-start;
-  background: var(--accent);
-  color: var(--accent-fg);
-  border: none;
-  border-radius: 8px;
-  padding: 10px 18px;
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.15s;
-}
-
-/* Keyboard focus ring on primary + outline buttons. */
-.settings__btn:focus-visible,
-.settings__btn--outline:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .settings__btn:hover:not(:disabled) {
-    background: var(--accent-hover);
-  }
-}
-
-.settings__btn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.settings__btn--sm {
-  padding: 5px 12px;
-  font-size: 13px;
-  min-height: 32px;
-  /* Uniform width + centered label so short row actions ("Open", "Update",
-     "Restart", "Retry") render at the same size — a button and an anchor with
-     different label lengths otherwise read as mismatched controls. line-height
-     pins the box height so a <button> and an <a> match exactly. */
-  min-width: 80px;
-  text-align: center;
-  line-height: 1.4;
-  box-sizing: border-box;
-}
-
-.settings__btn--outline {
-  display: inline-block;
-  background: transparent;
-  color: var(--text);
-  border: 1px solid var(--border);
-  text-decoration: none;
-  margin-top: 0;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .settings__btn--outline:hover {
-    background: var(--surface-2);
-  }
-}
-
-.settings__row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  min-width: 0;
-}
-
-.settings__appearance {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
 }
 
 .settings__appearance-toggle {
@@ -224,39 +102,8 @@
   cursor: wait;
 }
 
-/* The chat model is informational, not a live status. Keep it in the normal
-   secondary-text color and weight so the model name does not read like a
-   link, warning, or selected action. */
-.settings__last-model {
-  color: var(--muted);
-  font-weight: 400;
-}
-
-.settings__standard-highlight {
-  color: var(--green);
-  font-weight: inherit;
-}
-
-/* Provider rows + .settings__providers wrapper styles live in
-   ../ProviderAuth/ProviderAuth.css since the component is shared
-   between SettingsView and SetupWizard. */
-
-.settings-agent-group {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  scroll-margin-top: 24px;
-}
-
-.settings-agent-group--disabled {
-  opacity: 0.56;
-}
-
-.settings__section:focus,
-.settings-agent-group:focus,
+.settings-group:focus,
+.settings-bg-list:focus,
 .settings-github:focus {
   outline: none;
 }
@@ -267,32 +114,14 @@
   transition: outline-color 0.18s ease, outline-offset 0.18s ease;
 }
 
-.settings-agent-group__head {
-  display: block;
-}
-
-.settings-agent-group__title-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.settings__agent-title {
-  margin: 0 0 4px;
-  font-size: 15px;
-  font-weight: 650;
-  letter-spacing: 0;
-  color: var(--text);
-}
-
 .settings__btn--nowrap { white-space: nowrap; }
 
+/* Provider priority list: the rows sit inside the shared .settings-list card,
+   so a row has no border of its own; while dragging, the held row lifts off
+   the card as its own surface. */
 .settings-bg-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
   position: relative;
+  overflow: visible;
 }
 
 .settings-bg-row {
@@ -300,24 +129,23 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: center;
-  min-height: 50px;
+  min-height: 64px;
   padding: 0;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
+  background: var(--surface);
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
   transition:
     transform 0.18s cubic-bezier(0.22, 1, 0.36, 1),
     background 0.15s ease,
-    border-color 0.15s ease,
     box-shadow 0.15s ease,
     opacity 0.15s ease;
 }
+.settings-bg-row:first-child { border-top-left-radius: 11px; border-top-right-radius: 11px; }
+.settings-bg-row:last-child { border-bottom-left-radius: 11px; border-bottom-right-radius: 11px; }
 
 .settings-bg-row--reordering {
-  grid-template-columns: 44px minmax(0, 1fr);
+  grid-template-columns: 40px minmax(0, 1fr);
   will-change: transform;
 }
 
@@ -326,59 +154,48 @@
 }
 
 .settings-bg-row--dragging {
-  opacity: 0.96;
-}
-
-.settings-bg-row--dragging .model-trigger,
-.settings-bg-row--drop-target .model-trigger {
-  border-color: color-mix(in srgb, var(--accent) 62%, var(--border));
-  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
-  box-shadow: 0 4px 8px rgb(0 0 0 / 18%);
+  border-radius: 11px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 55%, var(--border)), 0 10px 24px rgb(0 0 0 / 22%);
 }
 
 .settings-bg-row--drop-target {
-  background: transparent;
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
 }
 
-.settings-bg-row--off {
-  background: transparent;
-  opacity: 0.78;
-}
-
-.settings-bg-row--disconnected .settings-bg-row__drag-handle,
-.settings-bg-row--disconnected .model-trigger {
-  cursor: not-allowed;
-}
+/* Connected providers left out of background work, and disconnected ones,
+   read quieter than the active priority order. */
+.settings-bg-row--off .settings-provider-summary__copy small { color: color-mix(in srgb, var(--muted) 80%, transparent); }
+.settings-bg-row--disconnected .settings-provider-summary__icon { opacity: 0.7; }
 
 .settings-bg-row__drag-handle {
   align-self: stretch;
-  min-width: 44px;
-  min-height: 44px;
+  min-width: 40px;
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 7px;
-  padding: 0;
-  color: var(--muted);
+  border-radius: 0;
+  padding: 0 0 0 4px;
+  color: color-mix(in srgb, var(--muted) 72%, transparent);
   background: transparent;
   font: inherit;
-  font-size: 20px;
   line-height: 1;
   cursor: grab;
   touch-action: none;
   -webkit-tap-highlight-color: transparent;
 }
 
+.settings-bg-row__drag-spacer { width: 40px; height: 100%; }
+
 .settings-bg-row__drag-handle:active,
 .settings-bg-row--dragging .settings-bg-row__drag-handle {
   cursor: grabbing;
   color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
 .settings-bg-row__drag-handle:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: -4px;
+  border-radius: 8px;
 }
 
 .settings-bg-row__drag-handle svg {
@@ -386,16 +203,76 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .settings-bg-row__drag-handle:hover {
-    color: var(--text);
-    background: var(--surface-2);
-  }
+  .settings-bg-row__drag-handle:hover { color: var(--text); }
 }
 
-/* The body holds the full-width model trigger. */
 .settings-bg-row__body {
   min-width: 0;
 }
+
+/* The whole row opens the provider page. */
+.settings-provider-summary {
+  width: 100%;
+  min-height: 64px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 16px 11px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.settings-provider-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .settings-bg-row:not(.settings-bg-row--dragging):hover { background: color-mix(in srgb, var(--text) 3%, var(--surface)); }
+}
+
+.settings-provider-summary__icon {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+
+.settings-provider-summary__copy {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.settings-provider-summary__copy small {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-provider-summary__copy small.settings-provider-summary__notice { color: var(--warning-text, var(--warning)); }
+
+/* Background-model row on a provider page. */
+.settings-model-row--off .settings-item__title { color: var(--muted); }
+
+/* The Connection panel reuses the provider sign-in components. */
+.settings-provider-connection { padding-top: 14px; padding-bottom: 14px; }
+.settings-provider-page > .alert,
+.settings-provider-page > [role="alert"] { margin-top: 12px; }
 
 /* Quiet, read-only effort preview inside the model button. The actual shared
    effort stepper remains in the sheet opened by this whole button. */
@@ -454,14 +331,32 @@
    the old viewport @media, which missed the narrow-pane-in-wide-screen case
    entirely. When Settings is the full-bleed overlay the container width tracks
    the viewport, so the phone case is unchanged. */
+/* Narrow panes: a section's side controls (Usage's reading time and Refresh)
+   wrap under its heading instead of squeezing it. */
 @container settings (max-width: 620px) {
-  .settings-bg-row {
-    padding-inline: 0;
-  }
+  .settings-group__head { flex-wrap: wrap; align-items: flex-start; }
+  .settings-group__aside { flex: 1 1 100%; justify-content: space-between; }
+}
 
-  .settings-bg-row--reordering {
-    grid-template-columns: 44px minmax(0, 1fr);
+/* Phones and narrow panes: the usage meter moves under the provider's name so
+   the background model it runs gets the full width instead of being cut off. */
+@container settings (max-width: 480px) {
+  .settings-provider-summary {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "icon copy trail" ". meter meter";
+    column-gap: 10px;
+    row-gap: 8px;
+    padding-right: 14px;
   }
+  /* The icon spans both rows and sits in their middle, like the drag handle
+     beside it and the Accounts avatars; on the first row alone it lined up
+     with the title and looked misaligned against the centred handle. */
+  .settings-provider-summary__icon { grid-column: 1; grid-row: 1 / -1; align-self: center; width: 32px; height: 32px; }
+  .settings-provider-summary__copy { grid-area: copy; }
+  .settings-provider-summary > .settings-badge { grid-area: trail; }
+  .settings-provider-summary > .settings-meter--compact { grid-area: meter; width: 100%; }
+  .settings-provider-summary > .settings-meter--compact .settings-meter__label { justify-content: space-between; }
 }
 
 /* At the 280px pane minimum the outer/section padding eats too much of the
@@ -469,29 +364,12 @@
    overflow. Tested against the 280px pane floor. */
 @container settings (max-width: 400px) {
   .settings {
-    padding: 18px 14px 16px;
+    padding: 18px 14px calc(16px + var(--shell-bottom-inset, env(safe-area-inset-bottom, 0px)));
   }
 
   .settings__title {
     margin-bottom: 16px;
   }
-
-  .settings__section {
-    padding: 16px 14px;
-  }
-
-  .settings__section--compact {
-    padding: 12px 14px;
-  }
-
-  /* A label + trailing action that cannot both fit on one line stacks instead
-     of pushing past the pane edge; the action keeps its own left edge. */
-  .settings__row {
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-
 }
 
 /* Account actions keep their explicit confirmation together. */
@@ -503,14 +381,6 @@
 /* Keep full action labels intact without changing the shared provider layout. */
 .settings .provider-row__action { white-space: nowrap; }
 
-/* GitHub account row: the only style its shared provider panel lacks. */
-.settings-github__check {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--text);
-  cursor: pointer;
-}
-
-.settings-github__check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+/* A provider page's sign-in notice: the badge, then when the sign-in may end. */
+.settings-signin-notice { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.settings-signin-notice__when { color: var(--muted); font-size: 13px; }

@@ -423,6 +423,37 @@ def test_image_reads_stay_distinctive_and_question_twins_are_not_rendered():
   )
 
 
+def test_image_generation_steps_stay_distinctive_for_their_pictures():
+  image_step = {
+    "type": "tool", "tool": "ImageGen", "tool_use_id": "ig_1", "status": "done",
+    "input": "A red fox in snow", "output": "Image generated.",
+  }
+  messages = [{
+    "role": "assistant",
+    "blocks": [
+      {"type": "tool", "tool": "Bash", "output": "one"},
+      {"type": "tool", "tool": "Bash", "output": "two"},
+      image_step,
+      {"type": "tool", "tool": "Bash", "output": "three"},
+      {"type": "tool", "tool": "Bash", "output": "four"},
+      {"type": "generated_files", "files": [{
+        "name": "generated-image-1.png", "source_tool_use_id": "ig_1",
+      }]},
+    ],
+  }]
+
+  blocks = compact_messages_for_detail(
+    messages, message_offset=0, binding=EMPTY_RECALL_BINDING,
+  )[0]["blocks"]
+
+  # The step keeps the id its picture is anchored to and the prompt its alt
+  # text comes from, between two folded runs.
+  assert [block["type"] for block in blocks] == [
+    "activity", "tool", "activity", "generated_files",
+  ]
+  assert blocks[1] == {**image_step, "raw_index": 2}
+
+
 def test_skill_reads_stay_distinctive_in_compact_history():
   skill_read = {
     "type": "tool",
@@ -818,11 +849,11 @@ def test_runtime_route_does_not_select_transcript_json(
   )
   chat_id = created.json()["id"]
   monkeypatch.setattr("app.routes.chats.is_chat_running", lambda _: True)
-  statements = []
+  executed = []
   engine = db.get_bind()
 
-  def capture_sql(_, __, statement, *args):
-    statements.append(statement.lower())
+  def capture_sql(_, __, statement, parameters, *args):
+    executed.append((statement.lower(), tuple(parameters or ())))
 
   event.listen(engine, "before_cursor_execute", capture_sql)
   try:
@@ -831,10 +862,24 @@ def test_runtime_route_does_not_select_transcript_json(
     event.remove(engine, "before_cursor_execute", capture_sql)
 
   assert runtime.status_code == 200
-  assert runtime.json() == {
+  # One read of this chat's run rows serves both the runtime fields and the
+  # lifecycle key; one wait read settles the key and the other lists the
+  # outstanding waits. Only reads naming this chat count, so unrelated reads
+  # cannot break this.
+  def reads(table):
+    return sum(
+      f"from {table}" in statement and chat_id in params
+      for statement, params in executed
+    )
+
+  assert reads("chat_run_updates") == 1
+  assert reads("chat_waits") == 2
+  statements = [statement for statement, _ in executed]
+  body = runtime.json()
+  assert isinstance(body.pop("lifecycle_projection_key"), str)
+  assert body == {
     "running": True,
     "compacting": None,
-    "restart_observation_key": "[[],null]",
     "run_id": None,
     "run_status": None,
     "runtime_revision": 0,
@@ -845,7 +890,11 @@ def test_runtime_route_does_not_select_transcript_json(
     "goal": None,
     "handoff": {"kind": "working", "reason": None},
     "pending_messages": [],
+    "pending_revision": 0,
     "pending_question_id": None,
+    "owner_requests": [],
+    "owner_block_run_id": None,
+    "owner_requests_version": 0,
     "updated_at": created.json()["updated_at"],
     "waits": [],
     "background_helpers": {"count": 0, "items": []},
@@ -856,6 +905,7 @@ def test_runtime_route_does_not_select_transcript_json(
     if "from chats" in statement and "chats.pending_messages" in statement
   )
   assert "chats.pending_messages" in chat_select
+  assert "chats.pending_revision" in chat_select
   assert "chats.updated_at" in chat_select
   assert "chats.active_assistant_message_id" in chat_select
   assert "chats.messages as" not in chat_select
@@ -889,6 +939,9 @@ def test_runtime_projection_orders_run_transitions_with_the_lifecycle_cursor(
   assert completed["run_id"] == "revision-run"
   assert completed["run_status"] == "completed"
   assert completed["runtime_revision"] > running["runtime_revision"]
+  # Wait and Goal cards read this chat's run rows, so a settled run alone must
+  # disprove a retained detail page.
+  assert completed["lifecycle_projection_key"] != running["lifecycle_projection_key"]
 
 
 def test_detail_and_runtime_expose_the_durable_assistant_owner(
@@ -979,3 +1032,34 @@ def test_parked_question_exposes_its_tail_owner_without_live_json(
   assert detail.json()["active_assistant_message_id"] == "assistant-current"
   assert runtime.json()["active_assistant_message_id"] == "assistant-current"
   assert runtime.json()["pending_question_id"] == "question-current"
+
+
+def test_a_routine_app_activity_folds_into_the_compact_run_unless_it_failed():
+  capture = {
+    "type": "tool", "tool": "mcp__mobius_control__notes_remember",
+    "status": "done", "routine": True, "tool_use_id": "save",
+    "app_activity": {"status": "succeeded", "app_slug": "notes", "label": "Saved"},
+  }
+
+  def project(save):
+    blocks = [
+      {"type": "tool", "tool": "Bash", "status": "done", "tool_use_id": "a"},
+      save,
+      {"type": "tool", "tool": "Bash", "status": "done", "tool_use_id": "b"},
+    ]
+    return compact_messages_for_detail(
+      [{"role": "assistant", "blocks": blocks}],
+      message_offset=0, binding=EMPTY_RECALL_BINDING,
+    )[0]["blocks"]
+
+  # The shell treats a routine call as ordinary activity; history agrees.
+  folded = project(capture)
+  assert [block["type"] for block in folded] == ["activity"]
+  assert folded[0]["tool_count"] == 3
+  # A failed routine call keeps its own distinctive beat.
+  failed = {**capture, "app_activity": {**capture["app_activity"], "status": "failed"}}
+  # (one-step runs stay inline, so the split reads as three separate steps).
+  assert [block.get("tool_use_id") for block in project(failed)] == ["a", "save", "b"]
+  # So does an app activity that is not routine.
+  plain = {key: value for key, value in capture.items() if key != "routine"}
+  assert [block.get("tool_use_id") for block in project(plain)] == ["a", "save", "b"]

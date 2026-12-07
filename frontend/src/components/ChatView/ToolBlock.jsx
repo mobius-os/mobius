@@ -6,11 +6,13 @@ import {
   toolResultCopyText,
 } from './toolResultFormat.js'
 import { copyPlainText } from './messageCopy.js'
+import { chatPath } from '../../api/client.js'
 import { fetchLazyText } from './lazySidecar.js'
 import {
   toolActivityIcon,
   toolCallLabel,
   effectiveToolName,
+  ownerInputAsked,
 } from './toolActivityLabel.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { elapsedLabel, runningBackgroundTask } from './toolTasks.js'
@@ -32,6 +34,7 @@ import {
 } from '../../lib/selectableTextControl.js'
 import { useStableImageReference, useToolImagePreview } from './useToolImagePreview.js'
 import ToolEditPreview from './ToolEditPreview.jsx'
+import OwnerInputActivity from './OwnerInputActivity.jsx'
 import { toolEditPreview } from './toolEditPreview.js'
 
 const EMPTY_GENERATED_FILES = []
@@ -167,8 +170,9 @@ function GenericToolBlock({
     savedImage: t.saved_image,
     files: generatedFiles,
     viewedDigest: t.viewed_image_sha256,
+    viewedMedia: t.viewed_image_media,
     completed: t.status === 'done',
-  }), [t.saved_image, generatedFiles, t.viewed_image_sha256, t.status])
+  }), [t.saved_image, generatedFiles, t.viewed_image_sha256, t.viewed_image_media, t.status])
   const servedImage = useMemo(() => (
     savedScreenshot || (isImageTool ? servedImageReference(t.input, chatId, stepImage) : null)
   ), [savedScreenshot, isImageTool, t.input, chatId, stepImage])
@@ -198,8 +202,8 @@ function GenericToolBlock({
     // barrier then guarantees the final queued stash wins the query.
     if (t.status === 'running') return
     if (!t.output_truncated || previewOutput !== null || missingOutput) return
-    // Protected chat media (including a screenshot's recorded file) and /tmp
-    // rasters render through narrow routes, avoiding the image tool's much
+    // Protected chat media (including a screenshot's recorded file) and view
+    // snapshots render through narrow routes, avoiding the image tool's much
     // larger base64 sidecar. An image viewed elsewhere needs the complete
     // result (not the ordinary 20k text preview) so the fallback data URL is
     // valid.
@@ -210,7 +214,7 @@ function GenericToolBlock({
     // (card-221 migrated all history), so a block without an id has no fetchable
     // full text — leave the inline excerpt.
     if (!t.tool_use_id) return
-    const url = `/chats/${chatId}/tool-output/${encodeURIComponent(t.tool_use_id)}`
+    const url = `${chatPath(chatId)}/tool-output/${encodeURIComponent(t.tool_use_id)}`
       + (isImageTool ? '' : '?preview=1')
     const controller = new AbortController()
     let cancelled = false
@@ -383,7 +387,7 @@ function GenericToolBlock({
       copyControllerRef.current?.abort()
       copyControllerRef.current = controller
       try {
-        const url = `/chats/${chatId}/tool-output/${encodeURIComponent(t.tool_use_id)}`
+        const url = `${chatPath(chatId)}/tool-output/${encodeURIComponent(t.tool_use_id)}`
         const result = await fetchLazyText(url, { signal: controller.signal })
         output = result.text
       } catch (error) {
@@ -674,6 +678,19 @@ export default function ToolBlock({
       <AppActivityCard
         t={t}
         chatId={chatId}
+        disclosureKey={disclosureKey}
+        onInternalNav={onInternalNav}
+      />
+    )
+  }
+  const ownerAsk = ownerInputAsked(t)
+  if (ownerAsk) {
+    return (
+      <OwnerInputActivity
+        t={t}
+        asked={ownerAsk}
+        chatId={chatId}
+        compact={compact}
         disclosureKey={disclosureKey}
         onInternalNav={onInternalNav}
       />

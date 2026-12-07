@@ -3,15 +3,17 @@
  * One place keeps the progressive-disclosure layers numerically consistent.
  */
 
+// Pick the unit and precision from the ROUNDED value, so 999,600 reads "1.0M"
+// rather than "1000k", and 9,960 reads "10k" like every other value >= 10k.
 export function formatTokenCount(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null
-  if (value < 1000) return String(Math.round(value))
-  if (value < 1_000_000) {
-    const thousands = value / 1000
-    return `${thousands.toFixed(thousands < 10 ? 1 : 0)}k`
+  if (Math.round(value) < 1000) return String(Math.round(value))
+  const thousands = value / 1000
+  if (thousands < 999.5) {
+    return `${thousands.toFixed(thousands < 9.95 ? 1 : 0)}k`
   }
   const millions = value / 1_000_000
-  return `${millions.toFixed(millions < 10 ? 1 : 0)}M`
+  return `${millions.toFixed(millions < 9.95 ? 1 : 0)}M`
 }
 
 export function formatCostUsd(value) {
@@ -46,7 +48,7 @@ export function formatCacheHitRate(totals, fractionDigits = 0) {
   return `${rate.toFixed(digits).replace(/\.0$/, '')}%`
 }
 
-export function formatUsageMenuText(totals) {
+export function formatUsageMenuText(totals, coverage) {
   if (!totals) return null
   const input = formatTokenCount(nonCachedInputTokens(totals))
   const output = formatTokenCount(totals.output_tokens)
@@ -57,8 +59,9 @@ export function formatUsageMenuText(totals) {
   if (output) parts.push(`${output} out`)
   if (cache) parts.push(`${cache} cache`)
   if (cost !== null) parts.push(cost)
-  if (!parts.length) return null
-  return parts.join(' · ')
+  const incomplete = incompleteRuns(coverage) > 0
+  if (!parts.length) return incomplete ? 'Usage unknown' : null
+  return `${incomplete ? 'At least ' : ''}${parts.join(' · ')}`
 }
 
 export function modelDisplayName(modelId, registry, provider) {
@@ -98,3 +101,30 @@ export function formatTimestamp(value) {
   return formatDateTime(date)
 }
 import { formatDateTime } from '../../lib/dateTimeFormat.js'
+
+// Per-turn usage coverage (backend usage_metrics.USAGE_QUALITIES). A complete
+// aggregate needs no label; every other kind says what its numbers mean.
+const USAGE_QUALITY_LABELS = {
+  partial: 'Partial (at least this much)',
+  unknown: 'Not known for this turn',
+}
+
+export function usageQualityLabel(quality) {
+  return USAGE_QUALITY_LABELS[quality] || null
+}
+
+// Turns whose usage is a lower bound or not counted. In-flight and untracked
+// turns (missing) have their own note and never mark the totals incomplete.
+function incompleteRuns(coverage) {
+  const byQuality = coverage?.runs_by_quality || {}
+  return Object.keys(USAGE_QUALITY_LABELS)
+    .reduce((sum, quality) => sum + (Number(byQuality[quality]) || 0), 0)
+}
+
+/** Why chat totals are a lower bound rather than a complete aggregate. */
+export function incompleteUsageNote(coverage) {
+  const count = incompleteRuns(coverage)
+  if (count <= 0) return null
+  const turns = count === 1 ? '1 turn has' : `${count} turns have`
+  return `${turns} partial or unknown usage, so totals are a lower bound.`
+}

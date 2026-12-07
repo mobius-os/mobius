@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -29,7 +30,7 @@ from sqlalchemy.orm import Session, defer
 from app import chat_writer
 from app import (
   activity, app_activity, app_apply, app_badge, app_capability_acceptance,
-  app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
+  app_cron, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
   git_transfers, icon_cache, models, pending_update, project_git, providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
 )
@@ -81,9 +82,12 @@ from app.compiler import (
 )
 from app.chat_start import start_programmatic_chat_turn
 from app.config import get_settings
+from app.resource_access import get_active_chat_or_404
 from app.database import get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control,
+  require_owner_or_full_access_control,
+  get_current_owner_for_full_access_control,
   get_current_owner_or_app, get_principal, get_principal_or_public_service,
   Principal, revocable_browser_stream,
   get_owner_or_app_with_manage_apps, reject_cross_site,
@@ -107,6 +111,7 @@ log = logging.getLogger("mobius.apps")
 _APP_SOURCE_HIDDEN_DIRS = frozenset({
   ".git", ".build", "__pycache__", "dist", "node_modules",
 })
+_APP_SOURCE_VISIBILITY = project_git.SourceVisibility(hidden_dirs=_APP_SOURCE_HIDDEN_DIRS)
 
 
 def _require_nondelegated_control(
@@ -359,7 +364,7 @@ def get_app_source_git_status(
   db: Session = Depends(get_db),
 ):
   _app, root = _app_source_root(db, app_id)
-  return project_git.project_status(root, hidden_dirs=_APP_SOURCE_HIDDEN_DIRS)
+  return project_git.project_status(root, visibility=_APP_SOURCE_VISIBILITY)
 
 
 @router.get("/{app_id}/source/git/diff")
@@ -374,11 +379,13 @@ def get_app_source_git_diff(
   if not target.is_file():
     relative = target.relative_to(root).as_posix()
     deleted = any(row["path"] == relative and row["status"] == "deleted"
-                  for row in project_git.project_status(root)["changes"])
+                  for row in project_git.project_status(
+                    root, visibility=_APP_SOURCE_VISIBILITY,
+                  )["changes"])
     if not deleted:
       raise HTTPException(404, "File not found.")
   return project_git.project_file_diff(
-    root, target, hidden_dirs=_APP_SOURCE_HIDDEN_DIRS,
+    root, target, visibility=_APP_SOURCE_VISIBILITY,
   )
 
 
@@ -489,6 +496,14 @@ def _drop_cron_only(resolved: Path) -> None:
   _disable_init_cron_replay(resolved)
 
 
+class AppPurgeBlocked(RuntimeError):
+  """The app still has live work or project files, so it cannot be erased yet.
+
+  A RuntimeError so the TTL sweep keeps treating it as "leave the tombstone for
+  the next pass"; the owner-triggered purge reports it to the owner instead.
+  """
+
+
 async def _hard_delete_app(db: Session, app: models.App) -> None:
   """Permanently remove an app's DB row, compiled bundle, source tree, and
   id-keyed storage tree — the pre-110 destructive uninstall, now reached only by
@@ -506,16 +521,17 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
 
   from app.delegations import active_delegation_ids_for_app
   if active_delegation_ids_for_app(db, deleted_app_id):
-    raise RuntimeError(
-      "active delegated work must quiesce before permanent app deletion"
+    raise AppPurgeBlocked(
+      "Agents are still working for this app. Try again when they finish."
     )
+  from app import key_vault
   # Project recovery includes linked source, not only legacy imports. Provider
   # metadata alone is not ownership: native projects can detach safely.
   from app.project_retention import projects_using_app_files
   dependent_projects = projects_using_app_files(db, app)
   if dependent_projects:
-    raise RuntimeError(
-      f"app {deleted_app_id} still owns project {dependent_projects[0].id} files"
+    raise AppPurgeBlocked(
+      "This app still owns the files of a project. Delete that project first."
     )
 
   # Registry state is the revocation boundary; physical cleanup may fail.
@@ -525,8 +541,8 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
 
   # Remove the ID-KEYED trees, and fail loudly if any survives, BEFORE the row
   # is deleted. App.id has no AUTOINCREMENT, so SQLite can hand a freed id to
-  # the next install; a silently-orphaned /data/apps/<id>/ tree (or its secrets)
-  # would then be readable by that unrelated replacement app under its own valid
+  # the next install; a silently-orphaned /data/apps/<id>/ tree would then be
+  # readable by that unrelated replacement app under its own valid
   # credentials. Keeping the row — hence the id — claimed until the storage is
   # gone closes that window: a persistent failure leaves the tombstone for the
   # next purge rather than exposing data. The compiled bundle is id-keyed too;
@@ -534,11 +550,19 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
   # compiled_path can never turn this into an arbitrary unlink.
   apps_root = (Path(settings.data_dir) / "apps").resolve()
   storage_dir = apps_root / str(deleted_app_id)
-  secrets_dir = Path(settings.data_dir) / "app-secrets" / str(deleted_app_id)
   from app.compiler import purge_app_bundles
+  # The app's own keys are its data, erased with it; its grants go too, though
+  # they name its installation, which an app reusing the id never is. The
+  # vault goes first: if it is unavailable, nothing is removed yet and the
+  # tombstone stays for the next attempt.
+  await key_vault.forget_app(deleted_app_id)
   purge_app_bundles(deleted_app_id)
   await asyncio.to_thread(_rmtree_strict, storage_dir)
-  await asyncio.to_thread(_rmtree_strict, secrets_dir)
+  # The owner's schedule for the app lives outside its storage tree.
+  await asyncio.to_thread(_rmtree_strict, app_cron.schedule_state_dir(deleted_app_id))
+  # The app's model engine home (threads, transcripts) is id-keyed too.
+  from app.providers import app_engine_home
+  await asyncio.to_thread(_rmtree_strict, app_engine_home(settings.data_dir, deleted_app_id))
   from app import service_preload
   from app.app_python_env import remove_app_envs
   from app.applied_app_runtime import runtime_parent
@@ -599,6 +623,10 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
   db.query(models.ChatAppArtifact).filter(
     models.ChatAppArtifact.app_id == deleted_app_id,
   ).delete(synchronize_session=False)
+  # A reused app id must not inherit the old app's spent or cancelled scopes.
+  db.query(models.AppChatScopeStart).filter(
+    models.AppChatScopeStart.app_id == deleted_app_id,
+  ).delete(synchronize_session=False)
   # Native Projects snapshot their provider metadata and own a separate root;
   # uninstalling the provider must not delete or invalidate those projects.
   db.query(models.Project).filter(
@@ -635,6 +663,40 @@ async def _hard_delete_app(db: Session, app: models.App) -> None:
     )
 
 
+def _has_expired_app_tombstone(db: Session, cutoff) -> bool:
+  return (
+    db.query(models.App.id)
+    .filter(models.App.deleted_at.isnot(None), models.App.deleted_at < cutoff)
+    .first()
+  ) is not None
+
+
+def _live_apps_for_drawer(db: Session) -> list[models.App]:
+  apps = (
+    db.query(models.App)
+    # Drawer metadata only. AppOut excludes both payload columns, so hydrating
+    # every source file and icon blob here creates tens of MiB of avoidable
+    # allocation on each cold shell load. Keep ORM rows for the existing
+    # activity/preview annotators while deferring the two heavyweight fields.
+    .options(
+      defer(models.App.jsx_source),
+      defer(models.App.icon_png),
+      defer(models.App.icon_override_png),
+      defer(models.App.project_templates_json),
+    )
+    .filter(models.App.deleted_at.is_(None))
+    .order_by(
+      models.App.pinned_at.is_(None),
+      models.App.pinned_at.desc(),
+      models.App.created_at,
+    )
+    .all()
+  )
+  return app_badge.annotate_apps(db, app_recency.annotate_apps(
+    db, app_activity.annotate_apps(db, apps)
+  ))
+
+
 @router.get("/", response_model=list[schemas.AppOut])
 async def list_apps(
   db: Session = Depends(get_db),
@@ -655,11 +717,12 @@ async def list_apps(
   reinstall is reviving, re-opening the slug-flip race (feature 110).
   """
   cutoff = now_naive_utc() - APP_SOFT_DELETE_TTL
-  has_stale = (
-    db.query(models.App.id)
-    .filter(models.App.deleted_at.isnot(None), models.App.deleted_at < cutoff)
-    .first()
-  )
+  # Every shell load and app-list refresh lands here. Both reads run in a
+  # worker thread: on a busy disk they can take seconds, and on the event loop
+  # that would stall every other request and stream with them. They are
+  # settled because the worker uses the request session: a cancelled request
+  # must not close it until the read is done.
+  has_stale = await settled.run_settled(_has_expired_app_tombstone, db, cutoff)
   if has_stale:
     async with fs_locks.install_uninstall_lock():
       stale = (
@@ -687,29 +750,47 @@ async def list_apps(
               "hard-delete purge failed for app %s; leaving tombstone", app.id
             )
             db.rollback()
-  apps = (
+  return await settled.run_settled(_live_apps_for_drawer, db)
+
+
+@router.get("/uninstalled", response_model=list[schemas.UninstalledAppOut])
+def list_uninstalled_apps(
+  _: models.Owner = Depends(get_owner_or_app_with_manage_apps),
+  db: Session = Depends(get_db),
+):
+  """Apps still in their recovery window, oldest removal first.
+
+  Recover one with ``POST /{app_id}/recover``. A tombstone past the window is
+  not listed even before the purge that removes it permanently.
+  """
+  now = now_naive_utc()
+  cutoff = now - APP_SOFT_DELETE_TTL
+  rows = (
     db.query(models.App)
-    # Drawer metadata only. AppOut excludes both payload columns, so hydrating
-    # every source file and icon blob here creates tens of MiB of avoidable
-    # allocation on each cold shell load. Keep ORM rows for the existing
-    # activity/preview annotators while deferring the two heavyweight fields.
-    .options(
-      defer(models.App.jsx_source),
-      defer(models.App.icon_png),
-      defer(models.App.icon_override_png),
-      defer(models.App.project_templates_json),
-    )
-    .filter(models.App.deleted_at.is_(None))
-    .order_by(
-      models.App.pinned_at.is_(None),
-      models.App.pinned_at.desc(),
-      models.App.created_at,
-    )
+    .options(defer(models.App.jsx_source), defer(models.App.project_templates_json))
+    .filter(models.App.deleted_at.isnot(None), models.App.deleted_at >= cutoff)
+    .order_by(models.App.deleted_at)
     .all()
   )
-  return app_badge.annotate_apps(db, app_recency.annotate_apps(
-    db, app_activity.annotate_apps(db, apps)
-  ))
+  return [
+    schemas.UninstalledAppOut(
+      id=row.id, name=row.name, slug=row.slug, version=row.version,
+      deleted_at=row.deleted_at.replace(tzinfo=UTC),
+      expires_at=(row.deleted_at + APP_SOFT_DELETE_TTL).replace(tzinfo=UTC),
+      seconds_left=(row.deleted_at + APP_SOFT_DELETE_TTL - now).total_seconds(),
+      icon_data_url=_icon_data_url(row.effective_icon_png),
+      background_color=row.background_color, theme_color=row.theme_color,
+      manifest_url=row.manifest_url, package_id=row.package_id,
+    )
+    for row in rows
+  ]
+
+
+def _icon_data_url(png: bytes | None) -> str | None:
+  if not png:
+    return None
+  small = _downscale_icon(png, 64)
+  return "data:image/png;base64," + base64.b64encode(small).decode("ascii")
 
 
 @router.get(
@@ -722,12 +803,8 @@ def list_chat_app_artifacts(
   _: models.Owner = Depends(get_current_owner),
 ):
   """Return the live apps this chat successfully created or updated."""
-  chat_exists = db.query(models.Chat.id).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat_exists is None:
-    raise HTTPException(status_code=404, detail="Chat not found")
+  # 404s a missing chat, and a project member's own chat, which is theirs.
+  get_active_chat_or_404(db, chat_id)
   return [
     schemas.ChatAppArtifactOut(
       app=app,
@@ -750,12 +827,8 @@ def mark_chat_app_artifacts_seen(
   _: models.Owner = Depends(get_current_owner),
 ):
   """Acknowledge the exact app updates visible when this Brain was opened."""
-  chat_exists = db.query(models.Chat.id).filter(
-    models.Chat.id == chat_id,
-    models.Chat.deleted_at.is_(None),
-  ).first()
-  if chat_exists is None:
-    raise HTTPException(status_code=404, detail="Chat not found")
+  # 404s a missing chat, and a project member's own chat, which is theirs.
+  get_active_chat_or_404(db, chat_id)
   chat_app_artifacts.mark_chat_touches_seen(
     db,
     chat_id=chat_id,
@@ -777,7 +850,8 @@ async def preview_app_install(
 ):
   """Validate and normalize the capabilities an install would apply.
 
-  This intentionally fetches only the manifest.  The install endpoint repeats
+  This intentionally fetches only the manifest (plus the response headers that
+  size its declared files, never their contents).  The install endpoint repeats
   the fetch and binds it to ``reviewed_capability_digest`` before fetching app
   code or mutating durable state, closing the catalog-preview/install race.
   """
@@ -794,20 +868,24 @@ async def preview_app_install(
   source = body.manifest_url if body.manifest_url is not None else raw_base
   # Release the request session first: the worker opens its own short one.
   db.close()
-  installed_contract = await settled.run_settled(
-    _installed_contract_for_preview, manifest, source,
+  (installed_contract, installed_templates), download_bytes = await asyncio.gather(
+    settled.run_settled(_installed_contract_for_preview, manifest, source),
+    install.package_download_bytes(manifest, raw_base),
   )
   return schemas.AppPreviewOut(
     manifest=manifest,
     capability_contract=contract,
     capability_digest=digest,
     installed_contract=installed_contract,
+    installed_project_templates=installed_templates,
     capability_diff=diff_contracts(installed_contract, contract),
+    download_bytes=download_bytes,
   )
 
 
-def _installed_contract_for_preview(manifest: dict, source: str) -> dict | None:
-  """The capability contract of the live row install would update, or None.
+def _installed_contract_for_preview(manifest: dict, source: str) -> tuple[dict | None, bool]:
+  """The capability contract (and whether it ships project templates) of the
+  live row install would update, or ``(None, False)``.
 
   Install's one identity rule (``install.resolve_package_row``). Source
   identities are not resolved here, so a move that only a provider repository
@@ -820,8 +898,8 @@ def _installed_contract_for_preview(manifest: dict, source: str) -> dict | None:
   with database.SessionLocal() as db:
     existing = install.resolve_package_row(db, manifest, source).row
     if existing is None or existing.deleted_at is not None:
-      return None
-    return existing.capability_contract
+      return None, False
+    return existing.capability_contract, bool(existing.project_templates_json)
 
 
 @router.post(
@@ -1285,6 +1363,40 @@ async def _fetch_update_commit(repo: Path, manifest_url: str) -> str:
   return await install.fetch_app_commit(repo, ref, expected_origin=origin)
 
 
+# Update discovery's reuse window. The Store checks every installed app on
+# each open and focus, one Git fetch per app; within this window a repeat
+# check reuses the upstream commit it just fetched. Only discovery reuses it:
+# update preview and install always fetch, so acting on an update is never
+# stale, and a newly pushed release shows up at most this late.
+_DISCOVERY_FETCH_REUSE_SECONDS = 300.0
+_discovered_commits: dict[tuple[str, str, str], tuple[float, str]] = {}
+
+
+async def _discover_update_commit(repo: Path, manifest_url: str) -> str:
+  """The upstream candidate for update-check, fetched at most once per window.
+
+  The key includes the recorded ``upstream`` commit, so an install, update
+  or reinstall of the app fetches afresh. Everything after the fetch (pending
+  receipts, identity, digests) is still read locally on every check.
+  """
+  baseline = await asyncio.to_thread(
+    app_git.head_sha, repo, app_git.UPSTREAM_BRANCH,
+  )
+  key = (str(repo), manifest_url, baseline)
+  now = time.monotonic()
+  reusable = _discovered_commits.get(key)
+  if reusable is not None and now - reusable[0] < _DISCOVERY_FETCH_REUSE_SECONDS:
+    return reusable[1]
+  commit = await _fetch_update_commit(repo, manifest_url)
+  for stale in [
+    k for k, (fetched_at, _) in _discovered_commits.items()
+    if now - fetched_at >= _DISCOVERY_FETCH_REUSE_SECONDS
+  ]:
+    del _discovered_commits[stale]
+  _discovered_commits[key] = (now, commit)
+  return commit
+
+
 def _hidden_merge_upstream(repo: Path) -> str | None:
   """The upstream commit whose merge base a shallow boundary hides, if any.
 
@@ -1363,6 +1475,28 @@ def _read_pending_update(repo: Path, app_id: int) -> tuple[
     if receipt is not None else None
   )
   return receipt, state
+
+
+def _update_check_access_change(
+  app_id: int, candidate_manifest: dict,
+) -> Literal["widens", "changed", "unchanged"] | None:
+  """Compare access under the source lock, after the unlocked network fetch."""
+  from app import database
+
+  with database.SessionLocal() as db:
+    row = db.get(models.App, app_id)
+    installed = row.capability_contract if row is not None else None
+  if not isinstance(installed, dict):
+    return None
+  try:
+    difference = diff_contracts(installed, contract_from_manifest(candidate_manifest))
+  except (AttributeError, KeyError, TypeError, ValueError, HTTPException):
+    return None
+  if difference["widens"]:
+    return "widens"
+  if any(difference[key] for key in ("added", "removed", "changed")):
+    return "changed"
+  return "unchanged"
 
 
 def _update_candidate_rejection(
@@ -1560,7 +1694,7 @@ async def update_check(
     installed_manifest_url, manifest_url,
   )
   try:
-    commit = await _fetch_update_commit(repo, fetch_manifest_url)
+    commit = await _discover_update_commit(repo, fetch_manifest_url)
   except git_transfers.OriginMismatch:
     return _unknown(dict(_REPOSITORY_MOVED))
   except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
@@ -1568,6 +1702,7 @@ async def update_check(
   # This lock is the response's linearization point. A concurrent install
   # cannot advance ``upstream`` or create a receipt between reading the
   # candidate and comparing it with the recorded baseline.
+  access_change = None
   async with fs_locks.source_dir_lock(str(repo)):
     try:
       # Discovery needs only the complete package identity, not its payload.
@@ -1597,6 +1732,10 @@ async def update_check(
       # Real legacy owner data has no package manifest. Preserve its bridge /
       # executable-source comparison, while ordinary packages stream bytes.
       recorded_tree = None
+      if recorded_package is None or recorded_package[1] != candidate.source_digest:
+        access_change = await settled.run_settled(
+          _update_check_access_change, target_app_id, candidate.manifest,
+        )
       if recorded_package is None:
         # Only real pre-manifest owner data needs source bytes. Re-read the
         # immutable candidate already fetched above, never another network ref.
@@ -1651,6 +1790,7 @@ async def update_check(
     local_version=local_version,
     installed_source_revision=installed_source_revision,
     candidate_source_digest=candidate.source_digest,
+    access_change=access_change if update_available else None,
     checked_at=checked_at,
   )
 
@@ -1698,6 +1838,7 @@ async def update_candidate_preview(
   installed_source_identity = app.source_identity
   source_dir = app.source_dir
   installed_contract = app.capability_contract
+  installed_templates = bool(app.project_templates_json)
   if not installed_manifest_url:
     raise HTTPException(400, "App has no update source.")
   repo = Path(source_dir)
@@ -1766,6 +1907,7 @@ async def update_candidate_preview(
       capability_contract=contract,
       capability_digest=digest,
       installed_contract=installed_contract,
+      installed_project_templates=installed_templates,
       capability_diff=diff_contracts(installed_contract, contract),
     ),
     app_id=app_id,
@@ -1941,10 +2083,10 @@ def _check_conflict_resolver_bindings(
 
 
 async def _create_conflict_resolver_chat(
-  db: Session, app_ids: list[int],
+  db: Session, app_ids: list[int], agent: schemas.UpdateAgentChoice | None = None,
 ) -> schemas.AppConflictResolverChatOut:
   """Prepare the exact selected batch, then open its owner-visible resolver."""
-  from app import background_agents
+  from app import update_chat
 
   prepared = []
   sources = []
@@ -2030,10 +2172,8 @@ async def _create_conflict_resolver_chat(
     if existing is not None:
       chat, created, provider = existing, False, existing.provider
     else:
-      # Walk the owner's background-agent choices to the first with quota.
-      choice = background_agents.resolve_background_chat_choice(
-        get_settings().data_dir, db,
-      )
+      # Freeze an explicit selection; only omission uses the background order.
+      choice = update_chat.resolve_update_chat_choice(db, agent)
       provider = choice["provider"]
       chat = chat_writer.create_chat(
         id=str(uuid.uuid4()),
@@ -2041,7 +2181,9 @@ async def _create_conflict_resolver_chat(
         messages=[],
         pending_messages=[],
         provider=provider,
-        agent_settings_json=choice["agent_settings"],
+        agent_settings_json=update_chat.resolver_batch_settings(
+          choice["agent_settings"], [app for app, *_ in prepared],
+        ),
         created_by_app_id=None,
       )
       db.add(chat)
@@ -2083,7 +2225,7 @@ async def create_conflict_resolver_batch_chat(
   owner: models.Owner = Depends(get_owner_or_app_with_manage_apps),
 ):
   """Create one owner-visible resolver turn for all selected app conflicts."""
-  return await _create_conflict_resolver_chat(db, body.app_ids)
+  return await _create_conflict_resolver_chat(db, body.app_ids, body.agent)
 
 
 @router.post(
@@ -2101,7 +2243,7 @@ async def create_conflict_resolver_chat(
   owner: models.Owner = Depends(get_owner_or_app_with_manage_apps),
 ):
   """Create or return the owner-visible resolver chat for an app conflict."""
-  return await _create_conflict_resolver_chat(db, [app_id])
+  return await _create_conflict_resolver_chat(db, [app_id], body.agent if body else None)
 
 
 @router.post(
@@ -2179,11 +2321,13 @@ async def apply_app_source(
         result = await settled.settle(_apply(None), what="App apply")
 
   _publish_apply_events(result, body.chat_id)
-  return schemas.AppApplyOut(
-    mode=result.mode,
-    app=result.app,
-    warnings=list(result.warnings),
-  )
+  warnings = list(result.warnings)
+  from app.agent_roles import stop_runs_outside_grant
+  if not await stop_runs_outside_grant(db, result.app.id):
+    warnings.append(
+      "Some of this app's running agents did not stop after its agent access changed."
+    )
+  return schemas.AppApplyOut(mode=result.mode, app=result.app, warnings=warnings)
 
 
 @asynccontextmanager
@@ -2328,6 +2472,8 @@ async def save_store_listing(
   edit = store_listing_source.ListingEdit(
     tagline=body.tagline,
     description=body.description,
+    category=body.category,
+    license=body.license,
     icon=_listing_image(body.icon, "app icon"),
     hero=_listing_image(body.hero, "banner image"),
     screenshots=tuple(
@@ -2545,7 +2691,7 @@ async def resolve_app_update(
       ):
         # Already installed: a retry after a lost response, or a finish that
         # stopped after removing its receipt. Clear any leftover checkout.
-        await pending_update.clear_pending_conflict_update(db, app)
+        await pending_update.clear_pending_conflict_update(db, app, completed=True)
         get_system_broadcast().publish(
           {"type": "app_updated", "appId": str(app.id)}
         )
@@ -2753,7 +2899,7 @@ async def set_app_badge(
 
   The write runs under the app's storage lock; keep it a tiny transition.
   """
-  require_nondelegated_owner_or_app_control(principal)
+  require_owner_or_full_access_control(principal)
   if principal.app_id is not None and principal.app_id != app_id:
     raise HTTPException(
       status_code=403, detail="App token can only set its own badge.",
@@ -3227,6 +3373,53 @@ async def get_icon(
 
 
 @router.delete(
+  "/{app_id}/permanent",
+  status_code=204,
+  dependencies=[Depends(reject_cross_site)],
+)
+async def delete_uninstalled_app_permanently(
+  app_id: int,
+  db: Session = Depends(get_db),
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+):
+  """Erases an uninstalled app now instead of waiting out its 7-day window.
+
+  The same routine and locks as the TTL purge, so it cannot race a recover or a
+  reinstall. Only the owner (never an app or a helper agent) can do it: the
+  recovery window is the undo, and this gives it up.
+  """
+  from app import key_vault
+  async with (
+    fs_locks.install_uninstall_lock(),
+    fs_locks.app_storage_lock(app_id),
+  ):
+    db.rollback()
+    app = (
+      db.query(models.App)
+      .filter(models.App.id == app_id, models.App.deleted_at.isnot(None))
+      .first()
+    )
+    if app is None:
+      raise HTTPException(404, "App not found in Recently uninstalled.")
+    try:
+      await settled.settle(
+        _hard_delete_app(db, app), what="App permanent deletion",
+      )
+    except AppPurgeBlocked as exc:
+      raise HTTPException(status_code=409, detail=str(exc))
+    except key_vault.VaultUnavailable:
+      raise HTTPException(
+        status_code=503,
+        detail="The key vault isn't answering, so the app's keys can't be removed yet. Try again shortly.",
+      ) from None
+    except key_vault.VaultRefused as exc:
+      raise HTTPException(
+        status_code=502,
+        detail=f"The key vault refused to remove this app's keys: {exc.reason}",
+      ) from None
+
+
+@router.delete(
   "/{app_id}",
   status_code=204,
   dependencies=[
@@ -3398,6 +3591,16 @@ async def delete_app(
         app_id,
       )
 
+  # The tombstone withdraws the app's agent grant; end turns started under it.
+  # Like the cleanups above, a failure here must not undo the committed
+  # uninstall's 204: a retry would only find the app already gone.
+  from app.agent_roles import stop_runs_outside_grant
+  try:
+    if not await stop_runs_outside_grant(db, app_id):
+      log.warning("App %s was deleted but some of its running agents did not stop", app_id)
+  except Exception:
+    log.exception("App %s was deleted but its running agents could not be stopped", app_id)
+
   return Response(status_code=204, headers={
     "X-Recovery-Notification-Id": recovery_notification_id,
   })
@@ -3471,16 +3674,17 @@ async def delete_app_data(
       settings, app.id, app.token_nonce,
     )
     storage_dir = apps_root / str(app.id)
-    secrets_dir = Path(data_dir) / "app-secrets" / str(app.id)
     # Drop the id-keyed runtime tree and its mirrored content-type sidecars.
     # Leaving the dir absent is fine — routes/storage.py recreates it on the
     # next write (atomic_write mkdirs its parent). Wipe LOUDLY: a swallowed
     # failure would rotate the nonce and answer 204 while artifact values the
     # owner asked to erase are still on disk and readable by the still-live app.
+    from app import key_vault
     try:
       await settled.run_settled(_rmtree_strict, storage_dir)
-      await settled.run_settled(_rmtree_strict, secrets_dir)
-    except OSError as exc:
+      # The app's own secrets are its data too (keys it only borrows are not).
+      await settled.settle(key_vault.erase_app_keys(app.id), what="App key erase")
+    except (OSError, key_vault.VaultUnavailable, key_vault.VaultRefused) as exc:
       log.error("app %s data wipe failed: %s", app.id, exc)
       raise HTTPException(
         500,

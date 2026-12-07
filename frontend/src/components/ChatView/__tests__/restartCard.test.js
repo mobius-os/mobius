@@ -11,9 +11,6 @@ import {
   restartCardStatusLabel,
 } from '../restartCard.js'
 import QuestionCard from '../QuestionCard.jsx'
-import {
-  chatDetailCacheValue, shouldRefetchTranscriptForRuntime,
-} from '../../../lib/chatDetailCache.js'
 import { carryDurableBlockState } from '../streamPromotion.js'
 
 
@@ -208,10 +205,10 @@ test('closed Restart card explains the outcome without dead controls', () => {
 })
 
 
-test('observed restart explains the hold without granting or revoking the offered action', () => {
+test('observed restart explains the pending continuation without granting or revoking the offered action', () => {
   const current = {
     ...action, version: 2, cancel_option_id: undefined,
-    observation: { observed_at: '2025-01-01T12:00:00Z', continuation: 'restart_required' },
+    observation: { observed_at: '2025-01-01T12:00:00Z', continuation: 'pending' },
   }
   const html = renderToStaticMarkup(createElement(QuestionCard, {
     chatId: 'chat', questionId: 'observed-question', platformAction: current,
@@ -219,7 +216,7 @@ test('observed restart explains the hold without granting or revoking the offere
     disabled: false,
   }))
   assert.match(html, /Möbius restarted/)
-  assert.match(html, /restored changes need another approved restart/)
+  assert.match(html, /The chat is waiting to continue/)
   assert.match(html, /Restart now will restart Möbius again/)
   assert.match(html, /Restart again, or reply below/)
   assert.match(html, />Restart now</)
@@ -249,9 +246,9 @@ test('observed restart receipt survives a written response and retains its text'
 })
 
 
-test('observation distinguishes restoring work, waiting, and delivered continuation', () => {
+test('observation distinguishes waiting, delivered, and cancelled continuation', () => {
   for (const [continuation, copy] of [
-    ['restoring_edits', /while Möbius restores work/],
+    ['cancelled', /no longer waiting to resume/],
     ['pending', /waiting to continue/],
     ['delivered', /chat resumed to check/],
   ]) {
@@ -263,28 +260,10 @@ test('observation distinguishes restoring work, waiting, and delivered continuat
 })
 
 
-test('reopening a cached card refreshes missed restart receipts and hold changes', () => {
-  const detail = {
-    updated_at: '2025-01-01T11:55:00Z', messages: [], total: 0, offset: 0,
-    restart_observation_key: '[[],null]',
-  }
-  const cached = chatDetailCacheValue(detail)
-  const runtime = { ...detail, running: false }
-  assert.equal(shouldRefetchTranscriptForRuntime(cached, runtime), false)
-  for (const key of ['observed-restoring', 'observed-restart-required', 'observed-pending']) {
-    const changed = { ...runtime, restart_observation_key: key }
-    assert.equal(shouldRefetchTranscriptForRuntime(cached, changed), true)
-    const refreshed = chatDetailCacheValue({ ...detail, restart_observation_key: key })
-    assert.equal(shouldRefetchTranscriptForRuntime(refreshed, changed), false)
-  }
-  assert.equal(shouldRefetchTranscriptForRuntime({ ...cached, restartObservationKey: null }, runtime), true)
-})
-
-
 test('a replayed original question cannot erase its authoritative restart receipt', () => {
   const old = { type: 'question', question_id: 'q', questions, platform_action: action }
   const observed = { ...old, platform_action: { ...action, observation: {
-    observed_at: '2025-01-01T12:00:00Z', continuation: 'restart_required',
+    observed_at: '2025-01-01T12:00:00Z', continuation: 'pending',
   } } }
   assert.deepEqual(carryDurableBlockState([old], [observed])[0], observed)
 })
