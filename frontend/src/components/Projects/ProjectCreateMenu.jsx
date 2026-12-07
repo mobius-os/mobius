@@ -99,6 +99,9 @@ export default function ProjectCreateMenu({
     const clean = String(raw || '').trim().toLowerCase().replace(/^@/, '')
     if (!clean) return null
     if (!HANDLE_PATTERN.test(clean)) { setError(`“${raw.trim()}” isn't a Möbius @handle (3–30 letters, numbers or _).`); return null }
+    // The send route refuses the owner's own handle (400); catch it here, the
+    // one remaining case the client can see, so it never creates the project first.
+    if (account.handle && clean === account.handle.toLowerCase()) { setError('That’s your own @handle.'); return null }
     return clean
   }
 
@@ -311,7 +314,7 @@ export default function ProjectCreateMenu({
         <button type="submit" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
           {busyKey
             ? (phase === 'inviting' ? 'Inviting…' : 'Creating…')
-            : sharing === 'team' && (handles.length || handleDraft.trim() || wantLink) ? 'Create and invite' : 'Create project'}
+            : sharing === 'team' && ((!handleInviteBlock && (handles.length || handleDraft.trim())) || wantLink) ? 'Create and invite' : 'Create project'}
         </button>
       </div>
     </form>
