@@ -6367,7 +6367,10 @@ def require_converted_transcripts(conn) -> None:
   release before it deletes it by writing the chat), so a chat without one, or
   a database without the table (it never ran release 1), still keeps its
   transcript only in the column. A chat whose conversion failed has no row
-  either, so it holds the drop back until its failure is fixed.
+  either, so it holds the drop back until its failure is fixed. The markers
+  are only evidence while trigger ``chats_messages_written`` is there to
+  delete them: without it a write by the release before could have gone
+  unnoticed, so no marker can be trusted.
   """
   if conn.dialect.name != "sqlite":
     return
@@ -6386,8 +6389,19 @@ def require_converted_transcripts(conn) -> None:
       f"{pending} chat(s) are not converted to per-message storage yet, and this "
       "release drops the whole-transcript column they are still stored in. "
       "Nothing was changed. Run the previous release until it has converted "
-      "every chat (it does so in the background; /api/debug/status names any "
-      "chat that failed), then update again."
+      "every chat (it does so in the background when it starts, and its "
+      "/api/debug/status names any chat that failed), then update again."
+    )
+  detecting = conn.exec_driver_sql(
+    "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'chats_messages_written'"
+  ).first() is not None
+  if not detecting and conn.exec_driver_sql("SELECT 1 FROM chats LIMIT 1").first() is not None:
+    raise TranscriptConversionIncomplete(
+      "The trigger that notices the previous release writing a chat is missing, "
+      "so no chat's conversion can be trusted, and this release drops the "
+      "column that holds anything that release wrote since. Nothing was "
+      "changed. Run the previous release once (it reinstalls the trigger and "
+      "converts every chat again when it starts), then update again."
     )
 
 

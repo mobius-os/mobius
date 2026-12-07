@@ -109,6 +109,7 @@ def test_a_fresh_database_never_has_the_mirror_its_markers_or_the_old_search_ind
                "chat_search_fts", "chats_messages_written", "chat_search_docs_ai",
                "chat_search_docs_ad", "ix_chat_search_docs_chat_message"):
     assert gone not in schema, gone
+  assert not [name for name in schema if re.match(r"chat_search_(fts|docs|state)", name)]
   assert _triggers(eng) == set(TRANSCRIPT_TRIGGERS)
   assert "chat_transcript_state" not in schema["chats_deleted"]
   assert "chat_search_docs" not in schema["chats_deleted"]
@@ -185,8 +186,8 @@ def test_release_one_database_keeps_every_transcript_and_loses_only_the_mirror(t
   assert boot.serviceable, boot
   schema = _schema(eng)
   assert "messages" not in {c["name"] for c in inspect(eng).get_columns("chats")}
-  assert "chat_transcript_state" not in schema and "chat_search_docs" not in schema
-  assert "chats_messages_written" not in schema and "chat_search_fts" not in schema
+  assert "chat_transcript_state" not in schema and "chats_messages_written" not in schema
+  assert not [name for name in schema if re.match(r"chat_search_(fts|docs|state)", name)]
   assert _triggers(eng) == set(TRANSCRIPT_TRIGGERS)
   assert DROP in {row["version"] for row in migrations.schema_migration_history(eng)}
   with Session(eng) as db:
@@ -331,6 +332,31 @@ def test_a_failed_conversion_holds_the_drop_back(tmp_path, monkeypatch):
   assert boot.reason == "transcript_conversion_incomplete"
   with eng.connect() as conn:
     assert "messages" in {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(chats)")}
+
+
+def test_a_missing_detection_trigger_holds_the_drop_back(tmp_path, monkeypatch, caplog):
+  """Without chats_messages_written a write by the release before could have
+  gone unnoticed, so a marker proves nothing; release 1's boot repairs it."""
+  path = tmp_path / "release1.db"
+  eng = _release_one_database(path, {"typed": TYPED})
+  with eng.begin() as conn:
+    conn.exec_driver_sql("DROP TRIGGER chats_messages_written")
+  before = _snapshot(path)
+
+  with caplog.at_level("CRITICAL"):
+    boot = _boot(monkeypatch, eng)
+
+  assert boot.reason == "transcript_conversion_incomplete"
+  assert "trigger that notices the previous release writing a chat is missing" in caplog.text
+  assert _snapshot(path) == before
+
+
+def test_a_database_without_chats_needs_no_detection_trigger(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'empty.db'}")
+  with eng.begin() as conn:
+    conn.exec_driver_sql("CREATE TABLE chats (id VARCHAR(64) PRIMARY KEY, messages JSON NOT NULL)")
+  with eng.connect() as conn:
+    migrations.require_converted_transcripts(conn)
 
 
 def test_readiness_names_the_refusal(client, monkeypatch):

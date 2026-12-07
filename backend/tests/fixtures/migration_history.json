@@ -128,6 +128,6 @@
     "0115_owner_block_projection": "20bedb7e7bf1d73d3de4939defcd42dc1e2b71d08cf95686e0dd554116d49200",
     "0116_chat_embed_member_grants": "b3d895d5a2abeb1baa890ab765121c3db4ab2f4a18b06f3fab220e6fcec5c070",
     "0117_chat_agent_access": "e943768b9664ef3e2ab1ba5db8c5a46511a07e6d6b8e2d4e5beec383b4da6a6b",
-    "0119_drop_transcript_mirror": "5af007ff1bb28d798b35ee4f093a8d421225b85b77b74187212909328940f030"
+    "0119_drop_transcript_mirror": "c116a085276acca55a546b5492eb0ff5232bd2c75de1fc9c2c6aab15065544f9"
   }
 }

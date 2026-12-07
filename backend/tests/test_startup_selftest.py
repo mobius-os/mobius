@@ -82,6 +82,9 @@ def _legacy_database(tmp_path, unconverted):
   with eng.begin() as conn:
     conn.exec_driver_sql("CREATE TABLE chats (id VARCHAR(64) PRIMARY KEY, messages JSON NOT NULL)")
     conn.exec_driver_sql("CREATE TABLE chat_transcript_state (chat_id VARCHAR(64) PRIMARY KEY)")
+    conn.exec_driver_sql(
+      "CREATE TRIGGER chats_messages_written AFTER UPDATE OF messages ON chats "
+      "BEGIN DELETE FROM chat_transcript_state WHERE chat_id = NEW.id; END")
     conn.exec_driver_sql("INSERT INTO chats VALUES ('only-in-the-column', '[1]')")
     if not unconverted:
       conn.exec_driver_sql("INSERT INTO chat_transcript_state VALUES ('only-in-the-column')")

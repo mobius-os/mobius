@@ -78,7 +78,10 @@ committed state. Release 1 also left the release before's own search tables
   database is left exactly as it was, so release 1 can be run again and
   finishes converting at its next boot. A chat whose conversion failed has no
   marker either, so it holds the drop back until its failure (named in release
-  1's `/api/debug/status`) is fixed. The updater's startup check asks the same
+  1's `/api/debug/status`) is fixed. It also refuses while trigger
+  `chats_messages_written` is missing, because then a write by the release
+  before could have gone unnoticed and no marker can be trusted; release 1's
+  boot reinstalls the trigger and converts every chat again. The updater's startup check asks the same
   read-only question (`startup_selftest`), so an in-container update that boot
   would refuse fails its check with the reason, and the running release keeps
   converting, instead of booting into a degraded service. Migration 0119
