@@ -22,13 +22,28 @@
      the conversation's end. While following they stay as they are, so a
      streamed reply running a frame ahead of the follow never moves them.
    - Only the reader's own scrolling moves them. A scroll counts as the
-     reader's while a wheel, key, touch or scrollbar drag is in progress or
-     happened within READER_SCROLL_WINDOW_MS, and each such scroll extends
-     the window so momentum after a lift still counts. Anything else (scroll
-     to bottom, anchor repairs, restores, the controller's follow writes) is
-     programmatic and ignored. The controller does not expose its own gesture
-     window, so this mirrors its input set read-only with the same 250ms
-     quiet edge (GESTURE_SETTLE_MS) rather than sharing state.
+     reader's while a wheel, a scroll key the browser spends on the
+     transcript, touch or scrollbar drag is in
+     progress or happened within READER_SCROLL_WINDOW_MS, and each such
+     scroll extends the window so momentum after a lift still counts. Space
+     or Shift+Space that the browser spends scrolling the reader (focus on a
+     link, the scroller, or other content that does not consume it) counts
+     too. A tap, click, Enter or Space that activates a control in the
+     transcript (opening a command group) is not scrolling: it opens no
+     window, so the position repair that keeps the tapped header still never
+     moves the rows. Assistive technology activates such a control by
+     dispatching a click with no preceding pointerdown or keydown (a
+     synthetic click, detail 0); that click closes the window too, so the
+     repair is not read as the reader's motion. Activating a control closes
+     any prior gesture window, even if a wheel or drag happened just before
+     the tap. A key that edits text (a focused field or contenteditable) is
+     neither scrolling nor activation: it leaves any gesture window as it is.
+     Anything else (scroll to bottom,
+     anchor repairs, restores, the controller's follow writes) is programmatic
+     and ignored. The controller
+     does not expose its own gesture window, so this keeps its own read-only,
+     with the same 250ms quiet edge (GESTURE_SETTLE_MS) rather than sharing
+     state.
    - A layout change in the same frame can only shrink the counted motion
      (readerScrollMotion), so an older page prepended above a scrolling
      reader, which the controller compensates in scrollTop, is not counted as
@@ -44,6 +59,36 @@ export const READER_SCROLL_WINDOW_MS = 250
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
 // Scroll-controller modes that hold the view at the conversation's live end.
 const LIVE_END_MODES = new Set(['FOLLOW_BOTTOM', 'PIN_USER_MSG'])
+const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'])
+// Roles whose elements fire a click on Space (and Enter), like a native button.
+const SPACE_ACTIVATED_ROLES = new Set([
+  'button', 'checkbox', 'radio', 'switch', 'tab',
+  'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option',
+])
+// <input> types that Space activates rather than typing into.
+const SPACE_ACTIVATED_INPUTS = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image'])
+const tagOf = el => (el && typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '')
+
+/** Space on this element fires a click (a button, summary, toggle input or
+ *  element with an activating role), so the browser does not scroll. A link
+ *  is deliberately excluded: Space (and Shift+Space) scrolls past it. */
+export function activatesOnSpace(el) {
+  const tag = tagOf(el)
+  if (tag === 'BUTTON' || tag === 'SUMMARY') return true
+  if (tag === 'INPUT') return SPACE_ACTIVATED_INPUTS.has((el.type || '').toLowerCase())
+  const role = (el && (el.getAttribute?.('role') ?? el.role)) || ''
+  return typeof role === 'string' && SPACE_ACTIVATED_ROLES.has(role.toLowerCase())
+}
+
+/** A key on this element edits text (a text field or contenteditable), so it
+ *  neither scrolls the reader nor activates a control. */
+export function editsText(el) {
+  const tag = tagOf(el)
+  if (tag === 'TEXTAREA') return true
+  if (tag === 'INPUT') return !SPACE_ACTIVATED_INPUTS.has((el.type || '').toLowerCase())
+    && !['range', 'color', 'file', 'hidden'].includes((el.type || '').toLowerCase())
+  return !!(el && el.isContentEditable)
+}
 
 // Shown, with no previous frame to measure motion from.
 export const FOOT_REVEAL_SHOWN = Object.freeze({
@@ -138,6 +183,7 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
     const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())
     let readerUntil = 0
     let touches = 0
+    let dragged = false
     let pressing = false
     let readerScrolled = false
     let height = layerTravel(layer, foot)
@@ -161,12 +207,42 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
       if (!frame) frame = window.requestAnimationFrame(update)
     }
     const noteInput = () => { readerUntil = now() + READER_SCROLL_WINDOW_MS }
+    const cancelInput = () => { readerUntil = 0; readerScrolled = false }
+    // Contact counts only after the finger moves; after the lift, its
+    // momentum keeps counting. A tap closes even an earlier scroll window:
+    // what it activates may repair the scroll position next.
     const noteTouch = (event) => {
       touches = event.touches ? event.touches.length : 0
-      noteInput()
+      if (event.type === 'touchstart') {
+        dragged = false
+        cancelInput()
+      }
+      else if (event.type === 'touchmove') dragged = true
+      if (dragged) noteInput()
     }
-    // A mouse drag on the scrollbar; touch contact is tracked by touch events.
+    // A field or contenteditable owns its keys first: a navigation key (an
+    // arrow, Home/End, Page) moves the caret and Space/Enter types, so none
+    // scroll the transcript or activate a control — leave any gesture window
+    // as it is. Outside an editor the scroll keys scroll the transcript. For
+    // Space and Enter it then depends on focus: a control fires a click and
+    // the browser does not scroll (cancel the window, as a position repair
+    // may follow); otherwise Space (and Shift+Space) scrolls the reader, e.g.
+    // on a focused link or the scroller itself. Enter never scrolls.
+    const noteKey = (event) => {
+      if (editsText(event.target)) return
+      if (SCROLL_KEYS.has(event.key)) { noteInput(); return }
+      if (event.key !== ' ' && event.key !== 'Enter') return
+      if (event.key === 'Enter' || activatesOnSpace(event.target)) cancelInput()
+      else noteInput()
+    }
+    // A mouse drag on the scrollbar, which targets the scroller itself; a
+    // click on content inside it is not scrolling. Touch contact is tracked
+    // by touch events.
     const notePress = (event) => {
+      if (event.target !== scroller) {
+        cancelInput()
+        return
+      }
       if (event.pointerType !== 'mouse') return
       pressing = true
       noteInput()
@@ -176,9 +252,20 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
       pressing = false
       noteInput()
     }
+    // Assistive technology activates a transcript control (a command-group
+    // disclosure) by dispatching a click with no preceding pointerdown or
+    // keydown; such a synthetic click carries detail 0. A real click already
+    // closed the window on pointerdown and keyboard activation on keydown, so
+    // only this path is left: close the recent gesture window so the position
+    // repair that keeps the activated header still is not read as the reader
+    // scrolling. A click on the scroller itself is not a control activation.
+    const noteClick = (event) => {
+      if (event.detail !== 0 || event.target === scroller) return
+      cancelInput()
+    }
     const onScroll = () => {
       const t = now()
-      if (touches > 0 || pressing || t < readerUntil) {
+      if ((touches > 0 && dragged) || pressing || t < readerUntil) {
         readerScrolled = true
         readerUntil = t + READER_SCROLL_WINDOW_MS
       }
@@ -187,9 +274,11 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
     update()
     const passive = { passive: true }
     scroller.addEventListener('scroll', onScroll, passive)
-    for (const type of ['wheel', 'keydown']) scroller.addEventListener(type, noteInput, passive)
+    scroller.addEventListener('wheel', noteInput, passive)
+    scroller.addEventListener('keydown', noteKey, passive)
     for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) scroller.addEventListener(type, noteTouch, passive)
     scroller.addEventListener('pointerdown', notePress, passive)
+    scroller.addEventListener('click', noteClick, passive)
     window.addEventListener('pointerup', noteRelease, passive)
     window.addEventListener('pointercancel', noteRelease, passive)
     motion?.addEventListener?.('change', schedule)
@@ -208,9 +297,11 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
     modes?.observe(scroller, { attributes: true, attributeFilter: ['data-scroll-mode'] })
     return () => {
       scroller.removeEventListener('scroll', onScroll)
-      for (const type of ['wheel', 'keydown']) scroller.removeEventListener(type, noteInput)
+      scroller.removeEventListener('wheel', noteInput)
+      scroller.removeEventListener('keydown', noteKey)
       for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) scroller.removeEventListener(type, noteTouch)
       scroller.removeEventListener('pointerdown', notePress)
+      scroller.removeEventListener('click', noteClick)
       window.removeEventListener('pointerup', noteRelease)
       window.removeEventListener('pointercancel', noteRelease)
       motion?.removeEventListener?.('change', schedule)

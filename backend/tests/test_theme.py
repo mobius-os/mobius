@@ -1197,6 +1197,50 @@ def test_combined_startup_migration_preserves_crlf_through_both_steps(tmp_path):
   assert raw.count(b"\n") == raw.count(b"\r\n")
 
 
+def test_combined_startup_migrates_leading_utf8_bom_and_restores_exact_snapshot(
+    tmp_path, monkeypatch):
+  """The file signature is not part of the :root selector. Both boot steps
+  must run without shifting source spans or normalising the owner's bytes."""
+  import logging
+  import types
+
+  from app.startup import _migrate_saved_theme
+
+  shared = tmp_path / "shared"
+  shared.mkdir()
+  path = shared / "theme.css"
+  original = ("\ufeff:root {\r\n  --bg: #0d0d0d;\r\n  --surface: #171717;\r\n"
+              "  --surface2: #212121;\r\n  --text: #ececec;\r\n}\r\n")
+  path.write_bytes(original.encode("utf-8"))
+  seconds = iter((1000, 1001))
+  monkeypatch.setattr("app.theme.time", types.SimpleNamespace(time=lambda: next(seconds)))
+  context = types.SimpleNamespace(
+    settings=types.SimpleNamespace(data_dir=str(tmp_path)),
+    logger=logging.getLogger("test_bom_startup_migration"),
+  )
+  _migrate_saved_theme(context)
+  after_rename = original.replace("--surface2", "--surface-2")
+  expected = (after_rename.replace("--bg: #0d0d0d", "--bg: #000000")
+              .replace("--text: #ececec", "--text: #f5f5f5"))
+  assert path.read_bytes() == expected.encode("utf-8")
+  assert (shared / "theme.css.bak-1001").read_bytes() == after_rename.encode("utf-8")
+  assert (shared / "theme.css.bak-1000").read_bytes() == original.encode("utf-8")
+  backups = {p.name: p.read_bytes() for p in shared.glob("theme.css.bak-*")}
+  _migrate_saved_theme(context)  # restart: no write and no new snapshot
+  assert path.read_bytes() == expected.encode("utf-8")
+  assert {p.name: p.read_bytes() for p in shared.glob("theme.css.bak-*")} == backups
+
+
+def test_interior_feff_is_not_treated_as_a_file_signature(tmp_path):
+  from app.theme import migrate_retired_default_palette
+
+  path = _write_theme(tmp_path, " \ufeff" + _SAVED_DARK)
+  original = path.read_bytes()
+  assert migrate_retired_default_palette(str(tmp_path)) is False
+  assert path.read_bytes() == original
+  assert list((tmp_path / "shared").glob("theme.css.bak-*")) == []
+
+
 @pytest.mark.parametrize("snapshot_seconds", [(1000, 1000), (1000, 1001)])
 def test_combined_startup_migration_accepts_escaped_crlf_string(
     tmp_path, monkeypatch, snapshot_seconds):

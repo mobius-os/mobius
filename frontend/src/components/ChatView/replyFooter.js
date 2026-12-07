@@ -53,8 +53,12 @@ function earlierReplyRows(groups) {
  *    Keeping the line means settling fills it instead of adding it back.
  *  - 'working' when it is a reply the new turn writes: it ends after
  *    `settledEnd`, the absolute index of the settled footer reply's last row.
- *  - null when a new turn is leaving it, so the new reply's Thinking takes
- *    the line's place; the live surface can briefly reselect it then.
+ *  - null when a new turn is leaving it and its Thinking row is drawn
+ *    (`thinkingShown`), so that row takes the line's place in the same frame;
+ *    the live surface can briefly reselect it then. Until that row is drawn
+ *    the line stays 'working': removing it first would shorten the chat and,
+ *    at the bottom, drop everything above it (the block of open requests the
+ *    owner just submitted) until the Thinking row arrives.
  *  An earlier answer is settled unless the running run wrote part of it: a
  *  visible steer ends the answer before it while that run continues, so it
  *  stays working until the run settles.
@@ -67,6 +71,7 @@ function earlierReplyRows(groups) {
 export function replyFooters({
   messages, replyGroups, liveIndex = -1, lastVisibleIndex, offset = 0,
   turnStarting = false, settledEnd = null, runningRoot = null, questionPending = false,
+  thinkingShown = false,
 }) {
   let currentGroup = replyGroups.get(liveIndex >= 0 ? liveIndex : lastVisibleIndex)
   if (currentGroup && currentGroup.end < lastVisibleIndex) currentGroup = null
@@ -80,7 +85,7 @@ export function replyFooters({
     const continues = runningRoot ? writtenByRun : questionPending
     const state = group !== currentGroup ? (writtenByRun ? 'working' : 'settled')
       : !turnStarting ? 'settled'
-        : continues || (liveIndex >= 0 && end !== settledEnd) ? 'working' : null
+        : continues || (liveIndex >= 0 && end !== settledEnd) || !thinkingShown ? 'working' : null
     byGroup.set(group, {
       group, groups, state, end, start: before + 1,
       truncated: before < 0 && offset > 0,

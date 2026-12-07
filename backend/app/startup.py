@@ -632,6 +632,37 @@ def _backfill_active_assistant_identities(context: StartupContext) -> None:
     )
 
 
+def _report_unshown_owner_requests(context: StartupContext) -> None:
+  """Finish shown revisions a crashed or interrupted run left pending.
+
+  Boot has no live writer/sink for these terminal runs. The latest durable run
+  supplies their reply root when available; otherwise the explicit end
+  fallback is safer than leaving an unanswerable old wording on screen.
+  """
+  from app import models
+  from app.owner_input_requests import (
+    chats_with_unshown_requests, restart_requirement_for_recovery, stage_shown,
+  )
+
+  recovered = 0
+  with SessionLocal() as db:
+    for chat_id in chats_with_unshown_requests(db):
+      chat = db.get(models.Chat, chat_id)
+      if chat is None or chat.pending_question_id is not None:
+        continue
+      run = (db.query(models.ChatRun).filter(models.ChatRun.chat_id == chat_id)
+             .order_by(models.ChatRun.started_at.desc()).first())
+      requirement = restart_requirement_for_recovery(db, chat.id, run)
+      shown = stage_shown(db, chat, run=run, restart_requirement=requirement, stopped=True)
+      if shown:
+        db.commit()
+        recovered += 1
+      else:
+        db.rollback()
+  if recovered:
+    context.logger.warning("recovered unshown owner requests in %d chat(s)", recovered)
+
+
 def _initialize_push(_context: StartupContext) -> None:
   from app.push import init_vapid
 
@@ -843,6 +874,7 @@ DATABASE_STARTUP_TASKS = (
   ),
   StartupTask("initialize push", _initialize_push),
   StartupTask("notify reconciled chats", _notify_reconciled_chats),
+  StartupTask("report unshown owner requests", _report_unshown_owner_requests),
   StartupTask(
     "wake completed delegation parents",
     _wake_completed_delegation_parents,

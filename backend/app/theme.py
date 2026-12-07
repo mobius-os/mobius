@@ -994,7 +994,15 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
   i, n = 0, len(css)
   while i < n:
     ch = css[i]
-    if ch == "/" and css[i + 1:i + 2] == "*":
+    if i == 0 and ch == "\ufeff":
+      # CSS treats only a file-leading UTF-8 BOM as a signature. Mask it as
+      # one space, not by slicing it away: node spans must still index the
+      # original source for byte-exact value edits. Interior FEFF is not a
+      # signature and must remain part of the parsed selector/value.
+      text.append(" ")
+      mask.append(" ")
+      i += 1
+    elif ch == "/" and css[i + 1:i + 2] == "*":
       j = css.find("*/", i + 2)
       if j < 0:
         ok, j = False, n
