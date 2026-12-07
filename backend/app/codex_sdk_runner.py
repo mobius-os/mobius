@@ -87,6 +87,7 @@ from app.codex_events import (
 )
 from app.process_groups import (
   RUN_MARKER_ENV,
+  agent_oom_score_adj,
   lower_process_group_priority,
   terminate_agent_processes,
 )
@@ -1715,6 +1716,7 @@ async def _run_codex_sdk_turn(
   helper_host_key=None,
   compaction_refresh=None,
   app_room=None,
+  owner_turn: bool = False,
 ) -> RunnerResult:
   """Runs one Codex SDK turn and publishes Möbius-shaped events.
 
@@ -2048,6 +2050,7 @@ async def _run_codex_sdk_turn(
           process_group_id,
           logger=log,
           label="Codex app-server",
+          oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
         )
       if process_group_capture_stop is not None:
         process_group_capture_stop.set()
@@ -2825,6 +2828,7 @@ async def _run_codex_sdk_turn(
             process_group_id,
             logger=log,
             label="Codex app-server",
+            oom_score_adj=agent_oom_score_adj(owner_turn=owner_turn),
           )
       except asyncio.CancelledError:
         # A task owned only by this runner should not be cancelled, but a
@@ -2903,6 +2907,7 @@ async def run_codex_sdk_turn(
   helper_host_key=None,
   compaction_refresh=None,
   app_room=None,
+  owner_turn: bool = False,
 ) -> RunnerResult:
   """Hold cross-process rollout ownership around one strict Codex call.
 
@@ -2961,6 +2966,7 @@ async def run_codex_sdk_turn(
         helper_host_key=helper_host_key,
         compaction_refresh=compaction_refresh,
         app_room=app_room,
+        owner_turn=owner_turn,
       )
   finally:
     ownership.release()

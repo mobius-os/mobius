@@ -1,5 +1,6 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
+import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { ownerEnvelope, chooseOwnerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
@@ -6664,6 +6665,7 @@ export default function ChatView({
             elastic min-height out of the spacer formula at all times. */}
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
+        <ChatSurfaceHiddenContext.Provider value={hidden}>
         <PeerTimelineContext.Provider value={peerTimeline}>
         <ul className="chat__list" style={{ minHeight: 0 }}>
           {/* One keyed list, so the block of open requests keeps its state
@@ -6807,6 +6809,7 @@ export default function ChatView({
           ]}
         </ul>
         </PeerTimelineContext.Provider>
+        </ChatSurfaceHiddenContext.Provider>
         </LocalAnswersContext.Provider>
         </AppBlockChatContext.Provider>
 

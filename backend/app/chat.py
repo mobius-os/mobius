@@ -2073,7 +2073,6 @@ async def prepare_restart_intents(
 LIMIT_RETRY_NOTIFY_TITLE = "Your paused chat is ready to retry"
 LIMIT_RETRY_NOTIFY_BODY = "The retry check is due. The provider may still be limited."
 CONTINUATION_SWEEP_BATCH_SIZE = 100
-_RESOURCE_HOLD_UNCHECKED = object()
 # Start due provider-limit continuations gradually. Unrelated live work must
 # not delay an opted-in chat after its retry check, but a bad/early timestamp
 # also must not launch a whole parked batch in one burst.
@@ -2800,8 +2799,9 @@ async def sweep_reset_parks(
   def wants_auto_resume(chat, run) -> bool:
     return auto_resume_rejection(chat, run) is None
 
-  # Measured at most once per pass: every resource park asks the same question.
-  resource_hold: AgentTurnDeferred | None | object = _RESOURCE_HOLD_UNCHECKED
+  # Measured at most once per pass for each memory line: every resource park
+  # of the same kind (an owner turn, or background work) asks the same question.
+  resource_holds: dict[bool, AgentTurnDeferred | None] = {}
 
   for run in due:
     chat_id = run.chat_id
@@ -2813,16 +2813,19 @@ async def sweep_reset_parks(
       # re-parks and saves another identical waiting card (dozens per chat
       # during one low-disk episode). Keep the one parked run and its one card,
       # and check again later; the turn resumes once admission would succeed.
-      if resource_hold is _RESOURCE_HOLD_UNCHECKED:
+      owner_turn = owner_started_run(db, run)
+      if owner_turn not in resource_holds:
         try:
-          resource_hold = await agent_turn_deferral(get_settings().data_dir)
+          resource_holds[owner_turn] = await agent_turn_deferral(
+            get_settings().data_dir, owner_turn=owner_turn,
+          )
         except Exception:
           log.warning(
             "sweep_reset_parks: resource check failed; resuming normally",
             exc_info=True,
           )
-          resource_hold = None
-      if resource_hold is not None:
+          resource_holds[owner_turn] = None
+      if resource_holds[owner_turn] is not None:
         try:
           await _await_ack(get_writer().submit(PostponeResourcePark(
             chat_id=chat_id,
@@ -4379,6 +4382,56 @@ RESOURCE_PARK_REASONS = models.RESOURCE_PARK_REASONS
 # preference. Compaction is admitted only after one bounded synthesis succeeds;
 # the saved attempt flag prevents repeated synthesis/retry on the same root.
 AUTO_RETRY_PARK_REASONS = RESOURCE_PARK_REASONS | frozenset({"model_capacity", "compaction"})
+def owner_started_run(db, run: "models.ChatRun | None") -> bool:
+  """Whether the owner started this run directly in a top-level chat.
+
+  Such a turn keeps the owner's memory reserve at admission and is the last
+  agent work the kernel kills when memory runs out. Everything else (helpers,
+  delegated, app, scheduled and automatic turns, and the owner's own message
+  in a helper chat) is background work.
+
+  ``owner_input_at`` is stamped by the owner's send, but every superseding
+  retry copies it, including retries of generated continuations such as a
+  Goal settlement. So a run counts only when it is the owner's send itself, a
+  Continue the owner pressed, or an automatic retry (resource, provider
+  capacity, compaction) whose superseded run counts by the same rule.
+  """
+  if run is None:
+    return False
+  chat_id, seen = run.chat_id, set()
+  while True:
+    if run is None or run.chat_id != chat_id or run.id in seen:
+      return False
+    seen.add(run.id)
+    if run.owner_input_at is None:
+      return False
+    control = run.continuation_json if isinstance(run.continuation_json, dict) else {}
+    reason = control.get("reason")
+    if reason is None or reason == "manual":
+      break
+    if reason not in AUTO_RETRY_PARK_REASONS:
+      return False
+    predecessor = control.get("supersedes_run_token")
+    run = db.get(models.ChatRun, predecessor) if predecessor else None
+  return db.query(models.Delegation.id).filter(
+    models.Delegation.child_chat_id == chat_id,
+  ).first() is None
+
+
+def _run_is_owner_started(chat_id: str, run_token: str | None) -> bool:
+  """:func:`owner_started_run` for one run token; unreadable means background."""
+  if not (chat_id and run_token):
+    return False
+  from app.database import SessionLocal
+  try:
+    with SessionLocal() as db:
+      run = db.get(models.ChatRun, run_token)
+      return run is not None and run.chat_id == chat_id and owner_started_run(db, run)
+  except Exception:
+    _get_logger().warning(
+      "could not read turn origin chat_id=%s", chat_id, exc_info=True,
+    )
+    return False
 
 
 def _park_continues_automatically(chat, park) -> bool:
@@ -5296,8 +5349,13 @@ def _run_allows_continue_anyway(chat_id: str, run_token: str) -> bool:
     return False
 
 
-async def _admit_run(chat_id: str, run_token: str | None) -> tuple[TurnStartHold, list[str]]:
+async def _admit_run(
+  chat_id: str, run_token: str | None, *, owner_turn: bool,
+) -> tuple[TurnStartHold, list[str]]:
   """Admit this physical run, lifting the floors its Continue anyway covers.
+
+  ``owner_turn`` admits a turn the owner started up to the critical memory
+  line; other turns wait earlier and leave the owner's reserve.
 
   Returns the start hold and the resources lifted, in the order admission
   reported them. Only a storage or process wait consults the committed
@@ -5309,6 +5367,7 @@ async def _admit_run(chat_id: str, run_token: str | None) -> tuple[TurnStartHold
     try:
       hold = await require_agent_turn_admission(
         get_settings().data_dir, owner_overrides=frozenset(lifted),
+        owner_turn=owner_turn,
       )
       return hold, lifted
     except AgentTurnDeferred as deferred:
@@ -5371,7 +5430,8 @@ async def run_chat(
   setup_failure_settled = False
   start_hold = None
   try:
-    start_hold, lifted = await _admit_run(chat_id, run_token)
+    owner_turn = await asyncio.to_thread(_run_is_owner_started, chat_id, run_token)
+    start_hold, lifted = await _admit_run(chat_id, run_token, owner_turn=owner_turn)
     if "storage" in lifted:
       # The storage guard pauses work that keeps filling a critical volume;
       # this turn is the owner's explicit choice to free space, so it stays.
@@ -5396,7 +5456,7 @@ async def run_chat(
         messages, chat_id=chat_id, session_id=session_id,
         provider_id=provider_id, run_gen=run_gen,
         attachments=attachments, timezone=timezone, viewport=viewport,
-        run_token=run_token,
+        run_token=run_token, owner_turn=owner_turn,
       )
     runtime_settled = True
   except asyncio.CancelledError:
@@ -6030,6 +6090,7 @@ async def _run_chat_impl(
   timezone: str | None = None,
   viewport: dict | None = None,
   run_token: str | None = None,
+  owner_turn: bool = False,
 ) -> chat_queue.TerminalDisposition:
   """Inner implementation of run_chat; see wrapper for lifecycle notes.
 
@@ -6093,6 +6154,7 @@ async def _run_chat_impl(
         db=db,
         turn_reads=turn_reads,
         provider=provider,
+        owner_turn=owner_turn,
       )
       tracing.annotate(turn_span, {"mobius.disposition": str(disposition)})
       return disposition
@@ -6256,6 +6318,7 @@ async def _run_chat_impl_with_db(
   db: Session,
   turn_reads: _TurnContextReads,
   provider: BaseProvider,
+  owner_turn: bool = False,
 ) -> chat_queue.TerminalDisposition:
   """Run a turn with a session whose lifetime is owned by the wrapper."""
   log = _get_logger()
@@ -7216,6 +7279,7 @@ async def _run_chat_impl_with_db(
         helper_host_key=helper_host_key,
         compaction_refresh=compaction_refresh,
         app_room=app_room,
+        owner_turn=owner_turn,
       )
       new_session_id = runner_result.get("session_id")
       err = runner_result.get("error")
@@ -7429,6 +7493,7 @@ async def _run_chat_impl_with_db(
             fork_from=fork_from,
             run_generation=run_gen,
             app_room=app_room,
+            owner_turn=owner_turn,
           )
 
         runner_result = await claude_turn(user_message=user_message, fork_from=branch_fork)

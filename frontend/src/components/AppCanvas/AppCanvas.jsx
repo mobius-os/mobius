@@ -514,6 +514,7 @@ const AppCanvas = forwardRef(function AppCanvas({
   // status-bar-preserving chrome collapse, or null. One value keeps safe-area
   // forwarding and the runtime echo from observing contradictory booleans.
   immersiveMode = null,
+  supportsImmersiveMenu = false,
   // Whether this app owns the focused pane. Shell's immersive holder is GLOBAL
   //     last-writer-wins, so immersive intent may only be forwarded/replayed
   //     while this canvas is active; otherwise a hidden cached app (or its
@@ -1262,13 +1263,13 @@ const AppCanvas = forwardRef(function AppCanvas({
       // the payload would let any frame toggle immersive for a different
       // app. `=== true` keeps the wire contract strictly boolean (truthy
       // garbage reads as a release, the safe direction).
-      if (msg.type === 'moebius:immersive') {
+      if (msg.type === 'moebius:immersive' || msg.type === 'moebius:immersive-menu') {
+        const menu = msg.type === 'moebius:immersive-menu'
+        if (menu && !supportsImmersiveMenu) return
         const value = msg.value === true
-        // 'bar' is the general-app standalone-look collapse; anything else
-        // (including absent) is the game full-bleed default. Identity comes
-        // from the verified source, never the payload — but the mode is a
-        // harmless presentation hint the frame may choose.
-        const mode = msg.mode === 'bar' ? 'bar' : 'full'
+        // A separate opt-in message means an older host ignores a menu request
+        // instead of interpreting it as ordinary bar collapse or full bleed.
+        const mode = menu ? 'menu' : msg.mode === 'bar' ? 'bar' : 'full'
         frameImmersiveRef.current.set(srcVersion, { value, mode })
         setImmersiveRequestCount(count => count + 1)
         if (immersiveLifecycleRef.current.frameRequested({
@@ -1564,7 +1565,7 @@ const AppCanvas = forwardRef(function AppCanvas({
   }, [
     appId, appSlug, onNavPush, onNavPop, onNavForwardResult,
     onAppFocus, onImmersive, onIntentDelivered, onAppError, onHostRequest,
-    queryClient,
+    queryClient, supportsImmersiveMenu,
   ])
 
   // The listener above may be refreshed when callback props change. Keep the
@@ -1803,9 +1804,9 @@ const AppCanvas = forwardRef(function AppCanvas({
   // pad away from the notch/home-indicator. env(safe-area-inset-*) reads 0
   // inside the sandboxed iframe, so the shell reads the real values off a
   // probe element and posts them; the frame applies them to :root as
-  // --mobius-safe-*. Only non-zero in full-bleed mode. Windowed and
-  // bar-collapsed apps keep shell-owned inset padding and receive zeros, so they
-  // cannot double-pad. Sent on iframe load (sendInsets in onLoad), whenever the
+  // --mobius-safe-*. Full bleed receives all four insets; compact menu shares
+  // only lateral insets. Windowed and ordinary bar-collapse receive zeros so
+  // they cannot double-pad. Sent on iframe load (sendInsets in onLoad), when the
   // immersive verdict flips, and on resize/orientationchange while immersive
   // (a rotation moves the cutout, so the cached insets would otherwise go
   // stale — see the geometry-change effect below).
@@ -1814,9 +1815,15 @@ const AppCanvas = forwardRef(function AppCanvas({
   // windowed frame whose chrome already owns the inset padding also gets zeros
   // so it can't double-pad.
   function sendInsets(v) {
-    const insets = (v === liveVersionRef.current && immersiveMode === 'full')
-      ? readDeviceInsets()
-      : zeroInsets()
+    let insets = zeroInsets()
+    if (v === liveVersionRef.current && (immersiveMode === 'full' || immersiveMode === 'menu')) {
+      const deviceInsets = readDeviceInsets()
+      // The compact menu retains the shell's top/bottom strips. Its app uses
+      // the lateral insets to leave the shell button a clear corner.
+      insets = immersiveMode === 'full'
+        ? deviceInsets
+        : { ...insets, left: deviceInsets.left, right: deviceInsets.right }
+    }
     postToFrame(v, { type: 'moebius:frame-insets', insets })
   }
 
@@ -1828,9 +1835,11 @@ const AppCanvas = forwardRef(function AppCanvas({
   // holds the lease). Only the live frame is the immersive holder, so a
   // hidden/incoming buffered frame always learns `false`.
   function sendImmersiveState(v) {
+    const mode = v === liveVersionRef.current ? immersiveMode : null
     postToFrame(v, {
       type: 'moebius:immersive-state',
-      value: v === liveVersionRef.current && immersiveMode != null,
+      value: mode != null,
+      mode,
     })
   }
 
@@ -1961,7 +1970,7 @@ const AppCanvas = forwardRef(function AppCanvas({
   // signals re-read the real env() probe too. Windowed apps receive zeros and
   // don't change, so the listeners exist only while immersive.
   useEffect(() => {
-    if (immersiveMode !== 'full') return
+    if (immersiveMode !== 'full' && immersiveMode !== 'menu') return
     function onGeometryChange() { sendInsets(liveVersionRef.current) }
     function onVisibilityChange() {
       if (document.visibilityState === 'visible') onGeometryChange()

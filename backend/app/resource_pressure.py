@@ -52,6 +52,26 @@ _MEMORY_CONSTRAINED_FULL_AVG60 = 0.5
 _MEMORY_CRITICAL_SOME_AVG60 = 10.0
 _MEMORY_CRITICAL_FULL_AVG60 = 2.0
 
+# Memory kept for the owner once background agent work is held. Helper,
+# delegated, scheduled and automatic turns stop starting this far below the
+# critical line, so the owner can still send a message, stop work, or recover
+# when helpers have filled the rest. The need is about one agent CLI with its
+# tools, an absolute size, so it is the same on every machine except a small
+# one, where a fixed share keeps helpers from being held almost from the start.
+OWNER_TURN_MEMORY_BYTES = 1 * GIB
+_OWNER_RESERVE_MAX_FRACTION = 0.20
+
+
+def owner_memory_reserve_bytes(limit_bytes: int) -> int:
+  """Memory held back from background turns for the owner's own work."""
+  return min(OWNER_TURN_MEMORY_BYTES, int(limit_bytes * _OWNER_RESERVE_MAX_FRACTION))
+
+
+def background_memory_line_bytes(limit_bytes: int) -> int:
+  """Working set at which background work stops starting: helper and
+  scheduled turns, and heavy local test runs, all share this one line."""
+  return int(limit_bytes * _MEMORY_CRITICAL_RATIO) - owner_memory_reserve_bytes(limit_bytes)
+
 # Every thread in the container counts against the cgroup task cap. A new agent
 # turn adds a CLI with dozens of threads plus its tools, and running turns keep
 # spawning, so admission stops short of the cap rather than at it.
@@ -323,6 +343,7 @@ def _memory_pressure(memory: dict[str, Any]) -> dict[str, Any]:
     "full_avg60": full_avg60,
     "constrained_at_ratio": _MEMORY_CONSTRAINED_RATIO,
     "critical_at_ratio": _MEMORY_CRITICAL_RATIO,
+    "background_at_ratio": background_memory_line_bytes(limit) / limit,
     "reason": reason,
   }
 
