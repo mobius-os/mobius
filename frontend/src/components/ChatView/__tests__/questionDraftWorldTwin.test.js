@@ -278,6 +278,133 @@ function selectFiles(input, files) {
   act(() => { input[propsKey].onChange({ target: { files, value: '' } }) })
 }
 const textFile = name => new File(['abc'], name, { type: 'text/plain' })
+const reactProps = node => node[Object.keys(node).find(key => key.startsWith('__reactProps$'))]
+
+test('one shared pending submit locks both worlds, rejects to retry, then commits only its claimed files', async t => {
+  const requests = []
+  const deletes = []
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (String(url).endsWith('/media-token')) return Promise.resolve({ ok: true, json: async () => ({ token: 'inert-test-token' }) })
+    if (options.method === 'DELETE') deletes.push(url)
+    return Promise.resolve({ ok: true })
+  })
+  const seeded = [{ name: 'already-uploaded.txt', size: 3, mime_type: 'text/plain', status: 'done' }]
+  globalThis.localStorage.setItem('qa-draft:chat-1:q-1', JSON.stringify({ version: 1, answers: {}, otherTexts: {}, files: seeded }))
+  const card = (canonical = false) => h('div', null, ...[0, 1].map(index => h('section', { key: index }, h(QuestionCard, {
+    chatId: 'chat-1', questionId: 'q-1', questions: QUESTIONS,
+    answeredMap: canonical ? { 'Which one?': 'canonical answer' } : undefined,
+    attachments: [], // ChatView can provide an empty default before its echo.
+    onAnswer: (...args) => new Promise((resolve, reject) => requests.push({ resolve, reject, args })),
+  }))))
+  const view = mount(card())
+  type(answerField(view, 0), 'my custom answer')
+  click(view.container.querySelector('section').querySelector('.qcard__submit'))
+  assert.equal(requests.length, 1)
+  const sections = () => view.container.querySelectorAll('section')
+  for (const section of sections()) {
+    assert.match(section.querySelector('.qcard__submit').textContent, /Submitting/)
+    assert.equal(reactProps(section.querySelector('.qcard__attach')).disabled, true)
+    assert.equal(reactProps(section.querySelector('textarea')).disabled, true)
+  }
+  // A stale click handler from the other mounted copy still cannot duplicate.
+  click(sections()[1].querySelector('.qcard__submit'))
+  selectFiles(sections()[1].querySelector('input'), [textFile('blocked.txt')])
+  assert.equal(requests.length, 1)
+  assert.doesNotMatch(view.container.textContent, /blocked.txt/)
+  await act(async () => { requests[0].reject(new Error('synthetic rejection')); await new Promise(resolve => setImmediate(resolve)) })
+  for (const section of sections()) assert.match(section.querySelector('.qcard__submit-error').textContent, /didn’t save/,
+    'a rejection from either world shows its feedback in both')
+  assert.equal(Boolean(reactProps(sections()[1].querySelector('.qcard__attach')).disabled), false)
+  click(sections()[1].querySelector('.qcard__submit'))
+  assert.equal(requests.length, 2, 'rejection unlocks one retry from either world')
+  await act(async () => { requests[1].resolve({ ok: true }); await new Promise(resolve => setImmediate(resolve)) })
+  await flush()
+  assert.deepEqual(deletes, [], 'accepted answer claims the uploaded file without deleting it')
+  assert.equal(globalThis.localStorage.getItem('qa-draft:chat-1:q-1'), null)
+  assert.match(sections()[0].querySelector('.qcard__submit').textContent, /Submitted/)
+  assert.match(sections()[1].querySelector('.qcard__submit').textContent, /Submitted/)
+  for (const section of sections()) {
+    assert.equal(reactProps(section.querySelector('textarea')).value, 'my custom answer',
+      'both worlds show the acknowledged custom text before the canonical echo')
+    assert.match(section.textContent, /already-uploaded/,
+      'both worlds show the acknowledged attachment despite the empty default prop')
+  }
+  view.rerender(card(true))
+  for (const section of sections()) {
+    assert.equal(reactProps(section.querySelector('textarea')).value, 'canonical answer',
+      'the canonical answer overrides the provisional receipt')
+    assert.doesNotMatch(section.textContent, /already-uploaded/,
+      'the canonical empty attachment list overrides the receipt')
+  }
+})
+
+test('pending submit survives a world remount and leaves a separate question editable', async t => {
+  t.mock.method(globalThis, 'fetch', url => String(url).endsWith('/media-token')
+    ? Promise.resolve({ ok: true, json: async () => ({ token: 'inert-remount-token' }) })
+    : Promise.resolve({ ok: true }))
+  let settle
+  globalThis.localStorage.setItem('qa-draft:chat-1:first', JSON.stringify({
+    version: 1, answers: {}, otherTexts: {},
+    files: [{ name: 'first-attached.txt', size: 3, mime_type: 'text/plain', status: 'done' }],
+  }))
+  const question = (id, label) => h(QuestionCard, {
+    chatId: 'chat-1', questionId: id,
+    questions: [{ question: `${label}?`, options: [{ label }] }],
+    onAnswer: () => new Promise(resolve => { settle = resolve }),
+  })
+  const pair = showFirst => h('div', null,
+    showFirst ? h('section', null, question('first', 'First')) : null,
+    h('section', null, question('first', 'First')),
+    h('section', null, question('second', 'Second')))
+  const view = mount(pair(true))
+  type(answerField(view, 0), 'remounted custom answer')
+  click(view.container.querySelector('section').querySelector('.qcard__submit'))
+  view.rerender(h('div', null, h('section', null, question('second', 'Second'))))
+  view.rerender(pair(false))
+  assert.match(view.container.querySelector('section').querySelector('.qcard__submit').textContent, /Submitting/)
+  click(view.container.querySelectorAll('section')[1].querySelector('[role="radio"]'))
+  assert.equal(reactProps(view.container.querySelectorAll('section')[1].querySelector('.qcard__submit')).disabled, false,
+    'a different question stays independent')
+  await act(async () => { settle({ ok: true }); await new Promise(resolve => setImmediate(resolve)) })
+  await flush()
+  assert.match(view.container.querySelector('section').querySelector('.qcard__submit').textContent, /Submitted/)
+  assert.equal(reactProps(view.container.querySelector('section').querySelector('textarea')).value, 'remounted custom answer')
+  assert.match(view.container.querySelector('section').textContent, /first-attached/)
+  assert.equal(reactProps(view.container.querySelectorAll('section')[1].querySelector('.qcard__submit')).disabled, false)
+})
+
+test('a same-turn preexisting upload blocks a stale submit until it settles', async t => {
+  const posts = []
+  let answers = 0
+  t.mock.method(globalThis, 'fetch', (url, options = {}) => {
+    if (url.endsWith('/upload-limits')) return Promise.resolve({ ok: true, json: async () => ({ max_bytes: 1024 }) })
+    if (options.method === 'POST') return new Promise(resolve => posts.push(resolve))
+    return Promise.resolve({ ok: true })
+  })
+  const view = mount(h('div', null, ...[0, 1].map(index => h('section', { key: index }, h(QuestionCard, {
+    chatId: 'upload-race', questionId: 'one', questions: QUESTIONS,
+    onAnswer: () => { answers++; return { ok: true } },
+  })))))
+  const sections = view.container.querySelectorAll('section')
+  click(sections[0].querySelector('[role="radio"]'))
+  // Both event handlers are from the same render. The shared store receives
+  // the upload before React can disable the other world's stale Submit.
+  act(() => {
+    const input = sections[0].querySelector('input')
+    reactProps(input).onChange({ target: { files: [textFile('preexisting.txt')], value: '' } })
+    reactProps(sections[1].querySelector('.qcard__submit')).onClick({ currentTarget: sections[1].querySelector('.qcard__submit') })
+  })
+  assert.equal(answers, 0, 'live in-flight upload blocks the stale handler')
+  await flush()
+  assert.equal(posts.length, 1)
+  await act(async () => {
+    posts[0]({ ok: true, json: async () => [{ name: 'preexisting.txt', size: 3, mime_type: 'text/plain' }] })
+    await new Promise(resolve => setImmediate(resolve))
+  })
+  click(sections[1].querySelector('.qcard__submit'))
+  await flush()
+  assert.equal(answers, 1)
+})
 
 test('the file cap counts both worlds, not one copy', async t => {
   let posts = 0

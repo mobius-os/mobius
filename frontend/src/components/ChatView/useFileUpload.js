@@ -50,14 +50,14 @@ function makeStore(initialFiles) {
 }
 
 function releaseIdleStore(store, shareKey) {
-  if (store.subscribers.size || store.files.some(file => file.status === 'uploading')) return
+  if (store.subscribers.size || store.files.some(file => file.status === 'uploading') || store.retainWhile?.()) return
   for (const file of store.files) {
     if (file.objectUrl) URL.revokeObjectURL(file.objectUrl)
   }
   if (shareKey != null && sharedStores.get(shareKey) === store) sharedStores.delete(shareKey)
 }
 
-export default function useFileUpload({ chatId, initialFiles = [], onFilesChange, onUploadSettled, shareKey = null, maxFiles = null, onCapExceeded }) {
+export default function useFileUpload({ chatId, initialFiles = [], onFilesChange, onUploadSettled, shareKey = null, maxFiles = null, onCapExceeded, isLocked, isPendingSubmit }) {
   // The latest durable seed, used only when a store is (re)created.
   const initialRef = useRef(initialFiles)
   initialRef.current = initialFiles
@@ -82,6 +82,9 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     return store
   }, [shareKey])
   const store = resolveStore()
+  const getFiles = useCallback(() => store.files, [store])
+  store.retainWhile = isPendingSubmit
+  const releaseIdleFiles = useCallback(() => releaseIdleStore(store, shareKey), [store, shareKey])
   const [files, setFiles] = useState(store.files)
   // When the key changes the backing store changes with it: adopt the new
   // store's list in the same render, before any effect or save reads a stale
@@ -97,6 +100,8 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   onUploadSettledRef.current = onUploadSettled
   const onCapExceededRef = useRef(onCapExceeded)
   onCapExceededRef.current = onCapExceeded
+  const isLockedRef = useRef(isLocked)
+  isLockedRef.current = isLocked
 
   // Subscribe this copy to the live store for its key and keep it alive while
   // mounted. The final unmount keeps an in-flight shared upload until it
@@ -155,6 +160,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   // `group` is an opaque caller label kept on each chip, so one upload list
   // can serve several targets (a Question Box keeps each answer's files).
   const addFiles = useCallback(async (fileList, group) => {
+    if (isLockedRef.current?.()) return
     if (!fileList.length) {
       releaseIdleStore(store, shareKey)
       return
@@ -281,6 +287,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   }, [chatId, commitFiles, discardUpload, store, maxFiles, shareKey])
 
   const removeFile = useCallback((id) => {
+    if (isLockedRef.current?.()) return
     // Extract the side effects (URL revoke + network DELETE) from the
     // setFiles updater. React may double-invoke state updaters in
     // Strict Mode, which would fire two DELETE requests for the same
@@ -307,6 +314,16 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     commitFiles([])
   }, [releaseFiles, commitFiles, store])
 
+  // A submitted answer claims only the files present when it began. An older
+  // upload can finish while the answer is pending; it is not part of that
+  // answer and must remain in the draft rather than being deleted or cleared.
+  const releaseSubmittedFiles = useCallback((ids) => {
+    const claimed = new Set(ids)
+    const released = store.files.filter(file => claimed.has(file.id))
+    releaseFiles(released)
+    return commitFiles(prev => prev.filter(file => !claimed.has(file.id)))
+  }, [commitFiles, releaseFiles, store])
+
   // Drop every held file. The server keeps any a sent message or answer has
   // already claimed, so callers need not work out which ones were sent.
   const discardFiles = useCallback(() => {
@@ -332,5 +349,5 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     commitFiles(restored)
   }, [commitFiles, store])
 
-  return { files, addFiles, removeFile, clearFiles, restoreFiles, releaseFiles, discardFiles }
+  return { files, getFiles, addFiles, removeFile, clearFiles, restoreFiles, releaseFiles, releaseSubmittedFiles, releaseIdleFiles, discardFiles }
 }

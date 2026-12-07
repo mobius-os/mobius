@@ -66,6 +66,9 @@ function answerDraft(draftKey, seed) {
     draft = {
       answers: initial.answers,
       otherTexts: initial.otherTexts,
+      pending: null,
+      committed: null,
+      submitError: '',
       listeners: new Set(),
       mounts: 0,
     }
@@ -245,7 +248,7 @@ export default function QuestionCard({
   const privateDraftRef = useRef(null)
   const resolveDraft = useCallback(() => {
     if (draftKey == null) {
-      if (!privateDraftRef.current) privateDraftRef.current = { answers: {}, otherTexts: {}, listeners: new Set(), mounts: 0 }
+      if (!privateDraftRef.current) privateDraftRef.current = { answers: {}, otherTexts: {}, pending: null, committed: null, submitError: '', listeners: new Set(), mounts: 0 }
       return privateDraftRef.current
     }
     // Leaving a keyless identity retires its private record, so a later
@@ -263,6 +266,10 @@ export default function QuestionCard({
   }, [resolveDraft])
   const answers = useSyncExternalStore(subscribeDraft, () => resolveDraft().answers, () => resolveDraft().answers)
   const otherTexts = useSyncExternalStore(subscribeDraft, () => resolveDraft().otherTexts, () => resolveDraft().otherTexts)
+  const pendingSubmit = useSyncExternalStore(subscribeDraft, () => resolveDraft().pending, () => resolveDraft().pending)
+  const committedSubmit = useSyncExternalStore(subscribeDraft, () => resolveDraft().committed, () => resolveDraft().committed)
+  const sharedSubmitError = useSyncExternalStore(subscribeDraft, () => resolveDraft().submitError, () => resolveDraft().submitError)
+  const notifyDraft = useCallback((live) => { for (const notify of live.listeners) notify() }, [])
   const setAnswers = useCallback((updater) => {
     const live = resolveDraft()
     live.answers = typeof updater === 'function' ? updater(live.answers) : updater
@@ -280,11 +287,10 @@ export default function QuestionCard({
     live.mounts += 1
     return () => {
       live.mounts -= 1
-      if (live.mounts <= 0 && draftKey != null) answerDrafts.delete(draftKey)
+      if (live.mounts <= 0 && !live.pending && draftKey != null && answerDrafts.get(draftKey) === live) answerDrafts.delete(draftKey)
     }
   }, [resolveDraft, draftKey])
-  const [submitting, setSubmitting] = useState(false)
-  const [submitted, setSubmitted] = useState(null)
+  const submitting = Boolean(pendingSubmit)
   const [submitError, setSubmitError] = useState('')
   // Set by a tap on Submit while answers are missing: the unanswered
   // questions' hints turn to the accent colour so the gap is easy to find.
@@ -296,8 +302,6 @@ export default function QuestionCard({
   const liveDraftKeyRef = useRef(draftKey)
   if (liveDraftKeyRef.current !== draftKey) {
     liveDraftKeyRef.current = draftKey
-    setSubmitting(false)
-    setSubmitted(null)
     setSubmitError('')
     setShowMissing(false)
   }
@@ -323,11 +327,13 @@ export default function QuestionCard({
   // draft only when its first copy mounts. The shared list owns the per-card
   // cap and admits each selection against its live count, so concurrent picks
   // cannot both take the last slot; a full card shows this copy's own notice.
-  const { files, addFiles, removeFile, clearFiles, discardFiles } = useFileUpload({
+  const { files, getFiles, addFiles, removeFile, releaseSubmittedFiles, releaseIdleFiles, discardFiles } = useFileUpload({
     chatId,
     initialFiles: initialFilesRef.current,
     shareKey: draftKey,
     maxFiles: MAX_ANSWER_FILES,
+    isLocked: () => Boolean(resolveDraft().pending || resolveDraft().committed),
+    isPendingSubmit: () => Boolean(resolveDraft().pending),
     onCapExceeded: () => setSubmitError(`Attach at most ${MAX_ANSWER_FILES} files to one card.`),
     onUploadSettled: settledFiles => {
       // The upload may finish after both worlds leave. Re-read the current
@@ -346,6 +352,7 @@ export default function QuestionCard({
   // The cap (matching the server's per-submission limit) is enforced by the
   // shared upload list against its live count, not this copy's rendered one.
   function addAnswerFiles(list, question) {
+    if (resolveDraft().pending || resolveDraft().committed) return
     return addFiles(list, question)
   }
   // Like the composer: wait for uploads in flight; a failed one shows its
@@ -363,7 +370,7 @@ export default function QuestionCard({
   // unanswered button and written reply available without manufacturing an
   // owner answer or bypassing the server's continuation hold.
   const completedAction = questionActionCompleted(platformAction)
-  const answered = Boolean(submitted) || !!answeredMap || completedAction
+  const answered = Boolean(committedSubmit) || !!answeredMap || completedAction
   const locallyQueued = !answered && Boolean(localAnswer)
   const selectionLocked = answered || locallyQueued
   // The choice hint, paperclip, and Submit slot. A card first shown inactive
@@ -377,7 +384,7 @@ export default function QuestionCard({
   if (!disabled) shownAnswerableRef.current = true
   const showsAnswerControls = answered || shownAnswerableRef.current
   const attachLocked = selectionLocked || submitting || disabled
-  const displayAnswers = answeredMap || localAnswer?.body?.answers || submitted?.answers || {}
+  const displayAnswers = answeredMap || localAnswer?.body?.answers || committedSubmit?.answers || {}
   const grouped = questions.length > 1
   const restartAction = isRestartCardAction(platformAction)
   const writtenRestartAction = restartAction && platformAction?.version === 2
@@ -398,6 +405,7 @@ export default function QuestionCard({
   // sources can briefly hand off through a disabled card. Clearing there used
   // to erase the owner's selection precisely when the network returned.
   useEffect(() => {
+    if (committedSubmit) return
     if (answered) {
       clearQuestionDraft(draftKey)
       // Files still held here were never sent from this tab. The server keeps
@@ -407,7 +415,7 @@ export default function QuestionCard({
     }
     if (surfaceHidden) return
     writeQuestionDraft(draftKey, { answers, otherTexts, files })
-  }, [draftKey, answers, otherTexts, files, answered, discardFiles, surfaceHidden])
+  }, [draftKey, answers, otherTexts, files, answered, committedSubmit, discardFiles, surfaceHidden])
 
   const unanswered = unansweredQuestions(questions, answers, otherTexts, readyFiles)
   const allAnswered = unanswered.length === 0
@@ -439,7 +447,7 @@ export default function QuestionCard({
   }
 
   function selectOption(question, label) {
-    if (selectionLocked || disabled) return
+    if (selectionLocked || disabled || resolveDraft().pending) return
     const q = questions.find(qq => qq.question === question)
     if (!q?.multiSelect) {
       setOtherTexts(prev => ({ ...prev, [question]: '' }))
@@ -458,6 +466,7 @@ export default function QuestionCard({
   }
 
   function setOtherText(question, text) {
+    if (resolveDraft().pending || resolveDraft().committed) return
     setOtherTexts(prev => ({ ...prev, [question]: text }))
     setAnswers(prev => {
       const q = questions.find(qq => qq.question === question)
@@ -497,9 +506,24 @@ export default function QuestionCard({
   }, [selectionLocked, cancelPreparedSubmission, disabled, submitting])
 
   async function handleSubmit(questionCard = null, preparedSubmission = null) {
-    if (!canSubmit || selectionLocked || disabled || submitting) {
+    const live = resolveDraft()
+    const currentFiles = getFiles()
+    if (!canSubmit || currentFiles.some(file => file.status === 'uploading') || selectionLocked || disabled || live.pending || live.committed) {
       if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
       return
+    }
+    // Claim synchronously: stale handlers in the two worlds cannot both send.
+    const submittedFiles = currentFiles.filter(file => file.status === 'done')
+    const claim = { fileIds: submittedFiles.map(file => file.id) }
+    live.pending = claim
+    live.submitError = ''
+    for (const notify of live.listeners) notify()
+    const unlock = () => {
+      if (live.pending !== claim) return
+      live.pending = null
+      for (const notify of live.listeners) notify()
+      releaseIdleFiles()
+      if (live.mounts <= 0 && submitDraftKey != null && answerDrafts.get(submitDraftKey) === live) answerDrafts.delete(submitDraftKey)
     }
     preparedSubmissionRef.current = null
     // Bind this submission to the card's identity at the moment it starts: its
@@ -512,28 +536,26 @@ export default function QuestionCard({
     if (keyCard) {
       // The owner's answer reaches the vault first; the card only records it.
       setSubmitError('')
-      setSubmitting(true)
       try {
         await keyCard.settle(chosenKeyOption)
       } catch (error) {
-        if (stillThisCard()) {
-          setSubmitError(error?.message || 'That answer didn’t save. Please try again.')
-          setSubmitting(false)
-        }
+        live.submitError = error?.message || 'That answer didn’t save. Please try again.'
+        for (const notify of live.listeners) notify()
         if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
+        unlock()
         return
       }
     }
     const resolved = {}
     const lines = questions.map(q => {
-      const own = readyFiles.filter(file => fileBelongsToQuestion(file.group, q.question, questions.length))
+      const own = submittedFiles.filter(file => fileBelongsToQuestion(file.group, q.question, questions.length))
       const val = resolveQuestionAnswer(answers[q.question], otherTexts[q.question])
         || (own.length ? `Attached ${own.length} file${own.length === 1 ? '' : 's'}` : '')
       resolved[q.question] = val
       const filesLine = own.length ? `\n  Files: ${own.map(file => file.name).join(', ')}` : ''
       return `- ${q.question}: ${val.replace(/\n/g, '\n  ')}${filesLine}`
     })
-    const answerAttachments = readyFiles.map(({ name, size, mime_type, group }) => ({
+    const answerAttachments = submittedFiles.map(({ name, size, mime_type, group }) => ({
       name, size, mime_type, ...(fileQuestionTag(group) != null ? { question: group } : {}),
     }))
     // Key settlement may have awaited while this mounted card became a
@@ -541,7 +563,6 @@ export default function QuestionCard({
     // a visible submit lifecycle on the replacement card.
     if (stillThisCard()) {
       setSubmitError('')
-      setSubmitting(true)
     }
     try {
       const accepted = await onAnswer?.(
@@ -555,12 +576,14 @@ export default function QuestionCard({
       if (accepted === false || accepted?.status === 'locally_queued' || accepted?.status === 'locally_settled') {
         if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
       } else {
-        // These act on the identity the submit began with: clearFiles was
-        // captured from that render's store, and the durable clear names its
-        // key, so neither reaches a question the card may have become.
-        clearFiles()
-        clearQuestionDraft(submitDraftKey)
-        if (stillThisCard()) setSubmitted({ answers: resolved, attachments: answerAttachments })
+        // Release only files claimed by this submit from its original store;
+        // a late result cannot clear another question's files or draft.
+        live.committed = { answers: resolved, attachments: answerAttachments }
+        for (const notify of live.listeners) notify()
+        const remaining = releaseSubmittedFiles(claim.fileIds)
+        // A preexisting upload may have settled while the request was in
+        // flight. It was not submitted; keep it in the durable draft.
+        writeQuestionDraft(submitDraftKey, { answers: {}, otherTexts: {}, files: remaining })
       }
     } catch (error) {
       // Keep the choices and custom text intact so a transient failure is
@@ -573,14 +596,15 @@ export default function QuestionCard({
       const rejectionDetail = error?.status === 409 && typeof error?.detail === 'string'
         ? error.detail.trim()
         : ''
-      if (stillThisCard()) setSubmitError(
+      live.submitError = (
         !getOnlineSnapshot()
           ? 'You’re offline. Your choice is saved — submit it when you’re back online.'
           : rejectionDetail
-            || 'That answer didn’t save. Your choice is still here — please try again.',
+            || 'That answer didn’t save. Your choice is still here — please try again.'
       )
+      for (const notify of live.listeners) notify()
     } finally {
-      if (stillThisCard()) setSubmitting(false)
+      unlock()
     }
   }
 
@@ -593,7 +617,11 @@ export default function QuestionCard({
   // Files sit inside the answer they belong to. Card-level files sit below the
   // answers: untagged ones on a grouped card (they predate per-answer files)
   // and restored draft files whose question left the card.
-  const sentAttachments = attachments || localAnswer?.body?.attachments || submitted?.attachments || []
+  const sentAttachments = answeredMap
+    ? (attachments || [])
+    : localAnswer
+      ? (localAnswer.body?.attachments || [])
+      : (committedSubmit?.attachments || attachments || [])
   const fileTray = (owns, label) => choicesOnly ? null : (
     <div className="qcard__answer-files" role="group" aria-label={label}>
       {selectionLocked
@@ -657,7 +685,9 @@ export default function QuestionCard({
         const inactive = selectionLocked || disabled || submitting
 
         const answeredValue = displayAnswers[q.question]
-          || (submitted ? resolveQuestionAnswer(answers[q.question], otherTexts[q.question]) : '')
+          || (!answeredMap && !localAnswer && committedSubmit
+            ? resolveQuestionAnswer(answers[q.question], otherTexts[q.question])
+            : '')
         const answeredArr = selectionLocked && isMulti
           ? (answeredValue ? answeredValue.split(', ').map(s => s.trim()) : [])
           : []
@@ -824,8 +854,8 @@ export default function QuestionCard({
                 : 'Your answer is saved here and will send when Möbius reconnects.'}
             </div>
           )}
-          {submitError && !answered && !locallyQueued && (
-            <div className="qcard__submit-error" role="status">{submitError}</div>
+          {(sharedSubmitError || submitError) && !answered && !locallyQueued && (
+            <div className="qcard__submit-error" role="status">{sharedSubmitError || submitError}</div>
           )}
           {submitHint && (
             <div className="qcard__submit-hint" id={submitHintId}>{submitHint}</div>
