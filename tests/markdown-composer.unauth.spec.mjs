@@ -385,9 +385,13 @@ test('a reader scroll down past a near-top caret survives a same-frame shrink', 
   await page.setViewportSize({ width: 412, height: 915 })
   await open(page)
   await page.keyboard.insertText('One line of a long draft.\n'.repeat(100))
-  // Put the caret on the first line; it is revealed at the top of the box.
-  await page.locator('.chat__markdown-input .cm-content').evaluate(element => element.blur())
-  await select(page, 0)
+  // Move the caret to the first line the way a reader does. A keyboard jump
+  // to the document start carries CodeMirror's own scrollIntoView, computed
+  // from its height map, so the scroller reliably lands at the top with line
+  // one in view. (A bare programmatic select to an off-screen position has no
+  // rendered coordinates for the reveal to act on; that path is covered by the
+  // far-from-view test below, which stays within the measured render margin.)
+  await page.keyboard.press('Control+Home')
   const scroller = page.locator('.chat__markdown-input .cm-scroller')
   await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeLessThan(10)
   const height = await scroller.evaluate(element => element.clientHeight)
