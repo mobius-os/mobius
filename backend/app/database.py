@@ -171,19 +171,12 @@ def _make_engine():
 engine = _make_engine()
 
 
-def reclaim_database_file_cache() -> dict | None:
-  """Advise away clean pages of the main SQLite file.
+def _main_database_file() -> str | None:
+  """The active engine's SQLite filename when it is an ordinary absolute path.
 
-  Migrations and startup reconciliation read much of the database once, and an
-  occasional scan reads more; on hosts that charge page cache to the container
-  those clean pages stay billable long after. Called once after a healthy boot
-  and after the instance has been idle for a long while, never from the pool or
-  per request: the pages a busy instance reads again are worth keeping. Only an
-  ordinary absolute filename from the active engine qualifies: opening a
-  connection to ask SQLite for its filename could checkpoint WAL when that last
-  connection closes, so URI, relative and in-memory configurations get no
-  advice. WAL/SHM files, attached databases and SQLite's own page-cache
-  settings stay untouched.
+  Opening a connection to ask SQLite for its filename could checkpoint WAL when
+  that last connection closes, so URI, relative and in-memory configurations
+  have no file to give.
   """
   if engine.dialect.name != "sqlite":
     return None
@@ -194,9 +187,37 @@ def reclaim_database_file_cache() -> dict | None:
     or not Path(filename).is_absolute()
   ):
     return None
+  return filename
+
+
+def reclaim_database_file_cache() -> dict | None:
+  """Advise away clean pages of the main SQLite file.
+
+  Migrations and startup reconciliation read much of the database once, and an
+  occasional scan reads more; on hosts that charge page cache to the container
+  those clean pages stay billable long after. Called once after a healthy boot
+  and by the periodic cache pass after a long idle stretch, or sooner when a
+  scan has left more cached than ``database_file_cache_bytes`` says is worth
+  keeping; never from the pool or per request: the pages a busy instance reads
+  again are worth keeping. Only the main file qualifies: WAL/SHM files,
+  attached databases and SQLite's own page-cache settings stay untouched.
+  """
+  filename = _main_database_file()
+  if filename is None:
+    return None
   from app.file_cache import reclaim_file_cache
 
   return reclaim_file_cache([filename])
+
+
+def database_file_cache_bytes() -> int | None:
+  """How much of the main SQLite file the page cache holds, or ``None``."""
+  filename = _main_database_file()
+  if filename is None:
+    return None
+  from app.file_cache import resident_bytes
+
+  return resident_bytes(filename)
 
 
 _wal_anchor = None

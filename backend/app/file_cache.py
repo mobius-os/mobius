@@ -10,7 +10,9 @@ mapped files; exact tool executables may advise unused pages even when shared.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import logging
+import mmap
 import os
 import shutil
 import stat
@@ -91,6 +93,50 @@ def files_at_least(paths: Iterable[str | Path], min_bytes: int) -> list[Path]:
     if stat.S_ISREG(status.st_mode) and status.st_size >= min_bytes:
       large.append(path)
   return large
+
+
+# Only the lowest bit of each byte ``mincore`` fills in is defined: set means resident.
+_RESIDENT_BIT = bytes(value & 1 for value in range(256))
+
+
+def resident_bytes(path: str | Path) -> int | None:
+  """Bytes of ``path`` the page cache holds right now, or ``None`` if unknown.
+
+  Asks the kernel with ``mincore`` over a read-only mapping that is never
+  touched, so nothing is read or faulted in. The answer is only true for a
+  file the caller could write: for anyone else's file the kernel reports every
+  page as cached, so use it on the instance's own data (the database), never on
+  image files.
+  """
+  try:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+  except (AttributeError, OSError):
+    return None
+  try:
+    size = os.fstat(fd).st_size
+    if not size:
+      return 0
+    address = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+    if address in (None, ctypes.c_void_p(-1).value):
+      return None
+    try:
+      vector = ctypes.create_string_buffer(-(-size // mmap.PAGESIZE))
+      if libc.mincore(address, size, vector) != 0:
+        return None
+      pages = vector.raw.translate(_RESIDENT_BIT).count(1)
+      return min(pages * mmap.PAGESIZE, size)
+    finally:
+      libc.munmap(address, size)
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
 
 
 def reclaim_file_cache(

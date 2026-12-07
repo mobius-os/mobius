@@ -156,3 +156,32 @@ async def test_optional_cache_advice_failures_stay_inside_the_boot_task(monkeypa
   assert calls == ["attempted"]
   assert task.exception() is None
   await owner.stop()
+
+
+def test_database_cache_size_is_read_from_the_exact_main_file(tmp_path, monkeypatch):
+  path = tmp_path / "main with spaces and %20.db"
+  engine = create_engine(f"sqlite:///{path}")
+  asked = []
+  monkeypatch.setattr(database, "engine", engine)
+  monkeypatch.setattr(
+    file_cache, "resident_bytes", lambda target: asked.append(target) or 4096,
+  )
+  try:
+    assert database.database_file_cache_bytes() == 4096
+    assert asked == [str(path)]
+  finally:
+    engine.dispose()
+
+
+@pytest.mark.parametrize("url", ["sqlite:///:memory:", "sqlite:///relative.db"])
+def test_database_cache_size_is_unknown_without_an_ordinary_file(monkeypatch, url):
+  engine = create_engine(url)
+  monkeypatch.setattr(database, "engine", engine)
+  monkeypatch.setattr(
+    file_cache, "resident_bytes",
+    lambda _: pytest.fail("no ordinary file, nothing to measure"),
+  )
+  try:
+    assert database.database_file_cache_bytes() is None
+  finally:
+    engine.dispose()
