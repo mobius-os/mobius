@@ -87,6 +87,7 @@ async def test_clean_goal_ending_keeps_exact_responsibility_in_one_settlement_pa
 
   assert disposition is chat_queue.TerminalDisposition.CONTINUATION_PROMOTED
   assert len(scheduled) == 1
+  assert "Helpers of this chat not owned by any Goal" not in scheduled[0]["next_user"]["content"]
   db.expire_all()
   saved = db.get(models.Chat, chat.id)
   assert saved.pending_question_id is None
