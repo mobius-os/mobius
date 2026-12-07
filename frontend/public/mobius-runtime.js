@@ -5150,7 +5150,10 @@ function makeLive({ appId, getToken, WebSocketImpl = globalThis.WebSocket }) {
 					t: "send",
 					data
 				};
-				if (Array.isArray(to)) frame.to = to;
+				if (to !== void 0) {
+					if (!Array.isArray(to) || !to.every((id) => typeof id === "string")) throw new TypeError("room.send: to must be an array of member ids");
+					frame.to = to;
+				}
 				return transmit(frame);
 			},
 			sync() {

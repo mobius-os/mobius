@@ -286,6 +286,9 @@ def test_the_size_limit_counts_utf8_bytes_not_characters(live, auth):
 @pytest.mark.parametrize("frame", [
   b"\x00binary", "[" * 5000 + "]" * 5000, "{not json", "[1, 2]", '{"t":"send","data":NaN}',
   '{"t":"send","data":1e999}',
+  # A direct message whose recipients are malformed must not fall back to
+  # "everyone else".
+  '{"t":"send","data":"secret","to":"member-id"}', '{"t":"send","data":"secret","to":[1]}',
 ])
 def test_a_malformed_frame_closes_with_bad_request(live, auth, frame):
   app = _app(live, auth, publish=False)

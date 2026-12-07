@@ -112,6 +112,9 @@ test('send, sync and messages flow only while the room is open', async (t) => {
   assert.equal(room.send({ x: 1 }), true)
   assert.equal(room.send('hi', ['b']), true)
   assert.equal(room.sync(), true)
+  // A single id or other malformed recipients never widen to the whole room.
+  assert.throws(() => room.send('secret', 'b'), TypeError)
+  assert.throws(() => room.send('secret', [1]), TypeError)
   assert.deepEqual(sockets[0].sent, [
     { t: 'send', data: { x: 1 } },
     { t: 'send', data: 'hi', to: ['b'] },

@@ -158,7 +158,14 @@ export function makeLive({ appId, getToken, WebSocketImpl = globalThis.WebSocket
       onStatus: sub(handlers.status),
       send(data, to) {
         const frame = { t: 'send', data }
-        if (Array.isArray(to)) frame.to = to
+        if (to !== undefined) {
+          // A malformed recipient list must never widen a direct message to
+          // the whole room.
+          if (!Array.isArray(to) || !to.every((id) => typeof id === 'string')) {
+            throw new TypeError('room.send: to must be an array of member ids')
+          }
+          frame.to = to
+        }
         return transmit(frame)
       },
       sync() { return transmit({ t: 'sync' }) },

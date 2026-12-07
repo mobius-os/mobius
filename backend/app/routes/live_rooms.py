@@ -129,9 +129,16 @@ def _reject_constant(name: str):
 
 
 def _targets(to: object) -> list[str] | None:
-  if not isinstance(to, list):
+  """No `to` means everyone else; anything else must name member ids.
+
+  A malformed `to` is refused rather than read as "everyone": a message meant
+  for one member must never reach the whole room.
+  """
+  if to is None:
     return None
-  return [t for t in to if isinstance(t, str)][:MAX_DIRECT_TARGETS]
+  if not isinstance(to, list) or not all(isinstance(t, str) for t in to):
+    raise ValueError("to must be a list of member ids")
+  return to[:MAX_DIRECT_TARGETS]
 
 
 async def _receive(ws: WebSocket, member: Member) -> None:
