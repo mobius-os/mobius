@@ -136,12 +136,22 @@ def get_theme_css(data_dir: str) -> str:
   un-augmented override is still available verbatim at
   /api/storage/shared/theme.css for editors that want the source.
   """
+  source = _theme_source(data_dir)
+  return _ensure_core_vars(source) if source is not None else DEFAULT_THEME
+
+
+def _theme_source(data_dir: str) -> str | None:
+  """Saved stylesheet, or None for an absent/empty override.
+
+  Only a byte-zero BOM is a file signature. CSS whitespace is deliberately
+  narrower than Unicode whitespace: NBSP and an interior FEFF are content.
+  """
   theme_path = Path(data_dir) / "shared" / "theme.css"
   if theme_path.exists():
-    content = theme_path.read_text(encoding="utf-8")
-    if content.removeprefix("\ufeff").strip():
-      return _ensure_core_vars(content)
-  return DEFAULT_THEME
+    source = theme_path.read_text(encoding="utf-8")
+    if source.removeprefix("\ufeff").strip(_CSS_WS):
+      return source
+  return None
 
 
 def _served_theme(owner_css: str) -> dict:
@@ -1484,9 +1494,10 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
   # The rule is rebuilt where it stood, so the rules around it keep their
   # order of precedence; with none, the new one goes first.
   if rule:
-    before, after = owner[prelude_end:rule.start].strip(), owner[rule.end:].strip()
+    before, after = (owner[prelude_end:rule.start].strip(_CSS_WS),
+                     owner[rule.end:].strip(_CSS_WS))
   else:
-    before, after = "", owner[prelude_end:].strip()
+    before, after = "", owner[prelude_end:].strip(_CSS_WS)
   body = rule.body if rule else []
   custom = _custom_declarations(body)
   winners = _winners(custom)
@@ -1525,7 +1536,7 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
     source = owner[node.start:node.end].rstrip(_CSS_WS)
     lines.append(f"  {source}" + ("" if node.body is not None or source.endswith(";") else ";"))
   rebuilt = f":root {{\n  /* Colors - {new_mode} theme */\n" + "\n".join(lines) + "\n}"
-  prelude = owner[:prelude_end].strip()
+  prelude = owner[:prelude_end].strip(_CSS_WS)
   return signature + "\n\n".join(part for part in (prelude, before, rebuilt, after) if part) + "\n"
 
 
@@ -1550,7 +1561,7 @@ def theme_with_toggle(data_dir: str) -> dict:
   bundle = load_effective_theme(data_dir)
   data = theme_data(data_dir, bundle)
   try:
-    css, bg, mode = _toggle_preview(bundle.css, bundle.mode)
+    css, bg, mode = _toggle_preview(bundle.source, bundle.mode)
   except UnreadableThemeCss:
     return data  # the switch will refuse with its reason
   except Exception:
@@ -1573,10 +1584,8 @@ def set_theme_mode(data_dir: str, mode: str) -> bool:
     # Toggle from the saved source, not the served Unicode string: the latter
     # deliberately omits a leading UTF-8 signature and must not erase it on
     # the next disk write. The toggle itself ignores any generated block.
-    path = Path(data_dir) / "shared" / "theme.css"
-    source = path.read_text(encoding="utf-8") if path.exists() else ""
-    owner = source if source.removeprefix("\ufeff").strip() else DEFAULT_THEME
-    _write_theme_css(data_dir, toggled_theme_css(owner, old_mode, mode))
+    _write_theme_css(data_dir, toggled_theme_css(_theme_source(data_dir) or DEFAULT_THEME,
+                                               old_mode, mode))
     atomic_write(Path(data_dir) / "shared" / "theme-mode", json.dumps(mode))
     return True
 
@@ -1614,6 +1623,7 @@ class EffectiveTheme(NamedTuple):
   bg: str
   mode: str
   rev: str
+  source: str = DEFAULT_THEME
 
 
 # mtime+size-keyed memo for load_effective_theme. Keyed on the
@@ -1661,14 +1671,16 @@ def load_effective_theme(data_dir: str) -> EffectiveTheme:
   if cached is not None and cached[0] == key:
     return cached[1]
 
-  css = get_theme_css(data_dir)
+  saved_source = _theme_source(data_dir)
+  source = saved_source if saved_source is not None else DEFAULT_THEME
+  css = _ensure_core_vars(saved_source) if saved_source is not None else DEFAULT_THEME
   bg = _theme_bg(css)
   mode = get_theme_mode(data_dir)
   rev = (
     hashlib.sha256(frame_path.read_bytes()).hexdigest()[:16]
     if frame_path else ""
   )
-  bundle = EffectiveTheme(css=css, bg=bg, mode=mode, rev=rev)
+  bundle = EffectiveTheme(css=css, bg=bg, mode=mode, rev=rev, source=source)
   _EFFECTIVE_THEME_MEMO[data_dir] = (key, bundle)
   return bundle
 

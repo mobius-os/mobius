@@ -1445,6 +1445,45 @@ def test_signature_source_and_raw_inline_feff_are_distinct(tmp_path):
   assert theme.get_theme_css(data_dir) == theme.DEFAULT_THEME
 
 
+@pytest.mark.parametrize("source, expected_accent, signature_count", [
+  ("\u00a0:root {--accent:#ff00aa}\n", None, 0),
+  ("\ufeff\ufeff:root {--accent:#ff00aa}\n", None, 2),
+  ("\ufeff:root {--accent:#ff00aa}\n", "#ff00aa", 1),
+  (":root {--accent:#ff00aa}\n", "#ff00aa", 0),
+  ("\ufeff \t\r\n", "#8b6cf7", 0),
+])
+def test_file_source_preview_save_reload_agree(
+    tmp_path, source, expected_accent, signature_count):
+  """The preview and writer toggle the same source, not generated inline CSS.
+
+  NBSP and the second FEFF are selector content; only a file-leading FEFF is
+  a signature. Empty CSS whitespace (after an optional signature) falls back.
+  """
+  from app import theme
+
+  path = _write_theme(tmp_path, source)
+  data_dir = str(tmp_path)
+  before = path.read_bytes()
+  preview = theme.theme_with_toggle(data_dir)["toggle"]
+  assert path.read_bytes() == before
+  assert theme.set_theme_mode(data_dir, "light")
+  assert path.read_bytes().count(b"\xef\xbb\xbf") == signature_count
+  theme._EFFECTIVE_THEME_MEMO.clear()
+  loaded = theme.load_effective_theme(data_dir)
+  assert (loaded.css, loaded.bg, loaded.mode) == (
+    preview["css"], preview["bg"], preview["mode"])
+  assert theme._scan_theme_css(loaded.css)[0].get("--accent") == expected_accent
+
+
+def test_toggle_preserves_non_css_whitespace_around_rules():
+  from app import theme
+
+  source = "\u00a0.a { color: red } :root { --accent: #ff00aa }\u00a0"
+  toggled = theme.toggled_theme_css(source, "dark", "light")
+  assert "\u00a0.a { color: red }" in toggled
+  assert toggled.endswith("}\n\n\u00a0\n")
+
+
 def test_space_before_feff_file_backed_chromium_parity(tmp_path):
   """Browser paint agrees with the untrimmed disk source across a switch."""
   import json
