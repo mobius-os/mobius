@@ -1401,6 +1401,106 @@ def test_interior_feff_is_not_treated_as_a_file_signature(tmp_path):
   assert list((tmp_path / "shared").glob("theme.css.bak-*")) == []
 
 
+def test_space_before_feff_never_becomes_a_signature_on_serve_preview_or_save(tmp_path):
+  """Only byte-zero FEFF is a signature; trimming the file before parsing
+  incorrectly promoted an interior selector character to one."""
+  from app import theme
+
+  path = _write_theme(tmp_path, " \ufeff:root {--accent:#ff00aa};\n")
+  source = path.read_bytes()
+  data_dir = str(tmp_path)
+
+  served = theme.load_effective_theme(data_dir).css
+  assert " \ufeff:root {--accent:#ff00aa}" in served
+  assert theme._scan_theme_css(served)[0].get("--accent") is None
+  preview = theme.theme_with_toggle(data_dir)["toggle"]
+  assert preview["mode"] == "light"
+  assert theme._scan_theme_css(preview["css"])[0].get("--accent") is None
+  assert path.read_bytes() == source
+
+  assert theme.set_theme_mode(data_dir, "light")
+  saved = path.read_bytes()
+  assert not saved.startswith(b"\xef\xbb\xbf")
+  assert saved.count(b"\xef\xbb\xbf") == 1
+  assert theme._scan_theme_css(theme.load_effective_theme(data_dir).css)[0].get("--accent") is None
+  theme._EFFECTIVE_THEME_MEMO.clear()  # simulated restart
+  assert theme._scan_theme_css(theme.load_effective_theme(data_dir).css)[0].get("--accent") is None
+  assert theme.set_theme_mode(data_dir, "dark")
+  assert not path.read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+def test_signature_source_and_raw_inline_feff_are_distinct(tmp_path):
+  from app import theme
+
+  data_dir = str(tmp_path)
+  path = _write_theme(tmp_path, "\ufeff\ufeff:root {--accent:#ff00aa}\n")
+  assert theme.get_theme_css(data_dir).count("\ufeff") == 1
+  assert theme._scan_theme_css(theme.get_theme_css(data_dir))[0].get("--accent") is None
+  assert theme._served_theme(" \ufeff:root {--accent:#ff00aa}")["css"].count("\ufeff") == 1
+  assert path.read_bytes().startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
+
+  path.write_text("  \n", encoding="utf-8")
+  assert theme.get_theme_css(data_dir) == theme.DEFAULT_THEME
+  path.unlink()
+  assert theme.get_theme_css(data_dir) == theme.DEFAULT_THEME
+
+
+def test_space_before_feff_file_backed_chromium_parity(tmp_path):
+  """Browser paint agrees with the untrimmed disk source across a switch."""
+  import json
+  import shutil
+  import subprocess
+
+  from app import theme
+
+  chromium = os.environ.get("CHROMIUM_BIN") or shutil.which("chromium")
+  if not chromium:
+    pytest.skip("Chromium unavailable (set CHROMIUM_BIN)")
+
+  def paint(css):
+    page = tmp_path / "paint.html"
+    page.write_text(
+      "<!doctype html><meta charset=utf-8><body><script>"
+      "document.addEventListener('DOMContentLoaded',()=>{"
+      "const style=document.createElement('style');"
+      f"style.textContent={json.dumps(css)};document.head.append(style);"
+      "document.body.textContent=JSON.stringify({"
+      "accent:getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()"
+      "})})</script>", encoding="utf-8")
+    result = subprocess.run(
+      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
+       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
+      capture_output=True, text=True, timeout=30, check=True)
+    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
+    assert match, result.stdout
+    return json.loads(match.group(1))["accent"]
+
+  path = _write_theme(tmp_path, " \ufeff:root {--accent:#ff00aa};\n")
+  data_dir = str(tmp_path)
+  assert paint(theme.get_theme_css(data_dir)) == "#8b6cf7"
+  assert paint(theme.theme_with_toggle(data_dir)["toggle"]["css"]) == "#8b6cf7"
+  assert theme.set_theme_mode(data_dir, "light")
+  assert not path.read_bytes().startswith(b"\xef\xbb\xbf")
+  assert paint(theme.get_theme_css(data_dir)) == "#8b6cf7"
+  theme._EFFECTIVE_THEME_MEMO.clear()
+  assert paint(theme.get_theme_css(data_dir)) == "#8b6cf7"
+
+  # Genuine disk signature and ordinary selector are positive controls.
+  path.write_bytes(b"\xef\xbb\xbf:root {--accent:#ff00aa}\n")
+  assert paint(theme.get_theme_css(data_dir)) == "#ff00aa"
+  path.write_bytes(b"\xef\xbb\xbf\xef\xbb\xbf:root {--accent:#ff00aa}\n")
+  assert paint(theme.get_theme_css(data_dir)) == "#8b6cf7"
+  # A second FEFF is content, even after the saved signature is removed.
+  assert theme.set_theme_mode(data_dir, "dark")
+  assert path.read_bytes().startswith(b"\xef\xbb\xbf")
+  assert path.read_bytes().count(b"\xef\xbb\xbf") == 2
+  assert paint(theme.get_theme_css(data_dir)) == "#8b6cf7"
+  path.write_text(":root {--accent:#ff00aa}\n", encoding="utf-8")
+  assert paint(theme.get_theme_css(data_dir)) == "#ff00aa"
+  # The raw inline form never had a disk signature to peel.
+  assert paint(theme._served_theme(" \ufeff:root {--accent:#ff00aa}")["css"]) == "#8b6cf7"
+
+
 @pytest.mark.parametrize("snapshot_seconds", [(1000, 1000), (1000, 1001)])
 def test_combined_startup_migration_accepts_escaped_crlf_string(
     tmp_path, monkeypatch, snapshot_seconds):

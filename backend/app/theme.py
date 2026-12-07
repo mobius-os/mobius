@@ -138,15 +138,15 @@ def get_theme_css(data_dir: str) -> str:
   """
   theme_path = Path(data_dir) / "shared" / "theme.css"
   if theme_path.exists():
-    content = theme_path.read_text(encoding="utf-8").strip()
-    if content:
+    content = theme_path.read_text(encoding="utf-8")
+    if content.removeprefix("\ufeff").strip():
       return _ensure_core_vars(content)
   return DEFAULT_THEME
 
 
 def _served_theme(owner_css: str) -> dict:
   """The `{css, bg}` the server serves for `owner_css` as theme.css."""
-  css = _ensure_core_vars(owner_css.strip())
+  css = _ensure_core_vars(owner_css)
   return {"css": css, "bg": _theme_bg(css)}
 
 
@@ -1257,7 +1257,9 @@ def _scan_theme_css(css: str) -> tuple[dict[str, str], set[str]] | None:
   or nesting level, whose value at the root this scanner does not resolve.
   A generated block is ignored.
   """
-  nodes, exact = _parse_css(_GENERATED_BLOCK_RE.sub("", css or ""))
+  # A generated prefix is removed for ownership, but still occupies a CSS
+  # boundary: an FEFF following it must not become a byte-zero signature.
+  nodes, exact = _parse_css(_GENERATED_BLOCK_RE.sub(" ", css or ""))
   return _scan_nodes(nodes) if exact else None
 
 
@@ -1289,7 +1291,7 @@ def _first_hex_anywhere(css: str, name: str) -> str | None:
   `css` -- any rule, condition, layer or nesting -- outside comments,
   strings and url(), or None.  The fallback for a value the plain-:root
   scan cannot resolve; it reads even CSS the scanner cannot follow."""
-  _text, mask, _ok = _lex_theme_css(_GENERATED_BLOCK_RE.sub("", css or ""))
+  _text, mask, _ok = _lex_theme_css(_GENERATED_BLOCK_RE.sub(" ", css or ""))
   m = re.search(r"(?<![A-Za-z0-9_-])" + re.escape(name)
                 + r"[ \t\n\r\f]*:[ \t\n\r\f]*(#[0-9a-fA-F]{3,8})(?![0-9A-Za-z_-])", mask)
   return m.group(1) if m else None
@@ -1373,8 +1375,10 @@ def _ensure_core_vars(css: str) -> str:
   # This is the boundary between saved stylesheet bytes and the Unicode CSS
   # inserted into a <style> element. A disk signature is never CSS content;
   # only the byte-zero FEFF is omitted, never an interior one.
+  # Derive roles from the untrimmed source: stripping a genuine signature
+  # before scanning would turn a second (interior) FEFF into a signature too.
+  defaults = theme_defaults_for_css(_GENERATED_BLOCK_RE.sub(" ", css))
   owner = _GENERATED_BLOCK_RE.sub("", css.removeprefix("\ufeff"))
-  defaults = theme_defaults_for_css(owner)
   lines = "\n".join(f"  {name}: {defaults[name]};" for name in sorted(defaults))
   block = (f"/* {INJECTED_DEFAULTS_MARKER} */\n@layer {DEFAULTS_LAYER} {{\n"
            f":where(:root) {{\n{lines}\n}}\n}}\n")
@@ -1462,6 +1466,10 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
   # it an interior FEFF (and leave the new file without a signature).
   signature = "\ufeff" if css.startswith("\ufeff") else ""
   owner = _GENERATED_BLOCK_RE.sub("", css[len(signature):])
+  if signature and owner.startswith("\ufeff"):
+    # The second FEFF is stylesheet content, not another file signature.
+    # Keep it interior when the parser reads this now-unsigned string.
+    owner = " " + owner
   nodes, exact = _parse_css(owner)
   if not exact:
     raise UnreadableThemeCss(
@@ -1566,8 +1574,9 @@ def set_theme_mode(data_dir: str, mode: str) -> bool:
     # deliberately omits a leading UTF-8 signature and must not erase it on
     # the next disk write. The toggle itself ignores any generated block.
     path = Path(data_dir) / "shared" / "theme.css"
-    source = path.read_text(encoding="utf-8").strip() if path.exists() else ""
-    _write_theme_css(data_dir, toggled_theme_css(source or DEFAULT_THEME, old_mode, mode))
+    source = path.read_text(encoding="utf-8") if path.exists() else ""
+    owner = source if source.removeprefix("\ufeff").strip() else DEFAULT_THEME
+    _write_theme_css(data_dir, toggled_theme_css(owner, old_mode, mode))
     atomic_write(Path(data_dir) / "shared" / "theme-mode", json.dumps(mode))
     return True
 
