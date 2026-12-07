@@ -5,9 +5,11 @@ Dropping a column (migration 0119 drops ``chats.messages``) or deleting chats
 leaves free pages inside ``ultimate.db``; SQLite keeps the file at its
 high-water mark until a ``VACUUM`` rewrites it. A VACUUM blocks every writer
 for its whole run (minutes on a multi-gigabyte database) and, in WAL mode,
-needs about twice the compacted database free while it runs (measured: the
-rewritten copy goes through the WAL and a temporary file). So Möbius never
-runs it by itself, and this script runs it only when all of these hold:
+needs about twice the compacted database free while it runs (measured 2.00x:
+the rewritten copy goes through the WAL, and SQLite keeps a temporary copy of
+the same size in its temp directory, which the estimate assumes is the same
+volume). So Möbius never runs it by itself, and this script runs it only when
+all of these hold:
 
 * the service is stopped: nothing answers the health URL (the same fail-safe
   cold gate as ``backup-data.py``; a hung server counts as running);
@@ -33,8 +35,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backup_lib as lib  # noqa: E402
 
 MIB = 1024 * 1024
-# The measured peak was 1.56x the old file for a 0.71x-compacted result, i.e.
-# about twice the compacted size; the margin covers WAL and temp-file slack.
+# Measured peak: exactly twice the compacted size (WAL plus temporary copy).
+# The margin covers WAL and temp-file slack.
 HEADROOM_BYTES = 128 * MIB
 WORTH_MIN_BYTES = 64 * MIB
 WORTH_MIN_FRACTION = 0.05

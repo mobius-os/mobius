@@ -275,3 +275,16 @@ writer, reconciliation, cron, and database supervisors. Recovery repairs the
 database externally, then the partner approves one normal restart so boot can
 verify the database and start those owners coherently. Do not hand-edit the
 in-memory readiness verdict or try to start skipped owners piecemeal.
+
+`reason: transcript_conversion_incomplete` means a chat is still kept only in
+the older transcript format that this release drops, so it refused before
+changing the database. Nothing is lost and no repair is needed: return to the
+release that converts chats (it finishes in the background at its next boot),
+then update again. An update that would hit this fails its startup check with
+the same reason instead.
+
+Dropping that older format leaves free pages in the database file, and only a
+`VACUUM` returns them to the volume. It blocks every writer and needs about
+twice the compacted database free, so it is never automatic: with the partner's
+approval and the service stopped, `python3 /data/platform/backend/scripts/compact-database.py`
+reports what it would return, and `--vacuum` does it.

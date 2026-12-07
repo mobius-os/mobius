@@ -578,7 +578,7 @@ The chat is large and self-contained; its hooks live beside it, not in `src/hook
 | New ORM table / column | `backend/app/models.py` plus a new numbered function at the append-only end of `backend/app/schema_migrations.py`; run the frozen previous-release upgrade contract (`create_all` never alters an existing table) |
 | Change request/response shape | `backend/app/schemas.py` + the owning route |
 | Add an auth dependency / change CSRF | `backend/app/deps.py` |
-| Persist anything chat-domain | A domain command in `backend/app/chat_writer.py` — never write `Chat.messages`/`Chat.pending_messages` directly |
+| Persist anything chat-domain | A domain command in `backend/app/chat_writer.py` — never write transcript rows or `Chat.pending_messages` directly |
 | Add an AI provider | New `BaseProvider` subclass + a row in `PROVIDERS` (`backend/app/providers.py`) plus the matching SDK runner |
 | Change chat streaming UI | `ChatView/ChatView.jsx` + `ChatView/useStreamConnection.js` (+ `streamReducers.js`) |
 | Change chat scroll/spacer/keyboard | `ChatView/ChatView.jsx` + `ChatView.css`; run the spacer/send-pin tests in repo-root `tests/` |
@@ -1869,12 +1869,11 @@ reveal preserve their live one-use behavior, not a persisted secret path.
 Transcripts are position-addressed `ChatMessage` rows; `transcript_rows.py`
 is the transaction-local read/write primitive. Optional message IDs never
 replace `(chat_id, seq)`. Creation goes through `chat_writer.create_chat`.
-While the previous release's `chats.messages` column exists, the commit hook
-in `transcript_rows.py` rewrites it from the rows of every chat changed in the
-transaction, so that release can always be rolled back to; chats it wrote are
-converted on demand or in the background, never before readiness. Search
-entries and purge cleanup are schema triggers. See
-`TRANSCRIPT_STORAGE_DESIGN.md`.
+The rows are the only copy of a transcript: the commit hook in
+`transcript_rows.py` refreshes each changed chat's `has_messages` and
+`updated_at`, and writes no transcript text. Search entries and purge cleanup
+are schema triggers. Boot refuses a database that still keeps a chat only in
+the retired `chats.messages` column. See `TRANSCRIPT_STORAGE_DESIGN.md`.
 
 
 All chat-domain mutations — transcript writes, run-markers, question rows, answers, finalize, error-persist — route through the single-writer actor in `chat_writer.py` as **domain commands** (`PersistTranscript`, `QuestionCommit`, `Finalize`, `PersistError`, `AnswerQuestion`, `Barrier`, `DrainAndStop`). Every command allocates an ack `Future`, but only the strict paths (`QuestionCommit`, `Finalize`, `AnswerQuestion`, `Barrier`, `DrainAndStop`) *await* it (commit-before-ack); `PersistTranscript` and `PersistError` are submitted fire-and-forget — `PersistTranscript` additionally coalesces rapid streaming snapshots, while `PersistError` does not coalesce. One dedicated thread owns the SQLAlchemy session and a FIFO command queue; async callers submit a command and await its `Future`. The blocking `db.commit()` (which SQLite's `busy_timeout` can stall up to 5s) thus never runs on the event loop, and the actor never touches asyncio or `ChatBroadcast` (those stay loop-owned).
@@ -1916,7 +1915,7 @@ and ownership semantics without flaky wall-clock thresholds.
 - **Concurrency invariant:** ack `Future`s are NEVER resolved while a producer lock is held — collect `(ack, value)` under the lock, resolve after release — so even a synchronous done-callback that re-enters `submit()`/`stop()` can't deadlock. Do not move an ack resolution back inside a `with` block.
 - **Queue ordering:** every `pending_messages` write advances `Chat.pending_revision` in the same commit (`_replace_pending`). Every response or event that carries the queue, or acknowledges a queue write (queued send, edit, cancel, steer cut, promotion), carries that revision. The browser keeps the newest revision it has seen and ignores a whole list read at an older one (`usePendingQueue.hydrate`), so a list read before a cancel cannot bring the row back and one read before a confirmed send cannot drop it.
 
-**GUARDRAIL — never write `Chat.messages` / `Chat.live_assistant` / `Chat.pending_messages` directly** from a request handler or SDK runner. SQLite WAL serializes commits but NOT the app-level JSON snapshot READ: two readers both see the pre-write snapshot and one silently overwrites the other (the lost-update race the actor closes). The only justified direct writer is `reconcile_interrupted_chats` (`chat.py`, runs at boot before the actor starts); all runtime writes otherwise pass through the actor.
+**GUARDRAIL — never write transcript rows / `Chat.live_assistant` / `Chat.pending_messages` directly** from a request handler or SDK runner. SQLite WAL serializes commits but NOT the app-level JSON snapshot READ: two readers both see the pre-write snapshot and one silently overwrites the other (the lost-update race the actor closes). The only justified direct writer is `reconcile_interrupted_chats` (`chat.py`, runs at boot before the actor starts); all runtime writes otherwise pass through the actor.
 
 ## Multi-pane workspace
 
