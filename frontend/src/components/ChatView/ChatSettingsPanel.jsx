@@ -96,6 +96,7 @@ import { orderPickerModels } from '../../lib/modelPickerOrder.js'
 import { formatRoundedTokenCount } from './brainUsage.js'
 import { providerInfoFor, providerOrderFor } from './providerRegistry.jsx'
 import ModelPickerRow, { providerSetupLink } from './ModelPickerRow.jsx'
+import Spinner from '../ui/Spinner.jsx'
 import './ChatSettingsPanel.css'
 
 /** Resolves the displayed model list for `providerId` from the live
@@ -170,7 +171,8 @@ export default function ChatSettingsPanel({
   const prefsQuery = modelQueries.prefs.useQuery()
   const providerStatusQuery = authQueries.provider.statuses.useQuery()
   const registry = registryQuery.data
-  const prefs = prefsQuery.data
+  // Last-known preferences stay in use while the server cannot be read.
+  const { prefs } = modelQueries.prefs.view(prefsQuery)
   const availability = resolveProviderAvailability(providerStatusQuery)
   const availabilitySettled = (
     availability.phase !== PROVIDER_AVAILABILITY_PHASE.LOADING
@@ -599,7 +601,7 @@ export default function ChatSettingsPanel({
             </div>
           ) : (
             <div className="csp__loading" role="status" aria-live="polite">
-              {loadingModels && <span className="csp__loading-spinner" aria-hidden="true" />}
+              {loadingModels && <Spinner size={14} tone="accent" />}
               <span>Loading models…</span>
             </div>
           )}

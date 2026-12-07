@@ -39,16 +39,17 @@ function renderChatModels(provider) {
   )
 }
 
-test('the provider order lists Codex and Claude before Möbius', () => {
-  assert.deepEqual(PROVIDER_ORDER, ['codex', 'claude', 'mobius'])
+test('the provider order lists Codex, Claude and Gemini before Möbius', () => {
+  assert.deepEqual(PROVIDER_ORDER, ['codex', 'claude', 'gemini', 'mobius'])
+  assert.equal(PROVIDER_INFO.gemini.label, 'Google Gemini')
   assert.equal(PROVIDER_INFO.mobius.label, 'Möbius')
 })
 
 test('accepted app providers extend the same model order and metadata', () => {
-  const order = providerOrderFor({codex: [], claude: [], mobius: [], 'app-12': []})
-  assert.deepEqual(order, ['codex', 'claude', 'mobius', 'app-12'])
+  const order = providerOrderFor({codex: [], claude: [], gemini: [], mobius: [], 'app-12': []})
+  assert.deepEqual(order, ['codex', 'claude', 'gemini', 'mobius', 'app-12'])
   assert.deepEqual(providerOrderFor({
-    providers: { codex: [], claude: [], mobius: [], 'app-12': [] },
+    providers: { codex: [], claude: [], gemini: [], mobius: [], 'app-12': [] },
     defaults: { mobius: 'live' },
     replacements: { mobius: { retired: 'live' } },
   }), order)
@@ -74,6 +75,7 @@ test('shared provider metadata preserves each provider-specific effort sequence'
   ])), {
     codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
     claude: ['low', 'medium', 'high', 'xhigh', 'max', 'ultracode'],
+    gemini: ['minimal', 'low', 'medium', 'high', 'xhigh'],
     mobius: ['minimal', 'low', 'medium', 'high', 'max'],
   })
 })
@@ -120,20 +122,71 @@ for (const [name, query, path, body, expected] of [
   })
 }
 
-test('real preference query degrades to show-all, marked unavailable, only after four failed reads', async () => {
-  const originalFetch = globalThis.fetch
-  const client = new QueryClient()
-  let attempts = 0
+function failingPrefsServer() {
+  const server = { attempts: 0 }
   globalThis.fetch = async url => {
     assert.equal(new URL(url, 'https://example.test').pathname, '/api/owner/model-prefs')
-    attempts += 1
+    server.attempts += 1
     return Response.json({ detail: 'unavailable' }, { status: 503 })
   }
+  return server
+}
+
+test('an unreachable server keeps the owner\'s last-known model choices instead of showing every model', async () => {
+  const originalFetch = globalThis.fetch
+  const client = new QueryClient()
+  const known = { hidden_ids: ['hidden-model'], recent_ids: ['recent-model'],
+    selected_agent: { provider: 'claude', model: 'recent-model', effort: 'high' } }
+  client.setQueryData(modelQueries.prefs.key, known)
+  const server = failingPrefsServer()
   try {
-    assert.deepEqual(await client.fetchQuery(modelQueries.prefs.options()), { hidden_ids: [], recent_ids: [], unavailable: true })
-    assert.equal(attempts, 4, 'query retry must not multiply the read budget')
+    await assert.rejects(client.fetchQuery(modelQueries.prefs.options()))
+    assert.equal(server.attempts, 4, 'query retry must not multiply the read budget')
+    const state = client.getQueryState(modelQueries.prefs.key)
+    assert.deepEqual(state.data, known)
+    assert.deepEqual(modelQueries.prefs.view({ data: state.data, isError: state.status === 'error' }),
+      { prefs: known, unavailable: true })
   } finally {
     client.clear()
     globalThis.fetch = originalFetch
   }
+})
+
+test('a preference set never read degrades to show-all, marked unavailable, only after four failed reads', async () => {
+  const originalFetch = globalThis.fetch
+  const client = new QueryClient()
+  const server = failingPrefsServer()
+  try {
+    await assert.rejects(client.fetchQuery(modelQueries.prefs.options()))
+    assert.equal(server.attempts, 4, 'query retry must not multiply the read budget')
+    const state = client.getQueryState(modelQueries.prefs.key)
+    assert.deepEqual(modelQueries.prefs.view({ data: state.data, isError: state.status === 'error' }),
+      { prefs: { hidden_ids: [], recent_ids: [] }, unavailable: true })
+  } finally {
+    client.clear()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('the Claude mark keeps its brand orange in both modes; OpenAI stays monochrome', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../providerRegistry.jsx', import.meta.url), 'utf8')
+  const claude = src.slice(src.indexOf('function ClaudeLogo'), src.indexOf('function OpenAILogo'))
+  const openai = src.slice(src.indexOf('function OpenAILogo'), src.indexOf('function MobiusLogo'))
+  assert.match(claude, /fill="#d97757"/)
+  assert.match(openai, /fill="currentColor"/)
+})
+
+test('a near-limit usage bar is the same orange in dark and light', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync(new URL('../../SettingsView/SettingsPage.css', import.meta.url), 'utf8')
+  assert.match(css, /\.settings-meter--warning \.settings-meter__fill \{ background: var\(--warning-fill\); \}/)
+})
+
+test('the Möbius mark is its colour logo wherever provider marks appear', async () => {
+  const { readFileSync } = await import('node:fs')
+  const css = readFileSync(new URL('../ChatSettingsPanel.css', import.meta.url), 'utf8')
+  const mark = css.match(/\n\.csp__mobius-logo \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(mark, /background: url\('\/moebius\.png'\)/)
+  assert.doesNotMatch(mark, /mask|currentColor/, 'not the one-colour silhouette')
 })

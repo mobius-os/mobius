@@ -65,13 +65,12 @@ export function mathTokens() {
       {
         name: 'inlineKatex',
         level: 'inline',
+        // Any dollar may open math; the tokenizer decides. Checking each one
+        // here rescanned the rest of the line per dollar on every text run,
+        // so a line of escaped dollars lexed in cubic time.
         start(src) {
-          let index = src.indexOf('$')
-          while (index !== -1) {
-            if (inlineToken(src.slice(index))) return index
-            index = src.indexOf('$', index + 1)
-          }
-          return undefined
+          const index = src.indexOf('$')
+          return index === -1 ? undefined : index
         },
         tokenizer: inlineToken,
       },

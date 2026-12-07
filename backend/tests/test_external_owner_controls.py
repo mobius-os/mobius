@@ -255,6 +255,31 @@ def test_delegated_bearer_cannot_add_connector(
   assert calls == []
 
 
+def test_delegated_bearer_cannot_connect_or_disconnect_google(
+  client, owner_token, db, monkeypatch,
+):
+  from app.routes import connectors
+
+  auths, _app_id = _external_control_auth(client, owner_token, db)
+  calls = []
+
+  async def handshake(*args, **kwargs):
+    calls.append(("handshake", args, kwargs))
+    return {"name": "Gmail", "tools": [], "est_tokens": 0}
+
+  monkeypatch.setattr(connectors.core, "handshake", handshake)
+  connected = client.post(
+    "/api/google-connection",
+    headers=auths["delegated"],
+    json={"client_id": "id", "client_secret": "secret", "gmail": "read"},
+  )
+  assert connected.status_code == 403, connected.text
+  disconnected = client.delete("/api/google-connection", headers=auths["delegated"])
+  assert disconnected.status_code == 403, disconnected.text
+  assert calls == []
+  assert db.query(models.OAuthClientRegistration).count() == 0
+
+
 def test_delegated_bearer_cannot_manage_keys(
   client, owner_token, db,
 ):

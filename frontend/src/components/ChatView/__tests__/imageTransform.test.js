@@ -113,6 +113,15 @@ test('plain scroll pans only an image with room on the dominant axis', () => {
   assert.equal(wheelScrollPans({ scale: 2, x: 0, y: 0 }, 100, 10, wide), true)
 })
 
+test('a vertical wheel zoom stays reversible when the enlarged image gains pan room', () => {
+  const wheelZoom = { wheelZooming: true }
+  const enlarged = { scale: 2, x: 0, y: 0 }
+
+  assert.equal(wheelScrollPans(enlarged, 0, -100, tallStrip, wheelZoom), false)
+  assert.equal(wheelScrollPans(enlarged, 0, 100, tallStrip, wheelZoom), false)
+  assert.equal(wheelScrollPans(enlarged, 100, 10, metrics, wheelZoom), true)
+})
+
 test('reading zoom targets legible width without upscaling past native pixels', () => {
   // Tall strip: native sharpness (9.375×) runs out before reading width.
   assert.equal(readingZoomScale(tallStrip), 750 / 80)

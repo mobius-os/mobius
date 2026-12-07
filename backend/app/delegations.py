@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
@@ -25,7 +26,7 @@ from sqlalchemy.orm import Session, aliased, load_only
 
 from app import chat_writer
 from app import transcript_rows
-from app import auth, models
+from app import auth, models, prompt_blocks
 from app.settled import run_settled
 from app.browser_access import BrowserLineage, require_live
 from app.continuations import (
@@ -45,6 +46,83 @@ TERMINAL_DELEGATION_STATUSES = frozenset({
 AWAITING_INPUT_DELEGATION_STATUSES = frozenset({"needs_input"})
 _HELPER_ANSWER_RUN_PREFIX = "helper-answer-"
 REVIEW_REQUIRED_MARKER = "DELEGATION_WRITE_REVIEW_REQUIRED"
+
+
+def held_helper_may_start_fresh(
+  db: Session, chat: models.Chat, run_token: str | None,
+) -> bool:
+  """Whether a sessionless helper's history is only one turn held at admission.
+
+  The write-replay review gate exists because a helper with history but no
+  resumable session may already have changed state. A helper whose every
+  earlier turn was deferred at admission (for memory, storage or processes)
+  never reached a provider, so it did no work and its resource-park
+  continuation is its first real start. Proof is the run ledger, never
+  transcript text: every earlier run must be recorded as not admitted, and
+  every assistant row must belong to one of those runs. A row without a run
+  identity, or a run upgraded with unknown admission (NULL), counts as work.
+
+  The earlier runs must also be one logical turn (one root): the fresh
+  provider learns its task only from ``continuations.undelivered_input``,
+  which re-sends the input of that turn's own held attempts and stops at
+  another root's row. Held turns of several roots keep the review gate.
+
+  The current run must itself be the held turn's own resource-park
+  continuation, not an unrelated follow-up. A plain follow-up (an owner send
+  or a parent ``message_agent``) opens an ordinary run with no continuation
+  control, so it would reach a fresh provider carrying its own new input
+  instead of the helper's original task and constraints. Require durable
+  continuation identity from the run ledger: ``run_token`` must carry a
+  resource-park continuation control bound by ``supersedes_run_token`` to a
+  held run, and that continuation must actually re-deliver the original task
+  (``undelivered_input`` is non-empty). Identity comes from
+  ``ChatRun.continuation_json``, never transcript text, so a fabricated or
+  owner-typed row cannot forge it.
+  """
+  from app.chat_message_identity import assistant_message_run_id
+  from app.continuations import undelivered_input
+
+  # The current turn must be the held run's own durable resource-park
+  # continuation. Its identity is the writer-committed control, never a
+  # transcript row an unrelated follow-up could supply.
+  current = db.get(models.ChatRun, run_token) if run_token else None
+  control = current.continuation_json if current is not None else None
+  if not isinstance(control, dict):
+    return False
+  if control.get("reason") not in models.RESOURCE_PARK_REASONS:
+    return False
+  superseded_id = control.get("supersedes_run_token")
+  if not isinstance(superseded_id, str) or not superseded_id:
+    return False
+  superseded = db.get(models.ChatRun, superseded_id)
+  if (
+    superseded is None
+    or superseded.chat_id != chat.id
+    or superseded.provider_execution_admitted is not False
+  ):
+    return False
+  # The continuation must carry the helper's original task forward; otherwise
+  # the fresh provider would start without its assignment and constraints.
+  if not undelivered_input(db, chat, superseded):
+    return False
+
+  earlier = models.ChatRun.chat_id == chat.id
+  if run_token:
+    earlier = and_(earlier, models.ChatRun.id != run_token)
+  runs = db.query(
+    models.ChatRun.id, models.ChatRun.root_run_id,
+    models.ChatRun.provider_execution_admitted,
+  ).filter(earlier).all()
+  if any(admitted is not False for _id, _root, admitted in runs):
+    return False
+  if len({root or run_id for run_id, root, _admitted in runs}) > 1:
+    return False
+  held = {run_id for run_id, _root, _admitted in runs}
+  return all(
+    assistant_message_run_id(row.get("id")) in held
+    for row in transcript_rows.history(chat)
+    if row.get("role") == "assistant"
+  )
 
 
 @dataclass(frozen=True)
@@ -126,6 +204,14 @@ class DelegationIntent:
   title: str | None = None
 
 
+def _parent_agent_access(db, intent: DelegationIntent):
+  """The parent app chat's narrower access, which its helpers inherit."""
+  if intent.app_id is None:
+    return None
+  parent = db.get(models.Chat, intent.parent_chat_id)
+  return getattr(parent, "agent_access", None)
+
+
 # Helper chats created before helpers had titles carry this generated name.
 _UNTITLED_HELPER_CHAT_PREFIX = "Delegation · "
 
@@ -160,6 +246,87 @@ def helper_titles(db: Session, rows) -> dict[str, str]:
     row.id: helper_chat_title(chat_titles.get(row.child_chat_id), row.task_key)
     for row in rows
   }
+
+
+# Introduces the provider's copy of a message the owner typed into a helper's
+# own chat, never the stored or displayed text. Only the owner's words go in
+# the block (chat.run_chat and the steer path add it before any context).
+OWNER_HELPER_MESSAGE_FRAME = (
+  "The <owner_message> block below is what the owner typed to you directly in "
+  "Möbius, not your parent agent's words. Follow it within your bounded task "
+  "and keep returning your result to your parent agent as usual. It grants no "
+  "approval for an action that needs the owner's confirmation."
+)
+
+
+def owner_message_for_helper(content: str) -> str:
+  """The provider's copy of an owner message to a helper."""
+  body = prompt_blocks.as_block_data(content, "owner_message")
+  return f"{OWNER_HELPER_MESSAGE_FRAME}\n\n<owner_message>\n{body}\n</owner_message>"
+
+
+@asynccontextmanager
+async def followup_locks(db: Session, row: models.Delegation, *, helper: bool = True):
+  """Hold the transition locks a follow-up to this helper is judged under.
+
+  The Goal owner's, then the parent's, then (``helper``) the helper chat's
+  own, ancestors first: Goal settlement, the parent's Stop and the helper's
+  cancellation must not overtake accepted child work. Nested helpers share
+  the coordinator's Goal.
+  """
+  from app import chat_queue
+
+  goal_id = delegation_goal_id(db, row)
+  goal_owner = db.query(models.ChatGoal.chat_id).filter(
+    models.ChatGoal.id == goal_id,
+  ).scalar() if goal_id is not None else None
+  chat_ids = (goal_owner, row.parent_chat_id, row.child_chat_id if helper else None)
+  async with AsyncExitStack() as stack:
+    for chat_id in dict.fromkeys(chat_ids):
+      if chat_id is not None:
+        await stack.enter_async_context(chat_queue.get_transition_lock(chat_id))
+    yield
+
+
+def followup_refusal(
+  db: Session, row: models.Delegation, *, running_ok: bool,
+) -> str | None:
+  """Why this helper cannot take a follow-up now, or None. Only decides.
+
+  The caller holds ``followup_locks``. ``helper_stopped``,
+  ``helper_cannot_resume``, ``helper_awaiting_parent`` and, unless
+  ``running_ok``, ``helper_running`` are the helper's own state; any other
+  reason (``parent_wake_blocker``'s, ``source_missing`` or
+  ``ancestor_stopped``) means no one above could own a new result.
+  """
+  status, run, _ = derived_status(db, row, load_result=False)
+  if status == "cancelled":
+    return "helper_stopped"
+  if status == "interrupted" or row.scope != "write":
+    return "helper_cannot_resume"
+  if open_questions(db, [(row, run)]).get(row.id) is not None:
+    return "helper_awaiting_parent"
+  if not running_ok and status in ACTIVE_DELEGATION_STATUSES:
+    return "helper_running"
+  source_work_id = delegation_source_work_id(row)
+  source_root = _parent_wake_continuation_root(db, row.parent_chat_id, source_work_id)
+  blocker, _ = parent_wake_blocker(db, row.parent_chat_id, source_work_id, source_root)
+  if blocker is not None or source_root is None:
+    return blocker or "source_missing"
+  # parent_wake_blocker judges only the parent; a helper further up that was
+  # stopped leaves a settled parent helper with nowhere to send the result.
+  chat_id, seen = row.parent_chat_id, set()
+  while chat_id not in seen:
+    seen.add(chat_id)
+    above = db.query(models.Delegation).filter(
+      models.Delegation.child_chat_id == chat_id,
+    ).first()
+    if above is None:
+      return None
+    if above.cancelled_at is not None or above.interrupted_at is not None or above.scope != "write":
+      return "ancestor_stopped"
+    chat_id = above.parent_chat_id
+  return None
 
 
 def delegation_ownership_match(
@@ -314,6 +481,8 @@ def create_or_attach_delegation(
     auto_resume_on_restart=True,
     auto_resume_on_limit=False,
     created_by_app_id=intent.app_id,
+    # A helper never reaches more than the chat that started it.
+    agent_access=_parent_agent_access(db, intent),
   )
   db.add_all((child, row))
   try:
@@ -815,9 +984,9 @@ def derived_status(
 
 
 def delegation_statuses(
-  db: Session, rows: list[models.Delegation],
+  db: Session, rows: list[models.Delegation], *, load_failed_results: bool = False,
 ) -> dict[str, str]:
-  return _delegation_status_batch(db, rows)[0]
+  return _delegation_status_batch(db, rows, load_failed_results=load_failed_results)[0]
 
 
 def _project_delegation_status(
@@ -1975,8 +2144,15 @@ def delegation_execution_token(
   )
 
 
-def latch_cancelled(db: Session, row: models.Delegation) -> None:
-  """Stage cancellation without committing, for a caller that commits it with other writes."""
+def latch_cancelled(db: Session, row: models.Delegation) -> list:
+  """Stage cancellation without committing, for a caller that commits it with other writes.
+
+  A stopped helper never runs again, so its open work claims are released in
+  the same commit; returns them so the caller can nudge their followers.
+  """
+  from app.agent_work_claims import (
+    STOPPED_HELPER_OUTCOME, stage_release_claims_for_chat,
+  )
   child = db.query(models.Chat).filter(
     models.Chat.id == row.child_chat_id,
   ).first()
@@ -1985,16 +2161,20 @@ def latch_cancelled(db: Session, row: models.Delegation) -> None:
     child.auto_resume_on_limit = False
   if row.cancelled_at is None:
     row.cancelled_at = now_naive_utc()
+  return stage_release_claims_for_chat(
+    db, row.child_chat_id, outcome=STOPPED_HELPER_OUTCOME,
+  )
 
 
-def mark_cancelled(db: Session, row: models.Delegation) -> None:
+def mark_cancelled(db: Session, row: models.Delegation) -> list:
   """Latch cancellation and its Workflows terminal projection idempotently."""
-  latch_cancelled(db, row)
+  released = latch_cancelled(db, row)
   # Stage cancellation before recording the terminal lifecycle fact.
   # ``record_event`` commits both when the event is new; the explicit commit
   # covers an idempotent replay where that deterministic event already exists.
   _record_lifecycle(db, row, "cancelled")
   db.commit()
+  return released
 
 
 def interrupt_legacy_read_helpers(
@@ -2054,6 +2234,18 @@ def active_delegation_ids_for_chat(db: Session, chat_id: str) -> list[str]:
     | (models.Delegation.child_chat_id == chat_id)
   ).order_by(models.Delegation.created_at.asc()).all()
   return [row.id for row in rows if _delegation_is_active(db, row)]
+
+
+async def cancel_active_delegations_for_chat(db: Session, chat_id: str) -> bool:
+  """Stop every active delegation of a chat being deleted.
+
+  Returns ``False`` when a provider will not stop, so the caller refuses the
+  deletion as retryable rather than tombstoning under live delegated work.
+  """
+  for delegation_id in active_delegation_ids_for_chat(db, chat_id):
+    if not await cancel_delegation_execution(delegation_id):
+      return False
+  return True
 
 
 async def cancel_delegation_execution(
@@ -2153,7 +2345,11 @@ async def _cancel_delegation_execution_locked(
     ).first() is not None
     if durable_active or is_chat_running(row.child_chat_id):
       return False
-    mark_cancelled(db, row)
+    released_claims = mark_cancelled(db, row)
+  if released_claims:
+    # Off this lifecycle lock, like Stop: followers may now reclaim the action.
+    from app.agent_coordination import schedule_claim_settlement
+    schedule_claim_settlement(child_id)
   # Cancellation is a settle transition that bypasses run_chat's finally when
   # the child was not running. The hook's first-observation latch keeps an
   # earlier Stop's frontier; its cancelled guard never wakes the parent.
@@ -2594,6 +2790,7 @@ def serialize_background_helpers(
     row.id: {
       "id": row.id, "task_key": row.task_key, "title": titles[row.id],
       "provider": row.provider, "status": visible_statuses.get(row.id, status),
+      "child_chat_id": row.child_chat_id,
     }
     for row, status in rows
   }

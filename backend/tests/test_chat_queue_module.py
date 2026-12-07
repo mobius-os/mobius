@@ -249,6 +249,32 @@ def test_is_sqlite_lock_error_classifies_from_the_driver_error():
   assert "locked" not in chat_writer._dbapi_error_text(disk)
 
 
+def test_is_sqlite_lock_error_with_real_disposable_contention(tmp_path):
+  """Verify the code Python's sqlite driver supplies for an actual writer lock."""
+  import sqlite3
+
+  from sqlalchemy.exc import OperationalError
+  from app import chat_writer
+
+  path = tmp_path / "busy.db"
+  owner = sqlite3.connect(path, timeout=0)
+  contender = sqlite3.connect(path, timeout=0)
+  try:
+    owner.execute("CREATE TABLE probe (value TEXT)")
+    owner.commit()
+    owner.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError) as caught:
+      contender.execute("INSERT INTO probe VALUES (?)", ("private row",))
+    assert caught.value.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+    wrapped = OperationalError("INSERT INTO probe VALUES (?)", ("private row",), caught.value)
+    assert chat_writer._is_sqlite_lock_error(wrapped)
+  finally:
+    owner.rollback()
+    contender.rollback()
+    owner.close()
+    contender.close()
+
+
 def test_promotion_lock_log_omits_transcript_parameters(monkeypatch, caplog):
   import sqlite3
   from unittest.mock import Mock

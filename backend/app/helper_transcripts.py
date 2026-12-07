@@ -51,7 +51,7 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 def read_helper_conversation(
   db: Session, chat_id: str, task_id: str,
 ) -> dict | None:
-  """``{"provider", "blocks", "truncated"}`` for a helper this chat spawned.
+  """``{"provider", "status", "blocks", "truncated"}`` for a helper this chat spawned.
 
   ``None`` when the chat never recorded ``task_id`` or the provider's record
   of the conversation is gone.
@@ -96,6 +96,7 @@ def read_helper_conversation(
   dropped = len(blocks) > MAX_BLOCKS
   return {
     "provider": helper.provider,
+    "status": _recorded_status(db, helper),
     "blocks": blocks[-MAX_BLOCKS:],
     "truncated": skipped or dropped,
   }
@@ -192,6 +193,22 @@ def _recorded_helper(
     runner_rows.filter(events.activation_id.in_(digests))
     .order_by(events.id.asc()).first()
   )
+
+
+# A provider helper's lifecycle states, as the delegation statuses rows show.
+_LIFECYCLE_STATUSES = {
+  "running": "running", "done": "completed", "failed": "failed", "stopped": "stopped",
+}
+
+
+def _recorded_status(db: Session, helper: models.AgentLifecycleEvent) -> str | None:
+  """The status of this helper activation's newest recorded lifecycle fact."""
+  events = models.AgentLifecycleEvent
+  state = db.query(events.state).filter(
+    events.chat_id == helper.chat_id, events.source == "runner",
+    events.activation_id == helper.activation_id,
+  ).order_by(events.id.desc()).limit(1).scalar()
+  return _LIFECYCLE_STATUSES.get(state)
 
 
 def _provider_home(name: str) -> Path:

@@ -50,7 +50,7 @@ SKILLS_COUNT_MAX = 5
 # Wire protocols an app-secret model provider may declare. `responses` runs on
 # the Codex engine; `anthropic_messages` runs on the Claude engine through the
 # local model relay (see MODEL-PROVIDERS.md).
-MODEL_PROVIDER_PROTOCOLS = ("responses", "anthropic_messages")
+MODEL_PROVIDER_PROTOCOLS = ("responses", "anthropic_messages", "gemini")
 MANIFEST_MAX_BYTES = 64 * 1024
 # The one size bound for an app package: every file its manifest declares
 # (entry, job, source files, static assets, storage seeds, icon), summed per
@@ -102,6 +102,10 @@ _SOURCE_FILES_MANAGED_EXACT = frozenset((
   "index.jsx", ".gitignore", "init-cron.sh", ".mobius-static-assets.json",
 ))
 _CRON_FIELD_OK = re.compile(r"[0-9\*/,\- ]+", re.ASCII)
+# Debian cron's get_number reads each number into a MAX_TEMPSTR (1000) buffer
+# and refuses the whole crontab install at 1000 digits; shorter zero-padded
+# numbers such as `005` install fine.
+_CRON_NUMBER_MAX_DIGITS = 999
 _SKILL_FILENAME_OK = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$")
 # A folder skill is `<id>/`: `<id>/SKILL.md` plus sibling markdown the entry
 # links to relatively, mirroring installed ecosystem skills so progressive
@@ -344,8 +348,18 @@ def validate_cron_expr(expr: str) -> None:
         _fail(f"schedule.default has an empty {label} item: {expr!r}")
       base, separator, step_text = item.partition("/")
       if separator:
-        if "/" in step_text or not step_text.isdigit():
+        if (
+          "/" in step_text or not step_text.isdigit()
+          or len(step_text) > _CRON_NUMBER_MAX_DIGITS
+        ):
           _fail(f"schedule.default has an invalid {label} step: {expr!r}")
+        # Debian cron accepts a step only after `*` or `a-b`; `5/15` makes
+        # it refuse the whole crontab install.
+        if base != "*" and "-" not in base:
+          _fail(
+            f"schedule.default has a {label} step without `*` or a range "
+            f"(use e.g. `5-59/15`): {expr!r}"
+          )
         try:
           step = int(step_text)
         except ValueError:
@@ -355,7 +369,11 @@ def validate_cron_expr(expr: str) -> None:
       if base == "*":
         continue
       start_text, dash, end_text = base.partition("-")
-      if not start_text.isdigit() or (dash and not end_text.isdigit()) or "-" in end_text:
+      if (
+        not start_text.isdigit() or (dash and not end_text.isdigit())
+        or "-" in end_text or len(start_text) > _CRON_NUMBER_MAX_DIGITS
+        or len(end_text) > _CRON_NUMBER_MAX_DIGITS
+      ):
         _fail(f"schedule.default has an invalid {label} value: {expr!r}")
       try:
         start = int(start_text)
@@ -699,7 +717,7 @@ def validate_manifest_contract(manifest) -> None:
     if not expected <= set(model_provider) <= expected | optional:
       _fail("Manifest `model_provider` has invalid fields for its transport.")
     if model_provider.get("protocol", "responses") not in MODEL_PROVIDER_PROTOCOLS:
-      _fail("Manifest `model_provider.protocol` must be `responses` or `anthropic_messages`.")
+      _fail("Manifest `model_provider.protocol` must be `responses`, `anthropic_messages` or `gemini`.")
     if not isinstance(model_provider["name"], str) or not 1 <= len(model_provider["name"].strip()) <= 80:
       _fail("Manifest `model_provider.name` must be 1–80 characters.")
     url = urlparse(model_provider["base_url"] if isinstance(model_provider["base_url"], str) else "")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -26,7 +27,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app import chat_writer
 from app import (
   app_consent, auth, chat_queue, drawer_pins, fs_locks, github_auth, models,
-  project_builders, schemas,
+  project_builders, project_mutations, project_versions, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -232,7 +233,9 @@ class ProjectRemoteAction(BaseModel):
 
 class ProjectRemotePush(ProjectRemoteAction):
   confirmed: bool = False
-  # The origin branch the owner saw in the confirmation (``push_branch``).
+  # The destination the owner saw in the confirmation (``repository`` and
+  # ``push_branch``).
+  expected_repository: str | None = Field(default=None, min_length=3, max_length=200)
   expected_push_branch: str | None = Field(default=None, min_length=1, max_length=255)
 
 
@@ -318,6 +321,11 @@ class ProjectMemberPatch(BaseModel):
     return value
 
 
+OPENED_REVISION_HEADER = "X-Mobius-Opened-Revision"
+EDITED_BY_HEADER = "X-Mobius-Edited-By"
+TRANSACTION_HEADER = "X-Mobius-Transaction"
+
+
 class FileWrite(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
@@ -326,15 +334,19 @@ class FileWrite(BaseModel):
   # a digest means "replace exactly the revision I opened." Owner automation
   # that truly intends to discard a concurrent revision must opt into force.
   expected_revision: str | None = Field(default=None, max_length=64)
+  # Optional: the revision this text was typed on, when the writer took in
+  # someone's newer save before saving (a live copy). The server then checks
+  # the combination itself (``project_mutations``).
+  opened_revision: str | None = Field(default=None, max_length=64)
 
-  @field_validator("expected_revision")
+  @field_validator("expected_revision", "opened_revision")
   @classmethod
   def valid_revision(cls, value: str | None) -> str | None:
     if value is None:
       return None
     revision = workspace_files.parse_revision(value)
     if revision is None:
-      raise ValueError("expected_revision must be a SHA-256 digest")
+      raise ValueError("revisions must be SHA-256 digests")
     return revision
 
 
@@ -448,10 +460,20 @@ def _project_agent_response(db: Session, chat: models.Chat) -> dict[str, Any]:
   }
 
 
+def _owner_project_chats(db: Session):
+  """Live project chats as the owner sees them: a member's chats are theirs
+  alone (``project_guest_chats``), so to her they do not exist. Every
+  owner-facing project-chat query starts here."""
+  from app import project_guest_chats
+  return project_guest_chats.exclude(
+    db.query(models.Chat).filter(models.Chat.deleted_at.is_(None))
+  )
+
+
 def _live_project_chat_rows(db: Session, project_id: str) -> list[models.Chat]:
-  return db.query(models.Chat).filter(
+  """The owner's own chats of the project, newest activity first."""
+  return _owner_project_chats(db).filter(
     models.Chat.project_id == project_id,
-    models.Chat.deleted_at.is_(None),
   ).order_by(
     models.Chat.activity_at.desc(),
     models.Chat.updated_at.desc(),
@@ -589,6 +611,9 @@ def _project_collaboration_view(
     "members": members,
   }
   if principal.is_owner:
+    from app import project_agent_access
+    # Shared now, or since the owner last trusted it: see ``trust``.
+    payload["confined"] = project_agent_access.is_confined(db, project)
     payload["invites"] = [{
       "id": invite.id,
       "invitee_name": invite.invitee_name,
@@ -654,19 +679,72 @@ async def _save_project_file(
   expected_revision: str | None,
   *,
   force: bool,
+  opened_revision: str | None = None,
+  author: str | None = None,
+  txn_id: str | None = None,
 ) -> dict:
+  """Save one file through the project's write path (``project_mutations``):
+  checked against the revision the editor replaces (unless the owner forces
+  it), the replaced version kept, and the change recorded."""
+  path = target.relative_to(root).as_posix()
+  actor, by = _change_actor(principal)
   async with fs_locks.source_dir_lock(str(root)):
-    saved = workspace_files.write_file(
-      root, target, content, expected_revision, force=force,
+    change = project_mutations.Change(
+      path=path, content=content,
+      base_revision=workspace_files.file_revision(target) if force else expected_revision,
+      opened_revision=opened_revision,
+      expected_revision=expected_revision, check_expected=not force,
     )
-  project.updated_at = now_naive_utc()
-  change = _record_project_change(
-    db, project, principal, kind="file_saved",
-    path=saved["path"], revision=saved["revision"],
-  )
-  db.commit()
-  _publish_project_change(project.id, change)
+    try:
+      _txn, [outcome] = await settled.run_settled(
+        project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
+        actor_key=actor, display_name=author or by, txn_id=txn_id,
+      )
+    except project_mutations.ExpectedRevisionChanged as exc:
+      raise HTTPException(status_code=409, detail={
+        "code": "file_revision_conflict",
+        "message": "This file changed elsewhere. Your draft was not overwritten.",
+        "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
+        # Where the file is now, when it was renamed since it was opened.
+        **({"current_path": exc.moved_to} if exc.moved_to else {}),
+      }) from None
+    except project_mutations.BaseMissing:
+      raise HTTPException(status_code=409, detail={
+        "code": "opened_revision_unavailable",
+        "message": "Send the version this text was typed on, then save again.",
+        "path": path, "opened_revision": opened_revision,
+      }) from None
+  if outcome.result == project_mutations.REFUSED:
+    raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
+  _publish_landed(db, project.id, [outcome])
+  saved = {"ok": True, "path": outcome.path, "revision": outcome.revision}
+  if outcome.content is not None:
+    # The save was combined with edits it had not seen: what the file holds now.
+    try:
+      saved["content"] = outcome.content.decode("utf-8")
+    except UnicodeDecodeError:
+      pass
   return saved
+
+
+def _publish_landed(
+  db: Session, project_id: str, outcomes: list[project_mutations.Outcome],
+) -> None:
+  """Tell open shells about every change row a changeset recorded."""
+  _publish_change_rows(db, project_id, [
+    change_id for outcome in outcomes
+    for change_id in (outcome.move_change_id, outcome.change_id) if change_id is not None
+  ])
+
+
+def _publish_change_rows(db: Session, project_id: str, ids: list[int]) -> None:
+  if not ids:
+    return
+  rows = db.query(models.ProjectChange).filter(
+    models.ProjectChange.id.in_(ids),
+  ).order_by(models.ProjectChange.id)
+  for row in rows:
+    _publish_project_change(project_id, row)
 
 
 def _artifacts_root(root: Path) -> Path:
@@ -1168,9 +1246,8 @@ def list_projects(
     project_id: [] for project_id in project_ids
   }
   if project_ids:
-    chat_rows = db.query(models.Chat).filter(
+    chat_rows = _owner_project_chats(db).filter(
       models.Chat.project_id.in_(project_ids),
-      models.Chat.deleted_at.is_(None),
     ).order_by(
       models.Chat.activity_at.desc(),
       models.Chat.updated_at.desc(),
@@ -1330,6 +1407,7 @@ def import_github_project(
             source_app_id=None,
             template_snapshot_json=snapshot,
             artifacts_json=artifacts or None,
+            github_repository=body.repository,
           )
           db.add(project)
           place_and_commit_new_root(db, staging, root)
@@ -1557,6 +1635,9 @@ def redeem_project_invite(
   owner = db.query(models.Owner).first()
   if owner is None:
     raise HTTPException(503, "The project owner is unavailable.")
+  # The project may have just become shared: the owner's agents lock down.
+  from app import project_agent_access
+  project_agent_access.sharing_changed(str(project.id))
   token = auth.create_project_collaborator_token(
     owner_username=owner.username,
     owner_epoch=owner.token_epoch,
@@ -1647,10 +1728,9 @@ def put_project_work_claim(
   if body.chat_id is not None:
     if not principal.is_owner:
       raise HTTPException(403, "Only the owner can claim work for an agent.")
-    chat = db.query(models.Chat).filter(
+    chat = _owner_project_chats(db).filter(
       models.Chat.id == body.chat_id,
       models.Chat.project_id == project.id,
-      models.Chat.deleted_at.is_(None),
     ).first()
     if chat is None:
       raise HTTPException(404, "Project agent not found.")
@@ -1765,6 +1845,11 @@ def _issue_project_invite(
   invitation shows it to the owner, and a Möbius-handle invitation delivers it
   to the invitee's own Möbius.
   """
+  copy = db.get(models.ProjectLiveCopy, project.id)
+  if copy is not None:
+    # A live copy is kept in step with someone else's project: people
+    # invited here would be editing theirs without their say.
+    raise HTTPException(409, f"This is a live copy of @{copy.from_handle}’s project. Only they can invite people to it.")
   active_count = db.query(models.ProjectInvite).filter(
     models.ProjectInvite.project_id == project.id,
     models.ProjectInvite.revoked_at.is_(None),
@@ -1842,7 +1927,34 @@ def update_project_member(
     raise HTTPException(404, "Project member not found.")
   member.role = body.role
   db.commit()
+  if body.role == "viewer":
+    # A viewer's chats stop and turn read-only (project_guest_chats).
+    _retire_member_chats(member_id, removed=False)
   return {"id": member.id, "display_name": member.display_name, "role": member.role}
+
+
+def _retire_member_chats(member_id: str, *, removed: bool) -> None:
+  """From a synchronous route: stop a member's running chats, whose agents
+  edit the project. A removed member's private chats are deleted (nobody
+  can reach them any more); the ones they shared stay readable."""
+  from anyio import from_thread
+  from app import project_guest_chats
+  from app.database import SessionLocal
+  from app.routes.chats import soft_delete_chat
+
+  async def retire() -> None:
+    with SessionLocal() as db:
+      owner = db.query(models.Owner).first()
+      for row in project_guest_chats.chats_of(db, member_id):
+        if removed and row.shared_at is None:
+          await soft_delete_chat(row.chat_id, owner, db)
+        elif is_chat_running(row.chat_id):
+          await stop_chat_for(row.chat_id)
+
+  try:
+    from_thread.run(retire)
+  except Exception:
+    log.exception("retiring member %s's chats failed", member_id)
 
 
 @router.delete(
@@ -1866,6 +1978,36 @@ def revoke_project_member(
   member.revoked_at = now_naive_utc()
   member.token_epoch += 1
   db.commit()
+  # Their open change streams check access when woken, and close now.
+  from app import project_feed
+  project_feed.wake(project_id)
+  # Their open chats end with their membership (deps.chat_embed_embedder_live).
+  _retire_member_chats(member_id, removed=True)
+  # The project may have just become private. It stays confined until the
+  # owner trusts it again (``trust_project``); its running turns keep theirs.
+  from app import project_agent_access
+  project_agent_access.sharing_changed(project_id)
+  return Response(status_code=204)
+
+
+@router.post(
+  "/{project_id}/trust", status_code=204,
+  dependencies=[Depends(reject_cross_site), Depends(require_account_owner_control)],
+)
+def trust_project(
+  project_id: str,
+  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
+  db: Session = Depends(get_db),
+):
+  """The owner trusts a project that has been shared again: its agents get
+  full access, and Möbius's Git reads its own settings, including any a
+  member's agent wrote while it was shared."""
+  from app import project_agent_access
+  project = _live_project(db, project_id)
+  try:
+    project_agent_access.trust(db, project)
+  except ValueError as exc:
+    raise HTTPException(409, str(exc)) from exc
   return Response(status_code=204)
 
 
@@ -1902,10 +2044,9 @@ def list_project_agent_messages(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  chat = db.query(models.Chat).filter(
+  chat = _owner_project_chats(db).filter(
     models.Chat.id == chat_id,
     models.Chat.project_id == project.id,
-    models.Chat.deleted_at.is_(None),
   ).first()
   if chat is None:
     raise HTTPException(404, "Project chat not found.")
@@ -2144,7 +2285,18 @@ async def delete_project(
     ).all()
     chat_ids = [str(chat.id) for chat in chats]
     db.rollback()
+    from app.delegations import (
+      active_delegation_ids_for_chat,
+      cancel_active_delegations_for_chat,
+    )
     for chat_id in chat_ids:
+      # Deleting a project stops its chats' delegated helpers, as deleting
+      # each chat would; one that will not stop makes the delete retryable.
+      if not await cancel_active_delegations_for_chat(db, chat_id):
+        raise HTTPException(
+          409, "Could not stop a project agent's delegated work yet; retry.",
+        )
+      db.rollback()
       if is_chat_running(chat_id):
         try:
           stopped, _ = await stop_chat_for(chat_id, db=db)
@@ -2158,42 +2310,54 @@ async def delete_project(
     # One timestamp and one commit make the project and all currently-live chats
     # a recovery unit. Chats deleted earlier keep their own tombstone and are not
     # unexpectedly recovered with the project.
-    with PROJECT_LIFECYCLE_LOCK:
-      with drawer_pins.serialized_write():
-        db.rollback()
-        project = _live_project(db, project_id)
-        chats = db.query(models.Chat).filter(
-          models.Chat.project_id == project_id,
-          models.Chat.deleted_at.is_(None),
-        ).all()
-        chat_ids = [str(chat.id) for chat in chats]
-        for chat_id in chat_ids:
-          bump_run_generation(chat_id)
-        deleted_at = now_naive_utc()
-        project.deleted_at = deleted_at
-        from app.shared_app_retention import stage_project_shared_app_delete
-        stage_project_shared_app_delete(db, str(project.id), deleted_at)
-        from app.chat_waits import stage_cancel_waits_for_chat
-        from app.decision_cards import stage_delete_decisions
-        from app.goal_dependencies import stage_retire_chat_dependencies
-        for chat in chats:
-          stage_delete_decisions(db, chat)
-          stage_retire_chat_dependencies(db, chat.id)
-          stage_cancel_waits_for_chat(db, chat.id)
-          chat.deleted_at = deleted_at
-        recovery_notification_id = stage_recovery_notification(
-          db,
-          owner_id=owner.id,
-          resource_type="project",
-          resource_id=str(project.id),
-          resource_generation=recovery_resource_generation(
-            "project", project.created_at,
-          ),
-          deleted_at=project.deleted_at,
-          expires_at=project.deleted_at + SOFT_DELETE_TTL,
-          resource_name=project.name or "Untitled project",
+    # Create and delete share each chat's transition lock (see delete_chat).
+    async with contextlib.AsyncExitStack() as transitions:
+      for chat_id in sorted(chat_ids):
+        await transitions.enter_async_context(
+          chat_queue.get_transition_lock(chat_id),
         )
-        db.commit()
+      with PROJECT_LIFECYCLE_LOCK:
+        with drawer_pins.serialized_write():
+          db.rollback()
+          project = _live_project(db, project_id)
+          chats = db.query(models.Chat).filter(
+            models.Chat.project_id == project_id,
+            models.Chat.deleted_at.is_(None),
+          ).all()
+          chat_ids = [str(chat.id) for chat in chats]
+          # Delegated work that started while deletion was waiting must prevent
+          # the tombstone; creation rechecks its parent under the same locks.
+          if any(active_delegation_ids_for_chat(db, chat_id) for chat_id in chat_ids):
+            raise HTTPException(
+              409, "Delegated work started while deletion was waiting; retry.",
+            )
+          for chat_id in chat_ids:
+            bump_run_generation(chat_id)
+          deleted_at = now_naive_utc()
+          project.deleted_at = deleted_at
+          from app.shared_app_retention import stage_project_shared_app_delete
+          stage_project_shared_app_delete(db, str(project.id), deleted_at)
+          from app.chat_waits import stage_cancel_waits_for_chat
+          from app.decision_cards import stage_delete_decisions
+          from app.goal_dependencies import stage_retire_chat_dependencies
+          for chat in chats:
+            stage_delete_decisions(db, chat)
+            stage_retire_chat_dependencies(db, chat.id)
+            stage_cancel_waits_for_chat(db, chat.id)
+            chat.deleted_at = deleted_at
+          recovery_notification_id = stage_recovery_notification(
+            db,
+            owner_id=owner.id,
+            resource_type="project",
+            resource_id=str(project.id),
+            resource_generation=recovery_resource_generation(
+              "project", project.created_at,
+            ),
+            deleted_at=project.deleted_at,
+            expires_at=project.deleted_at + SOFT_DELETE_TTL,
+            resource_name=project.name or "Untitled project",
+          )
+          db.commit()
     from app import secure_inputs
     for chat_id in chat_ids:
       questions.cancel(chat_id)
@@ -2298,7 +2462,9 @@ async def recover_project(
       "projectId": str(project.id),
       "chatIds": [str(chat.id) for chat in chats],
     })
-    response = _project_response(project, chats)
+    # Members' chats come back with the project, but the owner is told only
+    # of her own (the system stream leaves theirs out of the events too).
+    response = _project_response(project, _live_project_chat_rows(db, project.id))
     if completed_at is not None:
       response["completed_at"] = completed_at
     return response
@@ -2349,9 +2515,17 @@ def list_project_changes(
 
   Omitting ``after`` establishes a baseline without replaying project history.
   A cursor older than the bounded log receives the retained tail; clients treat
-  a project-wide or truncated result as a full workspace refresh.
+  a project-wide or truncated result as a full workspace refresh. The change
+  stream (``project_change_stream``) pushes the same pages as they happen.
   """
   project = _project_for(db, project_id, principal, "viewer")
+  return change_page(db, project, after)
+
+
+def change_page(db: Session, project: models.Project, after: int | None) -> dict[str, Any]:
+  """The changes after a cursor, as the polling route and the change stream
+  both serve them: at most 100, with the cursor to continue from and whether
+  the client missed a pruned stretch."""
   latest = db.query(models.ProjectChange.id).filter(
     models.ProjectChange.project_id == project.id,
   ).order_by(models.ProjectChange.id.desc()).limit(1).scalar() or 0
@@ -2403,6 +2577,21 @@ def read_project_file(
   )
 
 
+@contextlib.contextmanager
+def _project_git(db: Session, project: models.Project):
+  """Möbius's Git in this project: the repository's own settings are
+  untrusted while the project is confined (``project_git``), and a refusal is
+  an owner-actionable 409."""
+  from app import project_agent_access
+  try:
+    with project_git.untrusted_settings(
+      project_agent_access.is_confined(db, project), repository=project.github_repository,
+    ):
+      yield
+  except project_git.GitProjectError as exc:
+    raise HTTPException(409, str(exc)) from exc
+
+
 @router.get("/{project_id}/git/status")
 def get_project_git_status(
   project_id: str,
@@ -2411,15 +2600,16 @@ def get_project_git_status(
 ):
   project = _project_for(db, project_id, principal, "viewer")
   root = _project_root(project)
-  status = project_git.project_status(root)
-  app_id = linked_app_id(project.template_snapshot_json)
-  if app_id:
-    app = db.get(models.App, app_id)
-    status["app_build"] = (
-      project_git.applied_source_status(root, app.source_commit, status)
-      if app and Path(app.source_dir).resolve() == root.resolve()
-      else {"state": "unknown"}
-    )
+  with _project_git(db, project):
+    status = project_git.project_status(root)
+    app_id = linked_app_id(project.template_snapshot_json)
+    if app_id:
+      app = db.get(models.App, app_id)
+      status["app_build"] = (
+        project_git.applied_source_status(root, app.source_commit, status)
+        if app and Path(app.source_dir).resolve() == root.resolve()
+        else {"state": "unknown"}
+      )
   return status
 
 
@@ -2432,13 +2622,11 @@ async def initialize_project_git(
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "maintainer")
-  try:
+  with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
         project_git.initialize_project, _project_root(project),
       )
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 @router.post(
@@ -2451,13 +2639,11 @@ async def commit_project_git(
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "maintainer")
-  try:
+  with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(_project_root(project))):
       return await settled.run_settled(
         project_git.commit_project, _project_root(project), body.message, body.expected_head,
       )
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/{project_id}/git/diff")
@@ -2469,13 +2655,14 @@ def get_project_git_diff(
 ):
   project = _project_for(db, project_id, principal, "viewer")
   root, target = _resolve_project_path(project, path)
-  if not target.is_file():
-    relative = target.relative_to(root).as_posix()
-    deleted = any(row["path"] == relative and row["status"] == "deleted"
-                  for row in project_git.project_status(root)["changes"])
-    if not deleted:
-      raise HTTPException(404, "File not found.")
-  return project_git.project_file_diff(root, target)
+  with _project_git(db, project):
+    if not target.is_file():
+      relative = target.relative_to(root).as_posix()
+      deleted = any(row["path"] == relative and row["status"] == "deleted"
+                    for row in project_git.project_status(root)["changes"])
+      if not deleted:
+        raise HTTPException(404, "File not found.")
+    return project_git.project_file_diff(root, target)
 
 
 @router.get("/{project_id}/git/remote")
@@ -2485,10 +2672,11 @@ def get_project_git_remote(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  return {
-    **project_git.project_remote_status(_project_root(project)),
-    "github_connected": github_auth.get_token() is not None,
-  }
+  with _project_git(db, project):
+    return {
+      **project_git.project_remote_status(_project_root(project)),
+      "github_connected": github_auth.get_token() is not None,
+    }
 
 
 @router.post(
@@ -2501,13 +2689,17 @@ def connect_project_git_remote(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  try:
+  with _project_git(db, project):
+    repository = project_git.connect_github_remote(_project_root(project), body.repository)
+  # The owner's choice, kept outside the project's folder: a confined
+  # project's fetch and push reach only this repository.
+  project.github_repository = repository
+  db.commit()
+  with _project_git(db, project):
     return {
-      **project_git.connect_github_remote(_project_root(project), body.repository),
+      **project_git.project_remote_status(_project_root(project)),
       "github_connected": github_auth.get_token() is not None,
     }
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 def _require_project_github_connection() -> None:
@@ -2525,13 +2717,11 @@ def fetch_project_git_remote(
 ):
   project = _live_project(db, project_id)
   _require_project_github_connection()
-  try:
+  with _project_git(db, project):
     return {
       **project_git.fetch_project(_project_root(project)),
       "github_connected": True,
     }
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 @router.post(
@@ -2546,11 +2736,9 @@ async def pull_project_git_remote(
   project = _live_project(db, project_id)
   _require_project_github_connection()
   root = _project_root(project)
-  try:
+  with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(root)):
       result = await settled.run_settled(project_git.pull_project, root, body.expected_head)
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
   project.updated_at = now_naive_utc()
   change = append_project_change(
     db,
@@ -2579,15 +2767,14 @@ def push_project_git_remote(
   if body.confirmed is not True:
     raise HTTPException(400, "Confirm the reviewed commits before pushing.")
   _require_project_github_connection()
-  try:
+  with _project_git(db, project):
     return {
       **project_git.push_project(
         _project_root(project), body.expected_head, body.expected_push_branch,
+        body.expected_repository,
       ),
       "github_connected": True,
     }
-  except project_git.GitProjectError as exc:
-    raise HTTPException(409, str(exc)) from exc
 
 
 @router.put(
@@ -2596,6 +2783,7 @@ def push_project_git_remote(
 async def write_project_file(
   project_id: str,
   body: FileWrite,
+  request: Request,
   path: str = Query(min_length=1, max_length=2048),
   force: bool = Query(default=False),
   principal: ProjectPrincipal = Depends(get_project_principal),
@@ -2612,7 +2800,8 @@ async def write_project_file(
   return await _save_project_file(
     db, project, principal, root, target,
     workspace_files.encoded_text(body.content), body.expected_revision,
-    force=force,
+    force=force, opened_revision=body.opened_revision,
+    author=_reported_author(request, principal), txn_id=_reported_transaction(request),
   )
 
 
@@ -2639,8 +2828,162 @@ async def write_project_file_bytes(
   )
   return await _save_project_file(
     db, project, principal, root, target, content, expected_revision,
-    force=force,
+    force=force, opened_revision=_opened_revision_header(request),
+    author=_reported_author(request, principal), txn_id=_reported_transaction(request),
   )
+
+
+def _reported_transaction(request: Request) -> str | None:
+  """``X-Mobius-Transaction``: the transaction a collaborator's own Möbius
+  recorded this edit under, kept on this side's change row so one change can
+  be followed across both servers. Only an identifier; it grants nothing."""
+  value = (request.headers.get(TRANSACTION_HEADER) or "").strip()
+  return value if re.fullmatch(r"[A-Za-z0-9-]{8,64}", value) else None
+
+
+def _opened_revision_header(request: Request) -> str | None:
+  """``X-Mobius-Opened-Revision`` on a raw-body save: what it was typed on."""
+  value = request.headers.get(OPENED_REVISION_HEADER)
+  if value is None:
+    return None
+  revision = workspace_files.parse_revision(value)
+  if revision is None:
+    raise HTTPException(400, f"{OPENED_REVISION_HEADER} must contain a file revision.")
+  return revision
+
+
+def _reported_author(request: Request, principal: ProjectPrincipal) -> str | None:
+  """A collaborator's own Möbius says when the edit it forwards was made by
+  that person's assistant (``X-Mobius-Edited-By``: the assistant's name).
+  It only qualifies the member's own name, so nobody can pass an edit off
+  as someone else's."""
+  if principal.is_owner:
+    return None
+  assistant = (request.headers.get(EDITED_BY_HEADER) or "").strip()[:80]
+  if not assistant:
+    return None
+  return f"{principal.display_name or 'Collaborator'} (assistant: {assistant})"
+
+
+class ChangesetEntry(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  path: str = Field(min_length=1, max_length=2048)
+  # base64 of the new content; null removes the file.
+  content: str | None = Field(default=None, max_length=(workspace_files.WRITE_MAX * 4) // 3 + 8)
+  base_revision: str | None = Field(default=None, max_length=64)
+  opened_revision: str | None = Field(default=None, max_length=64)
+  # The file's path before this change when the change also renames it
+  # (``path`` is its new name); it moves in the same transaction.
+  from_path: str | None = Field(default=None, min_length=1, max_length=2048)
+
+
+class ChangesetBody(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  txn_id: str = Field(pattern=r"^[A-Za-z0-9-]{8,64}$")
+  changes: list[ChangesetEntry] = Field(min_length=1, max_length=200)
+
+
+CHANGESET_MAX_BYTES = 24 * 1024 * 1024
+
+
+@router.post("/{project_id}/changeset", dependencies=[Depends(reject_cross_site)])
+async def apply_project_changeset(
+  project_id: str,
+  body: ChangesetBody,
+  request: Request,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """Several files changed together, landed as one transaction through the
+  project's write path (``project_mutations``): a collaborator's live copy
+  sends each local multi-file change this way, so nobody here ever sees part
+  of it. Each entry names the version it was made from; edits made here
+  meanwhile are combined, same-line edits recorded as clashes. Answers each
+  file's outcome, with the combined content where it differs from what was
+  sent."""
+  import base64 as b64
+  project = _project_for(db, project_id, principal, "editor")
+  root = _project_root(project)
+  changes, total = [], 0
+  for entry in body.changes:
+    _root, target = _resolve_project_path(project, entry.path)
+    if target == root:
+      raise HTTPException(400, "A project root is not a file.")
+    content = None
+    if entry.content is not None:
+      try:
+        content = b64.b64decode(entry.content, validate=True)
+      except ValueError as exc:
+        raise HTTPException(400, f"{entry.path}: content is not base64.") from exc
+      total += len(content)
+      if len(content) > workspace_files.WRITE_MAX or total > CHANGESET_MAX_BYTES:
+        raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
+    for revision in (entry.base_revision, entry.opened_revision):
+      if revision is not None and workspace_files.parse_revision(revision) != revision:
+        raise HTTPException(400, "Revisions must be SHA-256 digests.")
+    from_path = None
+    if entry.from_path is not None:
+      if content is None:
+        raise HTTPException(400, f"{entry.path}: a rename carries the file's content.")
+      _root, source = _resolve_project_path(project, entry.from_path)
+      if source == root:
+        raise HTTPException(400, "A project root is not a file.")
+      from_path = source.relative_to(root).as_posix()
+    changes.append(project_mutations.Change(
+      path=target.relative_to(root).as_posix(), content=content,
+      base_revision=entry.base_revision, opened_revision=entry.opened_revision,
+      from_path=from_path,
+    ))
+  actor, by = _change_actor(principal)
+  try:
+    txn_id, outcomes = await project_mutations.apply_changeset(
+      project_id=str(project.id), root=root, changes=changes, actor_key=actor,
+      display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
+    )
+  except project_mutations.BaseMissing as exc:
+    raise HTTPException(status_code=409, detail={
+      "code": "opened_revision_unavailable",
+      "message": "Send the version this change was made from, then send the changeset again.",
+      "path": exc.path, "opened_revision": exc.revision,
+    }) from None
+  except project_mutations.MoveBlocked as exc:
+    raise HTTPException(status_code=409, detail={
+      "code": "move_blocked", "message": f"{exc.path} already exists. Nothing was changed.", "path": exc.path,
+    }) from None
+  except project_mutations.AuthorMayNotWrite:
+    raise HTTPException(403, "You can no longer edit this project. Nothing was changed.") from None
+  _publish_landed(db, project.id, outcomes)
+  return {"txn_id": txn_id, "outcomes": [{
+    "path": o.path, "result": o.result, "revision": o.revision,
+    **({"moved_from": o.moved_from} if o.moved_from else {}),
+    **({"content": b64.b64encode(o.content).decode("ascii")} if o.content is not None else {}),
+  } for o in outcomes]}
+
+
+@router.put(
+  "/{project_id}/versions/{revision}", status_code=204, dependencies=[Depends(reject_cross_site)],
+)
+async def keep_project_version(
+  project_id: str,
+  revision: str,
+  request: Request,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """Hand this server a file version it may not hold: the text a change was
+  made from, when it is refused as ``opened_revision_unavailable``. The body
+  must hash to ``revision``. It changes no file; an unused version is swept
+  after the store's grace."""
+  project = _project_for(db, project_id, principal, "editor")
+  if workspace_files.parse_revision(revision) != revision:
+    raise HTTPException(400, "revision must be a SHA-256 digest.")
+  content = await workspace_files.read_write_body(request)
+  if project_versions.revision_of(content) != revision:
+    raise HTTPException(400, "The body is not that version.")
+  await settled.run_settled(project_versions.keep, str(project.id), content)
+  return Response(status_code=204)
 
 
 @router.delete(
@@ -2649,6 +2992,9 @@ async def write_project_file_bytes(
 async def delete_project_file(
   project_id: str,
   path: str = Query(min_length=1, max_length=2048),
+  # Optional compare-and-delete: remove the file only while it is still this
+  # revision (a live copy deleting what it last saw).
+  expected_revision: str | None = Query(default=None, max_length=72),
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
@@ -2656,18 +3002,42 @@ async def delete_project_file(
   root, target = _resolve_project_path(project, path)
   if target == root:
     raise HTTPException(400, "The project root cannot be deleted.")
+  path = target.relative_to(root).as_posix()
+  expected = None
+  if expected_revision is not None:
+    expected = workspace_files.parse_revision(expected_revision)
+    if expected is None:
+      raise HTTPException(400, "expected_revision must be a file revision.")
   async with fs_locks.source_dir_lock(str(root)):
-    if target.is_dir():
-      shutil.rmtree(target)
-    elif target.is_file():
-      target.unlink()
-    else:
+    if target.is_file() or expected is not None:
+      # One file goes through the write path: kept as a version, recorded.
+      actor, by = _change_actor(principal)
+      try:
+        _txn, outcomes = await settled.run_settled(
+          project_mutations.apply_changes, project_id=str(project.id), root=root,
+          changes=[project_mutations.Change(
+            path=path, content=None, base_revision=expected or workspace_files.file_revision(target),
+            expected_revision=expected, check_expected=expected is not None,
+          )],
+          actor_key=actor, display_name=by,
+        )
+      except project_mutations.ExpectedRevisionChanged as exc:
+        raise HTTPException(status_code=409, detail={
+          "code": "file_revision_conflict",
+          "message": "This file changed elsewhere. Your draft was not overwritten.",
+          "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
+          **({"current_path": exc.moved_to} if exc.moved_to else {}),
+        }) from None
+      _publish_landed(db, project.id, outcomes)
+      return {"ok": True}
+    if not target.is_dir():
       raise HTTPException(404, "File not found.")
+    # A folder is removed whole, as before: nothing reads kept versions of
+    # files that no longer exist, and a dependency tree would only cost time
+    # under the lock and disk.
+    shutil.rmtree(target)
   project.updated_at = now_naive_utc()
-  change = _record_project_change(
-    db, project, principal, kind="path_deleted",
-    path=target.relative_to(root).as_posix(),
-  )
+  change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
   db.commit()
   _publish_project_change(project.id, change)
   return {"ok": True}
@@ -2709,7 +3079,10 @@ async def move_project_path(
       os.replace(source, dest)
     except OSError as exc:
       raise HTTPException(409, "Could not move the path.") from exc
-    revision = workspace_files.file_revision(dest)
+    try:
+      revision = workspace_files.file_revision(dest)
+    except OSError:
+      revision = None  # moved, but unreadable: recorded with no known revision
   project.updated_at = now_naive_utc()
   change = _record_project_change(
     db, project, principal, kind="path_moved",

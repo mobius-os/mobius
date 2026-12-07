@@ -1,0 +1,20 @@
+.project-clashes { display: grid; gap: 8px; padding: 8px 12px 0; }
+.project-clashes__note {
+  display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 10px; align-items: center;
+  padding: 10px 12px; border: 1px solid var(--border, rgba(127,127,127,.25)); border-radius: 12px;
+  background: var(--surface, transparent);
+}
+.project-clashes__icon {
+  display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px;
+  background: color-mix(in srgb, var(--muted, #888) 14%, transparent); color: var(--muted);
+}
+.project-clashes__copy { min-width: 0; display: grid; gap: 2px; }
+.project-clashes__copy strong { font-weight: 600; overflow-wrap: anywhere; }
+.project-clashes__copy small { color: var(--muted); font-size: 12.5px; }
+.project-clashes__actions { display: flex; gap: 6px; }
+.project-clashes__actions button { min-height: 34px; white-space: nowrap; }
+.project-clashes__actions .project-clashes__quiet { border-color: transparent; background: none; color: var(--muted); }
+@media (max-width: 560px) {
+  .project-clashes__note { grid-template-columns: 30px minmax(0, 1fr); }
+  .project-clashes__actions { grid-column: 2; }
+}

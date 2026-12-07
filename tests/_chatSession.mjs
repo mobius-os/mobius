@@ -15,14 +15,15 @@ const painted = page => page.locator('[data-chat-surface="painted"]')
 /**
  * Wait for the chat shell to have painted some recognizable surface: the
  * empty state, a scroll container, or the composer form. Call this right
- * after the initial navigation to BASE, before any chat exists.
+ * after the initial navigation to BASE, before any chat exists. With
+ * `painted: false` any chat surface counts, painted or not.
  */
-export async function waitForChatShell(page, { timeout = 10000 } = {}) {
+export async function waitForChatShell(page, { timeout = 10000, painted = true } = {}) {
   await page.waitForFunction(
-    () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-          || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-          || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-    undefined,
+    scope => !!(document.querySelector(`${scope}.chat__empty-wrap`)
+          || document.querySelector(`${scope}.chat__scroll`)
+          || document.querySelector(`${scope}.chat__form`)),
+    painted ? '[data-chat-surface="painted"] ' : '',
     { timeout },
   )
 }

@@ -97,7 +97,7 @@ async function installChunkedStreams(page, streams) {
 }
 
 async function waitStreamDone(page) {
-  await page.waitForFunction(() => !document.querySelector('[data-chat-surface="painted"] .chat__stop'), { timeout: 10000 })
+  await page.waitForFunction(() => !document.querySelector('[data-chat-surface="painted"] .chat__stop'), undefined, { timeout: 10000 })
   await page.evaluate(() => new Promise(r => setTimeout(r, 300)))
 }
 

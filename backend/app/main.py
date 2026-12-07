@@ -61,6 +61,7 @@ from app.frontend_assets import (
 )
 from app.managed_paths import SERVED_STATIC_DIR
 from app.memory_observability import record_memory_checkpoint
+from app.net_utils import rate_limit_client
 from app.runtime_provenance import (
   protected_runtime_status,
   served_runtime_status,
@@ -96,6 +97,8 @@ from app.routes import (
   secure_inputs_router,
   model_relay_router,
   connectors_router, connectors_public_router,
+  google_connection_router,
+  connector_confirmations_router,
   community_router,
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
@@ -105,7 +108,9 @@ from app.routes import (
   reviewer_router,
   identity_router,
   credits_router,
-  owner_approvals_router,
+  turn_end_router,
+  key_requests_router,
+  owner_input_requests_router,
   media_router,
   local_services_router, notifications_router, notify_router, proxy_router, push_router,
   channels_router, location_router,
@@ -123,6 +128,13 @@ from app.routes import (
   projects_router,
   project_copies_router,
   project_handle_invites_router,
+  project_clashes_router,
+  project_agent_router,
+  live_copy_source_router,
+  project_change_stream_router,
+  project_guest_chats_router,
+  live_copies_router,
+  connect_offers_router,
   shared_apps_router,
   router_import_failures,
 )
@@ -413,19 +425,8 @@ async def lifespan(app):
 
 settings = get_settings()
 
-def _real_peer_address(request: Request) -> str:
-  """Rate-limit key: actual TCP peer address, never X-Forwarded-For.
-
-  Port 8000 is only exposed inside the Docker network (not published to the
-  host), so the only peer that can reach it is Caddy. Trusting
-  X-Forwarded-For would let any client that injects that header bypass
-  per-IP limits; the real peer address is simpler and correct.
-  """
-  return request.client.host if request.client else "127.0.0.1"
-
-
 limiter = Limiter(
-  key_func=_real_peer_address, default_limits=["120/minute"]
+  key_func=rate_limit_client, default_limits=["120/minute"]
 )
 
 app = FastAPI(
@@ -1170,6 +1171,13 @@ app.include_router(fs_router)
 app.include_router(projects_router)
 app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
+app.include_router(project_clashes_router)
+app.include_router(project_agent_router)
+app.include_router(live_copy_source_router)
+app.include_router(project_change_stream_router)
+app.include_router(project_guest_chats_router)
+app.include_router(live_copies_router)
+app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
 app.include_router(chat_continuity_router)
@@ -1185,10 +1193,14 @@ app.include_router(app_agent_router)
 app.include_router(delegations_router)
 app.include_router(chat_waits_router)
 app.include_router(goal_plans_router)
-app.include_router(owner_approvals_router)
+app.include_router(turn_end_router)
+app.include_router(key_requests_router)
+app.include_router(owner_input_requests_router)
 app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)
+app.include_router(google_connection_router)
+app.include_router(connector_confirmations_router)
 app.include_router(app_chat_router)
 app.include_router(notify_router)
 app.include_router(screen_control_router)

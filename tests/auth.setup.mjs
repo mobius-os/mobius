@@ -10,6 +10,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { expect, test as setup } from '@playwright/test'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 const USER = process.env.MOBIUS_USER || 'admin'
@@ -109,12 +110,7 @@ setup('authenticate', async ({ page, request }) => {
     await page.getByRole('textbox', { name: 'Username' }).fill(USER)
     await page.getByRole('textbox', { name: 'Password' }).fill(PASS)
     await page.getByRole('button', { name: 'Sign in' }).click()
-    await page.waitForFunction(
-      () => !!(document.querySelector('.chat__empty-wrap')
-            || document.querySelector('.chat__scroll')
-            || document.querySelector('.chat__form')),
-      { timeout: 15000 }
-    )
+    await waitForChatShell(page, { painted: false, timeout: 15000 })
   }
 
   // The shared state is an authentication fixture, not a snapshot of whatever

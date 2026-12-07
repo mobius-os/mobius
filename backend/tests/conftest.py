@@ -262,6 +262,10 @@ def pytest_configure(config):
   config.addinivalue_line(
     "markers", "converted_chats: keep chats converted in all-unconverted mode",
   )
+  config.addinivalue_line(
+    "markers",
+    "real_in_process_restart: run the real restart_this_worker (its signals stubbed)",
+  )
 
 
 @pytest.fixture(autouse=True)
@@ -584,6 +588,38 @@ def healthy_data_disk(monkeypatch):
   from app import resource_pressure
   monkeypatch.setattr(resource_pressure, "resource_status",
                       lambda _dir=None, **_kw: {"pressure": {"disk": {"state": "normal"}}})
+
+
+@pytest.fixture(autouse=True)
+def no_real_in_process_restart(request, monkeypatch):
+  """A test never restarts its own process.
+
+  A real in-process restart arms a SIGKILL backstop for this pid; in a test it
+  kills the worker tens of seconds later, failing whichever unrelated test is
+  running then. A test that means to dispatch a restart replaces
+  ``restart_util.restart_this_worker`` itself (which overrides this guard);
+  test_restart_util.py and tests marked ``real_in_process_restart`` exercise
+  the real one with its signals stubbed. Any other dispatch fails the test
+  that made it.
+  """
+  if (request.node.path.name == "test_restart_util.py"
+      or request.node.get_closest_marker("real_in_process_restart")):
+    yield
+    return
+  from app import restart_util
+
+  dispatched = []
+
+  async def refuse(*_args, **_kwargs):
+    dispatched.append(True)
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", refuse)
+  yield
+  if dispatched and restart_util.restart_this_worker is refuse:
+    pytest.fail(
+      "this test dispatched a real in-process restart; replace "
+      "app.restart_util.restart_this_worker in the test"
+    )
 
 
 # ── Parallel shards ──────────────────────────────────────────────────────

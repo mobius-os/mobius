@@ -14,7 +14,7 @@
  */
 import { test, expect } from '@playwright/test'
 import { createTaggedChat, attachCleanup } from './_chatTracker.mjs'
-import { sendMessage } from './_chatSession.mjs'
+import { sendMessage, waitForChatShell } from './_chatSession.mjs'
 import { mockAcceptedMessages, releaseMockRoutesAfterEach } from './_mockAcceptedMessages.mjs'
 import * as paneModel from '../frontend/src/components/Shell/paneModel.js'
 import { settledBox } from './_geometry.mjs'
@@ -41,11 +41,7 @@ async function bootAndCreateChat(page, label, viewport = { width: 412, height: 9
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
   const initialApps = await initialAppsResponse
   await initialApps.finished()
-  await page.waitForFunction(
-    () => !!(document.querySelector('.chat__empty-wrap')
-          || document.querySelector('.chat__scroll')
-          || document.querySelector('.chat__form')),
-    { timeout: 10000 })
+  await waitForChatShell(page, { painted: false })
   const chat = await createTaggedChat(page, label)
   return chat
 }

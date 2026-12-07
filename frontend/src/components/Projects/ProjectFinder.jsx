@@ -64,6 +64,7 @@ import { highlightCode } from '../ChatView/markdown/highlight.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
 import './Projects.css'
 import './ProjectSourceEditor.css'
+import { dpx } from '../../lib/desktopDensity.js'
 
 // A scan that settles inside this window swaps content with no spinner at all —
 // only a genuinely slow read surfaces the indicator (deepseek-harness pattern).
@@ -342,7 +343,7 @@ export default function ProjectFinder({
     if (!entryFile?.path) return undefined
     const frame = requestAnimationFrame(() => {
       onEntryFileHandled?.()
-      const wide = (finderRef.current?.clientWidth || 0) >= FINDER_WIDE_MIN_PX
+      const wide = (finderRef.current?.clientWidth || 0) >= dpx(FINDER_WIDE_MIN_PX)
       if (!wide || liveFileRef.current?.selected || liveFileRef.current?.dirty) return
       revealFile(entryFile.path)
     })

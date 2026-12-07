@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import * as tabModel from '../tabModel.js'
 import * as paneModel from '../paneModel.js'
+import { dpx } from '../../../lib/desktopDensity.js'
+import { drawerRowHeight } from '../../Drawer/drawerRowWindow.js'
 
 const { makeTab, tabKey } = tabModel
 
@@ -1740,4 +1742,27 @@ test('project routes are derived from both builder focus and the single-screen s
   assert.deepEqual(paneModel.singleScreenRoute(single), {
     view: 'project', chatId: null, appId: null, projectId: 'project-1', paneId: 'p0',
   })
+})
+
+test('desktop density: tiers, minimum pane sizes and strip height follow the shell factor', () => {
+  const saved = globalThis.window
+  globalThis.window = {
+    document: { documentElement: { classList: { contains: c => c === 'mobius-desktop-density' } } },
+    matchMedia: () => ({ matches: true }),
+  }
+  try {
+    // 864 on screen is the old 960 layout px under the 0.9 zoom.
+    assert.equal(paneModel.modeForRect({ w: 864, h: 540 }), 'wide')
+    assert.equal(paneModel.stripH(), 30)
+    assert.equal(paneModel.paneGap(), 6)
+    // Code that mirrors CSS lengths reads them as the desktop copy renders them.
+    assert.equal(dpx(40, { even: true }), 36)
+    assert.equal(dpx(48, { even: true }), 44)
+    assert.equal(dpx(10), 9)
+    assert.equal(drawerRowHeight(), 36)
+  } finally {
+    globalThis.window = saved
+  }
+  assert.equal(paneModel.modeForRect({ w: 864, h: 540 }) === 'wide', false, 'native outside the dense shell')
+  assert.equal(paneModel.stripH(), paneModel.STRIP_H)
 })

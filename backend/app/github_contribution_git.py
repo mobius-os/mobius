@@ -508,7 +508,9 @@ def _gh(cwd: Path, *args: str, check: bool = True,
 
 
 def _assert_clean_worktree(repo: Path) -> None:
-  status = _git(repo, "status", "--porcelain").stdout.strip()
+  status = _git(
+    repo, "status", "--porcelain", "--ignore-submodules=none",
+  ).stdout.strip()
   if status:
     raise ContributionSubmitError(
       "This staged branch has uncommitted source changes. Ask your agent "
@@ -832,6 +834,16 @@ def upstream_push_permission(repo: Path, upstream_repo: str) -> bool | None:
     "--jq", ".permissions.push",
     check=False,
   )
+  value = (proc.stdout or "").strip().lower()
+  if proc.returncode != 0 or value not in ("true", "false"):
+    return None
+  return value == "true"
+
+
+def repository_private(repo: Path, slug: str) -> bool | None:
+  """Whether GitHub says ``slug`` is private, read with the connected
+  account; ``None`` if unreadable."""
+  proc = _gh(repo, "api", f"repos/{slug}", "--jq", ".private", check=False)
   value = (proc.stdout or "").strip().lower()
   if proc.returncode != 0 or value not in ("true", "false"):
     return None

@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   modeForInlineEditorGrowth,
+  modeForInlineEditorReveal,
+  modeForInlineEditorTailResize,
   modeForQuestionEditingViewportChange,
 } from '../scroll/geometry.js'
 
@@ -53,6 +55,7 @@ function bottomCardTranscript({
     getBoundingClientRect: () => ({ top: 2000 - scrollEl.scrollTop, height: 1200 }),
   }
   scrollEl.querySelectorAll = () => [row]
+  scrollEl.querySelector = () => row
   const card = {
     getBoundingClientRect: () => ({ top: cardBottom - 300, bottom: cardBottom }),
   }
@@ -167,4 +170,69 @@ test('a card taller than the view grows down when answered from its top', () => 
   assert.equal(modeForInlineEditorGrowth({
     ...tall, editorBottomBefore: 100, ...bottomViewport,
   }), null)
+})
+
+
+test('typing keeps the card in place if the focused field was already visible', () => {
+  // Native caret handling has moved the transcript down by 18px even
+  // though the keyboard and the editor still occupy exactly the same space.
+  const { scrollEl, editor } = bottomCardTranscript({
+    scrollTop: 1482, cardBottom: 723, editorBottom: 678,
+  })
+  const hold = modeForInlineEditorReveal({
+    scrollEl, editor, beforeTypingScrollTop: 1500, ...bottomViewport,
+  })
+  assert.equal(hold.offset, 2000 - 1500)
+})
+
+test('typing can still reveal an editor that would be covered at the old position', () => {
+  const { scrollEl, editor } = bottomCardTranscript({
+    scrollTop: 1525, cardBottom: 760, editorBottom: 730,
+  })
+  assert.equal(modeForInlineEditorReveal({
+    scrollEl, editor, beforeTypingScrollTop: 1500, ...bottomViewport,
+  }), null, 'the native reveal was needed and already fits')
+})
+
+
+test('opening the keyboard from the bottom keeps the Q&A tail in view', () => {
+  const { scrollEl, editor } = bottomCardTranscript({
+    scrollTop: 3110, cardBottom: 780, editorBottom: 750,
+  })
+  const hold = modeForInlineEditorTailResize({ scrollEl, editor, ...bottomViewport })
+  assert.equal(hold.kind, 'ANCHOR_AT', 'do not resume following new output')
+  assert.equal(hold.offset, 2000 - 3200)
+})
+
+test('opening the keyboard at the tail keeps an owner-requests entry hold on its entry', () => {
+  const { scrollEl, editor } = bottomCardTranscript({
+    scrollTop: 3110, cardBottom: 780, editorBottom: 750,
+  })
+  // Rect tops are client positions at the current scrollTop (3110); the
+  // entries sit at layout 3400 and 3600 in the requests row.
+  const entry = (key, top) => ({
+    dataset: { scrollAnchorKey: key },
+    getBoundingClientRect: () => ({ top: top - scrollEl.scrollTop, bottom: top + 100 - scrollEl.scrollTop }),
+  })
+  const first = entry('request:a', 3400)
+  const second = entry('request:b', 3600)
+  const row = scrollEl.querySelector()
+  row.hasAttribute = name => name === 'data-anchor-entries'
+  row.querySelectorAll = () => [first, second]
+  const hold = {
+    kind: 'ANCHOR_AT', key: 'question-row', part: [0], targetKey: 'request:b',
+    offset: 3600 - 3110, neighbours: [{ targetKey: 'request:a', offset: 3400 - 3110 }],
+  }
+  const next = modeForInlineEditorTailResize({ scrollEl, editor, mode: hold, ...bottomViewport })
+  assert.equal(next.targetKey, 'request:b', 'the worked entry stays the anchor')
+  assert.equal(next.part, hold.part)
+  assert.equal(next.offset, 3600 - 3200, 'moved to the physical tail')
+  assert.deepEqual(next.neighbours, [{ targetKey: 'request:a', offset: 3400 - 3200 }])
+})
+
+test('the tail does not hide an answer much higher in a tall question', () => {
+  const { scrollEl, editor } = bottomCardTranscript({
+    scrollTop: 2500, cardBottom: 1240, editorBottom: 510,
+  })
+  assert.equal(modeForInlineEditorTailResize({ scrollEl, editor, ...bottomViewport }), null)
 })

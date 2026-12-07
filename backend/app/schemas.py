@@ -890,6 +890,29 @@ class ChatProviderSwitch(BaseModel):
     return self
 
 
+class OwnerRequestAnswer(BaseModel):
+  """One answer to an open request: the revision the owner was shown, the
+  option ids picked (never labels) and any typed text, kept apart."""
+
+  model_config = ConfigDict(extra="forbid")
+  request_id: str = Field(min_length=1, max_length=64)
+  revision: int
+  selected: list[str] = Field(default_factory=list, max_length=8)
+  text: str | None = None
+
+
+class OwnerRequestAnswers(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  answers: list[OwnerRequestAnswer] = Field(min_length=1, max_length=20)
+  attachments: list[dict] | None = None
+  cid: str | None = Field(default=None, max_length=128)
+
+
+class RestartRequestPress(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+  revision: int
+
+
 class SendMessage(BaseModel):
   content: str
   # Exact physical run shown by Resume; stale recovery controls cannot start
@@ -960,6 +983,10 @@ class SendMessage(BaseModel):
   # private attribute, so request JSON can never set it; the send carries it
   # onto the writer command that accepts the message (app_chat_scopes).
   _scoped_start: tuple[int, str] | None = PrivateAttr(default=None)
+  # Set only by send_owner_message_to_helper (routes/chats_stream.py): the
+  # owner is messaging a helper's own chat directly. Private for the same
+  # reason, so request JSON can never claim owner authorship.
+  _helper_owner_message: bool = PrivateAttr(default=False)
 
   @model_validator(mode="after")
   def validate_continuation(self):

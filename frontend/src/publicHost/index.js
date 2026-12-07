@@ -39,7 +39,9 @@ function httpError(response) {
   return error
 }
 
-const encodePath = (path) => String(path ?? '').split('/').map(encodeURIComponent).join('/')
+// Escape only URL syntax (`#`, `?`): the server decodes the path once, so a name
+// an app escaped itself keeps naming the same file. Same as the runtime's.
+const encodePath = (path) => String(path ?? '').replace(/[#?]/g, encodeURIComponent)
 
 // Answers the runtime's storage RPC with the public storage endpoints (reads
 // of public/, writes inside the declared write_prefix, CAS) and answers its
@@ -79,23 +81,31 @@ async function handleStorageRpc(message) {
       const value = kind === 'text' ? await response.text() : await response.json()
       return ok({ value, version: response.headers.get('ETag') })
     }
-    if (method === 'list') {
+    if (method === 'list' || method === 'listWithStatus') {
       // Walk every page: a listing is only complete once next_cursor is
       // exhausted, and include-content pages also end at their byte budget.
       const options = args[1] || {}
       const entries = []
       let cursor = null
-      do {
-        const url = '/api/public-storage?limit=500&prefix=' + encodeURIComponent(args[0] || '')
-          + (options.includeContent ? '&include_content=true' : '')
-          + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '')
-        const response = await fetch(url, { headers: authHeaders })
-        if (!response.ok) throw httpError(response)
-        const data = await response.json()
-        if (Array.isArray(data.entries)) entries.push(...data.entries)
-        cursor = data.next_cursor || null
-      } while (cursor)
-      return ok(entries)
+      try {
+        do {
+          const url = '/api/public-storage?limit=500&prefix=' + encodeURIComponent(args[0] || '')
+            + (options.includeContent ? '&include_content=true' : '')
+            + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '')
+          const response = await fetch(url, { headers: authHeaders })
+          if (!response.ok) throw httpError(response)
+          const data = await response.json()
+          if (Array.isArray(data.entries)) entries.push(...data.entries)
+          cursor = data.next_cursor || null
+        } while (cursor)
+      } catch (error) {
+        if (method === 'list') throw error
+        // The runtime's status shape: a walk that stopped early is only the
+        // pages that arrived, so apps never treat it as the whole collection.
+        return ok({ entries, complete: false, source: 'derived', updatedAt: null })
+      }
+      if (method === 'list') return ok(entries)
+      return ok({ entries, complete: true, source: 'server', updatedAt: Date.now() })
     }
     if (method === 'durableWrite') {
       const [path, data, options = {}] = args
