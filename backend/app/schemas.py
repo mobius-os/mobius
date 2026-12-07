@@ -704,6 +704,9 @@ class UpdateCheckOut(BaseModel):
   candidate_source_digest: str | None = Field(
     default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$",
   )
+  # Informational only; the candidate still requires review. Null means
+  # the previous contract or final candidate could not be compared.
+  access_change: Literal["widens", "changed", "unchanged"] | None = None
   # Set, with `update_available` null, when the fetched candidate is one that
   # install would refuse for this app; null for every other unknown.
   candidate_rejected: UpdateCandidateRejection | None = None
