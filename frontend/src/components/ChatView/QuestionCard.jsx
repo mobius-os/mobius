@@ -22,6 +22,7 @@ import {
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
 import useFileUpload from './useFileUpload.js'
+import { getAuthSessionCacheKey } from '../../api/client.js'
 import FileChips from './FileChips.jsx'
 import Attachments from './Attachments.jsx'
 import { pastedFiles, filePasteNeedsDefaultPrevented } from './pasteUpload.js'
@@ -238,7 +239,15 @@ export default function QuestionCard({
   // has to come from here (the node's own render) rather than a lookup.
   pendingCardRef,
 }) {
-  const draftKey = questionDraftKey(chatId, questionId, questions)
+  // A chat id is not an authority: a shared-browser replacement can reuse it.
+  // Keep the durable key stable inside the workspace-scoped storage (a draft
+  // must survive refresh). Partition only the in-memory registries by the
+  // non-secret generation, which advances when authority is replaced.
+  const authority = getAuthSessionCacheKey()
+  const durableDraftKey = questionDraftKey(chatId, questionId, questions)
+  const draftKey = durableDraftKey && authority !== 'owner'
+    ? `${durableDraftKey}:${encodeURIComponent(authority)}` : durableDraftKey
+  const authorityIsCurrent = useCallback(() => getAuthSessionCacheKey() === authority, [authority])
   const cardId = useId()
   // The owner's answers and typed text are one in-memory record shared with
   // this card's twin in the other world. Resolve it from the draft key every
@@ -255,10 +264,10 @@ export default function QuestionCard({
     // keyless identity starts empty rather than resurrecting old input.
     privateDraftRef.current = null
     return answerDraft(draftKey, () => {
-      const saved = readQuestionDraft(draftKey)
+      const saved = readQuestionDraft(durableDraftKey)
       return { answers: saved.answers, otherTexts: saved.otherTexts }
     })
-  }, [draftKey])
+  }, [draftKey, durableDraftKey])
   // Cleanup only observes whether a submit still owns this key. It must not
   // recreate a retired draft from storage after the final card unmounts.
   const pendingDraft = useCallback(() => draftKey == null
@@ -313,7 +322,7 @@ export default function QuestionCard({
     setSubmitError('')
     setShowMissing(false)
   }
-  const isLiveCard = () => mountedRef.current && liveDraftKeyRef.current === draftKey
+  const isLiveCard = () => mountedRef.current && liveDraftKeyRef.current === draftKey && authorityIsCurrent()
   const submitHintId = `qcard-submit-hint-${encodeURIComponent(draftKey)}`
   const pointerSelectionRef = useRef(null)
   const preparedSubmissionRef = useRef(null)
@@ -326,7 +335,7 @@ export default function QuestionCard({
   const seedDraftKeyRef = useRef(null)
   if (initialFilesRef.current === null || seedDraftKeyRef.current !== draftKey) {
     seedDraftKeyRef.current = draftKey
-    initialFilesRef.current = restoredQuestionFiles(readQuestionDraft(draftKey).files, questions)
+    initialFilesRef.current = restoredQuestionFiles(readQuestionDraft(durableDraftKey).files, questions)
   }
   const attachTargetRef = useRef(null)
   // Both copies share one upload list per draft (shareKey): a file picked or
@@ -348,9 +357,9 @@ export default function QuestionCard({
       // The upload may finish after both worlds leave. Re-read the current
       // durable answers rather than saving this copy's stale render snapshot.
       // A discarded upload never reaches this callback.
-      if (!draftKey) return
-      const current = readQuestionDraft(draftKey)
-      writeQuestionDraft(draftKey, { ...current, files: settledFiles })
+      if (!draftKey || !authorityIsCurrent()) return
+      const current = readQuestionDraft(durableDraftKey)
+      writeQuestionDraft(durableDraftKey, { ...current, files: settledFiles })
     },
   })
 
@@ -415,17 +424,18 @@ export default function QuestionCard({
   // sources can briefly hand off through a disabled card. Clearing there used
   // to erase the owner's selection precisely when the network returned.
   useEffect(() => {
+    if (!authorityIsCurrent()) return
     if (committedSubmit) return
     if (answered) {
-      clearQuestionDraft(draftKey)
+      clearQuestionDraft(durableDraftKey)
       // Files still held here were never sent from this tab. The server keeps
       // any another tab's answer claimed, so discarding them all is safe.
       if (files.length) discardFiles()
       return
     }
     if (surfaceHidden) return
-    writeQuestionDraft(draftKey, { answers, otherTexts, files })
-  }, [draftKey, answers, otherTexts, files, answered, committedSubmit, discardFiles, surfaceHidden])
+    writeQuestionDraft(durableDraftKey, { answers, otherTexts, files })
+  }, [draftKey, durableDraftKey, answers, otherTexts, files, answered, committedSubmit, discardFiles, surfaceHidden, authorityIsCurrent])
 
   const unanswered = unansweredQuestions(questions, answers, otherTexts, readyFiles)
   const allAnswered = unanswered.length === 0
@@ -548,13 +558,15 @@ export default function QuestionCard({
     // success after the card has become a different question can neither show a
     // stale state nor delete the new question's draft or files.
     const submitDraftKey = draftKey
-    const stillThisCard = () => liveDraftKeyRef.current === submitDraftKey
+    const submitDurableDraftKey = durableDraftKey
+    const stillThisCard = () => liveDraftKeyRef.current === submitDraftKey && authorityIsCurrent()
     if (keyCard) {
       // The owner's answer reaches the vault first; the card only records it.
       setSubmitError('')
       try {
         await keyCard.settle(chosenKeyOption)
       } catch (error) {
+        if (!authorityIsCurrent()) { unlock(); return }
         live.submitError = error?.message || 'That answer didn’t save. Please try again.'
         for (const notify of live.listeners) notify()
         if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
@@ -562,6 +574,7 @@ export default function QuestionCard({
         return
       }
     }
+    if (!authorityIsCurrent()) { unlock(); return }
     const resolved = {}
     const lines = questions.map(q => {
       const own = submittedFiles.filter(file => fileBelongsToQuestion(file.group, q.question, questions.length))
@@ -587,6 +600,7 @@ export default function QuestionCard({
         questionId,
         { questionCard, preparedSubmission, attachments: answerAttachments, ...questionOptionSubmission(questions, answers) },
       )
+      if (!authorityIsCurrent()) return
       // Only settle (and therefore clear the durable per-tab draft) after the
       // answer endpoint confirms that the transcript write committed.
       if (accepted === false || accepted?.status === 'locally_queued' || accepted?.status === 'locally_settled') {
@@ -599,9 +613,10 @@ export default function QuestionCard({
         const remaining = releaseSubmittedFiles(claim.fileIds)
         // A preexisting upload may have settled while the request was in
         // flight. It was not submitted; keep it in the durable draft.
-        writeQuestionDraft(submitDraftKey, { answers: {}, otherTexts: {}, files: remaining })
+        writeQuestionDraft(submitDurableDraftKey, { answers: {}, otherTexts: {}, files: remaining })
       }
     } catch (error) {
+      if (!authorityIsCurrent()) return
       // Keep the choices and custom text intact so a transient failure is
       // immediately retryable. Keep the notice on the card too: adding an
       // assistant-looking error row after it makes the question cease to be

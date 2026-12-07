@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { getAuthHeaders, BASE, chatPath } from '../../api/client.js'
+import { getAuthHeaders, getAuthSessionCacheKey, BASE, chatPath } from '../../api/client.js'
 
 /**
  * Hook encapsulating file upload state and API calls for chat attachments.
@@ -60,6 +60,8 @@ function releaseIdleStore(store, shareKey) {
 }
 
 export default function useFileUpload({ chatId, initialFiles = [], onFilesChange, onUploadSettled, shareKey = null, maxFiles = null, onCapExceeded, isLocked, isPendingSubmit }) {
+  const authority = getAuthSessionCacheKey()
+  const authorityIsCurrent = useCallback(() => getAuthSessionCacheKey() === authority, [authority])
   // The latest durable seed, used only when a store is (re)created.
   const initialRef = useRef(initialFiles)
   initialRef.current = initialFiles
@@ -153,16 +155,16 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   const discardUpload = useCallback((file) => {
     // The server deletes only drafts no sent message or answer has claimed,
     // so a stale chip or late cleanup can never delete a file in use.
-    if (!file?.name) return
+    if (!file?.name || !authorityIsCurrent()) return
     fetch(`${BASE}/api${chatPath(chatId)}/uploads/${encodeURIComponent(file.name)}`, {
       method: 'DELETE', headers: getAuthHeaders(),
     }).catch(() => {})
-  }, [chatId])
+  }, [chatId, authorityIsCurrent])
 
   // `group` is an opaque caller label kept on each chip, so one upload list
   // can serve several targets (a Question Box keeps each answer's files).
   const addFiles = useCallback(async (fileList, group) => {
-    if (isLockedRef.current?.()) return
+    if (!authorityIsCurrent() || isLockedRef.current?.()) return
     if (!fileList.length) {
       releaseIdleStore(store, shareKey)
       return
@@ -197,12 +199,25 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
       error: null,
     }))
     commitFiles(prev => [...prev, ...newChips])
+    const retireStaleChips = () => {
+      if (authorityIsCurrent()) return false
+      const ids = new Set(newChips.map(chip => chip.id))
+      for (const chip of newChips) {
+        if (chip.objectUrl) URL.revokeObjectURL(chip.objectUrl)
+        store.discardedIds.delete(chip.id)
+      }
+      store.files = store.files.filter(chip => !ids.has(chip.id))
+      for (const subscriber of store.subscribers) subscriber(store.files)
+      releaseIdleStore(store, shareKey)
+      return true
+    }
 
     // Ask the owning upload route for its effective limit. A server override
     // may lower it, so a client-side literal would mislead the picker.
-    if (store.uploadLimit?.chatId !== chatId) {
+    if (store.uploadLimit?.chatId !== chatId || store.uploadLimit?.authority !== authority) {
       store.uploadLimit = {
         chatId,
+        authority,
         promise: fetch(`${BASE}/api${chatPath(chatId)}/upload-limits`, {
           headers: getAuthHeaders(),
         }).then(async res => {
@@ -219,6 +234,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     try {
       maxBytes = await store.uploadLimit.promise
     } catch (error) {
+      if (retireStaleChips()) return
       store.uploadLimit = null
       for (const chip of newChips) store.discardedIds.delete(chip.id)
       commitFiles(prev => prev.map(c => newChips.some(chip => chip.id === c.id)
@@ -226,6 +242,10 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
       releaseIdleStore(store, shareKey)
       return
     }
+
+    // Limit discovery can outlive the workspace. Never start an upload using
+    // whatever credentials happen to be current after its authority retires.
+    if (retireStaleChips()) return
 
     for (let i = 0; i < newChips.length; i++) {
       const chip = newChips[i]
@@ -243,6 +263,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
         continue
       }
       try {
+        if (retireStaleChips()) return
         // Multipart: the browser sets Content-Type with the boundary, so no
         // Content-Type header is sent here (apiFetch also leaves FormData alone).
         const fd = new FormData()
@@ -252,8 +273,10 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
           headers: getAuthHeaders(),
           body: fd,
         })
+        if (retireStaleChips()) return
         if (!res.ok) {
           const body = await res.text().catch(() => '')
+          if (retireStaleChips()) return
           let msg = body || 'Upload failed'
           try { msg = JSON.parse(body).detail || msg } catch { /* plain response */ }
           commitFiles(prev => prev.map(c =>
@@ -262,6 +285,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
         } else {
           // Update name from server response (sanitized filename).
           const data = await res.json().catch(() => [])
+          if (retireStaleChips()) return
           const uploaded = data?.[0]
           if (!uploaded?.name) throw new Error('Upload response is missing file metadata')
           if (store.discardedIds.has(chip.id)) {
@@ -278,6 +302,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
           persistSettled?.(store.files)
         }
       } catch (err) {
+        if (retireStaleChips()) return
         commitFiles(prev => prev.map(c =>
           c.id === chip.id ? { ...c, status: 'error', error: err.message } : c
         ))
@@ -286,7 +311,7 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
         releaseIdleStore(store, shareKey)
       }
     }
-  }, [chatId, commitFiles, discardUpload, store, maxFiles, shareKey])
+  }, [chatId, commitFiles, discardUpload, store, maxFiles, shareKey, authority, authorityIsCurrent])
 
   const removeFile = useCallback((id) => {
     if (isLockedRef.current?.()) return

@@ -710,3 +710,57 @@ test('revealing a copy never saves its stale input, even briefly', () => {
   assert.ok(draftWrites.every(([op, , value]) => op === 'set' && value.includes('typed in Standard')),
     `every save during the switch keeps the owner's text: ${JSON.stringify(draftWrites)}`)
 })
+
+test('synthetic workspace generation replacement retires text and awaited submit', async () => {
+  // No redeem, credentials, uploads or transport: only the client-side
+  // generation and grant-scoped inert storage change.
+  const client = await vite.ssrLoadModule('/src/api/client.js')
+  const workspace = await vite.ssrLoadModule('/src/lib/sharedBrowserWorkspace.js')
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  const oldSession = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/shell/shared' } })
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: new MemoryStorage() })
+  try {
+    client.beginSharedBrowserAuth()
+    workspace.setActiveSharedBrowserGrantId('synthetic-A')
+    let settle
+    const recorded = []
+    const card = () => h(QuestionCard, {
+      chatId: 'same-chat', questionId: 'same-question', questions: QUESTIONS,
+      onAnswer: () => {
+        recorded.push('started')
+        return new Promise(resolve => { settle = resolve })
+      },
+    })
+    const view = mount(card())
+    type(answerField(view, 0), 'old workspace text')
+    click(view.container.querySelector('.qcard__submit'))
+    assert.ok(settle)
+
+    client.clearSharedBrowserSession()
+    workspace.setActiveSharedBrowserGrantId('synthetic-B')
+    view.rerender(card())
+    assert.equal(answerField(view, 0).value, '', 'replacement starts without the old draft')
+    await act(async () => { settle(); await new Promise(resolve => setImmediate(resolve)) })
+    assert.deepEqual(recorded, ['started'], 'replacement starts no second submission')
+    assert.equal(answerField(view, 0).value, '')
+
+    // The generation is deliberately memory-only. A later mount in the
+    // *same* workspace still reads its durable draft, as it would on reload.
+    type(answerField(view, 0), 'current workspace text')
+    view.rerender(null)
+    client.clearSharedBrowserSession()
+    workspace.setActiveSharedBrowserGrantId('synthetic-B')
+    view.rerender(card())
+    // The inert DOM fixture records a freshly mounted textarea's controlled
+    // seed in defaultValue (the .value property appears after an edit).
+    assert.equal(answerField(view, 0).defaultValue, 'current workspace text')
+  } finally {
+    unmountAll()
+    client.clearSharedBrowserSession()
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation)
+    else delete globalThis.location
+    if (oldSession) Object.defineProperty(globalThis, 'sessionStorage', oldSession)
+    else delete globalThis.sessionStorage
+  }
+})
