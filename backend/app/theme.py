@@ -1378,13 +1378,15 @@ def _ensure_core_vars(css: str) -> str:
   lead = _leading_statements(_parse_css(owner)[0])
   prelude_end = lead[-1].end if lead else 0
   charset_end = lead[0].end if lead and lead[0].head[:8].lower() == "@charset" else 0
-  # A UTF-8 signature is only a signature at byte zero. Keep it ahead of our
-  # generated prefix; placing @layer before it turns the owner's first :root
-  # into a nonmatching FEFF-prefixed selector in the browser. The disk CSS and
-  # all non-leading FEFF characters remain untouched.
+  # Parse with the signature in place so source spans stay valid, then drop
+  # only that first character from the effective Unicode CSS. The client
+  # assigns this string to style.textContent; unlike a stylesheet resource,
+  # its leading FEFF is not decoded as a byte-order signature by Chromium.
+  # Disk bytes and interior FEFF remain untouched.
   prefix_end = max(charset_end, 1 if owner.startswith("\ufeff") else 0)
-  return (owner[:prefix_end] + f"@layer {DEFAULTS_LAYER};\n" + owner[prefix_end:prelude_end]
-          + block + owner[max(prelude_end, prefix_end):])
+  effective = (owner[:prefix_end] + f"@layer {DEFAULTS_LAYER};\n" + owner[prefix_end:prelude_end]
+               + block + owner[max(prelude_end, prefix_end):])
+  return effective.removeprefix("\ufeff")
 
 
 def _theme_bg(effective_css: str) -> str:
@@ -1559,7 +1561,12 @@ def set_theme_mode(data_dir: str, mode: str) -> bool:
     old_mode = get_theme_mode(data_dir)
     if mode == old_mode:
       return False
-    _write_theme_css(data_dir, toggled_theme_css(get_theme_css(data_dir), old_mode, mode))
+    # Toggle from the saved source, not the served Unicode string: the latter
+    # deliberately omits a leading UTF-8 signature and must not erase it on
+    # the next disk write. The toggle itself ignores any generated block.
+    path = Path(data_dir) / "shared" / "theme.css"
+    source = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+    _write_theme_css(data_dir, toggled_theme_css(source or DEFAULT_THEME, old_mode, mode))
     atomic_write(Path(data_dir) / "shared" / "theme-mode", json.dumps(mode))
     return True
 
