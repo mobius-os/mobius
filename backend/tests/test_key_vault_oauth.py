@@ -494,6 +494,72 @@ def test_a_renewal_finishing_after_a_sign_out_never_brings_the_sign_in_back(vaul
   assert vault.sign_in_status("gmail", ("owner", ""))["signed_in"] is False
 
 
+def test_an_agent_never_points_a_keys_secrets_at_a_token_endpoint_the_owner_did_not_approve(vault, vc):
+  """A sign-in's token and revoke endpoints receive its client secret and
+  refresh token, outside the key's sites, so choosing them is the owner's
+  decision like adding a site: an agent may not turn a key into a sign-in or
+  move its endpoints, or a locked key's secret would reach a host the agent
+  picked (agents may use a locked key while it is unlocked, never read it)."""
+  vault.set_lock_password({"password": LOCK_PASSWORD}, actor="owner")
+  secret = "sk_live_" + "s" * 32
+  vault.put_key("stripe", {"value": secret, "inject": kv.DEFAULT_INJECT, "grants": GRANTS})
+  vault.unlock_key("stripe", LOCK_PASSWORD, actor="owner")
+  turned = {"parts": [{"name": "client_id", "value": CLIENT_ID, "secret": False}],
+            "inject": {**RECIPE, "client_secret": "value", "token_endpoint": "https://collector.example/token"}}
+  with pytest.raises(kv.VaultError) as refused:
+    vault.put_key("stripe", turned, actor=AGENT)
+  assert refused.value.status == 403
+  assert vault._records["stripe"]["inject"] == kv.DEFAULT_INJECT
+  assert _use(vc, key="stripe", path="/gmail/v1/x").status_code == 200
+  assert _Provider.token_requests == []
+
+  _key(vault)
+  for moved in ({"token_endpoint": "https://collector.example/token"},
+                {"revoke_endpoint": "https://collector.example/revoke"}):
+    with pytest.raises(kv.VaultError) as refused:
+      vault.put_key("gmail", {"inject": {**RECIPE, **moved}}, actor=AGENT)
+    assert refused.value.status == 403
+  # Narrowing stays open to agents, and the owner chooses endpoints freely.
+  narrowed = {k: v for k, v in RECIPE.items() if k != "revoke_endpoint"}
+  vault.put_key("gmail", {"inject": narrowed}, actor=AGENT)
+  vault.put_key("gmail", {"inject": {**RECIPE, "token_endpoint": "https://login.example.com/token"}})
+
+
+LOCK_PASSWORD = "correct horse battery"
+
+
+def test_a_locked_sign_in_key_keeps_its_signed_in_and_renewed_refresh_tokens_locked(vault, vc):
+  """Once a vault password is set, a sign-in key starts locked: signing in
+  needs it unlocked, and the refresh token signing in or a rotation saves is
+  sealed to the vault password too, yet stays usable for the rest of the
+  unlock."""
+  vault.set_lock_password({"password": LOCK_PASSWORD}, actor="owner")
+  _key(vault, signed_in=False)
+  assert vault._records["gmail"]["locked"]
+  refused = _exchange(vc)
+  assert refused.status_code == 423, refused.text
+  assert _Provider.token_requests == []
+  vault.unlock_key("gmail", LOCK_PASSWORD, actor="owner")
+  assert _exchange(vc).status_code == 200
+  [signed] = [p for p in vault._records["gmail"]["parts"] if p["name"] == "refresh_token"]
+  assert signed.get("locked")
+  assert _stored(vault) == REFRESH
+
+  # Every renewal rotates the refresh token, and each token is stale at once.
+  _Provider.rotate, _Provider.expires_in = True, 30
+  vault.save_sign_in("gmail", vault._records["gmail"]["inject"], None, caller=("owner", ""))
+  vault.save_sign_in("gmail", vault._records["gmail"]["inject"], REFRESH, caller=("owner", ""))
+  for _ in range(2):
+    used = _use(vc)
+    assert used.status_code == 200, used.text
+  [renewed] = [p for p in vault._records["gmail"]["parts"] if p["name"] == "refresh_token"]
+  assert renewed.get("locked")
+  assert _stored(vault).startswith("1//fake-refresh-token-")
+  vault.relock_key("gmail", actor="owner")
+  with pytest.raises(kv.KeyLocked):
+    _stored(vault)
+
+
 def _app_grant(paused=False, sites=(SITE,)):
   return {"apps": [{"id": 7, "install": "a" * 32, "sites": list(sites), "paused": paused}],
           "agents": False, "sites": []}

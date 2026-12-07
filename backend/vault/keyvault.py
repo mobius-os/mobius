@@ -2204,6 +2204,7 @@ class Vault:
         grants = copy.deepcopy(existing["grants"]) if existing else validate_grants(None)
       if actor.split(":", 1)[0] == "agent":
         _refuse_an_agent_widening(existing, grants)
+        _refuse_an_agent_choosing_endpoints(existing, inject)
       kept_origin = existing.get("origin") if existing else origin
       if existing is not None and new_values and origin != kept_origin:
         if kept_origin:
@@ -3090,7 +3091,29 @@ class Vault:
     ``caller`` may still sign it in. A renewal names the token it ``replaces``
     and is saved only while the key still holds that one, so it never undoes
     a sign-out or a newer sign-in. Audited under ``caller``; returns whether
-    the key changed."""
+    the key changed.
+
+    On a locked key the token is sealed to the vault password like every
+    other part, and one saved while the key is unlocked stays usable for the
+    rest of that unlock (``_carry_unlock``), so a rotation never locks the
+    key's own borrows out."""
+    with self._lock:
+      outer = self._fresh_seals is None
+      if outer:
+        self._fresh_seals = {}
+      try:
+        changed = self._save_sign_in(name, inject, refresh_token, caller=caller, replaces=replaces)
+        if outer and changed:
+          self._carry_unlock(name, created=False, open_unlock=False, actor=caller_text(caller))
+        return changed
+      finally:
+        if outer:
+          self._fresh_seals = None
+
+  def _save_sign_in(
+    self, name: str, inject: dict, refresh_token: str | None, *,
+    caller: tuple[str, str], replaces: str | None,
+  ) -> bool:
     with self._change():
       record = self._sign_in_record(name, caller)
       if record["inject"] != inject:
@@ -3109,7 +3132,8 @@ class Vault:
         if len(kept) >= MAX_PARTS:
           raise VaultError(400, f"A key has at most {MAX_PARTS} parts.")
         meta = {"name": part_name, "label": (current or {}).get("label") or SIGN_IN_LABEL, "secret": True}
-        record["parts"] = [*kept, self._seal_part(name, meta, validate_value(refresh_token))]
+        record["parts"] = [*kept, self._seal_part(name, meta, validate_value(refresh_token),
+                                                    locked=bool(record.get("locked")))]
         outcome = "sign-in renewed" if replaces is not None else "signed in"
       self._touch(record)
       self._audit_change(name, caller_text(caller), outcome)
@@ -3372,6 +3396,21 @@ def _refuse_an_agent_widening(existing: dict | None, grants: dict) -> None:
                      "from Settings › Keys.")
   if sites_outside(existing["grants"]["sites"] if existing else [], grants["sites"]):
     raise VaultError(403, f"Only the owner adds sites a key is sent to; ask with {AGENT_ASK}.")
+
+
+def _refuse_an_agent_choosing_endpoints(existing: dict | None, inject: dict) -> None:
+  """A sign-in's token and revoke endpoints receive its client secret and
+  refresh token outside the key's sites, so choosing them is the owner's
+  decision, like adding a site. An agent may set up a new sign-in key (only
+  its own parts reach those endpoints) and may drop a revoke endpoint, but
+  never turn an existing key into a sign-in or move its endpoints: that would
+  send the key's secrets, even a locked key's, to a host the agent picked."""
+  if existing is None or inject["type"] != "oauth2_refresh":
+    return
+  before = existing["inject"]
+  if (before["type"] != "oauth2_refresh" or inject["token_endpoint"] != before["token_endpoint"]
+      or inject.get("revoke_endpoint") not in (None, before.get("revoke_endpoint"))):
+    raise VaultError(403, f"Only the owner chooses where a sign-in is renewed or revoked; ask with {AGENT_ASK}.")
 
 
 def _migrated_from_version_one(name: str, record: dict) -> dict:
