@@ -23,11 +23,16 @@ const controlledValue = Annotation.define()
  * scrollIntoView effect would also scroll the shell's fixed layers, so only
  * the editor scroller moves here.
  */
-export function revealComposerCaret(view) {
+export function revealComposerCaret(view, isWanted) {
   if (!view || view.destroyed) return
   view.requestMeasure({
     key: 'composer-reveal-caret',
     read(editor) {
+      // This measure is deferred, and reveals share one key so only the last
+      // is pending. A resize queues one while the caret is being followed, but
+      // the reader can scroll away before it runs; re-check that intent here,
+      // at write time, so a stale reveal never overrides a fresh reader scroll.
+      if (isWanted && !isWanted()) return null
       const scroller = editor.scrollDOM
       if (!scroller.clientHeight) return null
       const head = editor.state.selection.main.head
@@ -165,7 +170,7 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
         }
         if (height === boxHeight && !followCaretRef.current) return
         boxHeight = height
-        if (followCaretRef.current) revealComposerCaret(view)
+        if (followCaretRef.current) revealComposerCaret(view, () => followCaretRef.current)
       })
     observer?.observe(view.dom)
     // CodeMirror can refine a long document's estimated height after the
