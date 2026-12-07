@@ -674,11 +674,12 @@ def _chat_message_matches_key(
 def _question_anchor_index(messages, anchor_key):
   """Locate the nested card without hydrating every historical message.
 
-  Converted transcripts search nested JSON in storage and return one scalar
-  coordinate. Legacy bodies are already resident; live overlays stay dominant.
+  A materialized transcript searches nested JSON in storage and returns one
+  scalar coordinate; any other sequence is already resident. Live overlays stay
+  dominant.
   """
   from app.chat_transcript import MaterializedHistory
-  if not isinstance(messages, MaterializedHistory) or messages.history.legacy is not None:
+  if not isinstance(messages, MaterializedHistory):
     return next((index for index, message in enumerate(messages)
       if _chat_message_matches_key(message, index, anchor_key)), None)
   if messages.live is not None and _chat_message_matches_key(messages.live, 0, anchor_key):
@@ -1267,16 +1268,8 @@ def mark_chat_failure_seen(
   return Response(status_code=204)
 
 
-# Drawer chats whose titles are searchable but whose message text is not yet:
-# the previous release wrote them and they await conversion
-# (chat_search.unindexed_chat_count). Additive to the result list, which stays
-# the response body.
-SEARCH_UNINDEXED_HEADER = "X-Search-Unindexed-Chats"
-
-
 @router.get("/search")
 def search_chats(
-  response: Response,
   q: str = Query("", max_length=256),
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
@@ -1285,13 +1278,9 @@ def search_chats(
 
   Registered before ``/{chat_id}`` so the literal path wins. Search entries
   are maintained by schema triggers with every write (see ``chat_search``).
-  A chat the previous release wrote is searchable by title at once and by
-  message text once converted; ``X-Search-Unindexed-Chats`` counts those
-  still waiting, so the shell can say results may be incomplete. Snippets
-  mark matches with private-use sentinels U+E000/U+E001; the drawer converts
-  them to highlight marks.
+  Snippets mark matches with private-use sentinels U+E000/U+E001; the drawer
+  converts them to highlight marks.
   """
-  response.headers[SEARCH_UNINDEXED_HEADER] = str(chat_search.unindexed_chat_count(db))
   query = q.strip()
   if not query:
     return []

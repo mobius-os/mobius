@@ -218,54 +218,22 @@ def test_per_turn_helper_context_batches_status_reads_and_keeps_questions(
     assert len(items) == width
     assert {item['status'] for item in items} == {status}
     assert len(statements) <= (3 if status == 'running' else 4)
-    if status != 'needs_review':
-      assert not any('chats.messages' in statement for statement in statements)
     if status == 'needs_input':
       assert all(item['question']['question'] == 'Which option?' for item in items)
 
 
-def test_batch_assistant_reader_prefers_unconverted_legacy_over_stale_rows(db, chat):
-  converted = {'id': 'converted-run', 'role': 'assistant', 'result': 'Row report'}
-  stale = {'id': 'legacy-run', 'role': 'assistant', 'result': 'Stale row report'}
-  previous = {'id': 'legacy-run', 'role': 'assistant', 'result': 'Legacy report'}
-  legacy_chat = create_chat(id='mixed-legacy', title='Legacy', messages=[stale])
-  db.add(legacy_chat)
+def test_batch_assistant_reader_returns_each_chats_assistant_rows_newest_first_in_one_statement(db, chat):
+  older = {'id': 'run-1', 'role': 'assistant', 'result': 'First report'}
+  newer = {'id': 'run-2', 'role': 'assistant', 'result': 'Second report'}
+  user = {'role': 'user', 'content': 'not an assistant row'}
+  other = create_chat(id='other-helper', title='Other', messages=[user])
+  db.add(other)
   db.flush()
-  replace_all(db, chat, [converted])
+  replace_all(db, chat, [older, user, newer])
   db.commit()
-  # Simulate a previous-image write: the trigger removes this chat's marker,
-  # making its new legacy bytes authoritative while its old rows remain.
-  db.execute(text('UPDATE chats SET messages = :body WHERE id = :id'), {
-    'body': json.dumps([previous]), 'id': legacy_chat.id,
-  })
-  db.commit()
-  chat_id, legacy_id = chat.id, legacy_chat.id
+  chat_id, other_id = chat.id, other.id
   with _selects(db) as statements:
-    bodies = transcript_rows.assistant_bodies_by_chat(db, [chat_id, legacy_id])
-  assert bodies == {chat_id: [converted], legacy_id: [previous]}
+    bodies = transcript_rows.assistant_bodies_by_chat(
+      db, [chat_id, other_id, 'no-such-chat', chat_id])
+  assert bodies == {chat_id: [newer, older], other_id: [], 'no-such-chat': []}
   assert len(statements) == 1
-
-
-def test_batch_assistant_reader_never_names_dropped_legacy_column(tmp_path):
-  from app.schema_migrations import _add_transcript_rows, _create_chat_search_tables
-  other = create_engine(f"sqlite:///{tmp_path / 'release2-helpers.db'}")
-  Base.metadata.create_all(other)
-  with other.begin() as conn:
-    conn.exec_driver_sql('ALTER TABLE chats DROP COLUMN messages')
-  _create_chat_search_tables(other)
-  _add_transcript_rows(other)
-  Session = sessionmaker(bind=other)
-  with Session() as db:
-    chat = create_chat(id='no-legacy-helper', title='Helper', messages=[
-      {'id': 'run', 'role': 'assistant', 'result': 'Row report'},
-    ])
-    db.add(chat)
-    db.commit()
-    chat_id = chat.id
-    with _selects(db) as statements:
-      assert transcript_rows.assistant_bodies_by_chat(db, [chat_id]) == {
-        chat_id: [{'id': 'run', 'role': 'assistant', 'result': 'Row report'}],
-      }
-    assert len(statements) == 1
-    assert all('chats.messages' not in statement for statement in statements)
-  other.dispose()

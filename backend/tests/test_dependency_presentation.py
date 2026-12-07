@@ -291,7 +291,6 @@ def test_question_anchor_builds_postgresql_nested_json_search_without_executing_
   ]})
   db.commit()
   messages = materialized_messages(chat)
-  assert messages.history.legacy is None
   statements = []
 
   def capture(query):

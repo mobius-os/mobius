@@ -27,7 +27,7 @@ from sqlalchemy import (
 from sqlalchemy import inspect as sa_inspect
 
 from sqlalchemy.types import TypeDecorator
-from sqlalchemy.orm import column_property, deferred, relationship
+from sqlalchemy.orm import column_property, relationship
 
 from app.database import Base
 from app.shell_install_pass import ShellInstallPassGrant
@@ -227,17 +227,6 @@ class Chat(Base):
   # by_agent=true) then never overwrites it. A clear-title PATCH resets it to false so the name
   # drops back to the agent summary / first message and gets re-derived.
   title_locked = Column(Boolean, nullable=False, default=False)
-  # The previous release's whole-transcript JSON. Message rows are the
-  # authority; while this column exists, transcript_rows rewrites it from the
-  # rows in the same transaction as every row change, so the previous image
-  # can be rolled back to at any time. Never loaded or ORM-updated. It has no
-  # default of either kind: the legacy NOT NULL column is supplied by
-  # chat_writer.create_chat while it exists, and a database whose column the
-  # next release dropped must never see it in an INSERT (or its RETURNING).
-  # See TRANSCRIPT_STORAGE_DESIGN.md.
-  legacy_messages = deferred(Column(
-    "messages", JSON, nullable=False, info={"legacy_transcript": True},
-  ))
   # Drawer/list reads need only to know whether a transcript is empty. Keeping
   # that fact beside scalar metadata avoids transcript reads in chat lists.
   # Row mutations update this flag through chat_writer's domain commands.
@@ -2821,9 +2810,9 @@ class TranscriptJSONText(TypeDecorator):
   """Exact JSON text for transcript bodies.
 
   SQLite gives a column declared JSON numeric affinity, which turns 1.0 into
-  1 and loses large-integer precision. TEXT keeps the encoder's exact bytes;
-  the legacy mirror concatenates these bytes, so they must be default
-  ``json.dumps`` output (a JSON null body is the text ``null``).
+  1 and loses large-integer precision. TEXT keeps the encoder's exact bytes
+  (default ``json.dumps`` output; a JSON null body is the text ``null``), which
+  is what ``transcript_rows`` compares to skip rewriting an unchanged row.
   """
   impl = Text
   cache_ok = True
@@ -2849,7 +2838,7 @@ class ChatMessage(Base):
   Projections are lookup hints derived from ``body`` by
   ``transcript_rows.attributes``. ``body`` stays the last column so scans of
   the small projections never read a large body's overflow pages. Deleting a
-  chat removes its rows through the ``chats_deleted`` trigger (both images).
+  chat removes its rows through the ``chats_deleted`` trigger.
   """
   __tablename__ = "chat_messages"
   __table_args__ = (
@@ -2871,25 +2860,13 @@ class ChatMessage(Base):
   body = Column(TranscriptJSONText, nullable=False)
 
 
-class ChatTranscriptState(Base):
-  """Release-1 conversion marker: a row means this chat's rows are authoritative.
-
-  While the previous release's ``chats.messages`` exists, the schema trigger
-  ``chats_messages_written`` deletes the row whenever any writer updates that
-  column, and transcript_rows re-inserts it after its own mirror update. A
-  chat without a row is converted from ``chats.messages`` before its rows are
-  used. Unused once the column is gone (the next release drops this table).
-  """
-  __tablename__ = "chat_transcript_state"
-  chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True)
-
-
 class ChatTranscriptDamage(Base):
   """Exact bytes of a legacy transcript that was not a JSON message list.
 
-  Written in the same transaction that replaces the chat's rows with a visible
-  recovery placeholder, so the original is never lost. Removed only with its
-  chat.
+  Release 1's conversion wrote one in the same transaction that replaced the
+  chat's rows with a visible recovery placeholder, so the original is never
+  lost. Nothing writes them any more; they stay for recovery and are removed
+  only with their chat.
   """
   __tablename__ = "chat_transcript_damage"
   id = Column(Integer, primary_key=True, autoincrement=True)

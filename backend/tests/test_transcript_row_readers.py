@@ -79,7 +79,6 @@ def test_search_applies_legacy_string_visibility_at_query_time(db):
   assert [r["id"] for r in chat_search.search(db, "secretquokka")] == ["hidden-legacy"]
 
 
-@pytest.mark.converted_chats  # A converted chat's row-path query shape.
 def test_whole_materialized_iteration_streams_one_statement_not_per_row_queries(db):
   from sqlalchemy import event
   chat = chat_writer.create_chat(id="reader-streaming", messages=[
@@ -108,14 +107,14 @@ def test_detail_read_owner_pins_live_count_coordinates_and_bodies(db, monkeypatc
   ])
   db.add(chat)
   db.commit()
-  metadata = transcript_rows.History.metadata
-  def append_between_detail_reads(view):
+  metadata = transcript_rows.metadata
+  def append_between_detail_reads(session, chat_or_id):
     with SessionLocal() as other:
       transcript_rows.append(other, other.get(type(chat), chat.id),
                              {"role": "assistant", "id": "later", "content": "new", "ts": 2})
       other.commit()
-    return metadata(view)
-  monkeypatch.setattr(transcript_rows.History, "metadata", append_between_detail_reads)
+    return metadata(session, chat_or_id)
+  monkeypatch.setattr(transcript_rows, "metadata", append_between_detail_reads)
   payload = _chat_detail_response(chat, db=db)
   assert payload["total"] == 1
   assert [m["content"] for m in payload["messages"]] == ["original"]
