@@ -31,6 +31,36 @@ own controls. Closing a PR and the four related actions below need explicit
 owner approval for the exact action. Review verdicts keep their separate
 opt-in; the owner’s own PR is never reviewed in public.
 
+## Working copies for review and repair
+
+A checkout the server provides (a takeover or repair checkout below) is the
+one to use. For any copy you make yourself to read, test or fix a PR, keep
+the owner's small data disk in mind: full clones, fresh installs and stray
+test output from one review batch have filled it.
+
+- **Check space first** (`df -h /data`). Under 1 GB free, review from the
+  diff and read-only `gh` alone, and say so.
+- **One lean copy per repository per batch**, shared by every helper that
+  reads it, in `$TMPDIR` or the task's work folder. When this machine has a
+  clone of the same project (the live platform, an installed app's source, a
+  checkout under `/data/worktrees`), borrow its history:
+  `git clone -q --filter=blob:none --reference <local clone> https://github.com/<repo>.git "$W/repo"`,
+  then `git -C "$W/repo" fetch -q origin pull/<n>/head` (works for forks).
+  Do not make linked worktrees there: the scratch sweeper cannot unregister
+  them.
+- **Keep test output out of the data disk.** Use the project's runner when
+  it already does that (for Möbius, `scripts/wt-pytest.sh`); otherwise pass
+  `--basetemp "$W/pytest"` so pytest's temporary files go with the copy.
+- **Reuse installed packages.** Run with what is already installed; only
+  when the PR changes dependencies or a test needs a missing package, make
+  `python3 -m venv --system-site-packages "$W/venv"` and install just that.
+  For Node, hard-link the existing `node_modules` (`cp -al`) instead of a
+  fresh install.
+- **Keep unpublished fixes before cleaning up.** Save fix commits nothing
+  has pushed with `git -C "$W/repo" bundle create <durable folder>/<name>.bundle <branches>`
+  in a folder under `/data` outside `$TMPDIR`, and name it in the chat note.
+- **Delete the copy** as soon as its results are delivered.
+
 ## Freeze a private preview
 
 ```bash
