@@ -4726,6 +4726,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       onPin: thenRefreshProjectChats((chatId, pinned) => pins.pin('chat', chatId, pinned)),
       onSetArchived: thenRefreshProjectChats(setChatArchived),
       onRename: thenRefreshProjectChats(renameChat),
+      // Back to the owner's ordinary chats; the sidebar lists it again.
+      onRemoveFromProject: thenRefreshProjectChats(async chatId => {
+        const response = await api.projects.unlinkChat(project.id, chatId)
+        if (!response.ok) await jsonOrThrow(response, 'Could not remove that chat from the project:')
+        await chatQueries.list.invalidate(queryClient)
+      }),
       onDelete: thenRefreshProjectChats(deleteChat),
     }
   }

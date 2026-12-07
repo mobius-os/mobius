@@ -704,6 +704,9 @@ class UpdateCheckOut(BaseModel):
   candidate_source_digest: str | None = Field(
     default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$",
   )
+  # Informational only; the candidate still requires review. Null means
+  # the previous contract or final candidate could not be compared.
+  access_change: Literal["widens", "changed", "unchanged"] | None = None
   # Set, with `update_available` null, when the fetched candidate is one that
   # install would refuse for this app; null for every other unknown.
   candidate_rejected: UpdateCandidateRejection | None = None
@@ -1238,6 +1241,8 @@ class ModelEntry(BaseModel):
   # without teaching every picker about that model id. An empty list means the
   # model takes no effort setting.
   effort_levels: list[str] | None = None
+  # Live model default, used when a picker changes to a different effort scale.
+  default_effort: str | None = None
   # Effective pre-compaction capacity for this exact model. The composer uses
   # it before a chat has a run, so a new chat can show `0 / N` immediately
   # rather than waiting for the first provider event to establish the limit.

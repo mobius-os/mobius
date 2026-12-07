@@ -68,7 +68,7 @@ export function RecentActivity({ children }) {
  * `refreshKey` changes when the balance does (a purchase, a paid run); the
  * window then reads its history again so the new line appears at the top.
  */
-export default function ActivityWindow({ pairing = null, refreshKey = null }) {
+export default function ActivityWindow({ pairing = null, refreshKey = null, currency = null }) {
   const client = useQueryClient()
   const history = useInfiniteQuery(activityHistory(pairing))
   const frame = useRef(null)
@@ -115,7 +115,9 @@ export default function ActivityWindow({ pairing = null, refreshKey = null }) {
           <div className="wallet-day" key={day.key} role="group" aria-label={day.label}>
             <h3 className="wallet-day__title">{day.label}</h3>
             <ul className="wallet-activity">
-              {day.entries.map(entry => <ActivityRow key={entry.id} entry={entry} when={activityTime(entry.at)} />)}
+              {day.entries.map(entry => (
+                <ActivityRow key={entry.id} entry={entry} when={activityTime(entry.at)} currency={currency} />
+              ))}
             </ul>
           </div>
         ))}
