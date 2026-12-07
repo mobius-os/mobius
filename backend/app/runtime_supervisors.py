@@ -26,11 +26,10 @@ DELEGATION_STARTUP_RECOVERY_INTERVAL_SECS = 60.0
 DELEGATION_WAKE_RECOVERY_INTERVAL_SECS = 60.0
 AUTOPILOT_LEASE_RECOVERY_INTERVAL_SECS = 60.0
 REPAIR_CHECKOUT_GC_INTERVAL_SECS = 60 * 60
-# Capacity monitor: sample /data headroom every tick; recompute the (more
-# expensive) per-domain attribution walk only every Nth tick unless pressure is
-# present, so the monitor never amplifies the disk pressure it watches.
+# Capacity monitor: sample /data headroom every tick. The per-folder attribution
+# walk is not on a timer: the tick measures it only while free space is at the
+# notice tier or worse (capacity_attribution), so a healthy disk is never walked.
 CAPACITY_MONITOR_INTERVAL_SECS = 300.0
-CAPACITY_MONITOR_DOMAIN_EVERY_N_TICKS = 6
 PROVIDER_SESSION_RETENTION_INTERVAL_SECS = 6 * 60 * 60
 # A Codex-only sweep skipped by an active Codex, or stopped by its store budget,
 # retries this soon; it blocks nothing but Codex launches, and only briefly.
@@ -587,10 +586,8 @@ class RuntimeSupervisors:
       tick = 0
       while True:
         try:
-          include_domains = tick % CAPACITY_MONITOR_DOMAIN_EVERY_N_TICKS == 0
           result = await asyncio.to_thread(
-            run_capacity_tick, data_dir,
-            notify=None, include_domains=include_domains,
+            run_capacity_tick, data_dir, notify=None,
           )
           if result["alerted"] and result["notification_id"]:
             notification_id = result["notification_id"]

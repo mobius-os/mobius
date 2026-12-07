@@ -21,8 +21,9 @@ This module adds, WITHOUT forking the resource_pressure seam:
   disk fact, for early operator warning before the turn-workspace reserve;
 
 Sizing is bounded (time budget, no symlink follow) and best-effort;
-it is for the periodic monitor / deploy preflight / operator status, NOT the hot
-per-turn admission or per-probe readiness path.
+it is for the monitor under disk pressure and the owner's capacity view
+(``capacity_attribution`` decides when), NOT the hot per-turn admission or
+per-probe readiness path.
 """
 
 from __future__ import annotations
@@ -270,15 +271,13 @@ def _mount_facts(
 def capacity_snapshot(
   data_dir: str | Path,
   *,
-  include_domains: bool = False,
   status_reader: Callable[..., dict[str, Any]] | None = None,
-  domains_reader: Callable[[str | Path], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
   """A point-in-time capacity snapshot for monitoring / deploy / operators.
 
-  Cheap by default (mount reads only). ``include_domains=True`` adds the bounded
-  per-domain walk — do that in the periodic loop / deploy preflight, and read
-  the cached result elsewhere so a status probe stays cheap.
+  Mount reads only, so it is cheap anywhere. The per-folder breakdown is a walk
+  and is attached by its callers through ``capacity_attribution``, only when
+  someone can use it.
   """
   reader = status_reader or resource_status
   mounts = {
@@ -301,9 +300,6 @@ def capacity_snapshot(
   }
   from app.storage_guard import reserve_report
   snapshot["recovery_reserve"] = reserve_report(data_dir)
-  if include_domains:
-    domain_fn = domains_reader or data_domains
-    snapshot["domains"] = domain_fn(data_dir)
   return snapshot
 
 

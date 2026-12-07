@@ -255,24 +255,28 @@ def debug_capacity(
   /data, size-only per-domain attribution (cli-auth by byte totals only), the
   8/5/2 GiB alert tier, and the time-to-exhaustion forecast.
 
-  Reads the snapshot cached by the periodic monitor so the probe stays cheap
-  (no synchronous subtree walk). ``refresh=1`` forces a fresh domain-aware
-  sample on demand (an explicit, bounded operator opt-in).
+  Mount facts and the forecast come from the snapshot cached by the periodic
+  monitor. The per-domain sizes are measured here, on demand: opening the view
+  walks the folders unless a measurement a few minutes old exists, and
+  ``domains_status`` says which happened. ``refresh=1`` always walks.
   """
-  from app.capacity import capacity_snapshot, latest_snapshot, set_latest_snapshot
+  from app.capacity import capacity_snapshot, latest_snapshot
+  from app.capacity_attribution import VIEW_MAX_AGE_SECONDS, measure_domains
   from app.capacity_history import forecast, load_samples
 
   data_dir = get_settings().data_dir
-  if refresh:
-    snapshot = capacity_snapshot(data_dir, include_domains=True)
+  snapshot = None if refresh else latest_snapshot()
+  if snapshot is None:
+    # Fresh boot (the monitor has not run yet) or an explicit refresh.
+    snapshot = capacity_snapshot(data_dir)
     snapshot["forecast"] = forecast(load_samples(data_dir, limit=1000))
-    set_latest_snapshot(snapshot)
-    return snapshot
-  cached = latest_snapshot()
-  if cached is not None:
-    return cached
-  # The periodic monitor has not run yet (fresh boot): a cheap mount-only view.
-  return capacity_snapshot(data_dir, include_domains=False)
+  return {
+    **snapshot,
+    **measure_domains(
+      data_dir, tier=snapshot["alert_tier"],
+      max_age_seconds=VIEW_MAX_AGE_SECONDS, force=refresh,
+    ),
+  }
 
 
 @router.get("/memory")

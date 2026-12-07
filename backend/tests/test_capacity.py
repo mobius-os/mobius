@@ -193,16 +193,6 @@ def test_capacity_snapshot_reports_mounts_and_tier():
   assert "domains" not in snap
 
 
-def test_capacity_snapshot_include_domains_uses_injected_reader():
-  reader = _fake_status({"/": 20 * GIB, "/data": 40 * GIB})
-  snap = capacity.capacity_snapshot(
-    "/data", include_domains=True, status_reader=reader,
-    domains_reader=lambda _dd: {"chats": {"bytes": 123, "exists": True}},
-  )
-  assert snap["domains"] == {"chats": {"bytes": 123, "exists": True}}
-  assert snap["alert_tier"] is None  # 40 GiB free
-
-
 # --- capacity_history.py: ring ----------------------------------------------
 
 
@@ -337,8 +327,11 @@ def _snap(free):
     "data_total_bytes": 45 * GIB,
     "alert_tier": capacity.data_alert_tier(free),
     "alert_ladder": {},
-    "domains": {"provider_telemetry_codex": {"bytes": 3 * GIB}},
   }
+
+
+def _folders(_data_dir):
+  return {"provider_telemetry_codex": {"bytes": 3 * GIB}}
 
 
 def test_run_capacity_tick_alerts_on_escalation_only(tmp_path):
@@ -350,7 +343,8 @@ def test_run_capacity_tick_alerts_on_escalation_only(tmp_path):
   def tick(free):
     return capacity_monitor.run_capacity_tick(
       str(tmp_path),
-      snapshot_fn=lambda _dd, include_domains=True: _snap(free),
+      snapshot_fn=lambda _dd: _snap(free),
+      domains_reader=_folders,
       notify=lambda **kw: calls.append(kw),
       day="20260901",
     )
@@ -385,7 +379,8 @@ def test_failed_alert_delivery_retries_same_tier_on_next_tick(tmp_path):
 
   first = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(1.5 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(1.5 * GIB)),
+    domains_reader=_folders,
     notify=failed_delivery,
     day="20260901",
   )
@@ -395,7 +390,8 @@ def test_failed_alert_delivery_retries_same_tier_on_next_tick(tmp_path):
   delivered = []
   second = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(1.4 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(1.4 * GIB)),
+    domains_reader=_folders,
     notify=lambda **kwargs: delivered.append(kwargs),
     day="20260901",
   )
@@ -407,7 +403,8 @@ def test_failed_alert_delivery_retries_same_tier_on_next_tick(tmp_path):
 
   third = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(1.3 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(1.3 * GIB)),
+    domains_reader=_folders,
     notify=lambda **kwargs: delivered.append(kwargs),
     day="20260901",
   )
@@ -420,13 +417,15 @@ def test_async_alert_stays_pending_until_durable_delivery_is_acknowledged(tmp_pa
 
   first = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(3 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(3 * GIB)),
+    domains_reader=_folders,
     notify=None,
     day="20260901",
   )
   second = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(3 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(3 * GIB)),
+    domains_reader=_folders,
     notify=None,
     day="20260901",
   )
@@ -437,7 +436,8 @@ def test_async_alert_stays_pending_until_durable_delivery_is_acknowledged(tmp_pa
   capacity_monitor.record_alert_delivery(str(tmp_path), "warning")
   after_ack = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(3 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(3 * GIB)),
+    domains_reader=_folders,
     notify=None,
     day="20260901",
   )
@@ -455,5 +455,6 @@ def test_debug_capacity_endpoint(client, auth):
   assert set(body["mounts"]) == {"host_root", "data"}
   assert "alert_ladder" in body
   assert "domains" in body  # refresh=1 forces the domain walk
+  assert body["domains_status"]["state"] == "measured"
   # Operator-scoped: unauthenticated is rejected.
   assert client.get("/api/debug/capacity").status_code == 401

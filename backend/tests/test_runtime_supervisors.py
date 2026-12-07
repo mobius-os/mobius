@@ -420,7 +420,7 @@ async def test_boot_file_cache_reclaim_runs_off_the_event_loop_and_failure_stays
   await supervisors.stop()
 
 
-def _patch_capacity_loop(monkeypatch, events):
+def _patch_capacity_loop(monkeypatch, events, tick_calls=None):
   """Run the capacity loop with every collaborator but the cache pass inert."""
   import app.broadcast as broadcast_module
   import app.capacity_monitor as capacity_module
@@ -434,8 +434,10 @@ def _patch_capacity_loop(monkeypatch, events):
   async def no_chats(*_args, **_kwargs):
     return chat_module.ContinuationSweepResult()
 
-  def capacity_tick(*_args, **_kwargs):
+  def capacity_tick(*args, **kwargs):
     events.append("tick")
+    if tick_calls is not None:
+      tick_calls.append((args, kwargs))
     return {"alerted": False, "notification_id": None, "tier": None, "snapshot": {}}
 
   monkeypatch.setattr(broadcast_module, "get_system_broadcast", lambda: broadcast)
@@ -490,6 +492,25 @@ async def test_capacity_tick_releases_accumulated_cache_after_the_boot_pass(
   data_dir = get_settings().data_dir
   assert events[:3] == ["tick", "tick", data_dir]
   assert release_threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
+async def test_the_capacity_loop_never_asks_for_a_folder_walk_on_a_timer(monkeypatch):
+  """Whether the folders are sized is the tick's own decision from the disk's
+  free space. A loop that passed a walk request again every Nth tick would walk
+  a healthy disk, which is the memory this policy exists to save."""
+  from app.config import get_settings
+
+  events = []
+  tick_calls = []
+  _patch_capacity_loop(monkeypatch, events, tick_calls)
+
+  await _run_capacity_loop_until(events, 3)
+
+  assert tick_calls[:2] == [
+    ((get_settings().data_dir,), {"notify": None}),
+    ((get_settings().data_dir,), {"notify": None}),
+  ]
 
 
 @pytest.mark.asyncio
