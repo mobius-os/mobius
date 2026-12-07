@@ -512,21 +512,30 @@ test('HOLD (~450ms) and touch swipe-right flip the mode; the hook never touches 
 test('the press state machine is pointer-captured, keyed, and classified by time+displacement', () => {
   // §5: pointerId stored + pointer capture taken; move/up/cancel ignore other pointers.
   assert.match(logoGestureSrc, /pointerId: e\.pointerId/)
-  assert.match(logoGestureSrc, /setPointerCapture\?\.\(e\.pointerId\)/)
-  assert.match(logoGestureSrc, /releasePointerCapture\?\.\(press\.pointerId\)/)
+  assert.match(logoGestureSrc, /setPointerCapture\?\.\(e\.pointerId\); capturedPointerRef\.current = e\.pointerId/)
+  // Capture is released by id, and only once the pointer is fully done — no live
+  // press AND no tap pending — so a drift that abandons the hold keeps capture and
+  // a later out-and-back excursion is still delivered here (real Chromium stops
+  // routing off-brand moves the moment capture drops).
+  assert.match(logoGestureSrc, /releasePointerCapture\?\.\(id\)/)
+  assert.match(logoGestureSrc, /if \(!pressRef\.current && !tapCandidateRef\.current\) releaseCapture\(\)/)
   assert.match(logoGestureSrc, /e\.pointerId !== press\.pointerId\) return/)
   assert.match(logoGestureSrc, /if \(pressRef\.current\) return \/\/ a press is already live/)
   // §4: pointerup classifies by elapsed + displacement, not liveness.
   assert.match(logoGestureSrc, /if \(swipeAllowed\(press\.pointerType\) && isSwipeRight\(dx, dy\)\) \{ onToggleMode\?\.\('swipe'\); endPress\(\{ suppressClick: true \}\); return \}/)
-  // Displacement rules out the mode FLIP only. Suppressing the click here as well
-  // duplicated the browser's own tap-vs-drag decision with a stricter 10px slop, so
-  // an ordinary drifting thumb tap on the brand silently failed to open the drawer.
-  // Abandoned presses (movement, cancel, lost capture) must leave the click alone.
-  // Touch/pen drift still resolves as a tap within the wider tap slop.
+  // Displacement rules out the mode FLIP only. The flag passed to endPress stays
+  // false on the abandon paths so a MOUSE keeps its native-click tap decision, and
+  // touch/pen drift still resolves as a tap within the wider tap slop. endPress
+  // itself then suppresses the trailing click for touch/pen (the hook owns their
+  // activation) while leaving a mouse's alone — see ownsClick.
   assert.match(logoGestureSrc, /if \(movedBeyondSlop\(dx, dy\)\) \{ endPress\(\{ suppressClick: false \}\); releaseAsTap\(e, candidate\); return \}/)
   assert.equal((logoGestureSrc.match(/endPress\(\{ suppressClick: false \}\)/g) || []).length, 5,
     'the abandon paths (move-cancel, up-with-drift, pointercancel, lost capture) plus '
-    + 'the plain tap all leave the click to the browser')
+    + 'the plain tap all pass the flag false; endPress owns the touch/pen click')
+  // A pen's trailing compat click is owned by the hook, like touch — a rejected pen
+  // drag must not ALSO open the drawer through it; a mouse keeps its native click.
+  assert.match(logoGestureSrc, /const ownsClick = !!press && \(press\.pointerType === 'touch' \|\| press\.pointerType === 'pen'\)/)
+  assert.match(logoGestureSrc, /if \(suppressClick \|\| ownsClick\) suppressClickRef\.current = true/)
   assert.match(logoGestureSrc, /if \(holdComplete\(elapsed\)\) \{ completeHold\(\); return \}/)
   // §6: a drawer-open from any path cancels a live hold.
   assert.match(logoGestureSrc, /if \(!drawerOpen\) return[\s\S]*?tapCandidateRef\.current = null\s*\n\s*if \(pressRef\.current\) endPress\(\{ suppressClick: true \}\)/)

@@ -101,6 +101,14 @@ export function useLogoModeGesture({
   // from pressRef so a thumb that drifts past the hold slop (abandoning the
   // HOLD) can still open the drawer, as the browser's own tap slop used to allow.
   const tapCandidateRef = useRef(null)
+  // The pointerId we currently hold capture for, or null. Capture outlives the
+  // HOLD: a drift can abandon the hold while a tap is still eligible, and real
+  // Chromium stops routing off-brand pointermoves the instant capture is dropped
+  // (finding: a 14px drift dropped capture yet kept the tap candidate, so a later
+  // out-and-back excursion was never observed and still resolved as a tap). The
+  // capture is therefore released only once the pointer is fully done — no live
+  // press AND no tap pending — so the whole excursion is still delivered here.
+  const capturedPointerRef = useRef(null)
 
   const writeProgress = useCallback((p) => {
     const el = brandRef?.current
@@ -111,29 +119,56 @@ export function useLogoModeGesture({
     if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0 }
   }, [])
 
+  // Release the pointer capture taken at press start, keyed by the id we actually
+  // captured (the press may already be cleared when a kept-alive tap finally
+  // resolves). Idempotent — safe to call on every terminal path.
+  const releaseCapture = useCallback(() => {
+    const id = capturedPointerRef.current
+    if (id == null) return
+    capturedPointerRef.current = null
+    if (brandRef?.current) {
+      try { brandRef.current.releasePointerCapture?.(id) } catch { /* already released */ }
+    }
+  }, [brandRef])
+
+  // Release capture only once the pointer is truly done: no live press AND no tap
+  // still eligible. Keeping it through an abandoned hold is what lets a drift's
+  // out-and-back excursion keep arriving here so the finger that leaves the tap
+  // slop and returns is correctly disqualified instead of resolving as a tap.
+  const maybeReleaseCapture = useCallback(() => {
+    if (!pressRef.current && !tapCandidateRef.current) releaseCapture()
+  }, [releaseCapture])
+
   // End the active press. suppressClick=true means the gesture ACTED — it flipped
   // the mode (a completed hold or a swipe) or the drawer opened underneath it — so
   // the trailing pointer click must NOT also toggle the drawer. false leaves the
   // native click alone.
   //
-  // An ABANDONED press (movement, pointercancel, lost capture) passes false: the
-  // hold is cancelled, but whether the gesture was still a tap is the BROWSER's
-  // call, not ours. Its tap slop is device-calibrated and it simply does not
-  // synthesize a click for a real drag or scroll, so suppressing here only ever
-  // ate legitimate taps — a thumb tap on the brand routinely drifts past our 10px
-  // hold-cancel slop, which made the drawer feel unopenable on a phone.
-  // Releases the pointer capture taken at press start.
+  // An ABANDONED MOUSE press passes false: whether a drag was still a tap is the
+  // BROWSER's call, and it simply does not synthesize a click for a real mouse
+  // drag or scroll, so a genuine mouse tap still toggles via its native click.
+  //
+  // Touch and pen activation, by contrast, is OWNED by this hook: their taps fire
+  // via onTap and their trailing native click must never ALSO toggle the drawer.
+  // Touch has no native click (its touchstart is cancelled), but PEN still emits a
+  // compat click — so a pen drag the hook rejected would otherwise activate the
+  // drawer through that click (finding: a 34px pen drag, cancelled by the hook,
+  // still opened the drawer via the trailing native click). Every touch/pen press
+  // therefore suppresses its trailing click here, whatever the pointer flag says,
+  // keeping pen ownership consistent with touch; a MOUSE keeps its native click.
+  //
+  // Capture is NOT released here when a tap may still resolve (maybeReleaseCapture
+  // keeps it until the pointer is fully done); see capturedPointerRef.
   const endPress = useCallback(({ suppressClick }) => {
     stopRaf()
     writeProgress(0)
     const press = pressRef.current
     pressRef.current = null
     setHolding(false)
-    if (press && brandRef?.current) {
-      try { brandRef.current.releasePointerCapture?.(press.pointerId) } catch { /* released */ }
-    }
-    if (suppressClick) suppressClickRef.current = true
-  }, [stopRaf, writeProgress, brandRef])
+    const ownsClick = !!press && (press.pointerType === 'touch' || press.pointerType === 'pen')
+    maybeReleaseCapture()
+    if (suppressClick || ownsClick) suppressClickRef.current = true
+  }, [stopRaf, writeProgress, maybeReleaseCapture])
 
   // Stable feature-detected haptic — a graceful no-op where the Vibration API is
   // absent (iOS Safari). Stable identity so it doesn't churn the rAF callbacks.
@@ -221,7 +256,7 @@ export function useLogoModeGesture({
     stopRaf()
     // Capture so a press that leaves the brand still delivers move/up here and the
     // machine ends deterministically (review §5).
-    try { brandRef?.current?.setPointerCapture?.(e.pointerId) } catch { /* capture optional */ }
+    try { brandRef?.current?.setPointerCapture?.(e.pointerId); capturedPointerRef.current = e.pointerId } catch { /* capture optional */ }
     rafRef.current = requestAnimationFrame(tick)
   }, [enabled, tick, stopRaf, writeProgress, brandRef])
 
@@ -231,7 +266,10 @@ export function useLogoModeGesture({
     const candidate = tapCandidateRef.current
     if (candidate?.pointerId === e.pointerId
       && Math.hypot(e.clientX - candidate.x, e.clientY - candidate.y) > TAP_SLOP_PX) {
+      // The excursion the kept-alive capture let us observe: the tap is gone, so
+      // nothing is pending and the capture can finally be released.
       tapCandidateRef.current = null
+      maybeReleaseCapture()
     }
     const press = pressRef.current
     if (!press || e.pointerId !== press.pointerId) return
@@ -251,7 +289,7 @@ export function useLogoModeGesture({
       endPress({ suppressClick: false })
     }
     // 'continue' → keep holding; the rAF loop keeps filling the ring.
-  }, [onToggleMode, endPress])
+  }, [onToggleMode, endPress, maybeReleaseCapture])
 
   // Resolve a touch/pen release as a tap: within a thumb-sized slop and short of
   // a deliberate hold. Arms the click guard so a browser that still synthesizes a
@@ -274,7 +312,10 @@ export function useLogoModeGesture({
       : null
     if (candidate) tapCandidateRef.current = null
     const press = pressRef.current
-    if (!press || e.pointerId !== press.pointerId) { releaseAsTap(e, candidate); return }
+    // No live press (a drift already abandoned the hold, capture kept for the tap)
+    // or a different pointer's release: resolve this pointer's tap, then let go of
+    // the capture once nothing is pending.
+    if (!press || e.pointerId !== press.pointerId) { releaseAsTap(e, candidate); maybeReleaseCapture(); return }
     // Classify the release by ELAPSED TIME + DISPLACEMENT, never by liveness
     // (review §4): a delayed final rAF must not let a ≥450ms release fall through
     // as a tap, and a fast flick whose only movement lands on this event is still
@@ -296,24 +337,29 @@ export function useLogoModeGesture({
     // activated here because their touchstart was cancelled (see onTap).
     endPress({ suppressClick: false })
     releaseAsTap(e, candidate)
-  }, [onToggleMode, endPress, completeHold, releaseAsTap])
+  }, [onToggleMode, endPress, completeHold, releaseAsTap, maybeReleaseCapture])
 
   // The browser took the gesture (rare once touchstart is cancelled; a mouse or
   // pen can still be taken). Abandon the hold and any pending touch tap.
   const onPointerCancel = useCallback((e) => {
     const press = pressRef.current
     if (e && tapCandidateRef.current?.pointerId === e.pointerId) tapCandidateRef.current = null
-    if (!press || (e && e.pointerId !== press.pointerId)) return
+    if (!press || (e && e.pointerId !== press.pointerId)) { maybeReleaseCapture(); return }
     endPress({ suppressClick: false })
-  }, [endPress])
+  }, [endPress, maybeReleaseCapture])
 
   // A LOST pointer capture ends the gesture's validity — cancel the live hold so a
   // dangling rAF can't complete a press the browser already took away (finding 11).
   const onLostPointerCapture = useCallback((e) => {
+    // Capture is gone — including the capture we deliberately kept alive past an
+    // abandoned hold to watch for an excursion. Once it is lost, off-brand moves
+    // stop arriving, so a pending tap can no longer be disqualified: abandon it,
+    // forget the capture, and end any live hold.
+    if (e && capturedPointerRef.current != null && e.pointerId !== capturedPointerRef.current) return
     const press = pressRef.current
-    if (!press || (e && e.pointerId !== press.pointerId)) return
-    // The browser took the pointer away: its release is no longer a tap.
     tapCandidateRef.current = null
+    capturedPointerRef.current = null
+    if (!press || (e && e.pointerId !== press.pointerId)) return
     endPress({ suppressClick: false })
   }, [endPress])
 

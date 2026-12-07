@@ -23,11 +23,13 @@ function harness(t, props = {}) {
   define('cancelAnimationFrame', () => {})
   const vibrations = []
   define('navigator', { vibrate: (ms) => { vibrations.push(ms); return true } })
+  const captures = []
+  const releases = []
   const el = {
     ...listen(elListeners),
     style: { setProperty() {} },
-    setPointerCapture() {},
-    releasePointerCapture() {},
+    setPointerCapture(id) { captures.push(id) },
+    releasePointerCapture(id) { releases.push(id) },
   }
   const taps = []
   const modes = []
@@ -41,12 +43,13 @@ function harness(t, props = {}) {
   const ev = (fields) => ({ button: 0, isPrimary: true, clientX: 10, clientY: 10, pointerType: 'touch', pointerId: 1, timeStamp: 0, preventDefault() {}, ...fields })
   return {
     g: () => hook.result.current,
-    taps, modes, vibrations, elListeners, winListeners,
+    taps, modes, vibrations, elListeners, winListeners, captures, releases,
     rerender: (p) => hook.rerender({ ...args, ...p }),
     down: (f) => hook.result.current.onPointerDown(ev(f)),
     move: (f) => hook.result.current.onPointerMove(ev(f)),
     up: (f) => hook.result.current.onPointerUp(ev(f)),
     cancel: (f) => hook.result.current.onPointerCancel(ev(f)),
+    lost: (f) => hook.result.current.onLostPointerCapture(ev(f)),
     unmount: hook.unmount,
   }
 }
@@ -128,5 +131,56 @@ test('a completed hold, a swipe, or an outside cancellation never also taps', (t
   h.down({ timeStamp: 3000 }); h.move({ clientX: 24, timeStamp: 3050 })
   for (const cb of h.winListeners.get('blur')) cb()
   h.up({ clientX: 24, timeStamp: 3100 })
+  assert.equal(h.taps.length, 0)
+})
+
+test('a drift that abandons the hold keeps pointer capture until the gesture resolves', (t) => {
+  // Real Chromium stops routing off-brand pointermoves the instant capture drops.
+  // A 14px drift abandons the hold but the tap is still eligible (24px slop), so
+  // capture MUST be retained — otherwise the subsequent out-and-back excursion is
+  // never delivered and a real drag wrongly resolves as a tap.
+  const h = harness(t)
+  h.down({ pointerId: 1, timeStamp: 0 })
+  assert.deepEqual(h.captures, [1], 'the press captures the pointer')
+  h.move({ pointerId: 1, clientX: 24, timeStamp: 30 }) // 14px: hold abandoned, tap kept
+  assert.deepEqual(h.releases, [], 'capture is retained while the tap can still resolve')
+  h.move({ pointerId: 1, clientX: 40, timeStamp: 60 }) // 30px: the excursion capture let us see
+  assert.deepEqual(h.releases, [1], 'capture is released once the tap is disqualified')
+  h.move({ pointerId: 1, clientX: 10, timeStamp: 90 }) // back at the origin
+  h.up({ pointerId: 1, clientX: 10, timeStamp: 130 })
+  assert.equal(h.taps.length, 0, 'the out-and-back excursion is observed and is not a tap')
+  assert.deepEqual(h.modes, [])
+})
+
+test('a pen drag the hook rejects also owns its trailing native click; a mouse keeps its own', (t) => {
+  // A 34px pen drag is past the hold slop and the tap slop and is not a swipe, so
+  // the hook rejects it. Pen still emits a compat click, so the hook must suppress
+  // it or the drawer opens a second time behind the rejected gesture.
+  const h = harness(t)
+  h.down({ pointerType: 'pen', timeStamp: 0 })
+  h.move({ pointerType: 'pen', clientY: 44, timeStamp: 40 }) // 34px straight down
+  h.up({ pointerType: 'pen', clientY: 44, timeStamp: 80 })
+  assert.equal(h.taps.length, 0, 'the drag is not a tap')
+  assert.deepEqual(h.modes, [], 'and not a mode flip')
+  assert.equal(h.g().consumeSuppressedClick(1), true, 'the pen compat click is swallowed')
+  // A genuine pen tap still activates once, via the hook, with its click suppressed.
+  h.down({ pointerType: 'pen', timeStamp: 1000 }); h.up({ pointerType: 'pen', timeStamp: 1080 })
+  assert.equal(h.taps.length, 1)
+  assert.equal(h.g().consumeSuppressedClick(1), true)
+  // A mouse keeps native-click ownership: a mouse drag never suppresses the click.
+  h.down({ pointerType: 'mouse', timeStamp: 2000 })
+  h.move({ pointerType: 'mouse', clientY: 44, timeStamp: 2040 })
+  h.up({ pointerType: 'mouse', clientY: 44, timeStamp: 2080 })
+  assert.equal(h.g().consumeSuppressedClick(1), false, 'a mouse keeps its native click')
+})
+
+test('a lost capture past an abandoned hold disqualifies the pending tap', (t) => {
+  // If the browser revokes the kept-alive capture, off-brand moves stop arriving,
+  // so the tap can no longer be disqualified by an excursion — abandon it.
+  const h = harness(t)
+  h.down({ pointerId: 1, timeStamp: 0 })
+  h.move({ pointerId: 1, clientX: 24, timeStamp: 30 }) // 14px: hold abandoned, tap kept
+  h.lost({ pointerId: 1, timeStamp: 40 })
+  h.up({ pointerId: 1, clientX: 24, timeStamp: 80 })
   assert.equal(h.taps.length, 0)
 })
