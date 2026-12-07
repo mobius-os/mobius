@@ -482,7 +482,7 @@ test('touch taps on the brand bypass the browser gesture, so a hold buzzes exact
   assert.match(logoGestureSrc, /e\.pointerType === 'mouse'\s*\? null/)
   // Hold completion and swipes consume the candidate; a tap re-arms the click guard.
   assert.match(logoGestureSrc, /tapCandidateRef\.current = null\s*\n\s*const receipt = onToggleMode\?\.\('hold'\)/)
-  assert.match(logoGestureSrc, /suppressClickRef\.current = true\s*\n\s*onTap\?\.\(\)/)
+  assert.match(logoGestureSrc, /armClickSuppression\(candidate\.pointerId\)\s*\n\s*onTap\?\.\(\)/)
 })
 
 test('HOLD (~450ms) and touch swipe-right flip the mode; the hook never touches the drawer', () => {
@@ -522,21 +522,21 @@ test('the press state machine is pointer-captured, keyed, and classified by time
   assert.match(logoGestureSrc, /e\.pointerId !== press\.pointerId\) return/)
   assert.match(logoGestureSrc, /if \(pressRef\.current\) return \/\/ a press is already live/)
   // §4: pointerup classifies by elapsed + displacement, not liveness.
-  assert.match(logoGestureSrc, /if \(swipeAllowed\(press\.pointerType\) && isSwipeRight\(dx, dy\)\) \{ onToggleMode\?\.\('swipe'\); endPress\(\{ suppressClick: true \}\); return \}/)
+  assert.match(logoGestureSrc, /if \(swipeAllowed\(press\.pointerType\) && isSwipeRight\(dx, dy\)\) \{ onToggleMode\?\.\('swipe'\); endPress\(\{ suppressClick: true \}\) \}/)
   // Displacement rules out the mode FLIP only. The flag passed to endPress stays
   // false on the abandon paths so a MOUSE keeps its native-click tap decision, and
   // touch/pen drift still resolves as a tap within the wider tap slop. endPress
   // itself then suppresses the trailing click for touch/pen (the hook owns their
   // activation) while leaving a mouse's alone — see ownsClick.
-  assert.match(logoGestureSrc, /if \(movedBeyondSlop\(dx, dy\)\) \{ endPress\(\{ suppressClick: false \}\); releaseAsTap\(e, candidate\); return \}/)
+  assert.match(logoGestureSrc, /else if \(movedBeyondSlop\(dx, dy\)\) \{ endPress\(\{ suppressClick: false \}\); releaseAsTap\(e, candidate\) \}/)
   assert.equal((logoGestureSrc.match(/endPress\(\{ suppressClick: false \}\)/g) || []).length, 5,
     'the abandon paths (move-cancel, up-with-drift, pointercancel, lost capture) plus '
     + 'the plain tap all pass the flag false; endPress owns the touch/pen click')
   // A pen's trailing compat click is owned by the hook, like touch — a rejected pen
   // drag must not ALSO open the drawer through it; a mouse keeps its native click.
   assert.match(logoGestureSrc, /const ownsClick = !!press && \(press\.pointerType === 'touch' \|\| press\.pointerType === 'pen'\)/)
-  assert.match(logoGestureSrc, /if \(suppressClick \|\| ownsClick\) suppressClickRef\.current = true/)
-  assert.match(logoGestureSrc, /if \(holdComplete\(elapsed\)\) \{ completeHold\(\); return \}/)
+  assert.match(logoGestureSrc, /if \(suppressClick \|\| ownsClick\) armClickSuppression\(press\?\.pointerId\)/)
+  assert.match(logoGestureSrc, /else if \(holdComplete\(elapsed\)\) \{ completeHold\(\) \}/)
   // §6: a drawer-open from any path cancels a live hold.
   assert.match(logoGestureSrc, /if \(!drawerOpen\) return[\s\S]*?tapCandidateRef\.current = null\s*\n\s*if \(pressRef\.current\) endPress\(\{ suppressClick: true \}\)/)
   // §13: a keyboard click (detail 0) is never suppressed.
@@ -562,8 +562,9 @@ test('completion feedback (SINGLE PULSE): one completion haptic, NO mid-hold ram
   // The spring/snap one-shot is restarted (clear-then-set) and cleared on animationend.
   assert.match(logoGestureSrc, /setFlourish\(''\)\s*\n\s*requestAnimationFrame\(\(\) => setFlourish\(isEntering \? 'igniting' : 'snapping'\)\)/)
   assert.match(logoGestureSrc, /const onAnimationEnd = useCallback\(\(\) => \{ setFlourish\(''\) \}, \[\]\)/)
-  // The rAF is cancelled on unmount so a hold in flight can't tick a dead component.
-  assert.match(logoGestureSrc, /useEffect\(\(\) => \(\) => \{ stopRaf\(\) \}, \[stopRaf\]\)/)
+  // The rAF is cancelled on unmount so a hold in flight can't tick a dead component,
+  // and the click guard and its document-level release observer go with it.
+  assert.match(logoGestureSrc, /useEffect\(\(\) => \(\) => \{\s*stopRaf\(\); clearClickSuppression\(\); stopOwnerReleaseObserver\(\)\s*\}, \[stopRaf, clearClickSuppression, stopOwnerReleaseObserver\]\)/)
 })
 
 test('ShellBrand shows the Staging badge only on the staging launcher side', () => {
