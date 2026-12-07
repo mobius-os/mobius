@@ -118,7 +118,8 @@ reverse of every newer commit.
 
 Stop revokes future actions. It cannot undo a merge already confirmed by
 GitHub. A queued item is not merged; use a durable Wait owned by the review
-conversation, then observe again. Do not leave an in-memory poll running.
+conversation (the `waiting` skill's `pr-merged.sh --queued` command), then
+observe again. Do not leave an in-memory poll running.
 
 Contribute's `contributing` skill covers local proposal publication and app
 workspace presentation; this guide is the single core review execution guide.
