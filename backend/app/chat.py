@@ -80,6 +80,7 @@ from app.chat_branches import (
 from app.chat_context import (
   _build_app_context,
   _build_app_report_block,
+  _build_platform_update_context,
   _build_resumed_context,
   _build_time_context,
   _chat_has_goal_intent,
@@ -494,12 +495,6 @@ def continuation_handoff_for_chat(db: Session, chat_id: str) -> dict:
       nonce = None
     if not nonce or not run.restart_nonce or nonce != run.restart_nonce:
       return {"kind": "recovery", "reason": "restart_manual"}
-  from app.platform_update import late_edits_pending, read_prepared_update
-  if late_edits_pending():
-    update = read_prepared_update()
-    if update and update["replayed"]:
-      return {"kind": "recovery", "reason": "restart_required"}
-    return {"kind": "automatic", "reason": "restoring_edits"}
   return {"kind": "automatic", "reason": reason}
 
 
@@ -513,13 +508,6 @@ def continuation_wait_for_chat(db: Session, chat_id: str) -> str | None:
   run = _latest_continuation_park(db, chat_id)
   if run is None or run.park_reason not in {"restart", "model_capacity"}:
     return None
-  from app.platform_update import late_edits_pending, read_prepared_update
-
-  if late_edits_pending():
-    update = read_prepared_update()
-    if update and update["replayed"]:
-      return "restart_required"
-    return "restoring_edits"
   return "restart" if run.park_reason == "restart" else None
 
 
@@ -2032,7 +2020,7 @@ async def drain_all_for_restart(
 async def prepare_restart_intents(
   restart_nonce: str,
 ) -> list[dict[str, str]]:
-  """Durably bind a planned restart to every exact live run before stopping.
+  """Bind live runs and this boot's pending restart parks to the next boot.
 
   The writer actor revalidates the registry snapshot and commits all accepted
   ChatRun nonce stamps atomically. This operation intentionally does not touch
@@ -2053,12 +2041,15 @@ async def prepare_restart_intents(
         "chat_id": chat_id,
         "run_token": run_token,
       })
-  if not candidates:
+  from app.restart_ledger import authorized_restart_nonce
+  previous_restart_nonce = authorized_restart_nonce() or ""
+  if not candidates and not previous_restart_nonce:
     return []
   prepared = await _await_ack(get_writer().submit(
     PrepareRestartIntents(
       restart_nonce=restart_nonce,
       runs=candidates,
+      previous_restart_nonce=previous_restart_nonce,
     )
   ))
   return list(prepared or [])
@@ -2615,11 +2606,6 @@ async def sweep_reset_parks(
   resolved: list[str] = []
   restart_deferred = False
   if draining:
-    return ContinuationSweepResult()
-  from app.platform_update import late_edits_pending
-  if late_edits_pending():
-    # Chats resume only once edits made on the previous platform source are
-    # back; a resolver chat started meanwhile is not a park and runs normally.
     return ContinuationSweepResult()
   now = datetime.now(UTC).replace(tzinfo=None)
   limit_resume_started = False
@@ -6605,6 +6591,11 @@ async def _run_chat_impl_with_db(
   # last so it leads the message the agent sees; only the agent's copy is
   # touched here, never the persisted/displayed user text.
   time_context = _build_time_context(timezone, turn_reads.last_user_elapsed)
+  # The update record and conflict flag are files (and may ask Git), so the
+  # bounded state block is read off the event loop.
+  update_context = await asyncio.to_thread(_build_platform_update_context)
+  if update_context:
+    user_message = f"{update_context}\n\n{user_message}"
   user_message = f"{time_context}\n\n{user_message}"
 
   bc = get_broadcast(chat_id)
@@ -6826,6 +6817,8 @@ async def _run_chat_impl_with_db(
   if provider_id == "mobius":
     if not agent_settings["model"] or not provider.declaration["models"]:
       raise ValueError("This Möbius model is unavailable. Refresh models and choose a current model.")
+  elif isinstance(provider, AppModelProvider) and not agent_settings["model"]:
+    raise ValueError("This app model is unavailable. Refresh models and choose a current model.")
 
   # Helpers inherit this admission's resolved selection, not mutable global
   # preferences or another turn using the same provider host.
@@ -6939,23 +6932,23 @@ async def _run_chat_impl_with_db(
   # only plain values; a registry/decryption failure degrades this turn to the
   # provider's native tools instead of breaking chat.
   try:
+    from app.agent_roles import owner_connection_urls
     from app.connectors import build_turn_plan
-    # A delegated child is an owner-authorized extension of the current agent,
-    # so it inherits the same detached connection snapshot. Other app-attributed
-    # chats (embedded panels and scheduled runs) remain isolated unless their
-    # app has its own grant. When attribution is unknown, fail closed.
-    include_owner_connectors = (
-      run_policy is not None
-      or (
-        not chat_id
-        or (chat_row is not None and chat_row.created_by_app_id is None)
-      )
+    # The owner's chats, and helpers acting for them, get every connection.
+    # An app's chats (embedded panels, bridges, scheduled runs) and their
+    # helpers get only what the app declares and the owner accepted, and none
+    # when the app runs confined or gave the chat narrower access. When
+    # attribution is unknown, fail closed.
+    only_urls = (
+      None if not chat_id
+      else frozenset() if chat_row is None
+      else owner_connection_urls(db, chat_row, run_policy)
     )
+    include_owner_connectors = only_urls != frozenset()
     if not include_owner_connectors:
       reason = (
-        "delegated run policy" if run_policy is not None
-        else "chat attribution unavailable" if chat_row is None
-        else "app-attributed chat"
+        "chat attribution unavailable" if chat_row is None
+        else "app chat without a connection grant"
       )
       log.info(
         "owner MCP connections withheld (%s) chat_id=%s", reason, chat_id,
@@ -6965,6 +6958,7 @@ async def _run_chat_impl_with_db(
       owner_id=owner.id, owner_epoch=owner.token_epoch,
       browser_grant_id=run_lineage.browser_grant_id,
       chat_id=chat_id or None,
+      only_urls=only_urls,
     )
   except Exception:
     log.warning(

@@ -369,7 +369,10 @@ test('mounted Apps row ignores continued secondary-only motion and accepts the n
   const vite = await createSsrRenderServer({ plugins: [{
     name: 'apps-strip-test-hooks', enforce: 'pre',
     transform(code, id) {
-      if (id.endsWith('/DrawerAppsStrip.jsx')) return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+      // The strip's shared tooltip hook lives in ui/IconStrip.jsx.
+      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx')) {
+        return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+      }
     },
   }] })
   t.after(() => vite.close())
@@ -456,7 +459,10 @@ test('mounted Apps wheel handler retires pending glide before native sideways sc
   const vite = await createSsrRenderServer({ plugins: [{
     name: 'apps-wheel-hooks', enforce: 'pre',
     transform(code, id) {
-      if (id.endsWith('/DrawerAppsStrip.jsx')) return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+      // The strip's shared tooltip hook lives in ui/IconStrip.jsx.
+      if (id.endsWith('/DrawerAppsStrip.jsx') || id.endsWith('/ui/IconStrip.jsx')) {
+        return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+      }
     },
   }] })
   t.after(() => vite.close())
@@ -492,10 +498,10 @@ test('mounted Apps wheel handler retires pending glide before native sideways sc
   children().find(child => child?.type === 'ul').props.ref.current = row
   // Re-enter collapsed mode after the ref is attached so the real effect
   // installs its native wheel handler (the hook shim does not mount DOM refs).
-  const toggle = () => children().find(child => child?.props?.className === 'drawer__apps-card-header')
-    .props.children.find(child => child?.props?.className === 'drawer__apps-card-toggle')
-  toggle().props.onClick()
-  toggle().props.onClick()
+  const toggle = () => children().find(child => child?.props?.className === 'icon-strip__header')
+    .props.children.find(child => typeof child?.props?.onToggle === 'function')
+  toggle().props.onToggle()
+  toggle().props.onToggle()
   assert.equal(typeof rowListeners.get('wheel'), 'function')
   const wheel = (deltaY, extra = {}) => {
     let prevented = false

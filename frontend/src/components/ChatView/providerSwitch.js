@@ -1,4 +1,16 @@
-import { modelSelectionSettings } from '../ui/modelEfforts.js'
+import { modelSelectionSettings, rememberEffort, validEffort } from '../ui/modelEfforts.js'
+
+export function resolveSwitchEffort(request, currentEffort, effortsByProvider) {
+  const effort = validEffort(
+    request.efforts,
+    effortsByProvider[request.provider] ?? currentEffort,
+    request.modelDefault,
+  )
+  return {
+    effort,
+    effortByProvider: rememberEffort(effortsByProvider, request.provider, effort),
+  }
+}
 
 export function createProviderSwitchId() {
   return globalThis.crypto?.randomUUID?.()

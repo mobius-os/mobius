@@ -53,20 +53,20 @@ export function UpdateAgentPicker({ onChoice, confirmLabel = START_AGENT.confirm
   const notice = failed ? 'Could not load your agents. Close this picker and try again.'
     : loading ? 'Loading your agents…'
       : readyNotice
-  return <ModelSheet open collapsible title="Update agent" groups={groups}
+  return <ModelSheet open collapsible showGroupHeadings={false} title="Update agent" groups={groups}
     provider={selected.provider} model={effectiveModel}
     configuredProviders={availability.configuredProviders}
     onClose={() => onChoice(null)} notice={notice}
-    efforts={efforts} effort={validEffort(efforts, selected.effort)}
+    efforts={efforts} effort={validEffort(efforts, selected.effort, entry?.default_effort)}
     onEffortChange={effort => setDraft({ ...selected, effort })}
     onPick={(provider, model, row) => {
       const nextEfforts = modelEfforts(providerInfoFor(provider, statusQuery.data).efforts, row)
       setDraft({ provider, model, effort: validEffort(nextEfforts,
-        provider === selected.provider ? selected.effort : undefined) })
+        provider === selected.provider ? selected.effort : undefined, row.default_effort) })
     }}
     confirmLabel={confirmLabel} confirmDisabled={!entry || failed || loading}
     onConfirm={() => onChoice({ provider: selected.provider, model: effectiveModel,
-      ...(efforts.length ? { effort: validEffort(efforts, selected.effort) } : {}) })} />
+      ...(efforts.length ? { effort: validEffort(efforts, selected.effort, entry?.default_effort) } : {}) })} />
 }
 
 export default function useUpdateAgentChoice() {
