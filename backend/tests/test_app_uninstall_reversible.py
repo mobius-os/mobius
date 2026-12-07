@@ -390,6 +390,47 @@ def test_trashed_apps_model_settings_survive_saves_until_permanent_delete(
   assert stored["model_providers_enabled"] == {"mobius": False}
 
 
+def test_a_draft_from_before_recovery_keeps_the_recovered_apps_row(
+  client, auth, db, bypass_url_validation, monkeypatch,
+):
+  """Settings hid the app's row while it was in the trash, so a draft built
+  then omits it. Saving that draft after recovery must keep the saved row."""
+  from app import providers
+
+  app_id = _install(client, auth)["id"]
+  data_dir = get_settings().data_dir
+  provider_id = f"app-{app_id}"
+  app_row = {"provider": provider_id, "model": "m1", "effort": "high", "enabled": True}
+  claude = {"provider": "claude", "model": "claude-opus-4-8", "effort": "medium", "enabled": True}
+  providers.write_agent_settings(data_dir, {
+    "background_agents": {"providers": [app_row, claude]},
+  })
+  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
+  shown = client.get("/api/settings", headers=auth).json()["background_agents"]["providers"]
+  assert provider_id not in [row["provider"] for row in shown]
+  receipt = db.query(models.Notification).filter_by(title="App deleted").one()
+  recovered = client.post(
+    f"/api/apps/{app_id}/recover", headers=auth, json={"notification_id": receipt.id},
+  )
+  assert recovered.status_code == 200, recovered.text
+  # The recovered app's model connection is selectable again.
+  real_selectable = providers.provider_selectable
+  monkeypatch.setattr(
+    providers, "provider_selectable",
+    lambda d, provider: provider == provider_id or real_selectable(d, provider),
+  )
+
+  draft = [{**row, "effort": "low"} if row["provider"] == "claude" else row for row in shown]
+  saved = client.post(
+    "/api/settings", json={"background_agents": {"providers": draft}}, headers=auth,
+  )
+
+  assert saved.status_code == 200, saved.text
+  stored = providers._load_agent_settings(data_dir)["background_agents"]["providers"]
+  assert stored[0] == app_row
+  assert stored[1] == {**claude, "effort": "low"}
+
+
 def test_permanent_delete_keeps_the_apps_data_while_the_vault_is_down(
   client, auth, db, bypass_url_validation, monkeypatch,
 ):

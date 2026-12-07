@@ -138,21 +138,29 @@ def _background_agents_payload(update) -> dict:
 def _keep_unselectable_background_rows(
   data_dir: str, stored, update: dict, existing: set[str],
 ) -> dict:
-  """`update` with each stored row of an `existing` provider that is not
-  selectable now (a turned-off connection, or an app's while it is in the
-  trash or awaiting approval) kept in its saved position.
+  """`update` with stored rows of `existing` providers that the save cannot
+  have meant to change kept in their saved positions.
 
-  Settings never sees those rows (`background_agent_settings` hides them), so
-  a save cannot have edited them; whatever it sent for that provider is a
-  placeholder that must not replace the owner's priority, model and effort.
+  That is each row of a provider that is not selectable now (a turned-off
+  connection, or an app's while it is in the trash or awaiting approval) and
+  each row the payload omits. Settings never sees the first kind
+  (`background_agent_settings` hides them), so whatever it sent for such a
+  provider is a placeholder that must not replace the owner's priority,
+  model and effort. Settings always sends its whole draft and never removes
+  a row, so an omitted row only means a draft built while the row was
+  hidden, for example before an app came back from the trash.
   A provider that no longer exists drops out: app ids are reused after a hard
   delete, and a later app must not inherit the row.
   """
   rows = stored.get("providers") if isinstance(stored, dict) else None
+  submitted = {row["provider"] for row in update["providers"]}
   kept = {
     index: row for index, row in enumerate(rows if isinstance(rows, list) else [])
     if isinstance(row, dict) and row.get("provider") in existing
-    and not providers.provider_selectable(data_dir, row["provider"])
+    and (
+      row["provider"] not in submitted
+      or not providers.provider_selectable(data_dir, row["provider"])
+    )
   }
   hidden = {row["provider"] for row in kept.values()}
   merged = [row for row in update["providers"] if row["provider"] not in hidden]
