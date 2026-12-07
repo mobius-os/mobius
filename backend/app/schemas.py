@@ -1016,10 +1016,10 @@ class SendMessage(BaseModel):
 
 
 class PendingMessageUpdate(BaseModel):
-  # New text for one already-queued message. Only the content is client-
-  # supplied; the row's stable `cid`, ordering `ts`, attachments, and queue
-  # position are preserved server-side and never taken from the request.
+  # Additions name uploads in this chat; metadata and existing attachments
+  # are taken from the server. Identity and ordering belong to the queue.
   content: str
+  add_attachments: list[str] = Field(default_factory=list)
 
 
 class PushKeys(BaseModel):

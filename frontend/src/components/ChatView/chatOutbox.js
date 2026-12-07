@@ -215,7 +215,21 @@ async function setIntentAuthBlocked(record, authBlocked) {
   } catch { /* a later authenticated attempt can retry the unchanged intent */ }
 }
 
-export async function enqueueIntent({ chatId, cid, type, body, principalKey, locallyQueued = false }) {
+// A draft waiting for uploads does not yet have a valid wire body. Preserve
+// any uploaded references, but make an older still-open tab fail closed if
+// it tries to send this record before the new client can prepare it.
+const ATTACHMENTS_AWAITING_UPLOAD = 'awaiting-upload'
+
+function bodyWithAttachments(body, attachments, files) {
+  if (files?.length) return { ...body, attachments: [...attachments, ATTACHMENTS_AWAITING_UPLOAD] }
+  return attachments.length ? { ...body, attachments } : body
+}
+
+export function outboxUploadedAttachments(record) {
+  return (record.body.attachments || []).filter(file => file !== ATTACHMENTS_AWAITING_UPLOAD)
+}
+
+export async function enqueueIntent({ chatId, cid, type, body, files, principalKey, locallyQueued = false }) {
   if (!chatId || !cid || !body) return false
   if (!principalKey) return false
   const key = String(cid)
@@ -231,7 +245,8 @@ export async function enqueueIntent({ chatId, cid, type, body, principalKey, loc
         type: active ? existing.type : type || 'message',
         // Re-enqueue is idempotent. The named local edit operation is the only
         // path allowed to revise a not-yet-dispatched body's text.
-        body: active ? existing.body : body,
+        body: active ? existing.body : bodyWithAttachments(body, body.attachments || [], files),
+        files: active ? existing.files : files,
         principalKey,
         createdAt: owned ? Number(existing.createdAt || Date.now()) : Date.now(),
         authBlocked: false,
@@ -367,8 +382,8 @@ async function withIdleReplayLock(mutate) {
   }
 }
 
-export async function editLocalIntent(cid, { content, ...owner } = {}) {
-  if (typeof content !== 'string' || !content.trim()) return { status: 'invalid' }
+export async function editLocalIntent(cid, { content, attachments = [], files = [], ...owner } = {}) {
+  if (typeof content !== 'string') return { status: 'invalid' }
   return withIdleReplayLock(async () => {
     try {
       const result = await mutateOwnedIntent(cid, owner, record => {
@@ -382,9 +397,15 @@ export async function editLocalIntent(cid, { content, ...owner } = {}) {
           || body.continuation != null
           || stripAugmentation(body.content) !== body.content.trim()
         ) return { status: 'unsupported' }
+        const nextAttachments = [...outboxUploadedAttachments(record), ...attachments]
+        const nextFiles = [...(record.files || []), ...files]
+        if (!content.trim() && !nextAttachments.length && !nextFiles.length) return { status: 'invalid' }
         return {
           status: 'saved',
-          record: { ...record, locallyQueued: true, body: { ...body, content: content.trim() } },
+          record: {
+            ...record, locallyQueued: true, files: nextFiles.length ? nextFiles : undefined,
+            body: bodyWithAttachments({ ...body, content: content.trim() }, nextAttachments, nextFiles),
+          },
         }
       })
       if (result.status === 'saved') announceChange({ kind: 'enqueue', record: result.record })
@@ -394,6 +415,24 @@ export async function editLocalIntent(cid, { content, ...owner } = {}) {
       return { status: 'unavailable' }
     }
   })
+}
+
+// Save canonical upload names before the message POST. A lost POST response
+// replays exactly the same cid and body; it never uploads those files again.
+// The shared replay lock owns this step, just like the message POST.
+export async function resolveOutboxFiles(record, attachments) {
+  const resolved = await mutateOwnedIntent(record.cid, record, current => {
+    if (current.replayState === 'retired') return { status: 'retired' }
+    if (!current.files?.length) return { status: 'already-resolved', body: current.body }
+    const body = {
+      ...current.body,
+      attachments: [...outboxUploadedAttachments(current), ...attachments],
+    }
+    return { status: 'resolved', body, record: { ...current, files: undefined, body } }
+  })
+  if (!resolved.body) throw new Error('The local message is no longer available.')
+  if (resolved.record) announceChange({ kind: 'enqueue', record: resolved.record })
+  return resolved.body
 }
 
 function retirementId() {
@@ -647,6 +686,7 @@ export async function listIntents(principalKey) {
 }
 
 export const REPLAY_TIMEOUT_MS = 15_000
+const ATTACHMENT_REPLAY_TIMEOUT_MS = 120_000 + REPLAY_TIMEOUT_MS
 
 export function outboxRequestPath(chatId) {
   return `/chats/${encodeURIComponent(String(chatId))}/messages`
@@ -656,7 +696,10 @@ export async function deliverIntent(record, request) {
   if (typeof request !== 'function') throw new TypeError('outbox request is required')
   let response
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), REPLAY_TIMEOUT_MS)
+  // Uploads have a separate, longer budget; small JSON requests keep the
+  // original replay deadline.
+  const timeout = record.files?.length ? ATTACHMENT_REPLAY_TIMEOUT_MS : REPLAY_TIMEOUT_MS
+  const timer = setTimeout(() => controller.abort(), timeout)
   try {
     response = await request(record, { signal: controller.signal })
     let code

@@ -1190,20 +1190,22 @@ class RejectBrowserPending(_Command):
 
 @dataclass
 class UpdatePending(_Command):
-  """Replace one queued message's text without changing its identity.
+  """Edit one queued message without changing its identity.
 
-  The stable `cid`, ordering `ts`, attachments, and queue position stay
-  untouched. The latest editor decides the row's provenance, as if it had
-  queued the text itself. Returns `{"updated", "pending"}`; `updated` is
-  False when a racing promotion or cancellation already pulled the row from
-  the queue, so the caller can tell a real edit from a no-op instead of
-  assuming success. `refused` is True when a non-owner may not edit the row.
+  The stable `cid`, ordering `ts`, and queue position stay untouched;
+  attachments change only when the caller passes the full new list. The
+  latest editor decides the row's provenance, as if it had queued the text
+  itself. Returns `{"updated", "pending"}`; `updated` is False when a racing
+  promotion or cancellation already pulled the row from the queue, so the
+  caller can tell a real edit from a no-op instead of assuming success.
+  `refused` is True when a non-owner may not edit the row.
   """
 
   chat_id: str = ""
   run_token: str = ""
   cid: str = ""
   content: str = ""
+  attachments: list[dict] | None = None
   # Whether the editor is direct owner input; any other editor's text loses
   # the row's owner-input proof and becomes an agent's row.
   owner_input: bool = False
@@ -6406,11 +6408,11 @@ class ChatWriterActor:
     return {"pending": remaining, "pending_revision": revision}
 
   def _update_pending(self, db, cmd: UpdatePending) -> dict:
-    """Replace one still-queued message's text and preserve its identity.
+    """Edit one still-queued message and preserve its identity.
 
     Matches on `cid_of` like `_cancel_pending`. `updated` reports whether the
     row is still queued (True even for a no-op edit to identical text); the
-    commit and `updated_at` bump happen only when the content actually changed,
+    commit and `updated_at` bump happen only when the content or attachments changed,
     mirroring `_cancel_pending`. `updated` is False only when a racing promote
     or cancel already removed the row, so the caller can distinguish a real
     edit from a message that has already left the queue. A non-owner editor
@@ -6440,10 +6442,15 @@ class ChatWriterActor:
             "pending_revision": chat.pending_revision,
           }
         updated = True
-        if message.get("content") == cmd.content:
+        if message.get("content") == cmd.content and (
+          cmd.attachments is None or message.get("attachments") == cmd.attachments
+        ):
           next_pending.append(message)
         else:
           replacement = {**message, "content": cmd.content}
+          if cmd.attachments is not None:
+            replacement["attachments"] = cmd.attachments
+            claim_uploads(chat, cmd.attachments)
           # Same provenance AppendPending gives a row this editor queues.
           if cmd.owner_input:
             replacement.pop("_agent_input", None)
