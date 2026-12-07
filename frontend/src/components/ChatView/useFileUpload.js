@@ -50,6 +50,8 @@ function makeStore(initialFiles) {
 }
 
 function releaseIdleStore(store, shareKey) {
+  // This also runs during effect cleanup, after an owner may have retired its
+  // draft. `retainWhile` must only observe that draft, never resolve/create it.
   if (store.subscribers.size || store.files.some(file => file.status === 'uploading') || store.retainWhile?.()) return
   for (const file of store.files) {
     if (file.objectUrl) URL.revokeObjectURL(file.objectUrl)

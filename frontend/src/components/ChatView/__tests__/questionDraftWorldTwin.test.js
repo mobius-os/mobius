@@ -159,6 +159,33 @@ test('a hidden copy re-rendering never overwrites the draft', () => {
   assert.equal(answerField(view, 1).value, 'keep me')
 })
 
+test('final unmount releases the shared draft so a later mount reads newer durable edits', () => {
+  const key = 'qa-draft:chat-1:q-1'
+  const view = mount(worlds({ standardHidden: false }))
+  type(answerField(view, 0), 'old in-memory answer')
+  assert.equal(answerField(view, 1).value, 'old in-memory answer', 'the mounted twin still shares the live draft')
+
+  // A still-mounted copy keeps live memory. The final unmount is the boundary
+  // at which storage becomes source, including edits made by another tab.
+  const newer = { version: 1, answers: {}, otherTexts: { 'Which one?': 'newer durable answer' }, files: [] }
+  view.rerender(worlds({ standardHidden: true }))
+  assert.equal(answerField(view, 1).value, 'old in-memory answer', 'a hidden twin keeps live memory until both copies leave')
+  const staleChange = reactProps(answerField(view, 0)).onChange
+  const staleFileChange = reactProps(view.container.querySelector('input')).onChange
+  view.rerender(null)
+  globalThis.localStorage.setItem(key, JSON.stringify(newer))
+  // A queued event from a detached card must not reconstruct and pin memory.
+  act(() => {
+    staleChange({ target: { value: 'retired callback answer' } })
+    staleFileChange({ target: { files: [textFile('retired.txt')], value: '' } })
+  })
+  view.rerender(worlds({ standardHidden: false }))
+  assert.equal(reactProps(answerField(view, 0)).value, 'newer durable answer')
+  assert.equal(reactProps(answerField(view, 1)).value, 'newer durable answer')
+  assert.equal(JSON.parse(globalThis.localStorage.getItem(key)).otherTexts['Which one?'], 'newer durable answer',
+    'mount does not overwrite the cross-tab edit with retired memory')
+})
+
 test('an upload in flight when its copy is hidden stays with that copy', async t => {
   const posts = []
   t.mock.method(globalThis, 'fetch', (url, options = {}) => {

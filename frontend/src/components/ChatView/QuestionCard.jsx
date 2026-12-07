@@ -259,6 +259,11 @@ export default function QuestionCard({
       return { answers: saved.answers, otherTexts: saved.otherTexts }
     })
   }, [draftKey])
+  // Cleanup only observes whether a submit still owns this key. It must not
+  // recreate a retired draft from storage after the final card unmounts.
+  const pendingDraft = useCallback(() => draftKey == null
+    ? privateDraftRef.current?.pending
+    : answerDrafts.get(draftKey)?.pending, [draftKey])
   const subscribeDraft = useCallback((notify) => {
     const live = resolveDraft()
     live.listeners.add(notify)
@@ -280,12 +285,15 @@ export default function QuestionCard({
     live.otherTexts = typeof updater === 'function' ? updater(live.otherTexts) : updater
     for (const notify of live.listeners) notify()
   }, [resolveDraft])
+  const mountedRef = useRef(false)
   // Keep the shared record alive while either copy is mounted; drop it once the
   // last one unmounts, so the next mount restores from the durable draft.
   useEffect(() => {
+    mountedRef.current = true
     const live = resolveDraft()
     live.mounts += 1
     return () => {
+      mountedRef.current = false
       live.mounts -= 1
       if (live.mounts <= 0 && !live.pending && draftKey != null && answerDrafts.get(draftKey) === live) answerDrafts.delete(draftKey)
     }
@@ -305,6 +313,7 @@ export default function QuestionCard({
     setSubmitError('')
     setShowMissing(false)
   }
+  const isLiveCard = () => mountedRef.current && liveDraftKeyRef.current === draftKey
   const submitHintId = `qcard-submit-hint-${encodeURIComponent(draftKey)}`
   const pointerSelectionRef = useRef(null)
   const preparedSubmissionRef = useRef(null)
@@ -332,8 +341,8 @@ export default function QuestionCard({
     initialFiles: initialFilesRef.current,
     shareKey: draftKey,
     maxFiles: MAX_ANSWER_FILES,
-    isLocked: () => Boolean(resolveDraft().pending || resolveDraft().committed),
-    isPendingSubmit: () => Boolean(resolveDraft().pending),
+    isLocked: () => !isLiveCard() || Boolean(resolveDraft().pending || resolveDraft().committed),
+    isPendingSubmit: () => Boolean(pendingDraft()),
     onCapExceeded: () => setSubmitError(`Attach at most ${MAX_ANSWER_FILES} files to one card.`),
     onUploadSettled: settledFiles => {
       // The upload may finish after both worlds leave. Re-read the current
@@ -352,6 +361,7 @@ export default function QuestionCard({
   // The cap (matching the server's per-submission limit) is enforced by the
   // shared upload list against its live count, not this copy's rendered one.
   function addAnswerFiles(list, question) {
+    if (!isLiveCard()) return
     if (resolveDraft().pending || resolveDraft().committed) return
     return addFiles(list, question)
   }
@@ -447,6 +457,7 @@ export default function QuestionCard({
   }
 
   function selectOption(question, label) {
+    if (!isLiveCard()) return
     if (selectionLocked || disabled || resolveDraft().pending) return
     const q = questions.find(qq => qq.question === question)
     if (!q?.multiSelect) {
@@ -466,6 +477,7 @@ export default function QuestionCard({
   }
 
   function setOtherText(question, text) {
+    if (!isLiveCard()) return
     if (resolveDraft().pending || resolveDraft().committed) return
     setOtherTexts(prev => ({ ...prev, [question]: text }))
     setAnswers(prev => {
@@ -506,6 +518,10 @@ export default function QuestionCard({
   }, [selectionLocked, cancelPreparedSubmission, disabled, submitting])
 
   async function handleSubmit(questionCard = null, preparedSubmission = null) {
+    if (!isLiveCard()) {
+      if (preparedSubmission) onCancelAnswer?.(preparedSubmission)
+      return
+    }
     const live = resolveDraft()
     const currentFiles = getFiles()
     if (!canSubmit || currentFiles.some(file => file.status === 'uploading') || selectionLocked || disabled || live.pending || live.committed) {
