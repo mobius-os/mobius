@@ -71,6 +71,25 @@ def test_a_connection_named_twice_is_a_manifest_error_saying_so():
     )
 
 
+def test_a_stored_connection_no_longer_registered_keeps_the_app_admin():
+  contract = _contract("google/calendar")
+  contract["agent"]["access"]["connections"] = ["google/calendar", "google/tasks"]
+  role = agent_roles.role_from_contract(contract)
+  assert role.role == "admin" and not role.confined
+  assert role.connections == ("google/calendar", "google/tasks")
+  # The stale name grants nothing and is not shown; the live one still asks.
+  row = _rows(contract)["agent_connections"]
+  assert row["title"] == "Use your Google Calendar"
+  contract["agent"]["access"]["connections"] = ["google/tasks"]
+  assert "agent_connections" not in _rows(contract)
+
+
+def test_a_malformed_stored_connection_name_still_reads_as_narrowest():
+  contract = _contract("google/calendar")
+  contract["agent"]["access"]["connections"] = ["calendar"]
+  assert agent_roles.role_from_contract(contract).confined
+
+
 @pytest.mark.parametrize("scope", ["tools", "read", "edit"])
 def test_a_confined_scope_cannot_name_connections(scope):
   declared = {"scope": scope, "allow_tools": [], "reason": "Reads notes.",

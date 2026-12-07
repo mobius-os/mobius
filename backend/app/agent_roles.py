@@ -275,13 +275,22 @@ def _checked_tools(tools: Any, where: str) -> list[str]:
   return sorted(tools)
 
 
-def _checked_connections(connections: Any, scope: str) -> list[str]:
+# What a stored contract's connection names must look like: ``<manager>/<service>``.
+_CONNECTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*$")
+
+
+def _checked_connections(connections: Any, scope: str, *, registered: bool) -> list[str]:
+  """``registered`` checks each name against the live registry (a manifest
+  being validated). A stored contract only needs well-formed names: a service
+  that is no longer registered is simply skipped where names become URLs or
+  labels, rather than voiding the whole declaration."""
   from app import connection_managers
 
   known = connection_managers.service_names()
-  if (
-    not isinstance(connections, list)
-    or not all(isinstance(name, str) and name in known for name in connections)
+  if not isinstance(connections, list) or not all(
+    isinstance(name, str)
+    and (name in known if registered else bool(_CONNECTION_NAME_RE.match(name)))
+    for name in connections
   ):
     raise ValueError(
       "mobius.json `agent.connections` may list " + ", ".join(known) + "."
@@ -296,8 +305,11 @@ def _checked_connections(connections: Any, scope: str) -> list[str]:
   return sorted(connections)
 
 
-def normalize_declaration(value: Any) -> dict[str, Any]:
-  """Validate a manifest ``agent`` declaration and return its contract form."""
+def normalize_declaration(value: Any, *, registered: bool = True) -> dict[str, Any]:
+  """Validate a manifest ``agent`` declaration and return its contract form.
+
+  ``registered=False`` reads an already accepted contract: connection names
+  need only be well formed (``_checked_connections``)."""
   if not isinstance(value, dict) or set(value) - {
     "scope", "allow_tools", "reason", "connections",
   }:
@@ -323,7 +335,9 @@ def normalize_declaration(value: Any) -> dict[str, Any]:
     or len(reason.strip()) > REASON_MAX
   ):
     raise ValueError(f"mobius.json `agent.reason` must be 1-{REASON_MAX} characters.")
-  connections = _checked_connections(value.get("connections", []), scope)
+  connections = _checked_connections(
+    value.get("connections", []), scope, registered=registered
+  )
   declared = {"scope": scope, "allow_tools": tools, "reason": reason.strip()}
   if scope == "admin":
     del declared["allow_tools"]
@@ -347,7 +361,7 @@ def role_from_contract(contract: Any) -> AgentRole | None:
   if value is None:
     return _NARROWEST if agent.get("role") is not None else None
   try:
-    norm = normalize_declaration(value)
+    norm = normalize_declaration(value, registered=False)
   except ValueError:
     return _NARROWEST
   return AgentRole(

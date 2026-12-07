@@ -174,9 +174,9 @@ def _connections_row(agent: dict[str, Any]) -> dict[str, Any] | None:
   from app.connection_managers import services_named
 
   role = role_from_contract({"agent": agent})
-  if role is None or not role.connections:
+  names = [service.name for service in services_named(role.connections if role else ())]
+  if not names:
     return None
-  names = [service.name for service in services_named(role.connections)]
   listed = " and ".join(filter(None, (", ".join(names[:-1]), names[-1])))
   return _row(
     "agent_connections", f"Use your {listed}",
