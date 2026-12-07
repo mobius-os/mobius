@@ -229,9 +229,10 @@ class AgentRole:
     )
 
   def covers(self, other: AgentRole) -> bool:
-    """Whether this role reaches everything ``other`` does (Admin reaches all)."""
+    """Whether this role reaches everything ``other`` does. Admin reaches all
+    but the owner connections it does not name."""
     if not self.confined:
-      return True
+      return set(other.connections) <= set(self.connections)
     return (
       other.confined
       and _DATA_REACH.index(other.spec.data) <= _DATA_REACH.index(self.spec.data)

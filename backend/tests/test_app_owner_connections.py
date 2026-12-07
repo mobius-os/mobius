@@ -106,6 +106,19 @@ def test_adding_a_connection_asks_again_and_dropping_one_does_not():
   assert _asks_again(_contract("google/calendar", "google/gmail"), _contract("google/calendar")) == []
 
 
+def test_a_store_update_adding_a_connection_widens_and_dropping_one_does_not():
+  from app.app_capabilities import diff_contracts
+
+  assert diff_contracts(_contract(), _contract("google/calendar"))["widens"] is True
+  assert diff_contracts(
+    _contract("google/calendar"), _contract("google/calendar", "google/gmail"),
+  )["widens"] is True
+  assert diff_contracts(
+    _contract("google/calendar", "google/gmail"), _contract("google/calendar"),
+  )["widens"] is False
+  assert diff_contracts(_contract("google/calendar"), _contract())["widens"] is False
+
+
 # --- which connections a turn gets ------------------------------------------------
 
 
