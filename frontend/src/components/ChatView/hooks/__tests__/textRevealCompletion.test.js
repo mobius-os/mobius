@@ -6,7 +6,7 @@ import useStreamConnection from '../../useStreamConnection.js'
 
 const keys = ['window', 'document', 'sessionStorage', 'fetch', 'requestAnimationFrame', 'cancelAnimationFrame']
 const original = Object.fromEntries(keys.map(key => [key, globalThis[key]]))
-let hook, wire, frames, now, ended, attached
+let hook, wire, frames, now, ended, attached, shownRequests
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
 afterEach(async () => {
@@ -23,6 +23,7 @@ async function setup({ reducedMotion = false, replay = [] } = {}) {
   frames = new Map()
   now = performance.now()
   ended = []
+  shownRequests = []
   let id = 0
   globalThis.requestAnimationFrame = callback => { frames.set(++id, callback); return id }
   globalThis.cancelAnimationFrame = id => frames.delete(id)
@@ -40,6 +41,7 @@ async function setup({ reducedMotion = false, replay = [] } = {}) {
   globalThis.fetch = async () => new Response(body)
   hook = renderHook(chat => useStreamConnection(chat, {
     onStreamEnd: info => ended.push({ info, text: visible() }),
+    onOwnerRequests: requests => shownRequests.push({ requests, text: visible() }),
   }), 'reveal-fixture')
   attached = hook.result.current.connectToStream(true)
   for (const event of replay) send(event)
@@ -186,6 +188,39 @@ test('sparse low-throughput arrivals accumulate fractional credit instead of sta
     for (let j = 0; j < 12; j++) await frame()
     assert.equal(visible(), 'a'.repeat(i), 'every sparse character eventually appears')
   }
+  send({ type: 'done' })
+  await finish()
+})
+
+const asked = [{ id: 'r1', key: 'tone', kind: 'question', revision: 1, prompt: 'How formal?', options: [] }]
+
+test('the owner-requests block appears only after the reply above it has finished revealing', async () => {
+  await setup()
+  const text = 'Here is where things stand before you decide. '.repeat(20)
+  send({ type: 'text_final', content: text, text_item_id: 'one' })
+  send({ type: 'owner_requests_changed', requests: asked })
+  send({ type: 'done' })
+  await settle()
+  let sawPartialText = false
+  for (let i = 0; i < 600 && !ended.length; i++) {
+    await frame()
+    const shown = visible().length
+    if (!shownRequests.length && shown > 0 && shown < text.length) sawPartialText = true
+  }
+  assert.ok(sawPartialText, 'the reply still reveals at its own pace rather than in one jump')
+  assert.equal(shownRequests.length, 1)
+  assert.equal(shownRequests[0].text, text, 'the panel never shows beside unrevealed reply text')
+  assert.deepEqual(shownRequests[0].requests, asked)
+  await attached
+})
+
+test('requests replayed in a catch-up burst are shown at once with their reply', async () => {
+  const text = 'Already delivered before reconnect. '.repeat(20)
+  await setup({ replay: [
+    { type: 'text', content: text, text_item_id: 'one' },
+    { type: 'owner_requests_changed', requests: asked },
+  ] })
+  assert.deepEqual(shownRequests.map(entry => entry.requests), [asked])
   send({ type: 'done' })
   await finish()
 })

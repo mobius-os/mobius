@@ -133,6 +133,9 @@ def test_production_startup_plan_has_explicit_unique_order():
   assert cutover.database_failure_reason == "legacy_helper_cutover_incomplete"
   assert names.index("freeze legacy app runtimes") < names.index("reconcile app cron supervision")
   assert names.index("initialize push") < names.index("notify reconciled chats")
+  assert names.index("notify reconciled chats") < names.index(
+    "report unshown owner requests"
+  ) < names.index("wake completed delegation parents")
   assert names.index("install bootstrap apps") < names.index(
     "reconcile app cron supervision"
   )

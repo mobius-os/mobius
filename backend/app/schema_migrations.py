@@ -7496,6 +7496,31 @@ def _add_live_copy_columns(eng) -> None:
       conn.execute(text("CREATE INDEX IF NOT EXISTS ix_project_changes_txn_id ON project_changes (txn_id)"))
 
 
+def _add_owner_block_projection(eng) -> None:
+  """Existing chats and secure receipts gain durable owner projection state.
+
+  The owner_input_requests table is new in this proposal, so create_all
+  supplies its shown-spec columns; the pre-existing chats and secure-receipt
+  tables need additive upgrades. Safe to retry after an interrupted migration.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if "chats" not in tables:
+    return
+  have = {column["name"] for column in inspector.get_columns("chats")}
+  receipt_columns = ({column["name"] for column in inspector.get_columns("saved_secure_inputs")}
+                     if "saved_secure_inputs" in tables else set())
+  with eng.begin() as conn:
+    if "saved_secure_inputs" in tables and "settlement_json" not in receipt_columns:
+      conn.execute(text("ALTER TABLE saved_secure_inputs ADD COLUMN settlement_json JSON"))
+    if "owner_block_run_id" not in have:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN owner_block_run_id VARCHAR(64)"))
+    if "owner_requests_version" not in have:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN owner_requests_version INTEGER NOT NULL DEFAULT 0"))
+
+
 def _add_autopilot_owner_choices(eng) -> None:
   """Room for the owner's answers to a hand-back; every existing grant has none."""
   from sqlalchemy import inspect as sa_inspect, text
@@ -7509,6 +7534,65 @@ def _add_autopilot_owner_choices(eng) -> None:
       conn.execute(text(
         "ALTER TABLE contribution_autopilot ADD COLUMN owner_choices_json JSON"
       ))
+
+
+def _let_project_members_embed_chats(eng) -> None:
+  """Chat embed grants may name a project member instead of an app: the
+  app columns become optional and the member columns appear. Its rows are
+  short-lived embed sessions, so the table is rebuilt empty rather than
+  copied; an open embedded chat simply authorizes again."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chat_embed_grants" not in set(inspector.get_table_names()):
+    return
+  if "project_member_id" in {c["name"] for c in inspector.get_columns("chat_embed_grants")}:
+    return
+  key = "SERIAL PRIMARY KEY" if eng.dialect.name == "postgresql" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+  with eng.begin() as conn:
+    conn.execute(text("DROP TABLE chat_embed_grants"))
+    conn.execute(text(
+      "CREATE TABLE chat_embed_grants ("
+      f"id {key}, "
+      "token_hash VARCHAR(64) NOT NULL, "
+      "app_id INTEGER REFERENCES apps (id), "
+      "app_nonce VARCHAR(64), "
+      "project_member_id VARCHAR(64) REFERENCES project_members (id) ON DELETE CASCADE, "
+      "chat_id VARCHAR(64) NOT NULL REFERENCES chats (id), "
+      "instance_id VARCHAR(160) NOT NULL, "
+      "owner_epoch INTEGER NOT NULL, "
+      "browser_grant_id VARCHAR(64), "
+      "browser_session_id VARCHAR(64), "
+      "role VARCHAR(32) NOT NULL, "
+      "operations_json JSON NOT NULL, "
+      "created_at TIMESTAMP NOT NULL, "
+      "expires_at TIMESTAMP NOT NULL, "
+      "consumed_at TIMESTAMP, "
+      "session_id VARCHAR(64), "
+      "session_expires_at TIMESTAMP, "
+      "revoked_at TIMESTAMP)"
+    ))
+    for column, unique in (
+      ("token_hash", True), ("session_id", True), ("app_id", False),
+      ("project_member_id", False), ("chat_id", False), ("instance_id", False),
+      ("expires_at", False), ("session_expires_at", False), ("revoked_at", False),
+    ):
+      conn.execute(text(
+        f"CREATE {'UNIQUE ' if unique else ''}INDEX ix_chat_embed_grants_{column} "
+        f"ON chat_embed_grants ({column})"
+      ))
+
+
+def _add_chat_agent_access(eng) -> None:
+  """Let an app start one chat with narrower access; existing chats keep their app's."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "chats" not in inspector.get_table_names():
+    return
+  if "agent_access" not in {c["name"] for c in inspector.get_columns("chats")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE chats ADD COLUMN agent_access JSON NULL"))
 
 
 def _seed_historical_session_links(eng) -> None:
@@ -7706,8 +7790,11 @@ _SCHEMA_MIGRATIONS = (
   ("0112_project_change_base_revision", _add_project_change_base_revision),
   ("0113_live_copy_columns", _add_live_copy_columns),
   ("0114_autopilot_owner_choices", _add_autopilot_owner_choices),
-  ("0115_seed_historical_session_links", _seed_historical_session_links),
-  ("0116_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
+  ("0115_owner_block_projection", _add_owner_block_projection),
+  ("0116_chat_embed_member_grants", _let_project_members_embed_chats),
+  ("0117_chat_agent_access", _add_chat_agent_access),
+  ("0118_seed_historical_session_links", _seed_historical_session_links),
+  ("0119_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
 )
 
 

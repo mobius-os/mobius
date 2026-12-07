@@ -170,6 +170,15 @@ export async function assembleProjectHtmlPreview(source, entryPath, loadText, lo
     } catch { /* the CSP-blocked original makes a missing dependency visible */ }
   }
 
+  // Inlining drops `src`, and with it the attributes that only apply to an
+  // external script. Keep `type`, so an inline module still runs as a module
+  // after parsing, and `nomodule`, so only one of a module/nomodule pair runs.
+  // An inline classic script ignores `defer`, so a deferred one becomes an
+  // inline module in its place: it runs after parsing, in document order with
+  // the real modules, and appends the classic script, which still runs as a
+  // classic script (its top-level declarations stay globals). A JavaScript
+  // MIME type (or no type) marks a classic script.
+  const classicType = /^(?:text|application)\/(?:x-)?(?:javascript|ecmascript)$/i
   const scripts = [...document.matchAll(script)]
   for (const match of scripts) {
     const path = localProjectPath(match[2], entryPath)
@@ -177,10 +186,14 @@ export async function assembleProjectHtmlPreview(source, entryPath, loadText, lo
     try {
       let content = await loadText(path)
       if (loadDataUri) content = await inlineCssAssets(content, entryPath)
-      document = document.replace(
-        match[0],
-        () => `<script data-project-file="${path}">${escapeInlineScript(content)}</script>`,
-      )
+      const type = /(?:^|\s)type=["']?([^"'\s>]+)/i.exec(match[1])?.[1]
+      const nomodule = /(?:^|\s)nomodule(?=[\s=]|$)/i.test(match[1])
+      const defer = !nomodule && (!type || classicType.test(type))
+        && /(?:^|\s)defer(?=[\s=]|$)/i.test(match[1])
+      const inline = defer
+        ? `<script type="module" data-project-file="${path}">{const s=document.createElement('script');s.textContent=${escapeInlineScript(JSON.stringify(content))};document.body.append(s)}</script>`
+        : `<script${type ? ` type="${type}"` : ''}${nomodule ? ' nomodule' : ''} data-project-file="${path}">${escapeInlineScript(content)}</script>`
+      document = document.replace(match[0], () => inline)
     } catch { /* the CSP-blocked original makes a missing dependency visible */ }
   }
 

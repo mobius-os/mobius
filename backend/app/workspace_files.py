@@ -376,7 +376,13 @@ def write_file(
   path = target.relative_to(root).as_posix()
   if not force:
     require_revision(target, path, expected_revision)
-  storage_io.atomic_write(target, content)
+  # A save replaces the file, so carry its permission bits (an executable
+  # script, a private 0600 file) onto the new inode; new files stay 0644.
+  try:
+    mode = stat.S_IMODE(target.stat().st_mode)
+  except OSError:
+    mode = 0o644
+  storage_io.atomic_write(target, content, mode=mode)
   return {
     "ok": True,
     "path": path,
