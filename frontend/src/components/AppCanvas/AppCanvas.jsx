@@ -2201,6 +2201,12 @@ const AppCanvas = forwardRef(function AppCanvas({
   if (swap.incomingVersion != null) frameVersions.push(swap.incomingVersion)
   frameVersions.sort(compareVersions)
   const intentHandoffPending = pendingIntent != null
+  // Something of the shell's own is over the app: the drawer, one of its
+  // dialogs, or a loading or intent cover. A shell question asked over the app
+  // (a key request, a call prompt) stays out of sight meanwhile and waits again
+  // once revealed.
+  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
+    || covered || !swap.liveLoaded || intentHandoffPending)
 
   // The iframe key OMITS `token` (a token refresh must not remount and drop
   // in-app state) — only appId+version identify a frame. During a swap the
@@ -2256,9 +2262,7 @@ const AppCanvas = forwardRef(function AppCanvas({
           It comes before every shell dialog below, which share its layer, so
           app-steered video can never paint over them. */}
       <div className="canvas-call-layer" ref={callLayerRef} aria-hidden="true" />
-      <CallIndicator call={callIndicator} appName={appName}
-        covered={Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
-          || covered || !swap.liveLoaded || intentHandoffPending)} />
+      <CallIndicator call={callIndicator} appName={appName} covered={shellCovers} />
       {pendingFileExport && visible && (
         <AppFileExportDialog appName={appName} themeColor={themeColor} request={pendingFileExport}
           onCancel={cancelFileExport}
@@ -2277,8 +2281,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       )}
       {keyRequests && visible && (
         <Suspense fallback={null}>
-          <AppKeyRequestCard appId={appId} covered={Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
-            || covered || !swap.liveLoaded || intentHandoffPending)} />
+          <AppKeyRequestCard appId={appId} covered={shellCovers} />
         </Suspense>
       )}
       {/* One-shot "updated" shimmer on a successful swap. Keyed on the SWAP

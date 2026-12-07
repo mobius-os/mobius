@@ -164,8 +164,9 @@ function fakeDocument() {
 
 // A description names its connection and lists one `m=` line per transceiver,
 // plus the state channel's, like a browser's SDP.
-function fakeSdp(pc, media) {
-  return ['v=0', `a=fake-pc:${pc}`, ...media.map((kind) => `m=${kind} 9 UDP/TLS/RTP/SAVPF 96`), 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel'].join('\r\n')
+// `ufrag` changes only on an ICE restart, as in a browser.
+function fakeSdp(pc, media, ufrag = `${pc}u0`) {
+  return ['v=0', `a=fake-pc:${pc}`, `a=ice-ufrag:${ufrag}`, ...media.map((kind) => `m=${kind} 9 UDP/TLS/RTP/SAVPF 96`), 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel'].join('\r\n')
 }
 
 function readFakeSdp(sdp) {
@@ -257,7 +258,7 @@ function fakeRtc() {
       const type = this.signalingState === 'have-remote-offer' ? 'answer' : 'offer'
       if (type === 'offer') this.offers += 1
       const media = this.transceivers.map((t) => t.receiver.track.kind)
-      this.localDescription = { type, sdp: fakeSdp(this.id, media) }
+      this.localDescription = { type, sdp: fakeSdp(this.id, media, `${this.id}u${this.restarts}`) }
       this.signalingState = type === 'offer' ? 'have-local-offer' : 'stable'
       const candidate = { candidate: `candidate:${this.id}`, sdpMid: '0', sdpMLineIndex: 0 }
       setImmediate(() => this.onicecandidate?.({ candidate: { ...candidate, toJSON: () => candidate } }))
@@ -398,11 +399,11 @@ function recorder() {
 }
 
 // Opens a call and, unless `start` is false, has the owner press Start.
-function openCall(env, input = {}, limits = { max_peers: 8 }, { start = true } = {}) {
+function openCall(env, input = {}, limits = { max_peers: 8 }, { start = true, declaration = {} } = {}) {
   const session = recorder()
   // One provider per app canvas, as in AppCanvas: a Not now outlives a call.
   env.provider ??= createCallProvider(env.deps)
-  const handle = env.provider.open({ input, declaration: { version: 1, limits }, channel: session.channel })
+  const handle = env.provider.open({ input, declaration: { version: 1, limits, ...declaration }, channel: session.channel })
   session.control = (action, value) => handle.control(action, value)
   if (start) env.answer(true)
   return session
@@ -421,9 +422,13 @@ function assertAppSawOnlyJson(session) {
   for (const [kind, value] of session.log) if (kind !== 'failure') assertPlainJson(value, kind)
 }
 
-function relay(from, fromName, to, toName) {
+// Delivers one side's signals to the other after `delay` ticks, in order.
+function relay(from, fromName, to, toName, delay = 1) {
   from.on('signal', ({ peer, data }) => {
-    if (peer === toName) setImmediate(() => to.control('signal', { peer: fromName, data: JSON.parse(JSON.stringify(data)) }))
+    if (peer !== toName) return
+    const copy = JSON.parse(JSON.stringify(data))
+    const deliver = (left) => (left ? setImmediate(() => deliver(left - 1)) : to.control('signal', { peer: fromName, data: copy }))
+    deliver(delay)
   })
 }
 
@@ -455,13 +460,40 @@ test('media.call checks its input before touching any device', () => {
   for (const input of [
     { camera: true }, { audio: 'yes' }, { iceServers: 'stun:x' }, { iceServers: [null] },
     { iceServers: Array.from({ length: 5 }, () => ({ urls: 'stun:x' })) },
-    { iceServers: [{ urls: 'https://x' }] }, { iceServers: [{ urls: 'turn:x' }] },
+    { iceServers: [{ urls: 'https://x.example.com' }] }, { iceServers: [{ urls: 'turn:x.example.com' }] },
   ]) {
-    assert.throws(() => provider.open({ input, declaration: { version: 1 }, channel }),
+    assert.throws(() => provider.open({ input, declaration: { version: 1, origins: ['turn:x.example.com'] }, channel }),
       (error) => error.code === 'invalid_request', JSON.stringify(input))
   }
   assert.deepEqual(env.devices.requests, [])
   assert.equal(env.contexts.length, 0)
+})
+
+test('a call may use only the STUN and TURN servers its manifest names for review', async () => {
+  const env = environment()
+  const declaration = { version: 1, origins: ['stun:stun.example.com:3478', 'turns:turn.example.com:443?transport=tcp'] }
+  const channel = { ready() {}, event() {}, result() {}, error() {} }
+  const open = (iceServers, origins = declaration.origins) => createCallProvider(env.deps)
+    .open({ input: { audio: false, iceServers }, declaration: { ...declaration, origins }, channel })
+  for (const urls of ['stun:stun.other.com', 'stun:stun.example.com', 'turn:turn.example.com:443?transport=tcp']) {
+    assert.throws(() => open([{ urls, username: 'u', credential: 'c' }]), (error) => error.code === 'undeclared', urls)
+  }
+  assert.throws(() => open([{ urls: 'stun:stun.example.com:3478' }], null), (error) => error.code === 'undeclared',
+    'a manifest that names no servers allows none')
+  assert.equal(env.contexts.length, 0)
+
+  // The reviewed servers, in any case, reach the connection in reviewed form;
+  // TURN credentials stay runtime values.
+  const session = openCall(env, {
+    audio: false,
+    iceServers: [{ urls: ['STUN:Stun.Example.com:3478'] }, { urls: 'turns:turn.example.com:443?transport=tcp', username: 'u', credential: 'c' }],
+  }, undefined, { declaration })
+  await session.ready
+  session.control('connect', { peer: 'p1', polite: false })
+  assert.deepEqual(env.rtc.instances[0].config.iceServers, [
+    { urls: ['stun:stun.example.com:3478'] },
+    { urls: ['turns:turn.example.com:443?transport=tcp'], username: 'u', credential: 'c' },
+  ])
 })
 
 test('a listener joins without devices, and a missing half of the devices is reported', async () => {
@@ -526,6 +558,36 @@ test('an offer that arrived before the polite side connected is sent again, so t
   assert.deepEqual(lastPeer(alice), { peer: 'bob', state: 'connected', audio: true, video: true, screen: false })
   assert.deepEqual(lastPeer(bob), { peer: 'alice', state: 'connected', audio: true, video: true, screen: false })
   assert.equal(rtc.instances[0].offers, 1, 'the same offer was resent, not renegotiated')
+})
+
+test('a resent offer that crosses the answer is ignored, with no second answer and no error', async () => {
+  const rtc = fakeRtc()
+  const alice = openCall(environment({ rtc }))
+  const bob = openCall(environment({ rtc }))
+  await alice.ready
+  await bob.ready
+  // A slow relay: Bob's `waiting` reaches Alice after she has offered, so she
+  // sends the offer again, and it reaches Bob after he has answered.
+  relay(alice, 'alice', bob, 'bob', 4)
+  relay(bob, 'bob', alice, 'alice', 4)
+  alice.control('connect', { peer: 'bob', polite: false })
+  bob.control('connect', { peer: 'alice', polite: true })
+  await settle(120)
+  const descriptions = (session, type) => session.events('signal').filter(({ data }) => data.description?.type === type)
+  assert.equal(descriptions(alice, 'offer').length, 2, 'the offer was resent')
+  assert.equal(descriptions(bob, 'answer').length, 1, 'the repeat drew no second answer')
+  assert.deepEqual(alice.events('error'), [])
+  assert.deepEqual(bob.events('error'), [])
+  assert.equal(lastPeer(alice).state, 'connected')
+  assert.equal(lastPeer(bob).state, 'connected')
+
+  // An ICE restart is a new offer, never mistaken for a repeat.
+  const [alicePc] = rtc.instances
+  alicePc.iceConnectionState = 'failed'
+  alicePc.oniceconnectionstatechange?.({})
+  await settle(120)
+  assert.equal(descriptions(bob, 'answer').length, 2, 'the restart was answered')
+  assert.deepEqual(alice.events('error'), [])
 })
 
 test('two polite sides are reported instead of both waiting forever', async () => {
@@ -921,16 +983,35 @@ test('after Not now the app must wait before asking again, longer each time', as
   const call = openCall(env, { audio: true })
   await call.ready
 
-  // Start forgave it; a refused device starts a new back-off for devices too.
-  call.control('local', { video: true })
-  env.answer(false)
-  call.control('local', { video: true })
-  assert.equal(env.ask, null)
-  assert.deepEqual(call.events('error').map((e) => e.code), ['denied', 'retry_later'])
+  // An app that keeps opening and ending calls to raise the Start prompt again
+  // is backed off as if the owner had said Not now.
+  call.control('finish')
+  await call.result
+  const withdrawn = openCall(env, { audio: true }, undefined, { start: false })
+  withdrawn.control('finish')
+  assert.throws(() => openCall(env, { audio: true }, undefined, { start: false }), (error) => error.code === 'retry_later')
   env.advance(10_000)
-  call.control('local', { video: true })
+  const again = openCall(env, { audio: true })
+  await again.ready
+
+  // Start forgave it; a refused device starts a new back-off for devices too.
+  const requests = env.devices.requests.length
+  again.control('local', { video: true })
+  env.answer(false)
+  again.control('local', { video: true })
+  assert.equal(env.ask, null)
+  assert.deepEqual(again.events('error').map((e) => e.code), ['denied', 'retry_later'])
+  env.advance(10_000)
+  again.control('local', { video: true })
   assert.equal(env.ask.video, true)
-  assert.deepEqual(env.devices.requests.length, 1)
+  assert.equal(env.devices.requests.length, requests)
+
+  // Allow sends nothing to the app until the camera actually arrives.
+  const locals = again.events('local').length
+  env.answer(true)
+  assert.equal(again.events('local').length, locals)
+  await settle(10)
+  assert.deepEqual(again.events('local').slice(locals), [{ audio: true, video: true, screen: false }])
 })
 
 test('a call holds Safari\'s recording audio session only while it has a microphone', async () => {

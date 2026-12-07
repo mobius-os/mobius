@@ -414,10 +414,12 @@ def test_camera_capture_limits_are_validated_and_bound_into_the_digest():
       }))
 
 
-def _media_call(**limits):
+def _media_call(origins=None, **limits):
   declaration = {"version": 1, "reason": "Talk with nearby players."}
   if limits:
     declaration["limits"] = limits
+  if origins is not None:
+    declaration["origins"] = origins
   return {"media.call": declaration}
 
 
@@ -428,6 +430,7 @@ def test_media_call_is_a_reviewed_active_frame_session_bounded_by_peers():
   assert (call["kind"], call["risk"], call["lifecycle"]) == ("session", "device", "active_frame")
   assert call["limits"] == {"max_peers": 12, "max_call_minutes": 60}
   assert call["reason"] == "Talk with nearby players."
+  assert call["origins"] == [], "no call servers unless the manifest names them"
   defaulted = normalize_runtime_capabilities(_manifest(capabilities={
     "media.call": {"version": 1},
   }))
@@ -443,15 +446,58 @@ def test_media_call_review_copy_names_screen_sharing_consent_and_network_exposur
   # and the shell-owned Start/Allow and End controls.
   for phrase in (
     "share a screen", "app's own service", "receives what you send",
-    "network address", "Start or Allow in M\u00f6bius", "mute and unmute",
-    "End button",
+    "network address", "call servers listed here", "Start or Allow in M\u00f6bius",
+    "mute and unmute", "End button",
   ):
     assert phrase in description
 
 
+def test_media_call_servers_are_exact_reviewed_origins_named_in_the_review():
+  runtime = normalize_runtime_capabilities(_manifest(capabilities=_media_call(origins=[
+    "STUN:Stun.Example.com:3478", "turns:turn.example.com:443?transport=tcp",
+  ])))
+  assert runtime["media.call"]["origins"] == [
+    "stun:stun.example.com:3478", "turns:turn.example.com:443?transport=tcp",
+  ]
+  # The review names every server, and the servers are the consent's scope.
+  contract, _digest = contract_and_digest(_manifest(capabilities=_media_call(origins=[
+    "stun:stun.example.com:3478",
+  ])))
+  from app import app_consent
+  text = app_consent._runtime_text("media.call", contract["runtime"]["media.call"])
+  assert "stun:stun.example.com:3478" in text
+  assert "can see your network address, as can any call servers listed here" in text
+
+
+@pytest.mark.parametrize("origins", [
+  "stun:stun.example.com", ["https://stun.example.com"], ["stun:10.0.0.1"],
+  ["stun:localhost"], ["stun:stun.example.com:0"], ["stun:stun.example.com:70000"],
+  ["stun:stun.example.com?transport=udp"], ["turn:turn.example.com?transport=tls"],
+  ["turn:user:pass@turn.example.com"], ["stun:*.example.com"],
+  ["stun:a.example.com", "STUN:a.example.com"],
+  [f"stun:s{i}.example.com" for i in range(5)],
+])
+def test_media_call_refuses_anything_but_a_few_exact_public_call_servers(origins):
+  with pytest.raises(ValueError, match="origin"):
+    normalize_runtime_capabilities(_manifest(capabilities=_media_call(origins=origins)))
+
+
+def test_a_new_call_server_asks_again_and_dropping_one_does_not():
+  def contract(*origins):
+    return contract_and_digest(_manifest(capabilities=_media_call(origins=list(origins))))
+  none, none_digest = contract()
+  one, one_digest = contract("stun:a.example.com")
+  two, _digest = contract("stun:a.example.com", "turn:b.example.com:3478")
+  assert none_digest != one_digest
+  assert diff_contracts(none, one)["widens"] is True
+  assert diff_contracts(one, two)["widens"] is True
+  assert diff_contracts(two, one)["widens"] is False
+  assert diff_contracts(one, none)["widens"] is False
+
+
 @pytest.mark.parametrize(("limits", "message"), [
-  ({"max_peers": 0}, "must be between 1 and 32"),
-  ({"max_peers": 33}, "must be between 1 and 32"),
+  ({"max_peers": 0}, "must be between 1 and 16"),
+  ({"max_peers": 17}, "must be between 1 and 16"),
   ({"max_peers": "12"}, "must be a number"),
   ({"max_call_minutes": 0}, "must be between 1 and 240"),
   ({"max_call_minutes": 241}, "must be between 1 and 240"),

@@ -927,7 +927,8 @@ Add primitives only after a real app needs them. Likely families are:
 
 - `media.microphone.capture`, `media.camera.capture`, `media.call`
 - `device.storage`, `device.asset-cache`
-- `network.direct` (exact outside origins for images and requests)
+- `network.direct` (exact outside origins for images and requests; `media.call`
+  names its STUN/TURN servers the same way)
 - `files.open`, `files.save`
 - `clipboard.read`, `clipboard.write`
 - `location.tracking` (phone app), `location.current`, `location.watch`
@@ -1146,13 +1147,26 @@ That keeps devices and playback under the shell's control, but it is not
 confidentiality from the app: the app chooses the peers and can be one itself
 (its service can answer the call), so treat everything the owner sends as
 shared with the app and whoever it connects, and the owner's network address
-as known to them too. The review copy says so. `max_peers` (default 8, reviewed range 1–32) bounds the
-full mesh: each participant sends its media once per connected peer.
-`max_call_minutes` (default 60, reviewed range 1–240) ends a call nobody
-finished. Raising either asks the owner again.
+as known to them too. The review copy says so. `max_peers` (default 8,
+reviewed range 1–16) bounds the full mesh: each participant sends its media
+once per connected peer. `max_call_minutes` (default 60, reviewed range
+1–240) ends a call nobody finished. Raising either asks the owner again.
+
+The STUN and TURN servers a call may use are reviewed too, as `origins`, the
+way `network.direct` names its sites: the owner's device contacts them and
+they see its network address, so the review lists them and adding one asks
+again. Each is an exact `stun:`, `stuns:`, `turn:` or `turns:` server on a
+public host name, with an optional port and, for TURN, `?transport=udp` or
+`tcp`; at most 4. With none, a call finds only direct routes. At runtime
+`iceServers` may name only these (compared in lower case); TURN usernames and
+credentials stay runtime values of at most 256 characters.
 
 ```json
-{ "capabilities": { "media.call": { "version": 1, "reason": "Talk with players near you.", "limits": { "max_peers": 12 } } } }
+{ "capabilities": { "media.call": {
+  "version": 1, "reason": "Talk with players near you.",
+  "limits": { "max_peers": 12 },
+  "origins": ["stun:stun.l.google.com:19302"]
+} } }
 ```
 
 ```js
@@ -1191,7 +1205,9 @@ answer within a minute, or the app being hidden refuses it: `open` fails with
 error event while the call carries on. After the owner's Not now the app
 cannot ask again for 10 seconds, doubling with each further one up to five minutes
 and forgiven by the next Start or Allow; meanwhile `open` fails, and a device
-request raises an error event, with `retry_later`. Turning anything off never
+request raises an error event, with `retry_later`. Ending a call (`finish`, or
+cancelling it) while its Start question is still open counts as a Not now, so
+an app cannot keep re-raising the prompt. Turning anything off never
 asks. While the call is live the same strip names what is held (mic on or
 muted, camera on or paused, screen shared, or listening) with an **End**
 button, and counts down the last minute before `max_call_minutes`; leave it
@@ -1201,8 +1217,9 @@ owner presses End, or at `max_call_minutes`.
 `audio` defaults to true and `video` to false; both false joins to listen,
 with no device prompt. A missing or refused camera continues audio-only
 (`videoError`), a missing microphone camera-only (`audioError`); with nothing
-usable `ready` rejects with `denied` or `unavailable`. Up to 4 ICE servers with
-`stun:`/`turn:`/`turns:` URLs (TURN needs a username and credential).
+usable `ready` rejects with `denied` or `unavailable`. Up to 4 `iceServers`,
+each of the reviewed `origins` (TURN needs a username and credential); any
+other server fails `open` with `undeclared`.
 
 | Event | Value |
 |---|---|

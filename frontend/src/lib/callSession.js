@@ -28,9 +28,11 @@ export const MEDIA_CALL = 'media.call'
 const SELF = 'self'
 
 const PEER_ID = /^[A-Za-z0-9_.:~@-]{1,80}$/
-const ICE_URL = /^(?:stun|turns?):\S+$/
+// `scheme:host[:port][?transport=udp|tcp]`, compared in lower case against the
+// reviewed `origins` (backend `_normalize_ice_servers` makes the same form).
+const ICE_URL = /^(stuns?|turns?):([a-z0-9.-]+)(?::(\d{1,5}))?(\?transport=(?:udp|tcp))?$/
 const DEFAULT_MAX_PEERS = 8
-const HARD_MAX_PEERS = 32
+const HARD_MAX_PEERS = 16
 const DEFAULT_MAX_MINUTES = 60
 const HARD_MAX_MINUTES = 240
 const MAX_ICE_SERVERS = 4
@@ -97,13 +99,27 @@ function requirePeer(value) {
   return id
 }
 
-function readIceServer(entry, index) {
+function canonicalIceUrl(url) {
+  const match = isText(url, 512) && ICE_URL.exec(url.trim().toLowerCase())
+  if (!match) return null
+  const [, scheme, host, port, transport = ''] = match
+  return `${scheme}:${host}${port ? `:${Number(port)}` : ''}${transport}`
+}
+
+// The owner's device contacts every STUN/TURN server a call uses, so only the
+// servers the manifest names in its reviewed `origins` may be used.
+function readIceServer(entry, index, reviewed) {
   fields(entry, ['urls', 'username', 'credential'], `iceServers[${index}]`)
-  const urls = typeof entry.urls === 'string' ? [entry.urls] : entry.urls
-  if (!Array.isArray(urls) || !urls.length || urls.length > 4 || !urls.every((u) => isText(u, 512) && ICE_URL.test(u))) {
-    throw invalid(`iceServers[${index}].urls must be 1-4 stun:, turn:, or turns: URLs of at most 512 characters.`)
+  const given = typeof entry.urls === 'string' ? [entry.urls] : entry.urls
+  const urls = Array.isArray(given) ? given.map(canonicalIceUrl) : []
+  if (!urls.length || urls.length > 4 || urls.includes(null)) {
+    throw invalid(`iceServers[${index}].urls must be 1-4 stun:, stuns:, turn:, or turns: server URLs.`)
   }
-  const server = { urls: [...urls] }
+  const unreviewed = urls.find((url) => !reviewed.includes(url))
+  if (unreviewed) {
+    throw callError('undeclared', `iceServers[${index}] uses ${unreviewed}, which the app's \`media.call\` origins do not name.`)
+  }
+  const server = { urls }
   for (const key of ['username', 'credential']) {
     if (entry[key] === undefined) continue
     if (!isText(entry[key], MAX_FIELD)) throw invalid(`iceServers[${index}].${key} must be a string of at most ${MAX_FIELD} characters.`)
@@ -129,7 +145,7 @@ function readRequest(input, declaration) {
   return {
     audio,
     video,
-    iceServers: iceServers.map(readIceServer),
+    iceServers: iceServers.map((entry, index) => readIceServer(entry, index, Array.isArray(declaration?.origins) ? declaration.origins : [])),
     maxPeers: reviewed('max_peers', DEFAULT_MAX_PEERS, HARD_MAX_PEERS),
     maxDurationMs: reviewed('max_call_minutes', DEFAULT_MAX_MINUTES, HARD_MAX_MINUTES) * 60_000,
   }
@@ -279,17 +295,343 @@ function candidateSignal(candidate) {
   return { candidate: value }
 }
 
+// --- The owner's consent -------------------------------------------------------------------
+//
+// The app's reviewed grant only lets it ask. Starting a call, and the first use
+// in it of the microphone, camera or a screen, each wait for the owner to press
+// Start or Allow on the shell's own indicator, which the app can neither press
+// nor paint over; the indicator keeps that button asleep until the question has
+// been seen (AppCanvas's CallIndicator). An allowed device may then be muted
+// and unmuted freely, and turning anything off never asks.
+
+const kindsOf = (question) => ({ audio: Boolean(question.audio), video: Boolean(question.video), screen: Boolean(question.screen) })
+
+function createOwnerConsent(env, onChange) {
+  const { refusals, now } = env
+  // What the owner has allowed in this call.
+  const allowed = { audio: false, video: false, screen: false }
+  let open = null // the question the indicator is putting to the owner
+
+  function backOff() {
+    const wait = refusals.wait(now())
+    if (wait > 0) throw retryLater(wait)
+  }
+
+  function ask(question) {
+    const asked = { ...question }
+    open = asked
+    asked.timer = env.startTimeout(() => settle(asked, false, 'timeout'), ASK_TIMEOUT_MS)
+    onChange()
+  }
+
+  function clear() {
+    if (open) env.stopTimeout(open.timer)
+    open = null
+  }
+
+  function settle(asked, yes, why = 'declined') {
+    if (open !== asked) return
+    clear()
+    const kinds = kindsOf(asked)
+    if (yes) {
+      refusals.forgive()
+      for (const kind of Object.keys(kinds)) allowed[kind] ||= kinds[kind]
+      asked.allow(kinds)
+    } else {
+      // Only the owner's own Not now backs the app off. A question that went
+      // unanswered may simply have been hidden under the shell's drawer.
+      if (why !== 'timeout') refusals.note(now())
+      asked.deny(kinds, why)
+    }
+    onChange()
+  }
+
+  return {
+    allowed,
+    backOff,
+    start(question) {
+      backOff()
+      ask(question)
+    },
+    // Further device requests join the open question as a new one: an Allow
+    // given to the narrower wording can never approve the wider, and the
+    // indicator waits again before its Allow wakes.
+    devices(kinds, handlers) {
+      if (!open) backOff()
+      const joined = open?.devices ? { ...kindsOf(open), ...kinds } : kinds
+      clear()
+      ask({ devices: true, ...joined, ...handlers })
+    },
+    // An app that turns a device off again withdraws it from the question.
+    withdraw(kind) {
+      if (!open?.devices || !open[kind]) return
+      open[kind] = false
+      if (!open.audio && !open.video && !open.screen) clear()
+      onChange()
+    },
+    // The call ended with the question still open. An app that keeps opening
+    // and ending calls to raise the Start prompt is backed off as for Not now.
+    abandon() {
+      if (open && !open.devices) refusals.note(now())
+      clear()
+    },
+    view() {
+      const asked = open
+      return asked && {
+        start: !asked.devices,
+        ...kindsOf(asked),
+        allow: () => settle(asked, true),
+        deny: () => settle(asked, false),
+      }
+    },
+  }
+}
+
+// --- One peer connection -------------------------------------------------------------------
+//
+// Each connection has one audio and one video sender from the start: the
+// impolite side offers them, the polite side answers. A negotiated data channel
+// carries each side's `{audio, video, screen}` state. `call` is the session the
+// link belongs to: its devices, playback and the app's channel.
+
+const iceUfrag = (sdp) => sdp.match(/^a=ice-ufrag:(\S+)/m)?.[1] ?? null
+
+function createPeerLink(id, polite, call) {
+  const { env, request, channel, audioContext } = call
+  const pc = new env.RTCPeerConnectionCtor({ iceServers: request.iceServers })
+  const early = [] // candidates relayed ahead of the description
+  let senders = null
+  let remote = { audio: true, video: true, screen: false }
+  let stateChannel = null
+  let queue = Promise.resolve()
+  let reported = ''
+  let described = false
+  let answeredUfrag = null // the polite side's last offer, by its ICE ufrag
+  let collided = false
+  let closed = false
+  const link = { id, polite, audio: null, video: null, snapshot, sendLocal, signal, close }
+  const current = () => !closed && call.isLive()
+
+  function snapshot() {
+    const raw = pc.connectionState ?? pc.iceConnectionState
+    const state = CONNECTED.has(raw) ? 'connected' : ENDED.has(raw) ? raw : 'connecting'
+    const flowing = state === 'connected'
+    const video = flowing && (remote.video || remote.screen) && receiving(link.video?.track)
+    return { peer: id, state, audio: flowing && remote.audio && receiving(link.audio?.track), video, screen: video && remote.screen }
+  }
+
+  function refresh() {
+    if (!current()) return
+    const value = snapshot()
+    const key = `${value.state}|${value.audio}|${value.video}|${value.screen}`
+    if (reported === key) return
+    reported = key
+    channel.event('peer', value)
+    call.changed()
+  }
+
+  function sendLocal() {
+    if (senders) {
+      const sent = call.sending()
+      for (const kind of ['audio', 'video']) senders[kind].replaceTrack(sent[kind] || null).catch(() => {})
+    }
+    if (stateChannel?.readyState !== 'open') return
+    try { stateChannel.send(JSON.stringify(call.localState())) } catch { /* closing */ }
+  }
+
+  function receiveState(data) {
+    let state
+    try { state = JSON.parse(isText(data, 128) ? data : 'null') } catch { return }
+    if (!current() || !isPlainObject(state) || !['audio', 'video', 'screen'].every((k) => typeof state[k] === 'boolean')) return
+    remote = { audio: state.audio, video: state.video, screen: state.screen }
+    refresh()
+  }
+
+  function releaseAudio() {
+    const audio = link.audio
+    if (!audio) return
+    audio.track.onmute = audio.track.onunmute = audio.track.onended = null
+    disconnect(audio.source, audio.analyser, audio.gain)
+    if (audio.sink) audio.sink.srcObject = null
+    link.audio = null
+  }
+
+  function playAudio(track) {
+    // A connection has one audio section, so this replaces only a receiver the
+    // browser swapped; the old graph must never keep playing past `volume`.
+    releaseAudio()
+    const stream = new env.MediaStreamCtor([track])
+    // Chrome feeds a remote stream into Web Audio only while a media element
+    // also plays it. The element stays muted; sound comes from the gain node.
+    const sink = env.createElement('audio')
+    if (sink) {
+      sink.muted = true
+      sink.srcObject = stream
+      sink.play?.()?.catch?.(() => {})
+    }
+    const meter = createMeter(audioContext, stream)
+    const gain = audioContext.createGain()
+    gain.gain.value = call.gainFor(id)
+    meter.source.connect(gain)
+    gain.connect(audioContext.destination)
+    link.audio = { track, sink, gain, ...meter }
+    call.resumeAudio()
+  }
+
+  function receiveTrack(track) {
+    if (!current() || !track) return
+    if (track.kind === 'audio' && link.audio?.track !== track) {
+      try { playAudio(track) } catch { call.report(id, callError('provider_error', 'This person\'s audio could not be played.')) }
+    } else if (track.kind === 'video' && link.video?.track !== track) {
+      link.video = { track, stream: new env.MediaStreamCtor([track]) }
+    }
+    track.onmute = track.onunmute = track.onended = refresh
+    refresh()
+  }
+
+  function sendDescription() {
+    const { type, sdp } = pc.localDescription
+    channel.event('signal', { peer: id, data: { description: { type, sdp } } })
+  }
+
+  async function negotiate() {
+    try {
+      await pc.setLocalDescription()
+      if (current()) sendDescription()
+    } catch {
+      if (current()) call.report(id, callError('provider_error', 'The call connection could not be negotiated.'))
+    }
+  }
+
+  // A `waiting` from the far side. On the impolite side it means the polite
+  // side has only now connected, so an offer sent earlier may have been
+  // dropped as coming from a stranger: until an answer arrives the offer goes
+  // again, by now carrying the candidates gathered so far. On a polite side
+  // with no offer yet it means both sides passed `polite: true`; each side
+  // reports it once and answers in kind, so the other learns of it too.
+  function noteWaiting() {
+    if (!polite) {
+      if (!described && pc.localDescription?.type === 'offer') sendDescription()
+      return
+    }
+    if (described || collided) return
+    collided = true
+    call.report(id, invalid('Both sides of a call connection passed `polite: true`; one side must pass `polite: false`.'))
+    channel.event('signal', { peer: id, data: { waiting: true } })
+  }
+
+  async function receive({ description, candidate }) {
+    if (!current()) return
+    if (!description) {
+      // End-of-candidates is optional; ICE completes without it.
+      if (!candidate) return
+      if (described) await pc.addIceCandidate(candidate)
+      else if (early.length < MAX_EARLY_CANDIDATES) early.push(candidate)
+      else call.report(id, callError('limit_exceeded', `At most ${MAX_EARLY_CANDIDATES} candidates can wait for a connection's description.`, 'RangeError'))
+      return
+    }
+    // The impolite side only offers and the polite side only answers.
+    if ((description.type === 'offer') !== polite) {
+      call.report(id, invalid('Both sides of a call connection passed the same `polite` value.'))
+      return
+    }
+    // A resent offer (noteWaiting) that crossed this side's answer repeats what
+    // is already in place; answering it again would draw an error on the far
+    // side. An ICE restart brings a new ufrag, so it is never mistaken for one.
+    const ufrag = iceUfrag(description.sdp)
+    if (description.type === 'offer' && described && ufrag && ufrag === answeredUfrag) return
+    await pc.setRemoteDescription(description)
+    if (!current()) return
+    described = true
+    for (const waiting of early.splice(0)) {
+      await pc.addIceCandidate(waiting).catch(() => call.report(id, invalid('The browser rejected a call candidate from this person.')))
+    }
+    if (description.type === 'answer' || !current()) return
+    answeredUfrag = ufrag
+    if (!senders) {
+      // Send on the transceivers the offer created.
+      const senderFor = (kind) => {
+        const transceiver = pc.getTransceivers().find((t) => t.receiver?.track?.kind === kind)
+        if (transceiver) transceiver.direction = 'sendrecv'
+        return transceiver?.sender
+      }
+      senders = { audio: senderFor('audio'), video: senderFor('video') }
+      if (!senders.audio || !senders.video) {
+        senders = null
+        throw invalid('A call offer must carry one audio and one video section.')
+      }
+      sendLocal()
+    }
+    await negotiate()
+  }
+
+  function signal(data) {
+    if (data.waiting) return noteWaiting()
+    queue = queue.then(() => receive(data)).catch((error) => {
+      // Our own errors carry a string code; browser errors get a stable message.
+      if (current()) call.report(id, typeof error?.code === 'string' ? error : invalid('The browser rejected a call signal from this person.'))
+    })
+  }
+
+  function close() {
+    closed = true
+    pc.onicecandidate = pc.ontrack = pc.onconnectionstatechange = pc.oniceconnectionstatechange = pc.onnegotiationneeded = null
+    if (stateChannel) {
+      stateChannel.onopen = stateChannel.onmessage = null
+      try { stateChannel.close() } catch { /* already closed */ }
+    }
+    if (link.video) link.video.track.onmute = link.video.track.onunmute = link.video.track.onended = null
+    releaseAudio()
+    try { pc.close() } catch { /* already closed */ }
+  }
+
+  pc.onicecandidate = (event) => {
+    if (current()) channel.event('signal', { peer: id, data: candidateSignal(event?.candidate) })
+  }
+  pc.ontrack = (event) => receiveTrack(event?.track)
+  pc.onconnectionstatechange = refresh
+  pc.oniceconnectionstatechange = () => {
+    // Only the offering side restarts ICE, so the two sides never offer at once.
+    if (current() && pc.iceConnectionState === 'failed' && !polite) pc.restartIce?.()
+    refresh()
+  }
+  pc.onnegotiationneeded = () => {
+    if (current() && !polite) void negotiate()
+  }
+  try {
+    stateChannel = pc.createDataChannel('mobius-call-state', { negotiated: true, id: STATE_CHANNEL_ID })
+    stateChannel.onopen = sendLocal
+    stateChannel.onmessage = (event) => receiveState(event?.data)
+  } catch { /* remote media falls back to track liveness */ }
+  if (!polite) {
+    senders = {
+      audio: pc.addTransceiver('audio', { direction: 'sendrecv' }).sender,
+      video: pc.addTransceiver('video', { direction: 'sendrecv' }).sender,
+    }
+    sendLocal()
+  } else {
+    // The polite side says it is waiting for an offer (see noteWaiting).
+    channel.event('signal', { peer: id, data: { waiting: true } })
+  }
+  refresh()
+  return link
+}
+
 // --- The session ----------------------------------------------------------------------------
+//
+// Owns the local devices and screen, the tiles, levels, time limit and
+// lifecycle, and dispatches the app's controls. Consent and each connection
+// are the two helpers above.
 
 function startCall(request, channel, env) {
-  const { mediaDevices, RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor, createElement, createSurface, now, onIndicator } = env
+  const { mediaDevices, RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor, createSurface, now, onIndicator } = env
   if (![RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor].every((ctor) => typeof ctor === 'function')
     || ((request.audio || request.video) && typeof mediaDevices?.getUserMedia !== 'function')
     || typeof onIndicator !== 'function') {
     throw callError('unavailable', 'Live calls are unavailable in this browser.', 'NotSupportedError')
   }
-  const wait = env.refusals.wait(now())
-  if (wait > 0) throw retryLater(wait)
+  const consent = createOwnerConsent(env, () => showIndicator())
+  consent.backOff()
   let audioContext
   try {
     audioContext = new AudioContextCtor()
@@ -304,10 +646,6 @@ function startCall(request, channel, env) {
   const selfView = { video: null, screen: null }
   const asking = new Map() // kind -> the on/off the app wants once the device arrives
   let picking = null // the screen picker in flight
-  let ownerAsk = null // the question the shell's indicator is putting to the owner
-  // What the owner has allowed in this call. Muting and unmuting an allowed
-  // device, or getting it back after it was unplugged, asks nothing more.
-  const allowed = { audio: false, video: false, screen: false }
   let endsIn = null // whole seconds left, once inside WARN_BEFORE_END_MS
   let selfMeter = null
   let phase = 'starting'
@@ -317,8 +655,6 @@ function startCall(request, channel, env) {
   let surface = null
   let playback = audioContext.state === 'running' ? 'running' : 'suspended'
   let releaseRecording = null
-
-  const current = (peer) => phase === 'live' && peers.get(peer.id) === peer
 
   function report(peer, error) {
     if (phase === 'ended') return
@@ -354,85 +690,10 @@ function startCall(request, channel, env) {
 
   const syncRecording = () => holdRecording(phase !== 'ended' && Boolean(local.audio || asking.has('audio')))
 
-  // --- the owner's consent
-  //
-  // The app's reviewed grant only lets it ask. Starting a call and turning the
-  // microphone, camera or a screen on (unmuting included) each wait for the
-  // owner to press Start or Allow on the shell's own indicator, which the app
-  // can neither press nor paint over; the indicator keeps that button asleep
-  // until the question has been seen (AppCanvas's CallIndicator). Turning
-  // anything off never asks.
-
-  const devicesOf = (ask) => ({ audio: Boolean(ask.audio), video: Boolean(ask.video), screen: Boolean(ask.screen) })
-
-  function askOwner(question) {
-    const ask = { ...question }
-    ownerAsk = ask
-    ask.timer = env.startTimeout(() => settleAsk(ask, false, 'timeout'), ASK_TIMEOUT_MS)
-    showIndicator()
-  }
-
-  function clearAsk() {
-    if (ownerAsk) env.stopTimeout(ownerAsk.timer)
-    ownerAsk = null
-  }
-
-  function settleAsk(ask, yes, why = 'declined') {
-    if (ownerAsk !== ask) return
-    clearAsk()
-    const kinds = devicesOf(ask)
-    if (yes) {
-      env.refusals.forgive()
-      for (const kind of Object.keys(kinds)) allowed[kind] ||= kinds[kind]
-      ask.allow(kinds)
-    } else {
-      // Only the owner's own Not now backs the app off. A question that went
-      // unanswered may simply have been hidden under the shell's drawer.
-      if (why !== 'timeout') env.refusals.note(now())
-      ask.deny(kinds, why)
-    }
-    showIndicator()
-  }
-
-  // Further device requests join the open question as a new one: an Allow
-  // given to the narrower wording can never approve the wider, and the
-  // indicator waits again before its Allow wakes.
-  function askForDevices(kinds) {
-    const wait = env.refusals.wait(now())
-    if (wait > 0 && !ownerAsk) {
-      report(null, retryLater(wait))
-      return
-    }
-    const joined = ownerAsk?.devices ? { ...devicesOf(ownerAsk), ...kinds } : kinds
-    clearAsk()
-    askOwner({ devices: true, ...joined, allow: turnOn, deny: refuseDevices })
-  }
-
-  // An app that turns a device off again withdraws it from the question.
-  function withdraw(kind) {
-    if (!ownerAsk?.devices || !ownerAsk[kind]) return
-    ownerAsk[kind] = false
-    if (!ownerAsk.audio && !ownerAsk.video && !ownerAsk.screen) clearAsk()
-    showIndicator()
-  }
-
-  function refuseDevices(kinds, why) {
-    const named = deviceWords(kinds).join(' and ')
-    report(null, callError('denied', why === 'timeout'
-      ? `Nobody answered the request to turn on the ${named}.`
-      : `The owner did not turn on the ${named}.`, 'NotAllowedError'))
-  }
-
   // The shell's own indicator: the question it is asking, what a live call
-  // captures, and End. `null` once there is neither.
+  // holds, and End. `null` once there is neither.
   function showIndicator() {
-    const asked = ownerAsk
-    const ask = asked && {
-      start: !ownerAsk.devices,
-      ...devicesOf(ownerAsk),
-      allow: () => settleAsk(asked, true),
-      deny: () => settleAsk(asked, false),
-    }
+    const ask = consent.view()
     const inCall = phase === 'live'
     if (!inCall && !ask) return onIndicator(null)
     const held = (track) => (!track ? 'off' : live(track) ? 'on' : 'muted')
@@ -451,29 +712,22 @@ function startCall(request, channel, env) {
 
   const localState = () => ({ audio: live(local.audio), video: live(local.video), screen: Boolean(local.screen) })
 
-  function sendTracks(peer) {
-    if (!peer.senders) return
-    const sent = { audio: local.audio, video: local.screen || local.video }
-    for (const kind of ['audio', 'video']) {
-      peer.senders[kind].replaceTrack(sent[kind] || null).catch(() => {})
-    }
-  }
-
-  function announce(peer) {
-    if (peer.channel?.readyState !== 'open') return
-    try { peer.channel.send(JSON.stringify(localState())) } catch { /* closing */ }
-  }
-
   function localChanged() {
     if (phase !== 'live') return
     syncRecording()
-    for (const peer of peers.values()) {
-      sendTracks(peer)
-      announce(peer)
-    }
+    for (const peer of peers.values()) peer.sendLocal()
     channel.event('local', localState())
     showIndicator()
     repaint()
+  }
+
+  // Applies a change, then tells the app and the peers only if what this side
+  // sends really changed; the indicator is refreshed either way.
+  function changeLocal(apply) {
+    const before = JSON.stringify(localState())
+    apply()
+    if (JSON.stringify(localState()) !== before) localChanged()
+    else showIndicator()
   }
 
   // A device that is unplugged or whose permission is revoked ends its track.
@@ -558,8 +812,8 @@ function startCall(request, channel, env) {
     resumeAudio()
   }
 
-  // A kind the call has no device for is asked for once the owner allows it;
-  // the latest on or off applies when the device arrives.
+  // A kind the call has no device for is asked of the browser once the owner
+  // allows it; the latest on or off applies when the device arrives.
   function askDevice(kind, on) {
     if (asking.has(kind)) {
       asking.set(kind, on)
@@ -591,41 +845,58 @@ function startCall(request, channel, env) {
 
   // Runs from the owner's Allow, so the screen picker opens on that click.
   function turnOn(kinds) {
-    for (const kind of ['audio', 'video']) {
-      if (!kinds[kind]) continue
-      if (local[kind]) local[kind].enabled = true
-      else askDevice(kind, true)
-    }
+    changeLocal(() => {
+      for (const kind of ['audio', 'video']) {
+        if (!kinds[kind]) continue
+        if (local[kind]) local[kind].enabled = true
+        else askDevice(kind, true)
+      }
+    })
     if (kinds.screen) pickScreen()
-    localChanged()
   }
 
-  // Turning a device on that the owner has not allowed in this call asks
-  // first; muting and unmuting an allowed one does not.
+  function refuseDevices(kinds, why) {
+    const named = deviceWords(kinds).join(' and ')
+    report(null, callError('denied', why === 'timeout'
+      ? `Nobody answered the request to turn on the ${named}.`
+      : `The owner did not turn on the ${named}.`, 'NotAllowedError'))
+  }
+
+  function askOwnerFor(kinds) {
+    try {
+      consent.devices(kinds, { allow: turnOn, deny: refuseDevices })
+    } catch (error) {
+      report(null, error)
+    }
+  }
+
+  // A device the owner has not allowed in this call asks first; muting and
+  // unmuting an allowed one does not.
   function setLocal(value) {
     fields(value, ['audio', 'video'], 'call local control')
-    const before = JSON.stringify(localState())
-    const wanted = {}
     for (const kind of ['audio', 'video']) {
-      const on = value[kind]
-      if (on === undefined) continue
-      if (typeof on !== 'boolean') throw invalid(`Call local \`${kind}\` must be true or false.`)
-      if (on && !allowed[kind] && !local[kind]?.enabled && !asking.get(kind)) {
-        wanted[kind] = true
-        continue
-      }
-      if (!on) withdraw(kind)
-      if (local[kind]) local[kind].enabled = on
-      else askDevice(kind, on)
+      if (value[kind] !== undefined && typeof value[kind] !== 'boolean') throw invalid(`Call local \`${kind}\` must be true or false.`)
     }
-    if (Object.keys(wanted).length) askForDevices(wanted)
-    if (JSON.stringify(localState()) !== before) localChanged()
-    else showIndicator()
+    const unallowed = {}
+    changeLocal(() => {
+      for (const kind of ['audio', 'video']) {
+        const on = value[kind]
+        if (on === undefined) continue
+        if (on && !consent.allowed[kind]) {
+          unallowed[kind] = true
+          continue
+        }
+        if (!on) consent.withdraw(kind)
+        if (local[kind]) local[kind].enabled = on
+        else askDevice(kind, on)
+      }
+    })
+    if (Object.keys(unallowed).length) askOwnerFor(unallowed)
   }
 
   function stopScreen() {
     picking = null
-    withdraw('screen')
+    consent.withdraw('screen')
     const track = local.screen
     if (!track) return
     local.screen = null
@@ -645,8 +916,8 @@ function startCall(request, channel, env) {
     }
     // Once allowed, sharing again goes straight to the browser's own picker,
     // which itself needs the click in the app that sent this control.
-    if (allowed.screen) pickScreen()
-    else askForDevices({ screen: true })
+    if (consent.allowed.screen) pickScreen()
+    else askOwnerFor({ screen: true })
   }
 
   function pickScreen() {
@@ -682,211 +953,30 @@ function startCall(request, channel, env) {
 
   // --- peers
 
-  function snapshot(peer) {
-    const { pc, remote } = peer
-    const raw = pc.connectionState ?? pc.iceConnectionState
-    const state = CONNECTED.has(raw) ? 'connected' : ENDED.has(raw) ? raw : 'connecting'
-    const flowing = state === 'connected'
-    const video = flowing && (remote.video || remote.screen) && receiving(peer.video?.track)
-    return {
-      peer: peer.id,
-      state,
-      audio: flowing && remote.audio && receiving(peer.audio?.track),
-      video,
-      screen: video && remote.screen,
-    }
+  // What each peer link may use of this session.
+  const call = {
+    env,
+    request,
+    channel,
+    audioContext,
+    isLive: () => phase === 'live',
+    gainFor: (id) => gains.get(id) ?? 1,
+    sending: () => ({ audio: local.audio, video: local.screen || local.video }),
+    localState,
+    report,
+    resumeAudio,
+    changed: () => repaint(),
   }
-
-  function refreshPeer(peer) {
-    if (!current(peer)) return
-    const value = snapshot(peer)
-    const key = `${value.state}|${value.audio}|${value.video}|${value.screen}`
-    if (peer.reported === key) return
-    peer.reported = key
-    channel.event('peer', value)
-    repaint()
-  }
-
-  function receiveState(peer, data) {
-    let state
-    try { state = JSON.parse(isText(data, 128) ? data : 'null') } catch { return }
-    if (!current(peer) || !isPlainObject(state) || !['audio', 'video', 'screen'].every((k) => typeof state[k] === 'boolean')) return
-    peer.remote = { audio: state.audio, video: state.video, screen: state.screen }
-    refreshPeer(peer)
-  }
-
-  function releaseAudio(audio) {
-    if (!audio) return
-    audio.track.onmute = audio.track.onunmute = audio.track.onended = null
-    disconnect(audio.source, audio.analyser, audio.gain)
-    if (audio.sink) audio.sink.srcObject = null
-  }
-
-  function playRemoteAudio(peer, track) {
-    // A connection has one audio section, so this replaces only a receiver the
-    // browser swapped; the old graph must never keep playing past `volume`.
-    releaseAudio(peer.audio)
-    peer.audio = null
-    const stream = new MediaStreamCtor([track])
-    // Chrome feeds a remote stream into Web Audio only while a media element
-    // also plays it. The element stays muted; sound comes from the gain node.
-    const sink = createElement('audio')
-    if (sink) {
-      sink.muted = true
-      sink.srcObject = stream
-      sink.play?.()?.catch?.(() => {})
-    }
-    const meter = createMeter(audioContext, stream)
-    const gain = audioContext.createGain()
-    gain.gain.value = gains.get(peer.id) ?? 1
-    meter.source.connect(gain)
-    gain.connect(audioContext.destination)
-    peer.audio = { track, sink, gain, ...meter }
-    resumeAudio()
-  }
-
-  function receiveTrack(peer, track) {
-    if (!current(peer) || !track) return
-    if (track.kind === 'audio' && peer.audio?.track !== track) {
-      try { playRemoteAudio(peer, track) } catch { report(peer.id, callError('provider_error', 'This person\'s audio could not be played.')) }
-    } else if (track.kind === 'video' && peer.video?.track !== track) {
-      peer.video = { track, stream: new MediaStreamCtor([track]) }
-    }
-    track.onmute = track.onunmute = track.onended = () => refreshPeer(peer)
-    refreshPeer(peer)
-  }
-
-  async function negotiate(peer) {
-    try {
-      await peer.pc.setLocalDescription()
-      if (current(peer)) channel.event('signal', { peer: peer.id, data: { description: { type: peer.pc.localDescription.type, sdp: peer.pc.localDescription.sdp } } })
-    } catch {
-      if (current(peer)) report(peer.id, callError('provider_error', 'The call connection could not be negotiated.'))
-    }
-  }
-
-  function createPeer(id, polite) {
-    if (peers.size >= request.maxPeers) {
-      throw callError('limit_exceeded', `This app can connect to at most ${request.maxPeers} people at once.`, 'RangeError')
-    }
-    const pc = new RTCPeerConnectionCtor({ iceServers: request.iceServers })
-    const peer = { id, pc, polite, senders: null, remote: { audio: true, video: true, screen: false }, audio: null, video: null, channel: null, queue: Promise.resolve(), reported: '', described: false, early: [] }
-    peers.set(id, peer)
-    pc.onicecandidate = (event) => {
-      if (current(peer)) channel.event('signal', { peer: id, data: candidateSignal(event?.candidate) })
-    }
-    pc.ontrack = (event) => receiveTrack(peer, event?.track)
-    pc.onconnectionstatechange = () => refreshPeer(peer)
-    pc.oniceconnectionstatechange = () => {
-      // Only the offering side restarts ICE, so the two sides never offer at once.
-      if (current(peer) && pc.iceConnectionState === 'failed' && !peer.polite) pc.restartIce?.()
-      refreshPeer(peer)
-    }
-    pc.onnegotiationneeded = () => {
-      if (current(peer) && !peer.polite) void negotiate(peer)
-    }
-    try {
-      peer.channel = pc.createDataChannel('mobius-call-state', { negotiated: true, id: STATE_CHANNEL_ID })
-      peer.channel.onopen = () => announce(peer)
-      peer.channel.onmessage = (event) => receiveState(peer, event?.data)
-    } catch { /* remote media falls back to track liveness */ }
-    if (!polite) {
-      peer.senders = {
-        audio: pc.addTransceiver('audio', { direction: 'sendrecv' }).sender,
-        video: pc.addTransceiver('video', { direction: 'sendrecv' }).sender,
-      }
-      sendTracks(peer)
-    } else {
-      // The polite side says it is waiting for an offer, so two polite sides
-      // find out instead of both waiting forever.
-      channel.event('signal', { peer: id, data: { waiting: true } })
-    }
-    refreshPeer(peer)
-    return peer
-  }
-
-  // A `waiting` reaching a polite side that has no offer yet means both sides
-  // passed `polite: true`. Each side reports it once and answers in kind, so
-  // the other side learns of it even if its own `waiting` arrived too early.
-  //
-  // On the impolite side it means the polite side has only now connected, so
-  // an offer sent earlier may have been dropped as coming from a stranger.
-  // Until an answer arrives, the offer is sent again; by now it also carries
-  // the candidates gathered so far.
-  function noteWaiting(peer) {
-    if (!peer.polite) {
-      const offer = peer.pc.localDescription
-      if (!peer.described && offer?.type === 'offer') {
-        channel.event('signal', { peer: peer.id, data: { description: { type: offer.type, sdp: offer.sdp } } })
-      }
-      return
-    }
-    if (peer.described || peer.collided) return
-    peer.collided = true
-    report(peer.id, invalid('Both sides of a call connection passed `polite: true`; one side must pass `polite: false`.'))
-    channel.event('signal', { peer: peer.id, data: { waiting: true } })
-  }
-
-  function closePeer(peer) {
-    const { pc } = peer
-    pc.onicecandidate = pc.ontrack = pc.onconnectionstatechange = pc.oniceconnectionstatechange = pc.onnegotiationneeded = null
-    if (peer.channel) {
-      peer.channel.onopen = peer.channel.onmessage = null
-      try { peer.channel.close() } catch { /* already closed */ }
-    }
-    for (const track of [peer.audio?.track, peer.video?.track]) if (track) track.onmute = track.onunmute = track.onended = null
-    releaseAudio(peer.audio)
-    try { pc.close() } catch { /* already closed */ }
-  }
-
-  async function receiveSignal(peer, { description, candidate }) {
-    const { pc } = peer
-    if (!current(peer)) return
-    if (!description) {
-      // End-of-candidates is optional; ICE completes without it. A candidate
-      // the app relayed ahead of the description waits for it.
-      if (!candidate) return
-      if (peer.described) await pc.addIceCandidate(candidate)
-      else if (peer.early.length < MAX_EARLY_CANDIDATES) peer.early.push(candidate)
-      else report(peer.id, callError('limit_exceeded', `At most ${MAX_EARLY_CANDIDATES} candidates can wait for a connection's description.`, 'RangeError'))
-      return
-    }
-    // The impolite side only offers and the polite side only answers.
-    if ((description.type === 'offer') !== peer.polite) {
-      report(peer.id, invalid('Both sides of a call connection passed the same `polite` value.'))
-      return
-    }
-    await pc.setRemoteDescription(description)
-    if (!current(peer)) return
-    peer.described = true
-    for (const early of peer.early.splice(0)) {
-      await pc.addIceCandidate(early).catch(() => report(peer.id, invalid('The browser rejected a call candidate from this person.')))
-    }
-    if (description.type === 'answer' || !current(peer)) return
-    if (!peer.senders) {
-      // Send on the transceivers the offer created.
-      const senderFor = (kind) => {
-        const transceiver = pc.getTransceivers().find((t) => t.receiver?.track?.kind === kind)
-        if (transceiver) transceiver.direction = 'sendrecv'
-        return transceiver?.sender
-      }
-      peer.senders = { audio: senderFor('audio'), video: senderFor('video') }
-      if (!peer.senders.audio || !peer.senders.video) {
-        peer.senders = null
-        throw invalid('A call offer must carry one audio and one video section.')
-      }
-      sendTracks(peer)
-    }
-    await negotiate(peer)
-  }
-
-  // --- controls
 
   function connect(value) {
     fields(value, ['peer', 'polite'], 'call connect control')
     const id = requirePeer(value.peer)
     if (typeof value.polite !== 'boolean') throw invalid('Call `connect` needs a boolean `polite` flag.')
-    if (!peers.has(id)) createPeer(id, value.polite)
+    if (peers.has(id)) return
+    if (peers.size >= request.maxPeers) {
+      throw callError('limit_exceeded', `This app can connect to at most ${request.maxPeers} people at once.`, 'RangeError')
+    }
+    peers.set(id, createPeerLink(id, value.polite, call))
   }
 
   function signal(value) {
@@ -904,11 +994,7 @@ function startCall(request, channel, env) {
       }
       return
     }
-    if (data.waiting) return noteWaiting(peer)
-    peer.queue = peer.queue.then(() => receiveSignal(peer, data)).catch((error) => {
-      // Our own errors carry a string code; browser errors get a stable message.
-      if (current(peer)) report(id, typeof error?.code === 'string' ? error : invalid('The browser rejected a call signal from this person.'))
-    })
+    peer.signal(data)
   }
 
   function disconnectPeer(value) {
@@ -918,7 +1004,7 @@ function startCall(request, channel, env) {
     const peer = peers.get(id)
     if (!peer) return
     peers.delete(id)
-    closePeer(peer)
+    peer.close()
     channel.event('peer', { peer: id, state: 'closed', audio: false, video: false, screen: false })
     repaint()
   }
@@ -941,6 +1027,8 @@ function startCall(request, channel, env) {
     }
   }
 
+  // --- tiles, levels and the time limit
+
   const snapshotSelf = () => ({ video: Boolean(local.screen) || live(local.video), screen: Boolean(local.screen) })
 
   function repaint() {
@@ -950,7 +1038,7 @@ function startCall(request, channel, env) {
       // Your own tile shows what you send: the shared screen, else the camera.
       const self = tile.peer === SELF
       const peer = !self && peers.get(tile.peer)
-      const shown = self ? snapshotSelf() : peer && snapshot(peer)
+      const shown = self ? snapshotSelf() : peer?.snapshot()
       if (!shown?.video) continue
       const stream = self ? (selfView.screen || selfView.video) : peer.video.stream
       // A screen is letterboxed rather than cropped, and never mirrored.
@@ -982,6 +1070,8 @@ function startCall(request, channel, env) {
     }
   }
 
+  // --- controls and lifecycle
+
   function apply(action, value) {
     try {
       if (action === 'connect') connect(value)
@@ -1003,9 +1093,9 @@ function startCall(request, channel, env) {
     pending.length = 0
     asking.clear()
     picking = null
-    clearAsk()
+    consent.abandon()
     if (tickTimer != null) env.stopInterval(tickTimer)
-    for (const peer of peers.values()) closePeer(peer)
+    for (const peer of peers.values()) peer.close()
     peers.clear()
     surface?.destroy()
     surface = null
@@ -1049,7 +1139,7 @@ function startCall(request, channel, env) {
   audioContext.onstatechange = notePlayback
   // Even listening plays audio and shares network addresses, so every call
   // waits for the owner's Start.
-  askOwner({ audio: request.audio, video: request.video, allow: startAcquiring, deny: refuseStart })
+  consent.start({ audio: request.audio, video: request.video, allow: startAcquiring, deny: refuseStart })
   return { control }
 }
 

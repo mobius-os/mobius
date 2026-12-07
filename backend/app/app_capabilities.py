@@ -295,6 +295,11 @@ def public_access_declaration_from_contract(
 # or microphone consumer onto a new global runtime version.
 NETWORK_DIRECT_CAPABILITY = "network.direct"
 _DIRECT_ORIGIN_LIMIT = 8
+_ICE_SERVER_LIMIT = 4
+_PUBLIC_HOST = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
+_ICE_SERVER = re.compile(
+  rf"(stuns?|turns?):({_PUBLIC_HOST})(?::([0-9]{{1,5}}))?(?:\?transport=(udp|tcp))?",
+)
 
 RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
   # Runs accepted app code in a hidden frame while one of its chat blocks is
@@ -459,7 +464,8 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "lifecycle": "active_frame",
     "default_limits": {},
     "hard_limits": {},
-    "origins": True,
+    # Exact HTTPS origins (`_normalize_direct_origins`).
+    "origins": "https",
   },
   # The shell owns the devices, peer connections, playback, and painted video
   # tiles; the app only relays opaque signalling and steers volume and tile
@@ -469,6 +475,9 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
   # prompt; the shell shows its own indicator with End while it runs.
   # `max_peers` bounds the full-mesh fan-out of one participant and
   # `max_call_minutes` how long one call may run before it ends by itself.
+  # Its `origins` are the STUN/TURN servers a call may use: the owner's device
+  # contacts them, so like network.direct's sites they are the grant, named in
+  # the review, and adding one asks again.
   "media.call": {
     "version": 1,
     "kind": "session",
@@ -477,7 +486,8 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
       "Use the microphone and camera, and share a screen you pick, in live "
       "calls this app sets up. Whoever the app connects you with, which can "
       "be the app's own service, receives what you send and can see your "
-      "network address. A call, and the first use of each device in it, "
+      "network address, as can any call servers listed here, which help "
+      "connect you. A call, and the first use of each device in it, "
       "waits for you to press Start or Allow in M\u00f6bius; after that the app "
       "can mute and unmute that device. An End button shows while the call "
       "runs, and it ends when you leave the app."
@@ -485,7 +495,11 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "risk": "device",
     "lifecycle": "active_frame",
     "default_limits": {"max_peers": 8, "max_call_minutes": 60},
-    "hard_limits": {"max_peers": (1, 32), "max_call_minutes": (1, 240)},
+    # A full mesh sends one stream per peer, so 16 is already heavy on a phone.
+    "hard_limits": {"max_peers": (1, 16), "max_call_minutes": (1, 240)},
+    # Exact STUN/TURN servers (`_normalize_ice_servers`); none means the call
+    # finds only direct routes.
+    "origins": "ice",
   },
   "workspace.screen-control": {
     "version": 1,
@@ -581,7 +595,8 @@ def normalize_runtime_capabilities(manifest: dict[str, Any]) -> dict[str, Any]:
       "limits": limits,
     }
     if definition.get("origins"):
-      entry["origins"] = _normalize_direct_origins(capability_id, raw.get("origins"))
+      normalize_origins = _ORIGIN_NORMALIZERS[definition["origins"]]
+      entry["origins"] = normalize_origins(capability_id, raw.get("origins"))
     elif "origins" in raw:
       raise ValueError(f"Capability `{capability_id}` does not take origins.")
     normalized[capability_id] = entry
@@ -621,6 +636,48 @@ def _normalize_direct_origins(capability_id: str, raw: Any) -> list[str]:
   if len(set(origins)) != len(origins):
     raise ValueError(f"Capability `{capability_id}` origins contain duplicates.")
   return sorted(origins)
+
+
+def _normalize_ice_servers(capability_id: str, raw: Any) -> list[str]:
+  """Exact, distinct STUN/TURN server URLs on public host names.
+
+  Each is ``scheme:host[:port]``, with ``?transport=udp|tcp`` allowed on a TURN
+  server, in the lower-case form the shell compares an app's runtime
+  ``iceServers`` against. Credentials never appear here: TURN usernames and
+  passwords stay runtime values.
+  """
+  if raw is None:
+    return []
+  if not isinstance(raw, list) or len(raw) > _ICE_SERVER_LIMIT:
+    raise ValueError(
+      f"Capability `{capability_id}` origins must list at most {_ICE_SERVER_LIMIT} "
+      "STUN or TURN servers."
+    )
+  servers: list[str] = []
+  for value in raw:
+    match = _ICE_SERVER.fullmatch(value.strip().lower()) if isinstance(value, str) else None
+    port = int(match.group(3)) if match and match.group(3) else None
+    if (
+      match is None
+      or (port is not None and not 1 <= port <= 65535)
+      or (match.group(4) and not match.group(1).startswith("turn"))
+    ):
+      raise ValueError(
+        f"Capability `{capability_id}` origin `{value}` must be an exact STUN or "
+        "TURN server such as stun:stun.example.com:3478 or "
+        "turns:turn.example.com:443?transport=tcp."
+      )
+    scheme, host, _port, transport = match.groups()
+    servers.append(
+      f"{scheme}:{host}" + (f":{port}" if port is not None else "")
+      + (f"?transport={transport}" if transport else "")
+    )
+  if len(set(servers)) != len(servers):
+    raise ValueError(f"Capability `{capability_id}` origins contain duplicates.")
+  return sorted(servers)
+
+
+_ORIGIN_NORMALIZERS = {"https": _normalize_direct_origins, "ice": _normalize_ice_servers}
 
 
 def local_manifest_runtime_fields(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -1281,7 +1338,10 @@ def _widens(path: str, before: Any, after: Any, after_leaves: dict) -> bool:
     if suffix == "reason":
       return False  # Explanatory copy grants no additional access.
     if suffix == "origins":
-      # Dropping a site narrows the grant; any new site widens it.
+      # Dropping a site narrows the grant, down to none (media.call may name no
+      # call server); any new site widens it.
+      if after is None or after == []:
+        return False
       return not isinstance(before, list) or not isinstance(after, list) or any(
         item not in before for item in after
       )
