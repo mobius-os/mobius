@@ -5612,6 +5612,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 >
                   <ProjectsDirectory
                     projects={pins.projectedItems.projects}
+                    streamingChatIds={streamingChatIds}
+                    ownerInputChatIds={ownerInputChatIds}
                     templates={projectTemplates}
                     status={projectsStatus}
                     onRetry={() => Promise.all([
