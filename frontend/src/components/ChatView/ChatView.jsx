@@ -2615,6 +2615,7 @@ export default function ChatView({
     // the failed activation opened; its settled entry phase stays as it is.
     const keepsOfflineFrame = activationKeepsOfflineFrame({
       offlineFrameShown: offlineLatestFallbackRef.current === String(activationIdentity),
+      searchActivation,
       cacheState: activationCacheEntryState,
       latestCacheState: activationLatestCacheState,
     })
@@ -2670,9 +2671,11 @@ export default function ChatView({
       commitRuntimeSnapshot(transition)
       if (offlineLatestFallbackRef.current === String(activationIdentity)) {
         // The server answered: restore the saved position the offline frame
-        // could not show, as an ordinary entry would.
+        // could not show, as an ordinary entry would. A search or decision
+        // reveal owns this navigation to its own row, so it clears the offline
+        // episode without yanking the reader back to the saved position.
         offlineLatestFallbackRef.current = null
-        reenterSavedLocation()
+        if (!searchActivation) reenterSavedLocation()
       }
       activationRecoveryRef.current.attempts = 0
       const running = !!runtime.running

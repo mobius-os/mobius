@@ -509,8 +509,8 @@ test('cold activation keeps one composer visible but refuses sends until runtime
     /chatId: String\(activationIdentity\), attempts: 0, timer: null,\s*\}\s*offlineLatestFallbackRef\.current = null/,
     'another chat never inherits an offline frame')
   assert.match(chatView,
-    /const keepsOfflineFrame = activationKeepsOfflineFrame\(\{\s*offlineFrameShown: offlineLatestFallbackRef\.current === String\(activationIdentity\),\s*cacheState: activationCacheEntryState,\s*latestCacheState: activationLatestCacheState,\s*\}\)/,
-    'a retry recognises the offline frame its failed activation opened')
+    /const keepsOfflineFrame = activationKeepsOfflineFrame\(\{\s*offlineFrameShown: offlineLatestFallbackRef\.current === String\(activationIdentity\),\s*searchActivation,\s*cacheState: activationCacheEntryState,\s*latestCacheState: activationLatestCacheState,\s*\}\)/,
+    'a retry recognises the offline frame its failed activation opened, but a reveal never inherits it')
   assert.match(chatView,
     /setLoading\(activationShownCacheState === 'missing'\)[\s\S]{0,600}keepsOfflineFrame \|\| \(activationEntryPhase === 'cache-validating' && current === 'cached'\)\s*\? current/,
     'a retry keeps that frame visible instead of reclosing its entry gate')
@@ -521,8 +521,8 @@ test('cold activation keeps one composer visible but refuses sends until runtime
     /if \(activationCacheReusable && typeof activationCache\?\.updated_at === 'string'\)/,
     'a kept frame never satisfies runtime-only reuse: the retry still reads the saved position')
   assert.match(chatView,
-    /if \(offlineLatestFallbackRef\.current === String\(activationIdentity\)\) \{[\s\S]{0,200}reenterSavedLocation\(\)/,
-    'the next successful activation restores the saved position the offline frame could not show')
+    /if \(offlineLatestFallbackRef\.current === String\(activationIdentity\)\) \{[\s\S]{0,400}offlineLatestFallbackRef\.current = null\s*if \(!searchActivation\) reenterSavedLocation\(\)/,
+    'a matching reading entry restores the saved position the offline frame could not show; a reveal does not')
 })
 
 test('only a loaded transcript lets runtime evidence attach a stream or reread history', () => {

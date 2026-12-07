@@ -12,7 +12,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { QueryClient, dehydrate } from '@tanstack/react-query'
 import { persistQueryClientRestore } from '@tanstack/react-query-persist-client'
-import { chatMessagesQueryKey, chatQueries, modelQueries } from '../../hooks/queries.js'
+import { applyModelPrefsQueryDefaults, chatMessagesQueryKey, chatQueries, modelQueries } from '../../hooks/queries.js'
 import { chatCacheEntryState, chatDetailCacheValue } from '../chatDetailCache.js'
 import { compactPersistedChatDetails, persistOptions } from '../../queryClient.js'
 import {
@@ -153,6 +153,56 @@ test('the offline chat frame is kept only for the unresolved saved position it r
   }), false, 'a frame whose cache is gone is not kept')
 })
 
+test('a search or decision reveal never inherits its chat\'s offline tail frame', async () => {
+  const states = await reopenedChatWithOldReadingPosition()
+  // The chat already shows its offline tail, so a quiet retry of the same
+  // reading intent keeps it rather than blanking a readable chat.
+  assert.equal(activationKeepsOfflineFrame({
+    offlineFrameShown: true, searchActivation: false, ...states,
+  }), true, 'a matching retry keeps the readable frame')
+  // A reveal is a different reading intent: it must wait for its own row and
+  // never show the unrelated latest tail the saved-position frame opened.
+  assert.equal(activationKeepsOfflineFrame({
+    offlineFrameShown: true, searchActivation: true, ...states,
+  }), false, 'a reveal shows loading for its target row, not the kept tail')
+})
+
+test('a quiet retry preserves the shown frame while an unproven nested position re-validates', async () => {
+  const source = new QueryClient()
+  source.setQueryData(chatMessagesQueryKey('chat-1'), chatDetailCacheValue({
+    offset: 0, total: transcript.length, messages: transcript,
+  }))
+  const cached = (await reopenedFromDisk(source)).getQueryData(chatMessagesQueryKey('chat-1'))
+  // The saved row is inside the persisted tail, but its nested coordinate is
+  // not yet proven, so the cache cannot open at that position on its own.
+  const cacheState = chatCacheEntryState(cached, 'm-39', true)
+  const latestCacheState = chatCacheEntryState(cached)
+  assert.equal(cacheState, 'validating', 'a cached row with an unproven nested part')
+  assert.equal(latestCacheState, 'paintable', 'the latest window is still readable')
+  const states = { cacheState, latestCacheState }
+
+  // Once the offline frame is on screen, a quiet same-intent retry keeps it
+  // visible instead of re-closing the cache-validating gate over a readable chat.
+  assert.equal(activationKeepsOfflineFrame({
+    offlineFrameShown: true, searchActivation: false, ...states,
+  }), true, 'the readable frame is preserved through the validating retry')
+
+  // Preservation is only display: it never grants reuse. The first visit (no
+  // frame yet) shows the validating gate so the nested anchor is proven by a
+  // real read, and a reveal of the same state still waits for its own row.
+  assert.equal(activationKeepsOfflineFrame({
+    offlineFrameShown: false, searchActivation: false, ...states,
+  }), false, 'before any frame, the validating gate runs its proof')
+  assert.equal(activationKeepsOfflineFrame({
+    offlineFrameShown: true, searchActivation: true, ...states,
+  }), false, 'a reveal never inherits the validating chat\'s offline frame')
+  // A validating window is not a readable/reusable window: the kept frame can
+  // never satisfy the complete-window proof runtime-only reuse requires.
+  assert.equal(opensOfflineLatestFrame({
+    error: new Error('CHAT_LOAD_FAILED_502'), searchActivation: false, latestCacheState,
+  }), true, 'the fallback opens on the latest window, not the unproven position')
+})
+
 function failingPrefsServer(t) {
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => Response.json({ detail: 'restarting' }, { status: 503 })
@@ -162,6 +212,15 @@ function failingPrefsServer(t) {
 const prefsState = client => {
   const state = client.getQueryState(modelQueries.prefs.key)
   return { data: state?.data, isError: state?.status === 'error' }
+}
+
+// A client configured exactly as production does (applyModelPrefsQueryDefaults),
+// so an optimistic edit's confirmed baseline survives a save even before any
+// observer mounts -- not a global structuralSharing override.
+const savingClient = () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  applyModelPrefsQueryDefaults(client)
+  return client
 }
 
 test('the owner\'s model choices from before a failed read survive a reload during a restart', async t => {
@@ -188,4 +247,103 @@ test('model choices never read before a restart reopen as show-all, unconfirmed'
   const client = await reopenedFromDisk(source)
   assert.deepEqual(modelQueries.prefs.view(prefsState(client)),
     { prefs: { hidden_ids: [], recent_ids: [] }, unavailable: true })
+})
+
+test('a pending visibility edit never reopens as a saved choice after a failed save', async t => {
+  const source = savingClient()
+  const confirmed = { hidden_ids: ['kept-hidden'], recent_ids: ['r'], selected_agent: null }
+  source.setQueryData(modelQueries.prefs.key, confirmed)
+  failingPrefsServer(t)
+
+  // The owner hides another model; the save cannot reach the restarting server.
+  assert.equal(await modelQueries.prefs.saveChanges(source, { 'pending-hide': true }), false)
+  assert.deepEqual(source.getQueryData(modelQueries.prefs.key).hidden_ids,
+    ['kept-hidden', 'pending-hide'], 'the live session still shows the unconfirmed edit')
+
+  // A reload during the restart must persist only what the owner confirmed.
+  const client = await reopenedFromDisk(source)
+  assert.deepEqual(modelQueries.prefs.view(prefsState(client)),
+    { prefs: confirmed, unavailable: false },
+    'the reopened picker keeps only the confirmed choices, never the pending edit')
+})
+
+test('a confirmed save replaces the persisted choice with the server\'s list', async t => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ hidden_ids: ['kept-hidden', 'now-hidden'], recent_ids: ['r'] })
+  t.after(() => { globalThis.fetch = originalFetch })
+  const source = savingClient()
+  source.setQueryData(modelQueries.prefs.key, { hidden_ids: ['kept-hidden'], recent_ids: ['r'], selected_agent: null })
+
+  assert.equal(await modelQueries.prefs.saveChanges(source, { 'now-hidden': true }), true)
+  const client = await reopenedFromDisk(source)
+  assert.deepEqual(modelQueries.prefs.view(prefsState(client)).prefs.hidden_ids,
+    ['kept-hidden', 'now-hidden'], 'a confirmed edit persists as the owner\'s saved choice')
+})
+
+test('overlapping saves keep the last server-acknowledged list across a reload', async t => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method || 'GET'
+    if (method === 'GET') return Response.json({ detail: 'restarting' }, { status: 503 })
+    const body = init.body ? JSON.parse(init.body) : {}
+    // The first serialized save (hide b) is acknowledged as [a, b]; the later
+    // save (unhide a) and any reread fail against the restarting server.
+    if (body?.hidden?.b === true) return Response.json({ hidden_ids: ['a', 'b'] })
+    return Response.json({ detail: 'restarting' }, { status: 503 })
+  }
+  t.after(() => { globalThis.fetch = originalFetch })
+
+  const source = savingClient()
+  source.setQueryData(modelQueries.prefs.key, { hidden_ids: ['a'], recent_ids: [], selected_agent: null })
+
+  const hideB = modelQueries.prefs.saveChanges(source, { b: true })
+  const unhideA = modelQueries.prefs.saveChanges(source, { a: false })
+  assert.deepEqual(await Promise.all([hideB, unhideA]), [true, false],
+    'the acknowledged save reports success; the failed one reports failure')
+
+  // On screen, the newer unconfirmed choice (a unhidden) still shows, and the
+  // public cache shape is unchanged by the hidden confirmed base.
+  assert.deepEqual(source.getQueryData(modelQueries.prefs.key),
+    { hidden_ids: ['b'], recent_ids: [], selected_agent: null })
+
+  // A reload keeps the last server-acknowledged list, never the stale base [a].
+  const client = await reopenedFromDisk(source)
+  assert.deepEqual(modelQueries.prefs.view(prefsState(client)).prefs.hidden_ids, ['a', 'b'],
+    'the acknowledged [a, b] survives even though the later save and its reread failed')
+})
+
+test('a save against a rehydrated cache keeps the confirmed baseline before any observer', async t => {
+  failingPrefsServer(t)
+  // A disk snapshot from a previous session: the owner had [kept] hidden.
+  const seed = savingClient()
+  seed.setQueryData(modelQueries.prefs.key, { hidden_ids: ['kept'], recent_ids: [], selected_agent: null })
+  const persisted = compactPersistedChatDetails({
+    buster: 'v1', timestamp: Date.now(),
+    clientState: dehydrate(seed, persistOptions.dehydrateOptions),
+  })
+
+  // Production reopens the shell: the cache is rehydrated into the owned client
+  // before any picker (observer) mounts.
+  const rehydrated = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  applyModelPrefsQueryDefaults(rehydrated)
+  await persistQueryClientRestore({
+    ...persistOptions, queryClient: rehydrated,
+    persister: { restoreClient: async () => persisted, removeClient: async () => {} },
+  })
+  // The owner hides another model before opening the picker; the save fails.
+  assert.equal(await modelQueries.prefs.saveChanges(rehydrated, { pending: true }), false)
+
+  const reopened = await reopenedFromDisk(rehydrated)
+  assert.deepEqual(modelQueries.prefs.view(prefsState(reopened)).prefs.hidden_ids, ['kept'],
+    'the rehydrated confirmed baseline survives a save made before any observer')
+})
+
+test('a visibility edit made before any saved set was read persists nothing', async t => {
+  const source = savingClient()
+  failingPrefsServer(t)
+  assert.equal(await modelQueries.prefs.saveChanges(source, { 'pending-hide': true }), false)
+
+  const client = await reopenedFromDisk(source)
+  assert.equal(client.getQueryData(modelQueries.prefs.key), undefined,
+    'no confirmed set ever existed, so nothing persists as the owner\'s choice')
 })

@@ -42,12 +42,23 @@ export function opensOfflineLatestFrame({ error, searchActivation, latestCacheSt
 }
 
 /** Whether an activation keeps the offline latest frame on screen while it
- * asks the server again. The saved position still makes the cache `missing`,
- * but hiding the frame on every quiet retry would blank a readable chat for
- * the whole restart. Reuse of the cache still needs the classifier's proof. */
-export function activationKeepsOfflineFrame({ offlineFrameShown, cacheState, latestCacheState }) {
+ * asks the server again. The saved position leaves the cache unable to open at
+ * that position on its own — `missing` (the row is absent) or `validating` (the
+ * row is cached but its nested coordinate is still unproven) — and hiding the
+ * frame on every quiet retry would blank a readable chat for the whole restart.
+ * This only preserves the already-shown frame: it never grants reuse. Verified
+ * reuse stays gated on the classifier's complete-window proof
+ * (`READABLE_CACHE_STATES`), so a kept frame still re-reads and re-validates,
+ * and the nested anchor is resolved by that proof, never by the fallback.
+ * A search or decision reveal is a different reading intent, not the quiet
+ * retry this frame belongs to: it must wait for its own row, never inherit the
+ * unrelated latest tail, so a reveal never keeps the frame. */
+export function activationKeepsOfflineFrame({
+  offlineFrameShown, searchActivation, cacheState, latestCacheState,
+}) {
   return offlineFrameShown
-    && cacheState === 'missing'
+    && !searchActivation
+    && !READABLE_CACHE_STATES.has(cacheState)
     && READABLE_CACHE_STATES.has(latestCacheState)
 }
 
