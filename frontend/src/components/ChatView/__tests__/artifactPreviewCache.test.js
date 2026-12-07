@@ -90,12 +90,12 @@ test('a slower older success cannot replace a newer same-key success', t => {
   const newer = trackArtifactPreviewRead(cache, key, () => {})
   const first = { version: 1, html: '<p>old</p>' }
   const latest = { version: 2, html: '<p>new</p>' }
-  assert.equal(rememberArtifactPreview(cache, key, latest, newer), true)
+  assert.equal(rememberArtifactPreview(cache, key, latest, newer), latest)
   newer.finish()
   // A later temporary failure does not invalidate the successful result.
   const failedLater = trackArtifactPreviewRead(cache, key, () => {})
   failedLater.finish()
-  assert.equal(rememberArtifactPreview(cache, key, first, older), false)
+  assert.equal(rememberArtifactPreview(cache, key, first, older), latest)
   assert.equal(readArtifactPreview(cache, key), latest)
   invalidateArtifactPreview(cache, key)
   assert.equal(older.invalidated, true)
@@ -111,13 +111,29 @@ test('temporary failures do not supersede an older success, and read ordering cl
   const failedNewer = trackArtifactPreviewRead(cache, key, () => {})
   // The newer request failed temporarily, so it never calls remember.
   failedNewer.finish()
-  assert.equal(rememberArtifactPreview(cache, key, sample, older), true)
+  assert.equal(rememberArtifactPreview(cache, key, sample, older), sample)
   older.finish()
   const next = trackArtifactPreviewRead(cache, key, () => {})
   const refreshed = { version: 2, html: '<p>refreshed</p>' }
-  assert.equal(rememberArtifactPreview(cache, key, refreshed, next), true)
+  assert.equal(rememberArtifactPreview(cache, key, refreshed, next), refreshed)
   assert.equal(readArtifactPreview(cache, key), refreshed)
   next.finish()
+})
+
+test('uncached and oversized successes still render, while oversized newer success wins', t => {
+  stubGlobal(t, 'localStorage', { getItem: () => 'session-oversized-order' })
+  const cache = getArtifactPreviewCache()
+  const key = 'oversized-page'
+  const older = trackArtifactPreviewRead(cache, key, () => {})
+  const newer = trackArtifactPreviewRead(cache, key, () => {})
+  const large = { version: 2, html: 'x'.repeat(256 * 1024 + 1) }
+  assert.equal(rememberArtifactPreview(cache, key, large, newer), large)
+  assert.equal(readArtifactPreview(cache, key), undefined)
+  assert.equal(rememberArtifactPreview(cache, key, sample, older), large)
+  assert.equal(older.latestPreview(), large)
+  newer.finish()
+  older.finish()
+  assert.equal(rememberArtifactPreview(null, key, sample), sample)
 })
 
 test('an embedded chat has no owner preview cache', () => {

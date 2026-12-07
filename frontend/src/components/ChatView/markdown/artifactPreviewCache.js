@@ -41,17 +41,23 @@ export function readArtifactPreview(cache, key) {
 }
 
 export function rememberArtifactPreview(cache, key, preview, read) {
-  if (!cache || cache !== getArtifactPreviewCache() || read?.invalidated) return false
+  if (read?.invalidated || (cache && cache !== getArtifactPreviewCache())) return null
+  if (!cache) return preview // Embedded chats can render, but never retain.
   const keyReads = activeReads.get(cache)?.get(key)
   // Only a successful newer read supersedes an older one. A temporary failure
   // must leave an older in-flight read free to populate the cache.
-  if (read && keyReads && read.order < keyReads.latestSuccess) return false
+  if (read && keyReads && read.order < keyReads.latestSuccess) return keyReads.latestPreview
   cache.delete(key)
-  if (preview.html.length > MAX_PREVIEW_CHARS) return false
-  cache.set(key, preview)
-  if (cache.size > MAX_PREVIEWS) cache.delete(cache.keys().next().value)
-  if (read && keyReads) keyReads.latestSuccess = read.order
-  return true
+  if (preview.html.length <= MAX_PREVIEW_CHARS) {
+    cache.set(key, preview)
+    if (cache.size > MAX_PREVIEWS) cache.delete(cache.keys().next().value)
+  }
+  if (read && keyReads) {
+    keyReads.latestSuccess = read.order
+    // Transient only while same-key cards are mounted; never enter the cache.
+    keyReads.latestPreview = preview
+  }
+  return preview
 }
 
 // A definitive denial wins over every older same-key read, including cards
@@ -65,12 +71,13 @@ export function trackArtifactPreviewRead(cache, key, onUnavailable) {
   }
   let keyReads = keys.get(key)
   if (!keyReads) {
-    keyReads = { reads: new Set(), nextOrder: 0, latestSuccess: 0 }
+    keyReads = { reads: new Set(), nextOrder: 0, latestSuccess: 0, latestPreview: null }
     keys.set(key, keyReads)
   }
   const read = {
     order: ++keyReads.nextOrder,
     invalidated: false,
+    latestPreview() { return keyReads.latestPreview },
     finish() {
       keyReads.reads.delete(read)
       if (!keyReads.reads.size) keys.delete(key)
@@ -84,7 +91,9 @@ export function trackArtifactPreviewRead(cache, key, onUnavailable) {
 export function invalidateArtifactPreview(cache, key) {
   if (!cache || cache !== getArtifactPreviewCache()) return
   cache.delete(key)
-  for (const read of activeReads.get(cache)?.get(key)?.reads || []) {
+  const keyReads = activeReads.get(cache)?.get(key)
+  if (keyReads) keyReads.latestPreview = null
+  for (const read of keyReads?.reads || []) {
     read.invalidated = true
     read.onUnavailable()
   }

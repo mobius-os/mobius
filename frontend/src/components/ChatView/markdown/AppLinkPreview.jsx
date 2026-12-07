@@ -148,15 +148,25 @@ function ArtifactPreview({ appId, appMissing, itemId, near, visible, fallbackIco
     loadArtifactPreview(path, safeId, cached, signal).then(preview => {
       if (signal.aborted || read.invalidated || cache !== getArtifactPreviewCache()) return
       if (preview.failure) {
-        if (preview.failure === 'temporary' && cached) return
+        if (preview.failure === 'temporary') {
+          const usable = read.latestPreview?.() || cached
+          if (usable) {
+            setRequest({ cache, preview: usable })
+            return
+          }
+        }
         if (preview.failure === 'unavailable') invalidateArtifactPreview(cache, key)
         setPainted(null)
         setRequest({ cache, failed: true })
       } else {
-        if (rememberArtifactPreview(cache, key, preview, read)) setRequest({ cache, preview })
+        const current = rememberArtifactPreview(cache, key, preview, read)
+        if (current) setRequest({ cache, preview: current })
       }
     }).catch(() => {
-      if (!signal.aborted && !read.invalidated && !cached) setRequest({ cache, failed: true })
+      if (signal.aborted || read.invalidated) return
+      const usable = read.latestPreview?.() || cached
+      if (usable) setRequest({ cache, preview: usable })
+      else setRequest({ cache, failed: true })
     })
     return () => {
       controller.abort()
