@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  getArtifactPreviewCache, readArtifactPreview, rememberArtifactPreview, subscribeToPreviewSession,
+  getArtifactPreviewCache, invalidateArtifactPreview, readArtifactPreview,
+  rememberArtifactPreview, subscribeToPreviewSession, trackArtifactPreviewRead,
 } from '../markdown/artifactPreviewCache.js'
 import { OWNER_TOKEN_CHANGED_EVENT, beginEphemeralAuth, setEphemeralAuthSession } from '../../../api/client.js'
 
@@ -55,6 +56,30 @@ test('repeat reads keep recent previews and do not retain oversized pages', t =>
   assert.equal(readArtifactPreview(cache, '1'), undefined)
   rememberArtifactPreview(cache, 'fresh', { version: 2, html: 'a'.repeat(256 * 1024 + 1) })
   assert.equal(readArtifactPreview(cache, 'fresh'), undefined)
+})
+
+test('a later denial invalidates mounted cards and rejects an older same-key completion', t => {
+  stubGlobal(t, 'localStorage', { getItem: () => 'session-ordering' })
+  const cache = getArtifactPreviewCache()
+  const key = 'page-ordering'
+  let olderUnavailable = 0
+  let newerUnavailable = 0
+  const older = trackArtifactPreviewRead(cache, key, () => { olderUnavailable++ })
+  const newer = trackArtifactPreviewRead(cache, key, () => { newerUnavailable++ })
+  rememberArtifactPreview(cache, key, sample)
+  invalidateArtifactPreview(cache, key)
+  assert.equal(olderUnavailable, 1)
+  assert.equal(newerUnavailable, 1)
+  assert.equal(older.invalidated, true)
+  assert.equal(newer.invalidated, true)
+  assert.equal(readArtifactPreview(cache, key), undefined)
+  rememberArtifactPreview(cache, key, sample, older)
+  assert.equal(readArtifactPreview(cache, key), undefined)
+  older.finish()
+  newer.finish()
+  const afterDenial = trackArtifactPreviewRead(cache, key, () => {})
+  assert.equal(afterDenial.invalidated, false)
+  afterDenial.finish()
 })
 
 test('an embedded chat has no owner preview cache', () => {

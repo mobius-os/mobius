@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { apiFetch } from '../../../api/client.js'
+import { appQueries } from '../../../hooks/queries.js'
 import {
-  getArtifactPreviewCache, readArtifactPreview, rememberArtifactPreview, subscribeToPreviewSession,
+  getArtifactPreviewCache, invalidateArtifactPreview, readArtifactPreview,
+  rememberArtifactPreview, subscribeToPreviewSession, trackArtifactPreviewRead,
 } from './artifactPreviewCache.js'
 
 function staticArtifactDocument(source) {
@@ -125,7 +127,7 @@ function PreviewFallback({ icon }) {
 
 const getServerPreviewCache = () => null
 
-function ArtifactPreview({ appId, itemId, near, visible, fallbackIcon }) {
+function ArtifactPreview({ appId, appMissing, itemId, near, visible, fallbackIcon }) {
   const cache = useSyncExternalStore(subscribeToPreviewSession, getArtifactPreviewCache, getServerPreviewCache)
   const [request, setRequest] = useState(null)
   const [painted, setPainted] = useState(null)
@@ -137,28 +139,35 @@ function ArtifactPreview({ appId, itemId, near, visible, fallbackIcon }) {
     const safeId = encodeURIComponent(itemId)
     const path = `/storage/apps/${appId}`
     const key = `${path}/${safeId}`
+    const read = trackArtifactPreviewRead(cache, key, () => {
+      setPainted(null)
+      setRequest({ cache, failed: true })
+    })
     const cached = readArtifactPreview(cache, key)
     if (cached) setRequest({ cache, preview: cached })
     loadArtifactPreview(path, safeId, cached, signal).then(preview => {
-      if (signal.aborted || cache !== getArtifactPreviewCache()) return
+      if (signal.aborted || read.invalidated || cache !== getArtifactPreviewCache()) return
       if (preview.failure) {
         if (preview.failure === 'temporary' && cached) return
-        if (preview.failure === 'unavailable') cache?.delete(key)
+        if (preview.failure === 'unavailable') invalidateArtifactPreview(cache, key)
         setPainted(null)
         setRequest({ cache, failed: true })
       } else {
-        rememberArtifactPreview(cache, key, preview)
+        rememberArtifactPreview(cache, key, preview, read)
         setRequest({ cache, preview })
       }
     }).catch(() => {
-      if (!signal.aborted && !cached) setRequest({ cache, failed: true })
+      if (!signal.aborted && !read.invalidated && !cached) setRequest({ cache, failed: true })
     })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      read.finish()
+    }
   }, [appId, itemId, near, cache])
 
   if (!visible) return null
   const active = request?.cache === cache ? request : null
-  if (active?.failed) return <PreviewFallback icon={fallbackIcon} />
+  if (appMissing || active?.failed) return <PreviewFallback icon={fallbackIcon} />
   const current = painted?.cache === cache ? painted.preview : null
   const next = active?.preview
   // Keep the old frame painted while a newer version loads. Stable version
@@ -216,12 +225,14 @@ function MapPreview({ appId, itemId, near, fallbackIcon }) {
 }
 
 export default function AppLinkPreview({ appId, card, fallbackIcon }) {
+  const appsQuery = appQueries.list.useQuery()
+  const appMissing = !appId && (appsQuery.data !== undefined || appsQuery.isError)
   const artifact = card.kindKey === 'artifact'
   const [hostRef, near, visible] = usePreviewViewport(artifact)
   const Preview = artifact ? ArtifactPreview : MapPreview
   return (
     <span ref={hostRef} className={`md-app-card__visual md-app-card__visual--${card.app}`} aria-hidden="true">
-      <Preview key={`${appId}:${card.itemId}`} {...{ appId, itemId: card.itemId, near, visible, fallbackIcon }} />
+      <Preview key={`${appId}:${card.itemId}`} {...{ appId, appMissing, itemId: card.itemId, near, visible, fallbackIcon }} />
     </span>
   )
 }

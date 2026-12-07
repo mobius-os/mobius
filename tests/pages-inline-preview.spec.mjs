@@ -116,3 +116,37 @@ test('inline Pages previews skip the app-icon flash and reuse the last page whil
     resumeRecord?.()
   }
 })
+
+test('a missing Pages app shows fallback only after app lookup settles', async ({ page }) => {
+  const base = process.env.MOBIUS_URL || 'http://localhost:8001'
+  const chatId = 'c0d0a123-8870-4c43-b2fa-1f3a19857752'
+  await installMockProviderUsage(page)
+  let releaseApps
+  const appsHeld = new Promise(resolve => { releaseApps = resolve })
+  await page.route('**/api/apps/', async route => {
+    await appsHeld
+    await route.fulfill({ json: [] })
+  })
+  await page.route(url => url.pathname.startsWith(`/api/chats/${chatId}`), route => {
+    const suffix = new URL(route.request().url()).pathname.split(chatId)[1]
+    if (suffix === '/runtime') return route.fulfill({ json: runtimeSnapshot() })
+    if (suffix === '/stream') return route.fulfill({ status: 204 })
+    if (suffix) return route.continue()
+    return route.fulfill({ json: {
+      id: chatId, title: 'Missing app fixture', provider: 'codex',
+      updated_at: '2025-01-01T00:00:00Z', has_assistant_turns: true,
+      ...emptyChatPage({ messages: [{ role: 'assistant', id: 'missing-app', ts: 1700000000000, blocks: [],
+        content: '[Missing page](/shell/?app=pages&intent=artifact:fixture-page)' }], total: 1 }),
+    } })
+  })
+  try {
+    await page.goto(`${base}/shell/?chat=${chatId}`, { waitUntil: 'domcontentloaded' })
+    const visual = page.locator('[data-chat-surface=painted] .md-app-card__visual')
+    await expect(visual).toBeVisible()
+    await expect(visual.locator('iframe, .md-app-card__preview-fallback')).toHaveCount(0)
+    releaseApps()
+    await expect(visual.locator('.md-app-card__preview-fallback')).toHaveCount(1)
+  } finally {
+    releaseApps()
+  }
+})
