@@ -913,20 +913,45 @@ def test_an_escaped_duplicate_name_makes_the_palette_ambiguous(tmp_path):
   plain-name counts, so an escaped second declaration of a retired base could
   slip past the "declared exactly once" guard.
 
-  Here `--b\\67` is another `--bg`: the owner set --bg twice, so the dark page
-  set is NOT a genuine default. The escape form cannot be counted without
+  Every spelling below is another `--bg` -- `--b\\67`, and the two forms whose
+  leading hyphens are themselves escaped (`\\2d-bg`, `-\\2d bg`), which do NOT
+  literally start with `--`. In each the owner set --bg twice, so the dark page
+  set is NOT a genuine default. An escape in a name cannot be counted without
   decoding it (a CSS parser), so the file is treated as ambiguous and left
   byte-for-byte alone rather than migrated on a false unique count.
   """
   from app.theme import migrate_retired_default_palette
 
-  escaped = (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
-             "  --surface-2: #212121;\n}\n"
-             ".x { --b\\67: #ff0000; }\n")  # --b\67 == --bg
-  path = _write_theme(tmp_path, escaped)
-  assert migrate_retired_default_palette(str(tmp_path)) is False
-  assert path.read_text(encoding="utf-8") == escaped
-  assert list((tmp_path / "shared").glob("theme.css.bak-*")) == []
+  surfaces = (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
+              "  --surface-2: #212121;\n}\n")
+  for second in (r".x { --b\67: #ff0000; }",      # --b\67   == --bg
+                 r".x { \2d-bg: #ff0000; }",       # \2d-bg   == --bg
+                 r".x { -\2d bg: #ff0000; }"):     # -\2d bg  == --bg
+    escaped = surfaces + second + "\n"
+    path = _write_theme(tmp_path, escaped)
+    assert migrate_retired_default_palette(str(tmp_path)) is False, escaped
+    assert path.read_text(encoding="utf-8") == escaped
+    assert list((tmp_path / "shared").glob("theme.css.bak-*")) == [], escaped
+    path.unlink()
+
+
+def test_an_unescaped_duplicate_custom_name_still_migrates_the_genuine_default(tmp_path):
+  """Control: a second custom property with an ordinary (unescaped) name that
+  is NOT a retired base does not make the file ambiguous -- the genuine dark
+  page default still moves. The escaped-name guard must key on escapes in the
+  NAME, not on the mere presence of an extra declaration or a stray backslash
+  in a value or comment."""
+  from app.theme import migrate_retired_default_palette
+
+  surfaces = (":root {\n  --bg: #0d0d0d;\n  --surface: #171717;\n"
+              "  --surface-2: #212121;\n}\n")
+  # A plain extra custom prop, a backslash in a VALUE, and one in a comment:
+  # none is an escaped name, so the migration still runs.
+  css = surfaces + '.x { --brand: #ff0000; content: "\\2014"; /* \\ */ }\n'
+  path = _write_theme(tmp_path, css)
+  assert migrate_retired_default_palette(str(tmp_path)) is True
+  assert path.read_text(encoding="utf-8") == css.replace(
+    "--bg: #0d0d0d", "--bg: #000000")
 
 
 def test_a_genuine_default_still_migrates_beside_the_new_guards(tmp_path):

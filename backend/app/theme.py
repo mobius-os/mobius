@@ -382,29 +382,30 @@ def _hex_value_span(css: str, node: "_CssNode") -> tuple[int, int] | None:
 
 
 def _head_is_escaped_custom(head: str) -> bool:
-  """True when `head` is a custom-property declaration whose NAME carries a CSS
-  escape (`--b\\67: ...`). The name runs from the leading `--` to the first
-  unescaped `:`; `_declaration`'s plain-name regex cannot see such a name, so
-  the uniqueness counts would miss it."""
-  if not head.startswith("--"):
-    return False
-  i = 0
-  while i < len(head):
-    if head[i] == "\\":
-      i += 2
-      continue
-    if head[i] == ":":
-      break
-    i += 1
-  return "\\" in head[:i]
+  """True when a declaration's NAME -- everything before its `:` separator --
+  carries a CSS escape.
+
+  An escape can spell a custom property name without the parser's plain-name
+  regex ever recognising it, and NOT only via `--b\\67`: the two leading
+  hyphens can themselves be escaped (`\\2d-bg`, `-\\2d bg` both mean `--bg`),
+  so the name need not literally start with `--`. Rather than decode the
+  escape -- which would be an incomplete CSS parser -- any escape in the name
+  is taken as "this could be another spelling of a retired base", so the
+  uniqueness counts cannot be trusted.
+
+  Only the name is inspected. The first `:` ends it; a head with no `:` is not
+  a declaration (an `@import`/`@charset` statement), and an escape in the
+  value or a comment is never scanned."""
+  colon = head.find(":")
+  return colon >= 0 and "\\" in head[:colon]
 
 
 def _has_escaped_custom_name(nodes: "list[_CssNode]") -> bool:
-  """True when any declaration at any depth names a custom property with a CSS
-  escape. Decoding the escape to learn which property it spells would be a CSS
-  parser; instead the migration treats the whole file as ambiguous -- an
-  escaped `--b\\67` could be a second declaration of a `--bg` the counts show
-  as unique -- and leaves it byte-for-byte alone."""
+  """True when any declaration at any depth has an escape in its name. Decoding
+  the escape to learn which property it spells would be a CSS parser; instead
+  the migration treats the whole file as ambiguous -- an escaped `\\2d-bg`,
+  `-\\2d bg` or `--b\\67` could be a second declaration of a `--bg` the counts
+  show as unique -- and leaves it byte-for-byte alone."""
   pending = [nodes]
   while pending:
     for node in pending.pop():
