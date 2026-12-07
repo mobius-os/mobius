@@ -1551,6 +1551,14 @@ the app's permission popup, and Möbius enforces it outside the agent:
 - `admin` omits `allow_tools`: its agents keep full access, as do apps that
   declare no scope. Prefer the narrowest scope that does the job; Admin is
   shown to the owner as full access to their Möbius.
+- App chats never get the owner's MCP connections (Gmail, Calendar, Drive)
+  unless an `admin` declaration names them:
+  `"connections": ["google/calendar"]` (each `<manager>/<service>`; Google's
+  are `google/gmail`, `google/calendar` and `google/drive`). Its chats, and
+  their helpers, then get only those, while a chat started with narrower
+  `agent_access` gets none. A Store app asks the owner for them, and again
+  when an update adds one. A Möbius older than this field refuses the
+  manifest.
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.
