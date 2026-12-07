@@ -1,0 +1,200 @@
+/* Integrated chat preview: a docked column in a wide host, a bottom sheet in a narrow one. Theme tokens only, so both modes read. */
+.integrated-chat-layer {
+  position: absolute;
+}
+/* A column of the chat, not a dialog over it: chat-level overlays the chat
+   stays usable for (the chat summary at 210, the diff viewer at 220) open
+   above it. Still above the chat's own layers (file-drop target at 90). */
+.integrated-chat-layer--dock {
+  z-index: 200;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: var(--integrated-chat-dock-width, 50%);
+}
+.integrated-chat-layer--sheet { z-index: 210; inset: 0; }
+
+.integrated-chat {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+  color: var(--text);
+  background: var(--bg);
+}
+.integrated-chat:focus { outline: none; }
+.integrated-chat__top { container-type: inline-size; }
+
+.integrated-chat-layer--dock .integrated-chat {
+  height: 100%;
+  border-left: 1px solid var(--border);
+  animation: integrated-chat-dock-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* The sheet covers its host from the bottom; the parent behind it keeps its
+   geometry, so nothing in the transcript or composer moves. */
+.integrated-chat__scrim {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, black 32%, transparent);
+  animation: integrated-chat-fade-in 240ms ease-out;
+  transition: opacity 200ms ease-in;
+}
+.integrated-chat-layer--sheet .integrated-chat {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  top: max(56px, 9%);
+  max-width: 760px;
+  margin-inline: auto;
+  padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 -10px 36px color-mix(in srgb, black 18%, transparent);
+  animation: integrated-chat-sheet-in 320ms cubic-bezier(0.32, 0.72, 0, 1);
+  transition: transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.integrated-chat-layer--leaving .integrated-chat__scrim { opacity: 0; }
+.integrated-chat-layer--leaving .integrated-chat {
+  transform: translateY(100%);
+  transition: transform 200ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.integrated-chat__top {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+}
+.integrated-chat-layer--sheet .integrated-chat__top { touch-action: none; }
+.integrated-chat__grabber {
+  width: 36px;
+  height: 4px;
+  margin: 8px auto -2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 22%, transparent);
+}
+.integrated-chat__header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 8px 10px 8px 16px;
+  box-sizing: border-box;
+}
+.integrated-chat__heading { flex: 1; min-width: 0; }
+.integrated-chat__heading h2,
+.integrated-chat__heading p {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.integrated-chat__heading h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.integrated-chat__heading p {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.3;
+}
+.integrated-chat__open {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 4px;
+  min-height: 36px;
+  padding: 0 6px;
+  color: var(--text);
+  font-size: 13px;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--text) 40%, transparent);
+  text-underline-offset: 3px;
+}
+.integrated-chat__open:hover { text-decoration-color: currentColor; }
+.integrated-chat__close {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.integrated-chat__close:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text);
+}
+/* A phone-width panel keeps the title readable: the title shares its line
+   only with Close, and Open chat takes the line below. */
+@container (max-width: 520px) {
+  .integrated-chat__header { flex-wrap: wrap; row-gap: 2px; padding-bottom: 6px; }
+  .integrated-chat__heading { flex-basis: calc(100% - 44px); }
+  .integrated-chat__close { order: 1; }
+  .integrated-chat__open { order: 2; margin-left: auto; }
+}
+.integrated-chat :is(button, a):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.integrated-chat__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* The transcript takes focus from a click; it shows a ring only for keyboard focus. */
+.integrated-chat__scroll:focus { outline: none; }
+.integrated-chat__scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.integrated-chat-layer--sheet .integrated-chat__scroll {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.integrated-chat .chat__list { min-height: 0; padding: 20px 16px 40px; }
+/* Preview links, in its messages and its Open chat action, use the text
+   colour with an always-visible underline instead of the accent, so a second
+   column of accent links does not compete with the chat. Scoping through
+   .integrated-chat outranks the markdown link rule (.md-blocks a) by
+   specificity, not stylesheet order. */
+.integrated-chat .chat__list a {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.integrated-chat__notice { margin: 20px 16px; color: var(--muted); font-size: 13px; }
+.integrated-chat__notice--error { color: var(--danger); }
+.integrated-chat__earlier { display: flex; flex-direction: column; align-items: center; gap: 4px; margin: 16px auto; }
+.integrated-chat__earlier p { margin: 0; color: var(--muted); font-size: 0.875em; }
+
+@keyframes integrated-chat-dock-in {
+  from { opacity: 0; transform: translateX(24px); }
+}
+@keyframes integrated-chat-sheet-in {
+  from { transform: translateY(100%); }
+}
+@keyframes integrated-chat-fade-in {
+  from { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .integrated-chat,
+  .integrated-chat__scrim,
+  .integrated-chat-layer--sheet .integrated-chat { animation: none; transition: none; }
+}
+
+/* A docked preview takes a real column of its chat, which gives that column
+   up here; a sheet asks nothing of its chat. The chat keeps its own scrollbar
+   gutter and composer geometry, only narrower. */
+.chat:has(> .integrated-chat-layer--dock) {
+  --integrated-chat-dock-width: min(50%, 760px);
+}
+.chat:has(> .integrated-chat-layer--dock) > .chat__scroll {
+  width: calc(100% - var(--integrated-chat-dock-width) + 32px);
+}
+.chat:has(> .integrated-chat-layer--dock) > .chat__foot { right: var(--integrated-chat-dock-width); }

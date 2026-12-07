@@ -546,8 +546,20 @@ def _select_dependency_deliveries():
   """Select owed results after source reconciliation, off the event loop."""
   from app.database import SessionLocal
   with SessionLocal() as db:
+    # A held, live Goal keeps its result owed until the owner resumes it.
+    # Closed/missing Goals and deleted chats still enter delivery's retirement
+    # path; excluding them here would strand their outstanding records.
+    held_goal = db.query(models.ChatGoal.id).join(
+      models.Chat, models.Chat.id == models.ChatGoal.chat_id,
+    ).filter(
+      models.ChatGoal.id == models.GoalDependency.waiting_goal_id,
+      models.ChatGoal.chat_id == models.GoalDependency.waiting_chat_id,
+      models.ChatGoal.status == "stopped",
+      models.Chat.deleted_at.is_(None),
+    ).exists()
     rows = outstanding_dependencies(db).filter(
       models.GoalDependency.resolved_at.is_not(None),
+      ~held_goal,
     ).with_entities(models.GoalDependency.id, models.GoalDependency.waiting_chat_id).all()
     return [row.id for row in rows], {row.waiting_chat_id for row in rows}
 

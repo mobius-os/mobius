@@ -2,6 +2,7 @@ import { fetchFreshShellList, letSystemStreamOwnListRefresh } from './shellListR
 import { invalidateEventFedCachesAfterReconnect } from './eventFedCaches.js'
 import { ownerStore, sessionStore } from '../../lib/workspaceStorage.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
+import { notifyChatRun, notifyChatRunsReopened } from '../../lib/chatRunEvents.js'
 import { openChatWithAppDraft, openExistingChat } from '../../lib/appChatNavigation.js'
 import { clearAppNavLocation } from '../../lib/appNavLocationStore.js'
 import { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useMemo, useReducer, useRef } from 'react'
@@ -239,6 +240,8 @@ import { rememberRecentDestination } from '../../lib/recentSelections.js'
 import { isSharedBrowserRoute, sharedBrowserRoutePath, sharedBrowserStorageForGrant } from '../../lib/sharedBrowserWorkspace.js'
 import { KEYS_QUERY, useKeys } from '../SettingsView/keysQueries.js'
 import { appsWaitingForKeys } from '../../lib/keyRequestPlaces.js'
+import { hostEdgeSwipeBack } from '../../utils/installPlatform.js'
+import { DESKTOP_DENSITY_CLASS } from '../../lib/desktopDensity.js'
 
 const EMPTY_LIST = Object.freeze([])
 // Reconnect list reads order durable state ahead of buffered system events, so
@@ -285,6 +288,16 @@ const incomingProjectCopy = (() => {
 })()
 
 export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null }) {
+  // Desktop density (whole-pixel 0.9 sizes from 1024px) belongs to the shell
+  // window only; login, embedded chats and standalone pages stay native. The
+  // class is set during the first render (idempotent) so children that
+  // measure in their own layout effects already see the shell's density.
+  if (typeof document !== 'undefined') document.documentElement.classList.add(DESKTOP_DENSITY_CLASS)
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    root.classList.add(DESKTOP_DENSITY_CLASS)
+    return () => root.classList.remove(DESKTOP_DENSITY_CLASS)
+  }, [])
   const sharedGrantId = sharedBrowserAccess?.grant.id
   const isSharedBrowserAccess = Boolean(sharedBrowserAccess)
   const sharedWorkspaceStorage = useMemo(() => sharedGrantId
@@ -497,8 +510,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }, [modeView.active])
   const shellRootStyle = useMemo(() => ({
     '--desktop-sidebar-width': `${desktopSidebarWidth}px`,
-    '--shell-tabstrip-height': `${paneModel.STRIP_H}px`,
-  }), [desktopSidebarWidth])
+    '--shell-tabstrip-height': `${paneModel.stripH()}px`,
+    // desktopSidebarMode tracks the density breakpoint, so the strip height
+    // follows a window resized across it.
+  }), [desktopSidebarWidth, desktopSidebarMode])
   // Immersive mode (moebius:immersive, .pm/128). One state value owns the app
   // id and requested mode; it's APPLIED — bar hidden, canvas
   // full-viewport — only while that app is the active canvas of the FOCUSED
@@ -1323,8 +1338,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (!pane || !pane.activeTabKey || !rect) continue
       map.set(pane.activeTabKey, {
         paneId,
-        x: rect.x, y: rect.y + paneModel.STRIP_H,
-        w: rect.w, h: Math.max(0, rect.h - paneModel.STRIP_H),
+        x: rect.x, y: rect.y + paneModel.stripH(),
+        w: rect.w, h: Math.max(0, rect.h - paneModel.stripH()),
       })
     }
     return map
@@ -1345,9 +1360,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       map.set(pane.activeTabKey, {
         paneId,
         x: rect.x,
-        y: rect.y + paneModel.STRIP_H,
+        y: rect.y + paneModel.stripH(),
         w: rect.w,
-        h: Math.max(0, rect.h - paneModel.STRIP_H),
+        h: Math.max(0, rect.h - paneModel.stripH()),
       })
     }
     return map
@@ -3482,8 +3497,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
       if (ev.appId) void appSourceQueries.invalidate(queryClient, ev.appId)
       // An update (or a revoke) can change whether the app needs the owner's
-      // answer; the persisted consent status must not outlive that.
-      if (ev.appId) void appQueries.consent.invalidate(queryClient, ev.appId)
+      // answer; the persisted consent status and the project types offered
+      // while it waits must not outlive that.
+      if (ev.appId) void appQueries.consent.changed(queryClient, ev.appId)
       const placementRequest = workspaceRequestFromSystemEvent(ev)
       // app_updated is also the reinstall event for a tombstoned store app,
       // while app_created may carry an integer id freed by TTL purge and reused
@@ -3599,6 +3615,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       }
     } else if (ev.type === 'chat_run_started') {
       if (ev.chatId) {
+        notifyChatRun(ev.chatId)
         markChatRunActivity(ev.chatId)
         markStreamingAcknowledged(ev.chatId)
         markChatRunState(ev.chatId, true)
@@ -3614,6 +3631,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     } else if (ev.type === 'chat_run_finished') {
       const chatId = ev.chatId
       if (chatId) {
+        notifyChatRun(chatId)
         // Finish is activity too: if start was missed during a reconnect, or
         // both events batch together, the active ChatView still fetches the
         // final durable transcript.
@@ -3726,6 +3744,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     reconcileNotifications()
     // App activity nudges do not replay, so each mounted app checks once now.
     observeSystemStreamReopened()
+    // Neither do run events, so a chat followed from outside reads once now.
+    notifyChatRunsReopened()
     // App/project refreshes own different state. They must not hold the chat
     // catch-up barrier open when an editor request or offline cache is stalled.
     void Promise.allSettled([
@@ -5335,6 +5355,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 // Reaching for the drawer holds whatever a leave would hold, so a
                 // heavy game cannot starve the drawer and its sound stops first.
                 covered={modalDrawerOpen || drawerOpening}
+                edgeSwipeBack={hostEdgeSwipeBack()}
                 // An app's key request waits over the app while the owner looks at it.
                 keyRequests={!isSharedBrowserAccess}
                 version={versionForApp(id)}

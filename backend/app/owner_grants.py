@@ -89,6 +89,23 @@ def _live(db: Session, now, owner_epoch: int, app_id: int, app_nonce: str, actio
     models.OwnerGrant.expires_at > now)
 
 
+def live_grant_id(db: Session, owner: models.Owner, app_id: int,
+                  action: str, body: BaseModel) -> int | None:
+  """Read the exact live tap identity for an idempotent wake, without spending it.
+
+  The responding agent, not the app, spends this grant before any GitHub write.
+  This read is only for the narrowly scoped chat-delivery route.
+  """
+  nonce = db.query(models.App.token_nonce).filter(
+    models.App.id == app_id, models.App.deleted_at.is_(None)).scalar()
+  if nonce is None:
+    return None
+  binding = binding_sha256(action, app_id, {}, body)
+  grant = _live(db, now_naive_utc(), owner.token_epoch, app_id,
+                nonce, action, binding).first()
+  return grant.id if grant is not None else None
+
+
 def is_owner_hands(principal: Principal) -> bool:
   """The installation owner's own browser session: the one caller that may mint a grant and the one that needs none.
 

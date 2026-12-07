@@ -33,12 +33,14 @@ the boot's own process tree even if the container shares a host PID namespace.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import signal
 import sys
 import time
 from pathlib import Path
+from typing import NoReturn
 
 PLANNED_RESTART_SIGNAL = signal.SIGUSR1
 HOST_STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
@@ -59,6 +61,28 @@ _PROC = Path("/proc")
 
 def _log(message: str) -> None:
   print(f"container-supervisor: {message}", file=sys.stderr, flush=True)
+
+
+def _exec_boot(command: list[str], env: dict[str, str]) -> NoReturn:
+  """In the forked child: undo this process's own signal setup, then exec.
+
+  The boot must start with the signal handling it would have had directly
+  under tini: Python's ignored SIGPIPE and SIGXFSZ restored to default, no
+  handler of this supervisor's, and an empty signal mask. The handled signals
+  are still blocked here, so none of their handlers can run in the child
+  before they are reset. Never returns; a failed exec ends the child with
+  status 127, as a shell reports a command it cannot run.
+  """
+  try:
+    for signum in (*_PYTHON_IGNORED_SIGNALS, *_HANDLED_SIGNALS):
+      signal.signal(signum, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_SETMASK, ())
+    os.execvpe(command[0], command, env)
+  except BaseException as error:
+    with contextlib.suppress(BaseException):
+      os.write(2, f"container-supervisor: cannot start {command[0]}: {error}\n".encode())
+  finally:
+    os._exit(127)
 
 
 def _become_child_subreaper() -> None:
@@ -191,13 +215,14 @@ class Supervisor:
         return False
       self.restart_requested = False
       self.boots_started += 1
-      # Python ignores SIGPIPE and SIGXFSZ at startup; the boot must start
-      # with the same default signal handling (and an empty signal mask) it
-      # had directly under tini.
-      self.child = os.posix_spawnp(
-        self.command[0], self.command, env,
-        setsigdef=_PYTHON_IGNORED_SIGNALS, setsigmask=(),
-      )
+      # fork and exec, like tini, rather than posix_spawn: where clone3 is
+      # unavailable (container seccomp profiles commonly reject it), glibc's
+      # posix_spawn leaves its internal signals 32 and 33 ignored in the
+      # child, and those cannot be named in setsigdef to undo it.
+      pid = os.fork()
+      if pid == 0:
+        _exec_boot(self.command, env)
+      self.child = pid
       return True
     finally:
       signal.pthread_sigmask(signal.SIG_SETMASK, previous)

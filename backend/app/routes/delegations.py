@@ -32,10 +32,7 @@ from app.delegations import (
   ensure_delegation_started,
   normalize_cwd,
   parent_root_run_id,
-  delegation_source_work_id,
   humanize_task_key,
-  _parent_wake_continuation_root,
-  parent_wake_blocker,
   publish_parent_waiting_changed,
   record_result_read_by_parent,
   retry_limit_park,
@@ -668,11 +665,12 @@ async def message_delegation(
     raise HTTPException(
       status_code=403, detail="Only the helper's parent chat may message it.",
     )
-  from app import chat_queue
   from app.chat_start import start_programmatic_chat_turn
   from app.delegations import (
     answer_may_queue,
     committed_answer_content,
+    followup_locks,
+    followup_refusal,
     helper_answer_content,
     open_questions,
     queue_helper_answer,
@@ -697,25 +695,17 @@ async def message_delegation(
         detail="The helper could not resume with this answer now; retry shortly.",
       )
 
-  goal_id = delegation_goal_id(db, row)
-  goal_owner = db.query(models.ChatGoal.chat_id).filter(
-    models.ChatGoal.id == goal_id,
-  ).scalar() if goal_id is not None else None
-  # Goal settlement and parent Stop must not overtake accepted child work.
-  # Nested helpers share the coordinator's Goal, so lock ancestors first.
-  async with AsyncExitStack() as admission:
-    for chat_id in dict.fromkeys((goal_owner, row.parent_chat_id, row.child_chat_id)):
-      if chat_id is not None:
-        await admission.enter_async_context(chat_queue.get_transition_lock(chat_id))
+  async with followup_locks(db, row):
     db.rollback()
     db.expire_all()
     row = _row_for_principal(db, delegation_id, principal)
     _require_guest_child_lineage(row, principal)
-    status, run, _ = derived_status(db, row, load_result=False)
-    if status == "cancelled":
+    refusal = followup_refusal(db, row, running_ok=False)
+    if refusal == "helper_stopped":
       raise HTTPException(status_code=409, detail="This helper was stopped.")
-    if status == "interrupted" or row.scope != "write":
+    if refusal == "helper_cannot_resume":
       raise HTTPException(status_code=409, detail="This helper cannot resume; start a new helper.")
+    status, run, _ = derived_status(db, row, load_result=False)
     awaited = open_questions(db, [(row, run)]).get(row.id)
     if body.question_id is None and awaited is not None:
       raise _question_refusal(
@@ -787,7 +777,7 @@ async def message_delegation(
             )
           await start_answer(row, question, content)
     else:
-      if status in ACTIVE_DELEGATION_STATUSES:
+      if refusal == "helper_running":
         raise HTTPException(
           status_code=409,
           detail=(
@@ -796,15 +786,10 @@ async def message_delegation(
             "with its peer chat id from list_agent_peers."
           ),
         )
-      source_work_id = delegation_source_work_id(row)
-      source_root = _parent_wake_continuation_root(db, row.parent_chat_id, source_work_id)
-      blocker, _ = parent_wake_blocker(
-        db, row.parent_chat_id, source_work_id, source_root,
-      )
-      if blocker is not None or source_root is None:
+      if refusal is not None:
         raise HTTPException(status_code=409, detail={
           "code": "followup_owner_unavailable",
-          "reason": blocker or "source_missing",
+          "reason": refusal,
           "message": (
             "This helper's original work can no longer own a follow-up result. "
             "Nothing was started. For new work, use spawn_agent to start a fresh "

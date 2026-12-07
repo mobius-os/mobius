@@ -161,7 +161,7 @@
 .settings-keys-activity .settings-item__title { font-weight: 400; }
 .settings-keys-activity .settings-item__trail { font-size: 12.5px; white-space: nowrap; }
 .settings-keys__refused { color: var(--danger-text, var(--danger)); }
-.settings-keys__warn { color: var(--warning-text, var(--warning, #b7791f)); }
+.settings-keys__warn { color: var(--warning-text, var(--warning)); }
 
 /* Forms: a panel under a row, a form row inside a list, or the new-key card. */
 .settings-keys-form { display: grid; gap: 14px; }
@@ -169,7 +169,7 @@
 .settings-keys-form--card { gap: 18px; padding: 18px; }
 .settings-keys-form__switches { display: grid; gap: 14px; padding: 14px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 
-.settings__btn.settings-keys__danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.settings__btn.settings-keys__danger { background: var(--danger-fill); border-color: var(--danger-fill); color: var(--accent-fg); }
 
 @container settings (max-width: 400px) {
   .settings-item-panel.settings-keys-panel { padding-left: 14px; }
@@ -178,4 +178,15 @@
   .settings-keys-value__actions svg { display: none; }
   .settings-keys-value .settings-item__icon { display: none; }
   .settings-keys-value .settings-item__sub { white-space: normal; }
+}
+
+/* The Keys pages' password gate (KeysGate): the shield sits beside its line. */
+.settings-keys-gate__lede {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.settings-keys-gate__lede svg {
+  flex: none;
+  margin-top: 3px;
 }

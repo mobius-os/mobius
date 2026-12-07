@@ -634,3 +634,34 @@ def test_overlay_finish_rejects_a_malformed_operation(client, auth):
     json={"target_sha": "a" * 40, "retry_operation_id": "not-an-operation"},
   )
   assert response.status_code == 422
+
+
+def test_automatic_updates_are_off_until_the_owner_saves_a_schedule(
+  client, auth, tmp_path, monkeypatch,
+):
+  monkeypatch.setattr(
+    "app.platform_auto_update.STATE_PATH", tmp_path / "auto-update.json",
+  )
+  assert client.get("/api/platform/auto-update").status_code == 401
+
+  first = client.get("/api/platform/auto-update", headers=auth).json()
+  assert first["schedule"]["enabled"] is False
+  assert first["next_run"] is None
+  assert len(first["activity_by_hour"]) == 24
+
+  saved = client.put("/api/platform/auto-update", headers=auth, json={
+    **first["schedule"], "enabled": True, "timezone": "Europe/Berlin",
+  })
+  assert saved.status_code == 200
+  assert saved.json()["schedule"]["enabled"] is True
+  assert saved.json()["next_run"] is not None
+
+
+def test_automatic_update_schedule_rejects_unknown_choices(client, auth, tmp_path, monkeypatch):
+  monkeypatch.setattr(
+    "app.platform_auto_update.STATE_PATH", tmp_path / "auto-update.json",
+  )
+  response = client.put("/api/platform/auto-update", headers=auth, json={
+    "enabled": True, "timezone": "Mars/Olympus",
+  })
+  assert response.status_code == 422

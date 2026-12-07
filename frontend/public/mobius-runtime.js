@@ -97,6 +97,15 @@ const MAX_GLOBAL_PENDING_SIGNALS = 2e3;
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8388608;
 const SIGNAL_SEND_BATCH = 100;
 const MAX_BLOB_BYTES = 26214400;
+const encodePath = (path) => String(path ?? "").replace(/[#?]/g, encodeURIComponent);
+const SERVER_NAME_RE = /^[\p{L}\p{N}_.\-\/]+$/u;
+function assertStorableName(path) {
+	let name = String(path ?? "").replace(/\\/g, "/");
+	try {
+		name = decodeURIComponent(name);
+	} catch {}
+	if (!SERVER_NAME_RE.test(name)) throw new TypeError(`mobius.storage: ${JSON.stringify(String(path))} is not a valid storage name; use letters, digits, "_", ".", "-" and "/"`);
+}
 function overlayPending(ops, path, fallback) {
 	let pending;
 	for (const op of ops) if (op.path === path) pending = op;
@@ -946,7 +955,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		} catch (e) {}
 	}
 	async function send(op) {
-		const url = `/api/storage/apps/${appId}/${op.path}`;
+		const url = `/api/storage/apps/${appId}/${encodePath(op.path)}`;
 		const init = {
 			method: op.method,
 			headers: {}
@@ -1253,7 +1262,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			let cursor = null;
 			for (let guard = 0; guard < 1e4; guard++) {
 				const q = `?limit=500${options.includeContent ? "&include_content=true" : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${prefix || ""}${q}`, {}, fetchBounded);
+				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${encodePath(prefix || "")}${q}`, {}, fetchBounded);
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const body = await res.json();
 				for (const e of body.entries || []) entries.push(e);
@@ -1385,7 +1394,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function fetchValueWithVersion(path, kind = "json", wantVersion = false) {
 		const headers = {};
 		if (wantVersion) headers["X-Mobius-Version"] = "1";
-		const res = await fetchWithAppToken(getToken, `/api/storage/apps/${appId}/${path}`, {
+		const res = await fetchWithAppToken(getToken, `/api/storage/apps/${appId}/${encodePath(path)}`, {
 			headers,
 			...wantVersion ? { cache: "no-store" } : {}
 		}, fetchBounded);
@@ -1453,6 +1462,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		}
 	}
 	async function writeDirect(path, data, kind, contentType, opts = {}) {
+		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("durableWrite", [
 			path,
 			data,
@@ -1478,6 +1488,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return sent || {};
 	}
 	async function removeDirect(path) {
+		assertStorableName(path);
 		if (bridgeCall) return bridgeCall("remove", [path]);
 		if (!onlineNow()) throw new Error("mobius.storage: offline saving is unavailable in this sandbox");
 		const sent = await send({
@@ -1489,6 +1500,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return sent || {};
 	}
 	async function writeLocal(path, data, kind, contentType, opts = {}) {
+		assertStorableName(path);
 		let conflictContext = null;
 		if (opts.conflictContext !== void 0) {
 			let encoded;
@@ -1532,6 +1544,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		};
 	}
 	async function removeLocal(path) {
+		assertStorableName(path);
 		const prev = await cacheGet(path);
 		const kind = prev ? prev.kind : null;
 		const ver = nextVer();
@@ -2445,7 +2458,11 @@ function makeEmbedAuthorizationHandoff({ mint, post, onAttemptError = () => {}, 
 	};
 }
 const EMBED_BOOTSTRAP_TIMEOUT_MS = 15e3;
-function makeChat({ appId, getToken, storage }) {
+const APP_EMBED_URLS = {
+	capability: (chatId) => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
+	sessions: (chatId, instanceId) => `/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`
+};
+function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 	const CONTROL_TIMEOUT_MS = 2e4;
 	let controlSequence = 0;
 	const pendingControls = /* @__PURE__ */ new Map();
@@ -2533,7 +2550,7 @@ function makeChat({ appId, getToken, storage }) {
 		if (!res.ok) throw new Error(`window.mobius.chat: update failed (${res.status})`);
 	}
 	async function mintEmbedCapability(chatId, instanceId) {
-		const res = await appChatFetch(`/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`, {
+		const res = await appChatFetch(embedUrls.capability(chatId), {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ instance_id: instanceId })
@@ -2546,7 +2563,7 @@ function makeChat({ appId, getToken, storage }) {
 	async function revokeEmbed(chatId, instanceId) {
 		if (!chatId || !instanceId) return;
 		try {
-			await appChatFetch(`/api/app-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`, { method: "DELETE" });
+			await appChatFetch(embedUrls.sessions(chatId, instanceId), { method: "DELETE" });
 		} catch (e) {}
 	}
 	async function scopedChatError(method, summary, res) {
@@ -2861,16 +2878,16 @@ function makeChat({ appId, getToken, storage }) {
 			controlsShell = document.createElement("div");
 			controlsShell.style.cssText = "width:100%;height:100%;min-height:0;display:flex;flex-direction:column;";
 			const chrome = document.createElement("div");
-			chrome.style.cssText = "display:flex;align-items:center;gap:6px;flex:0 0 auto;padding:6px 8px;border-bottom:1px solid rgba(148,163,184,.28);background:rgba(248,250,252,.94);";
+			chrome.style.cssText = "display:flex;align-items:center;gap:6px;flex:0 0 auto;padding:6px 8px;border-bottom:1px solid var(--border-light);background:var(--surface);";
 			selectEl = document.createElement("select");
 			selectEl.setAttribute("aria-label", "Chat");
-			selectEl.style.cssText = "min-width:0;flex:1 1 auto;height:28px;border:1px solid rgba(148,163,184,.55);border-radius:6px;background:#fff;color:#111827;font:500 12px system-ui,sans-serif;padding:0 26px 0 8px;";
+			selectEl.style.cssText = "min-width:0;flex:1 1 auto;height:28px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text);font:500 12px var(--font);padding:0 26px 0 8px;";
 			newChatButton = document.createElement("button");
 			newChatButton.type = "button";
 			newChatButton.textContent = "+";
 			newChatButton.title = "New chat";
 			newChatButton.setAttribute("aria-label", "New chat");
-			newChatButton.style.cssText = "width:28px;height:28px;flex:0 0 28px;border:1px solid rgba(148,163,184,.55);border-radius:6px;background:#fff;color:#111827;font:600 18px/1 system-ui,sans-serif;display:grid;place-items:center;cursor:pointer;";
+			newChatButton.style.cssText = "width:28px;height:28px;flex:0 0 28px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);color:var(--text);font:600 18px/1 var(--font);display:grid;place-items:center;cursor:pointer;";
 			onChatSelectChange = () => {
 				switchToChat(selectEl.value).catch(() => {});
 			};
@@ -3085,6 +3102,147 @@ function validNavLocationText(text) {
 	return text;
 }
 
+// src/runtime/edgeSwipeBack.js
+const EDGE_PX = 28;
+const COMMIT_PX = 72;
+const FLICK_PX = 32;
+const FLICK_SPEED = .45;
+const DECIDE_PX = 8;
+const SIDEWAYS_DOMINANCE = 1.2;
+const TRAVEL_PX = 56;
+const OPEN_MODALS = "dialog[open], [role=\"dialog\"][aria-modal=\"true\"], [role=\"alertdialog\"][aria-modal=\"true\"]";
+const ARROW_STYLE = [
+	"position:fixed",
+	"left:0",
+	"top:0",
+	"z-index:2147483647",
+	"width:44px",
+	"height:44px",
+	"margin:-22px 0 0 -48px",
+	"display:grid",
+	"place-items:center",
+	"border-radius:50%",
+	"color:var(--text,#111)",
+	"background:var(--surface,#fff)",
+	"border:1px solid var(--border,rgba(128,128,128,.4))",
+	"box-shadow:0 6px 18px rgb(0 0 0 / .18)",
+	"pointer-events:none"
+].join(";");
+const ARROW_SVG = "<svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M15 18l-6-6 6-6\"/></svg>";
+function swipeCommits(dx, dy, ms) {
+	if (dx <= 0 || dx < Math.abs(dy)) return false;
+	if (dx >= COMMIT_PX) return true;
+	return dx >= FLICK_PX && dx / Math.max(ms, 1) >= FLICK_SPEED;
+}
+function makeEdgeSwipeBack({ canGoBack, goBack }) {
+	let doc = null;
+	let swipe = null;
+	let arrow = null;
+	let tracking = false;
+	const passive = {
+		passive: true,
+		capture: true
+	};
+	const blocking = {
+		passive: false,
+		capture: true
+	};
+	const canStart = () => canGoBack() && !doc.querySelector(OPEN_MODALS);
+	function place(dx, y) {
+		if (!arrow) {
+			arrow = doc.createElement("div");
+			arrow.setAttribute("aria-hidden", "true");
+			arrow.style.cssText = ARROW_STYLE;
+			arrow.innerHTML = ARROW_SVG;
+			doc.body.appendChild(arrow);
+		}
+		const progress = Math.min(dx / COMMIT_PX, 1);
+		arrow.style.top = `${y}px`;
+		arrow.style.opacity = String(Math.min(1, .25 + progress));
+		arrow.style.transform = `translateX(${progress * TRAVEL_PX}px) scale(${.8 + .2 * progress})`;
+	}
+	function hide() {
+		arrow?.remove();
+		arrow = null;
+	}
+	function track() {
+		if (tracking) return;
+		tracking = true;
+		doc.addEventListener("touchmove", onMove, blocking);
+		doc.addEventListener("touchend", onEnd, blocking);
+		doc.addEventListener("touchcancel", onCancel, passive);
+	}
+	function untrack() {
+		if (!tracking) return;
+		tracking = false;
+		doc.removeEventListener("touchmove", onMove, blocking);
+		doc.removeEventListener("touchend", onEnd, blocking);
+		doc.removeEventListener("touchcancel", onCancel, passive);
+	}
+	function abandon() {
+		swipe = null;
+		untrack();
+		hide();
+	}
+	function onStart(event) {
+		const touch = event.touches.length === 1 ? event.touches[0] : null;
+		if (!touch || touch.clientX > EDGE_PX || !canStart()) {
+			abandon();
+			return;
+		}
+		swipe = {
+			x: touch.clientX,
+			y: touch.clientY,
+			t: event.timeStamp,
+			sideways: false
+		};
+		track();
+	}
+	function onMove(event) {
+		if (!swipe) return;
+		if (event.touches.length !== 1) {
+			abandon();
+			return;
+		}
+		const touch = event.touches[0];
+		const dx = touch.clientX - swipe.x;
+		const dy = touch.clientY - swipe.y;
+		if (!swipe.sideways) {
+			if (Math.abs(dx) < DECIDE_PX && Math.abs(dy) < DECIDE_PX) return;
+			if (dx <= 0 || dx < Math.abs(dy) * SIDEWAYS_DOMINANCE) {
+				abandon();
+				return;
+			}
+			swipe.sideways = true;
+		}
+		if (event.cancelable) event.preventDefault();
+		place(dx, touch.clientY);
+	}
+	function onEnd(event) {
+		const current = swipe;
+		abandon();
+		const touch = event.changedTouches[0];
+		if (!current?.sideways || !touch) return;
+		if (event.cancelable) event.preventDefault();
+		if (!swipeCommits(touch.clientX - current.x, touch.clientY - current.y, event.timeStamp - current.t)) return;
+		if (canStart()) goBack();
+	}
+	function onCancel() {
+		abandon();
+	}
+	return { setEnabled(enabled) {
+		if (enabled === (doc !== null)) return;
+		if (enabled) {
+			doc = globalThis.document;
+			doc.addEventListener("touchstart", onStart, passive);
+			return;
+		}
+		abandon();
+		doc.removeEventListener("touchstart", onStart, passive);
+		doc = null;
+	} };
+}
+
 // src/runtime/navigation.js
 const SPLIT_WIDE_BP = 600;
 const SPLIT_FLICK_VEL = .4;
@@ -3190,7 +3348,7 @@ function makeSplit() {
 			"background:transparent"
 		].join(";");
 		const bar = document.createElement("div");
-		bar.style.cssText = "width:40px;height:4px;border-radius:2px;background:var(--border,rgba(128,128,128,.5))";
+		bar.style.cssText = "width:40px;height:4px;border-radius:2px;background:var(--border)";
 		handle.appendChild(bar);
 		function updateAria() {
 			handle.setAttribute("aria-valuenow", String(Math.round((1 - ratio) * 100)));
@@ -3323,6 +3481,10 @@ function makeNav({ location = null, waitForNavigationReady = false } = {}) {
 	const stack = [];
 	const entries = /* @__PURE__ */ new Set();
 	const entriesByRequestId = /* @__PURE__ */ new Map();
+	const edgeSwipe = makeEdgeSwipeBack({
+		canGoBack: () => stack.length > 0,
+		goBack: () => stack[stack.length - 1].goBack(false)
+	});
 	function postForwardResult(type, requestId) {
 		try {
 			window.parent.postMessage({
@@ -3339,6 +3501,7 @@ function makeNav({ location = null, waitForNavigationReady = false } = {}) {
 			navigationFocused = msg.navigationFocused !== false;
 			navigationReady = !waitForNavigationReady || msg.visible === true && msg.navigationReady !== false;
 			if (navigationReady) flushQueue();
+			edgeSwipe.setEnabled(msg.visible === true && msg.edgeSwipeBack === true);
 			return;
 		}
 		if (msg?.type !== "moebius:nav-forward" || typeof msg.requestId !== "string") return;
@@ -3400,7 +3563,8 @@ function makeNav({ location = null, waitForNavigationReady = false } = {}) {
 			onBack: typeof handlers.onBack === "function" ? handlers.onBack : null,
 			onForward: typeof handlers.onForward === "function" ? handlers.onForward : null,
 			reversible: typeof handlers.onForward === "function",
-			dispose: null
+			dispose: null,
+			goBack: null
 		};
 		entries.add(entry);
 		entriesByRequestId.set(requestId, entry);
@@ -3453,6 +3617,10 @@ function makeNav({ location = null, waitForNavigationReady = false } = {}) {
 			}
 			if (!entry.reversible || !entry.settled) dispose();
 		};
+		entry.goBack = (fromShell) => {
+			close(fromShell);
+			if (entry.onBack) entry.onBack();
+		};
 		function onMessage(event) {
 			if (event.origin !== window.location.origin) return;
 			if (event.source !== window.parent) return;
@@ -3460,8 +3628,7 @@ function makeNav({ location = null, waitForNavigationReady = false } = {}) {
 			if (msg?.type === "moebius:nav-back") {
 				if (stack[stack.length - 1] !== entry) return;
 				if (msg.requestId && msg.requestId !== requestId) return;
-				close(true);
-				if (entry.onBack) entry.onBack();
+				entry.goBack(true);
 				return;
 			}
 			if (msg?.requestId !== requestId) return;

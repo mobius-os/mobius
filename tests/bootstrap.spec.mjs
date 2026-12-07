@@ -41,6 +41,7 @@
  */
 import { test, expect } from '@playwright/test'
 import { installMockProviderUsage, emptyChatPage } from './_chatTestPrerequisites.mjs'
+import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
@@ -224,12 +225,7 @@ async function cleanSession(page) {
 }
 
 async function waitForShell(page) {
-  await page.waitForFunction(
-    () => !!(document.querySelector('[data-chat-surface="painted"] .chat__empty-wrap')
-          || document.querySelector('[data-chat-surface="painted"] .chat__scroll')
-          || document.querySelector('[data-chat-surface="painted"] .chat__form')),
-    { timeout: 10000 }
-  )
+  await waitForChatShell(page)
 }
 
 test.describe('Bootstrap seam: empty-chat auto-create', () => {

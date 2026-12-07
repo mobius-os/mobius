@@ -129,24 +129,31 @@ test('an expanded command Wait offers its exact command behind a collapsed Comma
   }
 })
 
-test('a collapsed Wait is one line with Stop in its details, while blocked delivery keeps recovery visible', () => {
+test('a Wait row is one line that stops from its own two-tap ×, while blocked delivery keeps recovery visible', () => {
   const wait = { id: 'wait-a', kind: 'timer', description: 'Deployment ready' }
   const props = { expanded: false, onToggle: () => {}, onCancel: () => {}, onRevealRecovery: () => {} }
   const html = render(h(WaitCard, { ...props, wait }))
-  // Beside the composer a wait must stay one line; Stopping is a deliberate
-  // choice made from the expanded details.
-  assert.doesNotMatch(html, /Stop waiting|chat__wait-action/)
-  assert.doesNotMatch(html, /<dl/)
+  // Beside the composer a wait stays one line: the summary, then a compact ×
+  // like the Goal's that acts only on a second tap. No labelled Stop button.
+  assert.match(html, /<div class="chat__wait-line"><button[^>]+chat__wait-summary[\s\S]*?<\/button><button type="button" class="chat__row-dismiss" aria-label="Stop waiting: Deployment ready"/)
+  assert.doesNotMatch(html, /chat__wait-action|chat__wait-cancel|<dl/)
   const expanded = render(h(WaitCard, { ...props, expanded: true, wait }))
-  assert.match(expanded, /<\/dl><div class="chat__wait-detail-action"><button type="button" class="chat__wait-cancel">Stop waiting<\/button>/)
+  assert.equal((expanded.match(/Stop waiting/g) || []).length, 2, 'the × label and its title, no second Stop in the details')
+  assert.doesNotMatch(expanded, /chat__wait-cancel/)
   for (const resume_blocker of ['manual_resume', 'resume_failed', 'restart']) {
     const blocked = render(h(WaitCard, { ...props, wait: { ...wait, delivery_pending: true, resume_blocker } }))
     assert.match(blocked, /View recovery/)
-    const blockedDetails = render(h(WaitCard, { ...props, expanded: true, wait: { ...wait, delivery_pending: true, resume_blocker } }))
-    assert.doesNotMatch(blockedDetails, /Stop waiting/)
+    assert.match(blocked, /aria-label="Stop follow-up: /)
+    assert.doesNotMatch(blocked, /Stop waiting/)
   }
   const activation = render(h(WaitCard, { ...props, expanded: true, wait: { ...wait, kind: 'platform_activation' } }))
-  assert.doesNotMatch(activation, /Stop waiting/)
+  assert.doesNotMatch(activation, /chat__row-dismiss|Stop waiting/)
+  // A Stop in flight and a refused Stop both stay visible on the row.
+  const pending = render(h(WaitCard, { ...props, wait, stop: { pending: true, error: null } }))
+  assert.match(pending, /class="chat__row-dismiss"[^>]*disabled=""[^>]*aria-busy="true"[^>]*aria-label="Stopping…"/)
+  const refused = render(h(WaitCard, { ...props, wait: { ...wait, can_withdraw: false }, stop: { pending: false, error: 'Already delivered.' } }))
+  assert.match(refused, /class="chat__row-dismiss"[^>]*disabled=""/)
+  assert.match(refused, /role="alert">Already delivered\.<\/p>/)
 })
 
 test('helper, condition and resource handoffs all use the established bordered Waiting card', async () => {
@@ -166,14 +173,16 @@ test('helper, condition and resource handoffs all use the established bordered W
 
 test('helpers are one openable row each, never a "Waiting on N helpers" count', async () => {
   const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
-  const html = renderWithModels(h(WaitingChip, {
+  const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
+  // Rows open only under a chat's preview owner (HelperPanelHost).
+  const html = renderWithModels(h(HelperPanelContext.Provider, { value: { open() {}, sync() {} } }, h(WaitingChip, {
     chatId: 'parent-chat',
     helpers: [
       { delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' },
       { delegation_id: 'del-b', task_key: 'verify-build', provider: 'codex', status: 'needs_input' },
     ],
     handoff: { kind: 'automatic', reason: 'helpers' },
-  }))
+  })))
   assert.match(html, /class="chat__wait-card chat__helper-list"/)
   assert.equal((html.match(/chat__helper-row/g) || []).length, 2)
   // Status only: the projection has no live step or start time to tick from.
@@ -218,18 +227,25 @@ test('dozens of helpers fold into one summary line that opens into groups', asyn
   assert.doesNotMatch(renderWithModels(h(WaitingChip, { ...props, chatId: 'other-chat' })), /chat__helper-row/)
 })
 
-test('Waiting panel preserves expanded evidence, action errors and disabled state', () => {
+test('Waiting panel preserves expanded evidence, action and Stop errors and disabled state', () => {
   const html = render(h(WaitingCard, { expanded: true, text: 'Deployment ready', meta: 'checks every minute',
     ariaLabel: 'handoff details', onToggle: () => {}, rows: [{ label: 'Handled by', value: 'Deployment service' }],
-    action: { label: 'Stop waiting', onClick: () => {}, disabled: true, error: 'Please try again.' },
+    action: { label: 'View recovery', onClick: () => {}, disabled: true, error: 'Please try again.' },
   }))
   assert.match(html, /chat__wait-card--expanded/)
   assert.match(html, /aria-expanded="true"/)
   assert.match(html, /Deployment service/)
-  assert.match(html, /disabled=""/)
+  assert.match(html, /class="chat__wait-cancel" disabled=""/)
   assert.match(html, /role="alert"/)
   assert.match(html, /Please try again/)
   assert.match(html, /<\/button>[\s\S]*<button[^>]+class="chat__wait-cancel"/)
+  const stop = render(h(WaitingCard, { expanded: true, text: 'Follow-up pending', ariaLabel: 'handoff details',
+    onToggle: () => {}, rows: [], action: { label: 'View recovery', onClick: () => {} },
+    dismiss: { label: 'Stop follow-up', confirmLabel: 'Confirm stop follow-up', onConfirm: () => {}, disabled: true, error: 'Could not stop this follow-up.' },
+  }))
+  assert.match(stop, /class="chat__row-dismiss"[^>]*disabled=""/)
+  // The Stop error sits under the row, visible whether or not the details are open.
+  assert.match(stop, /aria-label="Stop follow-up"[\s\S]*View recovery[\s\S]*role="alert">Could not stop this follow-up\.[\s\S]*chat__wait-details/)
 })
 
 test('settled waits remain read-only transcript records after the active Waiting block is gone', async () => {
