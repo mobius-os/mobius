@@ -510,6 +510,13 @@ export default function useWorkspaceDrag({
       }
       const onMove = (ev) => {
         if (ev.pointerId !== pointerId) return // ignore a second finger
+        // A mouse chord keeps one pointer stream alive after the left button is
+        // released. Retire that primary-owned session before testing motion:
+        // right-button travel must not arm a pending drag or move an armed one.
+        if (!isTouch && typeof ev.buttons === 'number' && !(ev.buttons & 1)) {
+          cleanup({ suppressClick: menuOpened || armed || scrolling })
+          return
+        }
         if (menuOpened) {
           ev.preventDefault?.()
           return
@@ -656,6 +663,13 @@ export default function useWorkspaceDrag({
 
       const onUp = (ev) => {
         if (ev.pointerId !== pointerId) return // ignore a second finger
+        // Some engines report the primary release during a chord; others send
+        // pointerup only when the last (secondary) button rises. Neither is a
+        // valid drop from a primary-owned mouse session.
+        if (!isTouch && (ev.button !== 0 || (typeof ev.buttons === 'number' && ev.buttons !== 0))) {
+          cleanup({ suppressClick: menuOpened || armed || scrolling })
+          return
+        }
         if (menuOpened) {
           cleanup({ suppressClick: true })
           return
@@ -694,6 +708,7 @@ export default function useWorkspaceDrag({
           cleanup({ suppressClick: true, committed: didCommit })
         }
       }
+
 
       // Every cancel path suppresses the trailing source click when a drag had
       // ARMED (§9): otherwise the compat click after an Escape / lost-capture /

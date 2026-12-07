@@ -234,6 +234,15 @@ export function mouseDragWentStale(drag, event) {
     && (Number(event?.buttons) & 1) === 0
 }
 
+// Chromium can emit a primary click as left lifts while right still holds the
+// pointer stream, before pointerup or mouseup reaches a session observer. Make
+// app admission from the click itself; keyboard and ordinary clicks stay live.
+export function isPrimaryChordClick(event) {
+  return event?.detail !== 0 && event?.button === 0
+    && typeof event.buttons === 'number' && !(event.buttons & 1)
+    && event.buttons !== 0
+}
+
 export function filterInstalledApps(apps = [], query = '') {
   const needle = String(query).trim().toLocaleLowerCase()
   if (!needle) return apps

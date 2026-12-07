@@ -5,7 +5,7 @@ import AppIcon from '../AppIcon.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import { drawerNameMaxLength } from './drawerRename.js'
-import { appTileLabel, appTileMarker, mouseDragWentStale, reconcileStripOrder, visibleStripCount, wheelRowScrollDelta } from './drawerInformationArchitecture.js'
+import { appTileLabel, appTileMarker, isPrimaryChordClick, mouseDragWentStale, reconcileStripOrder, visibleStripCount, wheelRowScrollDelta } from './drawerInformationArchitecture.js'
 import { PRESS_DRAG_HOLD_MS, drawerRowMoveIntent } from '../Shell/dragController.js'
 import { dpx } from '../../lib/desktopDensity.js'
 
@@ -137,7 +137,11 @@ function DrawerAppTile({
         recordItemMenuPointer(event)
         beginSecondaryMenuPress(event)
       }}
-      onClick={() => {
+      onClick={(event) => {
+        if (isPrimaryChordClick(event)) {
+          event.preventDefault()
+          return
+        }
         hideTip()
         onOpen(app)
       }}

@@ -9,6 +9,7 @@ import {
   appTileMarker,
   buildDrawerSections,
   findDrawerMenuItem,
+  isPrimaryChordClick,
   mouseDragWentStale,
   nextPendingPinnedAt,
   projectPendingDrawerPins,
@@ -16,6 +17,47 @@ import {
   visibleStripCount,
   wheelRowScrollDelta,
 } from '../../Drawer/drawerInformationArchitecture.js'
+
+test('only a mouse primary click while another button stays held is barred from app launch', () => {
+  assert.equal(isPrimaryChordClick({ detail: 1, button: 0, buttons: 2 }), true)
+  assert.equal(isPrimaryChordClick({ detail: 1, button: 0, buttons: 4 }), true)
+  assert.equal(isPrimaryChordClick({ detail: 1, button: 0, buttons: 0 }), false, 'ordinary click')
+  assert.equal(isPrimaryChordClick({ detail: 0, button: 0, buttons: 2 }), false, 'keyboard click')
+  assert.equal(isPrimaryChordClick({ detail: 1, button: 2, buttons: 2 }), false, 'context menu')
+  assert.equal(isPrimaryChordClick({ detail: 1, button: 0, buttons: 3 }), false, 'primary still held')
+})
+
+test('mounted Apps tile admits ordinary and keyboard clicks but not a chord release', async t => {
+  const shimPath = fileURLToPath(new URL('../../ChatView/hooks/__tests__/react-hook-shim.mjs', import.meta.url))
+  const vite = await createSsrRenderServer({ plugins: [{
+    name: 'apps-tile-click-hooks', enforce: 'pre',
+    transform(code, id) {
+      if (id.endsWith('/DrawerAppsStrip.jsx')) {
+        return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+          + '\nexport { DrawerAppTile }\n'
+      }
+      if (id.endsWith('/useItemMenuGestures.js')) return code.replace("from 'react'", `from ${JSON.stringify(shimPath)}`)
+    },
+  }] })
+  t.after(() => vite.close())
+  const { renderHook } = await vite.ssrLoadModule(shimPath)
+  const { DrawerAppTile } = await vite.ssrLoadModule('/src/components/Drawer/DrawerAppsStrip.jsx')
+  const opened = []
+  const hook = renderHook(() => DrawerAppTile({ app: { id: 3, name: 'Three' },
+    onOpen: app => opened.push(app.id), hideTip() {} }))
+  t.after(() => hook.unmount())
+  const click = (detail, button, buttons) => {
+    let prevented = false
+    hook.result.current.props.onClick({ detail, button, buttons,
+      preventDefault() { prevented = true } })
+    return prevented
+  }
+  assert.equal(click(1, 0, 2), true, 'the native chord-release signature is rejected')
+  assert.deepEqual(opened, [])
+  assert.equal(click(1, 0, 0), false)
+  assert.equal(click(0, 0, 0), false)
+  assert.deepEqual(opened, [3, 3])
+})
 
 test('a pending chat pin stays in Pinned across an older list snapshot', () => {
   const staleChat = {
