@@ -2,9 +2,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  answeredBlockView, askedItem, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord,
-  isOwnerPendingMessage, ownerBlockAside, ownerBlockHome, ownerBlockPlace,
-  ownerRequestsReducer, ownerRunStartedByOwner, recordPlaces, replyHostAt,
+  answeredBlockView, askedItem, assistantReplyPaintsText, heldAnswerCids, initialOwnerRequestsLocal, isAnswerRecord,
+  isOwnerPendingMessage, ownerBlockAside, ownerBlockIdentity, ownerBlockIdentityIndex, ownerBlockPlace, questionTracePlaces,
+  ownerRequestsReducer, recordPlaces, replyHostAt,
   rescuedDrafts, withOwnerBlock, withRecordsInPlace,
 } from '../ownerRequests.js'
 
@@ -15,21 +15,26 @@ const record = (id, anchor, answered = true) => ({ id, role: 'user', hidden: tru
   kind: 'continuation', owner_block_run_id: anchor,
   owner_answers: answered ? [{ key: id }] : [], owner_unanswered: answered ? [] : [{ id, kind: 'question', prompt: id, options: [] }] })
 const place = (messages, askingRun, extra = {}) => ownerBlockPlace({ messages, rootOf, askingRun, turnStarting: false, ...extra })
-const isOwnerMessage = msg => msg?.role === 'user' && !msg.hidden && msg.kind !== 'continuation'
 
-// The aggregate's identity is not inferred from which requests remain open.
-test('one server anchor survives mixed-run partial answers, focus and quiet turns', () => {
+test('reply text reservation follows MsgContent’s rendered prose projection', () => {
+  assert.equal(assistantReplyPaintsText({ blocks: [{ type: 'thinking', content: 'Working' }] }), false)
+  assert.equal(assistantReplyPaintsText({ blocks: [{ type: 'question', question_id: 'q1',
+    message: 'A visible closing explanation.', questions: [{ question: 'Proceed?', options: [] }] }] }), true)
+  assert.equal(assistantReplyPaintsText({ content: 'A legacy reply.' }), true)
+})
+
+// Settled requests follow the newest reply, regardless of which run asked.
+test('one open panel follows the newest finished reply', () => {
   const messages = [owner('u-a'), reply('rt-a'), owner('u-b'), reply('rt-b'),
     record('answer-b', 'rt-b'), reply('quiet')]
-  assert.deepEqual(place(messages, 'rt-b'), { after: 3 })
-  assert.deepEqual(place(messages, 'rt-b', { engaged: true }), { after: 3 })
-  assert.deepEqual(place(messages, 'rt-b', { turnStarting: true, runningRoot: 'quiet' }), { after: 4 })
+  assert.deepEqual(place(messages, 'rt-b'), { after: 5 })
+  assert.deepEqual(place(messages, 'rt-b', { engaged: true }), { after: 5 })
+  assert.deepEqual(place(messages, 'rt-b', { turnStarting: true, runningRoot: 'quiet' }), { after: 3 })
   assert.deepEqual(place(messages, 'missing'), { after: 5 }, 'an unloaded anchor falls to the window end')
 })
 
 test('the asking run anchors at its last loaded segment, even across a visible steer', () => {
   const messages = [owner('ask'), reply('rt-x'), owner('steer'), reply('rt-x:assistant:1')]
-  assert.equal(ownerBlockHome(messages, { rootOf, askingRun: 'rt-x' }), 3)
   assert.deepEqual(place(messages, 'rt-x'), { after: 3 })
   const answered = [...messages, record('answer', 'rt-x')]
   assert.deepEqual([...recordPlaces(answered, { rootOf })], [[4, 3]], 'record shares the last segment anchor')
@@ -38,7 +43,7 @@ test('the asking run anchors at its last loaded segment, even across a visible s
 test('a shown revision changes words and anchor together, independent of any tab snapshot', () => {
   const messages = [owner('u-a'), reply('rt-a'), owner('u-b'), reply('rt-b'), reply('rt-c')]
   assert.deepEqual(place(messages, 'rt-b', { turnStarting: true, runningRoot: 'rt-c' }), { after: 3 })
-  assert.deepEqual(place(messages, 'rt-c', { turnStarting: true, runningRoot: 'rt-c' }), { after: 4 })
+  assert.deepEqual(place(messages, 'rt-c', { turnStarting: true, runningRoot: 'rt-c' }), { after: 3 })
   assert.deepEqual(place(messages, 'rt-c'), { after: 4 })
 })
 
@@ -68,17 +73,12 @@ test('legacy answer-during-run fallback stays before that run, without inventing
   assert.deepEqual([...recordPlaces(messages, { rootOf })], [[4, 1]])
 })
 
-test('only the current owner-started or steered run folds, never a historical owner turn', () => {
-  const messages = [owner('ask'), reply('rt-ask'), owner('older'), reply('rt-owner'), reply('rt-helper')]
-  assert.equal(ownerRunStartedByOwner(messages, 'rt-owner', rootOf, isOwnerMessage), true)
-  assert.equal(ownerRunStartedByOwner(messages, 'rt-helper', rootOf, isOwnerMessage), false)
-  assert.equal(ownerBlockAside({ startedByOwner: false, engaged: false }), false)
-  assert.equal(ownerBlockAside({ startedByOwner: false, engaged: true }), false, 'blur cannot expose an old-owner fold')
-  assert.equal(ownerBlockAside({ startedByOwner: true, engaged: false }), true)
-  assert.equal(ownerBlockAside({ startedByOwner: true, engaged: true }), false)
+test('any running turn hides an unengaged panel, but focus keeps it live', () => {
+  assert.equal(ownerBlockAside({ running: false, engaged: false }), false)
+  assert.equal(ownerBlockAside({ running: false, engaged: true }), false)
+  assert.equal(ownerBlockAside({ running: true, engaged: false }), true)
+  assert.equal(ownerBlockAside({ running: true, engaged: true }), false)
   assert.equal(ownerBlockAside({ ownerQueued: true }), true)
-  const steered = [...messages.slice(0, -1), reply('rt-helper:assistant:1'), owner('steer'), reply('rt-helper:assistant:2')]
-  assert.equal(ownerRunStartedByOwner(steered, 'rt-helper', rootOf, isOwnerMessage), true)
 })
 
 test('the current folded line stays immediately before the live panel, no trace archive', () => {
@@ -134,4 +134,82 @@ test('only a genuine owner pending message can fold the block', () => {
   for (const row of [{ role: 'user', hidden: true }, { role: 'user', held: true },
     { role: 'user', recoveryAvailable: true }, { role: 'user', kind: 'continuation' },
     { role: 'user', _initiated_by_app_id: 4 }, null]) assert.equal(isOwnerPendingMessage(row), false)
+})
+
+
+test('original asking reply gets one trace as an open question moves, but none beside its live block', () => {
+  const messages = [owner('u1'), reply('ask'), owner('u2'), reply('later')]
+  const question = { id: 'q1', kind: 'question', prompt: 'Which tone?', options: [], asking_run_id: 'ask' }
+  const atOrigin = questionTracePlaces(messages, [question], 1, true, { rootOf, places: new Map() })
+  assert.equal(atOrigin.size, 0)
+  const atLatest = questionTracePlaces(messages, [question], 3, true, { rootOf, places: new Map() })
+  assert.deepEqual([...atLatest].map(([at, items]) => [at, items.map(item => item.prompt)]), [[1, ['Which tone?']]])
+  const hidden = questionTracePlaces(messages, [question], 1, false, { rootOf, places: new Map() })
+  assert.equal(hidden.get(1).length, 1, 'running while unpinned leaves one mark')
+})
+
+test('a same-origin open request hidden by its own answer turn gains a trace when the reserved slot ends', () => {
+  const messages = [owner('u1'), reply('ask')]
+  const question = { id: 'tone', kind: 'question', prompt: 'Which tone?', asking_run_id: 'ask' }
+  const options = { rootOf, places: new Map() }
+  const reserved = { sentOnly: true, reserveOpenSlots: true, showOpenEntries: false }
+  const afterText = { sentOnly: true, reserveOpenSlots: false, showOpenEntries: false }
+  assert.equal(questionTracePlaces(messages, [question], 1, reserved, options).size, 0,
+    'the same-origin invisible slot protects geometry before first text')
+  assert.deepEqual([...questionTracePlaces(messages, [question], 1, afterText, options)]
+    .map(([at, items]) => [at, items.map(item => item.prompt)]), [[1, ['Which tone?']]])
+})
+
+test('an answer record at the asking reply replaces the mark; one elsewhere preserves it', () => {
+  const q = { id: 'q1', kind: 'question', prompt: 'Which tone?', options: [], asking_run_id: 'ask' }
+  const answer = { ...record('answer', 'later'), owner_answers: [{ asked: q }], owner_unanswered: [] }
+  const messages = [owner('u1'), reply('ask'), owner('u2'), reply('later'), answer]
+  assert.equal(questionTracePlaces(messages, [], null, false, { rootOf, places: new Map([[4, 1]]) }).size, 0)
+  const later = questionTracePlaces(messages, [], null, false, { rootOf, places: new Map([[4, 3]]) })
+  assert.equal(later.get(1)[0].prompt, 'Which tone?')
+})
+
+test('a saved unanswered-only closure gets the same origin mark after reload', () => {
+  const q = { id: 'q1', kind: 'question', prompt: 'Which tone?', options: [], asking_run_id: 'ask' }
+  const messages = [owner('u1'), reply('ask'), record('closed', 'ask', false)]
+  messages[2].owner_unanswered = [q]
+  const traces = questionTracePlaces(messages, [], null, false, { rootOf, places: recordPlaces(messages, { rootOf }) })
+  assert.equal(traces.get(1)[0].prompt, 'Which tone?')
+})
+
+test('a later answer at the origin removes an earlier unanswered snapshot in either record order', () => {
+  const q = { id: 'q1', kind: 'question', prompt: 'Which tone?', asking_run_id: 'ask' }
+  const closed = { ...record('closed', 'ask', false), owner_unanswered: [q] }
+  const answered = { ...record('answer', 'ask'), owner_answers: [{ asked: q }] }
+  for (const tail of [[closed, answered], [answered, closed]]) {
+    const messages = [reply('ask'), ...tail]
+    assert.equal(questionTracePlaces(messages, [], null, false, { rootOf, places: recordPlaces(messages, { rootOf }) }).size, 0)
+  }
+})
+
+test('held answer suppresses only its new trace, retaining earlier marks and their slots', () => {
+  const older = { id: 'old', kind: 'question', prompt: 'Older?', asking_run_id: 'a' }
+  const current = { id: 'new', kind: 'question', prompt: 'Current?', asking_run_id: 'b' }
+  const messages = [reply('a'), { ...record('old-record', 'b', false), owner_unanswered: [older] }, reply('b'),
+    { ...record('held', 'b'), cid: 'held-cid', owner_answers: [{ asked: current }] }]
+  const traces = questionTracePlaces(messages, [], 2, true, { rootOf, places: recordPlaces(messages, { rootOf }), heldCids: new Set(['held-cid']) })
+  assert.deepEqual([...traces].map(([at, items]) => [at, items.map(item => item.id)]), [[0, ['old']]])
+})
+
+test('held answer at B retains that same question’s original mark at A', () => {
+  const question = { id: 'tone', kind: 'question', prompt: 'How formal?', asking_run_id: 'a' }
+  const before = [reply('a'), reply('b')]
+  const prior = questionTracePlaces(before, [question], 1, true, { rootOf, places: new Map() })
+  const messages = [...before, { ...record('answer', 'b'), cid: 'held-tone', owner_answers: [{ asked: question }] }]
+  const during = questionTracePlaces(messages, [], 1, false, {
+    rootOf, places: recordPlaces(messages, { rootOf }), heldCids: new Set(['held-tone']),
+  })
+  assert.deepEqual([...during], [...prior])
+})
+
+test('a focused reply pin survives history prepend by saved identity, not index', () => {
+  const before = [reply('a'), reply('b')]
+  const identity = ownerBlockIdentity(before, 1, rootOf)
+  assert.equal(ownerBlockIdentityIndex([owner('older'), reply('older-run'), ...before], identity), 3)
+  assert.equal(ownerBlockIdentityIndex(before, ownerBlockIdentity([], null, rootOf)), null)
 })

@@ -14,7 +14,7 @@ import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
-  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENT,
+  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT,
   UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, heldAnswerCids, initialOwnerRequestsLocal, isEditable,
   isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles, withLingering,
 } from './ownerRequests.js'
@@ -106,8 +106,8 @@ function newCid() {
  * pressed. Drafts, picks and files stay as they were for when it is live again.
  */
 export default function OwnerRequestsPanel({
-  chatId, requests, requestsVersion = 0, projectionSerial = 0, confirmedClosed = null, hidden = false, phase, collapsed = false, onSubmitAnswers, onPressRestart, onInternalNav,
-  onEngagedChange, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
+  chatId, requests, requestsVersion = 0, projectionSerial = 0, confirmedClosed = null, hidden = false, placementHidden = false, phase, collapsed = false, presentation = null, holdFootprint = false, onHandoffMeasure, onSubmitAnswers, onPressRestart, onInternalNav,
+  onEngagedChange, onSubmitAccepted, onHeldAnswers, onRescue, onConfirmClosed, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recordedRestarts = [],
 }) {
@@ -135,8 +135,11 @@ export default function OwnerRequestsPanel({
   useLayoutEffect(() => { onHeldAnswers?.(heldCids ? heldCids.split('\n') : []) }, [heldCids]) // eslint-disable-line react-hooks/exhaustive-deps -- reported per change
   // Whether the owner is in the block: focus inside it, or a press held on it.
   const rowRef = useRef(null)
+  const [submittedHeight, setSubmittedHeight] = useState(null)
   const publishRow = useCallback(node => { rowRef.current = node; rowNodeRef?.(node) }, [rowNodeRef])
   const pressRef = useRef(false)
+  const releasePressRef = useRef(null)
+  const deferredBlurRef = useRef(null)
   const engagedRef = useRef(false)
   const focusedEntryRef = useRef(null)
   const collapsedRef = useRef(collapsed)
@@ -149,7 +152,11 @@ export default function OwnerRequestsPanel({
     onEngagedChange?.(engaged)
   }
   useLayoutEffect(() => { reportEngaged() }, [collapsed]) // eslint-disable-line react-hooks/exhaustive-deps -- re-judged when it steps aside or back
-  useEffect(() => () => { if (engagedRef.current) onEngagedChange?.(false) }, []) // eslint-disable-line react-hooks/exhaustive-deps -- on unmount only
+  useEffect(() => () => {
+    if (deferredBlurRef.current) clearTimeout(deferredBlurRef.current)
+    releasePressRef.current?.()
+    if (engagedRef.current) onEngagedChange?.(false)
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps -- on unmount only
   const onRowFocus = event => {
     focusedEntryRef.current = event.target?.closest?.('[data-request-id]')?.dataset?.requestId || null
     reportEngaged()
@@ -157,7 +164,9 @@ export default function OwnerRequestsPanel({
   // Leaving the window keeps focus where it was; only a real move away counts.
   const onRowBlur = event => {
     if (rowRef.current?.contains(event.relatedTarget)) return
-    setTimeout(() => {
+    if (deferredBlurRef.current) clearTimeout(deferredBlurRef.current)
+    deferredBlurRef.current = setTimeout(() => {
+      deferredBlurRef.current = null
       if (!rowRef.current?.contains(document.activeElement)) focusedEntryRef.current = null
       reportEngaged()
     }, 0)
@@ -168,9 +177,12 @@ export default function OwnerRequestsPanel({
     const release = () => {
       window.removeEventListener('pointerup', release, true)
       window.removeEventListener('pointercancel', release, true)
+      releasePressRef.current = null
       pressRef.current = false
       reportEngaged()
     }
+    releasePressRef.current?.()
+    releasePressRef.current = release
     window.addEventListener('pointerup', release, true)
     window.addEventListener('pointercancel', release, true)
   }
@@ -197,6 +209,25 @@ export default function OwnerRequestsPanel({
   const [lingering, setLingering] = useState(() => new Map())
   // Files still uploading for a closed request: moved when they land.
   const rescueGroupsRef = useRef(new Set())
+  const restoredDraftsCheckedRef = useRef(false)
+  // Both a live closure and a first authoritative projection after remount
+  // use the same rescue-before-delete path. Choices alone are discarded.
+  const rescueClosed = ids => {
+    if (!ids.length) return
+    const rescue = rescuedDrafts(ids.filter(id => !(local.unsent[id] && local.unsent[id] === local.drafts[id])), local.drafts, filesRef.current)
+    if (rescue.ids.length) {
+      const active = typeof document === 'undefined' ? null : document.activeElement
+      const focus = rescue.ids.includes(focusedEntryRef.current) && (!active || active === document.body)
+      if (focus) focusedEntryRef.current = null
+      onRescue?.({ text: rescue.text, files: rescue.files, focus })
+      for (const file of rescue.waiting) rescueGroupsRef.current.add(file.group)
+    }
+    for (const id of ids) { shownRef.current.delete(id); checkingRef.current.delete(id); failedCheckRef.current.delete(id) }
+    dispatch({ type: 'closed', ids })
+    const dropped = new Set(ids)
+    const kept = file => !dropped.has(file.group) || (rescueGroupsRef.current.has(file.group) && file.status === 'uploading')
+    if (filesRef.current.some(file => !kept(file))) restoreFiles(filesRef.current.filter(kept))
+  }
   useLayoutEffect(() => {
     // A barring card hides the list but never confirms closure.
     if (hidden) { checkingRef.current.clear(); failedCheckRef.current.clear(); setLingering(prev => (prev.size ? new Map() : prev)); return }
@@ -213,8 +244,6 @@ export default function OwnerRequestsPanel({
       failedCheckRef.current.delete(request.id)
     })
     const gone = [...shownRef.current.keys()].filter(id => !open.has(id) && !local.held[id])
-    const typed = new Set(rescuedDrafts(gone, local.drafts, filesRef.current).ids
-      .filter(id => !(local.unsent[id] && local.unsent[id] === local.drafts[id])))
     // Picks, as well as text and files, stay editable until an authoritative
     // version confirms closure; only text and files need composer rescue.
     const protectedIds = new Set(gone.filter(id => (local.drafts[id] || filesRef.current.some(file => file.group === id))
@@ -233,25 +262,18 @@ export default function OwnerRequestsPanel({
     setLingering(prev => (prev.size === nextLingering.size && [...prev.keys()].every(id => nextLingering.has(id)) ? prev : nextLingering))
     if (needConfirm) onConfirmClosed?.()
     if (!closed.length) return
-    const rescue = rescuedDrafts(closed.filter(id => typed.has(id)), local.drafts, filesRef.current)
-    if (rescue.ids.length) {
-      // Focus follows only from the entry the owner was in, which has just
-      // left the page and taken focus with it.
-      const active = typeof document === 'undefined' ? null : document.activeElement
-      const focus = rescue.ids.includes(focusedEntryRef.current) && (!active || active === document.body)
-      if (focus) focusedEntryRef.current = null
-      onRescue?.({ text: rescue.text, files: rescue.files, focus })
-      for (const file of rescue.waiting) rescueGroupsRef.current.add(file.group)
-    }
-    for (const id of closed) { shownRef.current.delete(id); checkingRef.current.delete(id); failedCheckRef.current.delete(id) }
-    dispatch({ type: 'closed', ids: closed })
-    // Dropped locally (or moved to the message box); the server discards
-    // unsent uploads on its own. An upload still on its way is kept until it
-    // lands, then moved too.
-    const dropped = new Set(closed)
-    const kept = file => !dropped.has(file.group) || (rescueGroupsRef.current.has(file.group) && file.status === 'uploading')
-    if (filesRef.current.some(file => !kept(file))) restoreFiles(filesRef.current.filter(kept))
+    rescueClosed(closed)
   }, [requests, requestsVersion, projectionSerial, confirmedClosed, hidden]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per authoritative projection
+  // A remount may restore drafts for requests closed while this chat was
+  // away. Do not revive those choices in a later request with the same key.
+  useLayoutEffect(() => {
+    if (restoredDraftsCheckedRef.current || !projectionSerial || hidden) return
+    restoredDraftsCheckedRef.current = true
+    const open = new Set((requests || []).map(request => request.id))
+    const stale = [...new Set([...Object.keys(local.drafts), ...filesRef.current.map(file => file.group)])]
+      .filter(id => id && !open.has(id) && !shownRef.current.has(id))
+    rescueClosed(stale)
+  }, [projectionSerial, hidden, requests]) // eslint-disable-line react-hooks/exhaustive-deps -- one authoritative check after hydration
   useLayoutEffect(() => {
     if (!rescueGroupsRef.current.size) return
     const groups = rescueGroupsRef.current
@@ -311,9 +333,14 @@ export default function OwnerRequestsPanel({
     attachRef.current = deliver
     return () => { if (attachRef.current === deliver) attachRef.current = null }
   })
-  // Stepped aside, only what this tab sent or pressed stays drawn, read-only.
-  const entries = collapsed ? view.entries.filter(entry => !foldsAside(entry)) : view.entries
-  if (!entries.length) return null
+  // ChatView owns which entries remain live and which are hidden by this
+  // answer turn. A hidden middle entry keeps only its measured, inert slot
+  // until first text, so answered entries below it cannot jump upward.
+  const sentOnly = presentation?.sentOnly ?? collapsed
+  const reserveOpenSlots = Boolean(presentation?.reserveOpenSlots)
+  const entries = sentOnly ? view.entries.filter(entry => !foldsAside(entry)
+    || (reserveOpenSlots && Number.isFinite(submittedHeight?.entries?.[entry.id]))) : view.entries
+  if (placementHidden || !entries.length) return null
 
   async function submitAnswers() {
     if (!submit.ready) return
@@ -327,6 +354,14 @@ export default function OwnerRequestsPanel({
   }
 
   async function sendAnswers(sending) {
+    // Keep the entire old row slot until the continuing reply has text.
+    onHandoffMeasure?.(rowRef.current?.closest('.chat__list')?.getBoundingClientRect().height || null)
+    setSubmittedHeight({
+      row: rowRef.current?.getBoundingClientRect().height || 0,
+      card: rowRef.current?.querySelector('.owner-requests')?.getBoundingClientRect().height || 0,
+      entries: Object.fromEntries([...(rowRef.current?.querySelectorAll('.owner-requests__entry[data-request-id]') || [])]
+        .map(node => [node.dataset.requestId, node.getBoundingClientRect().height])),
+    })
     const cid = local.cid || newCid()
     dispatch({ type: 'submit', entries: sending, cid })
     try {
@@ -341,9 +376,21 @@ export default function OwnerRequestsPanel({
       releaseFiles(filesRef.current.filter(file => sent.has(file.id)))
       restoreFiles(filesRef.current.filter(file => !sent.has(file.id) && !moved.has(file.id)))
       dispatch({ type: 'submit_ok' })
+      // Submit is a completed interaction, not a blur that should pin the
+      // remaining requests for another grace interval. A genuinely focused
+      // unanswered entry is the sole exception.
+      const focusedUnanswered = Boolean(rowRef.current?.contains?.(document.activeElement)
+        && view.entries.some(entry => !sending.some(sent => sent.id === entry.id)
+          && document.activeElement?.closest?.('[data-request-id]')?.dataset?.requestId === entry.id))
+      onSubmitAccepted?.(focusedUnanswered)
+      if (!focusedUnanswered && engagedRef.current) {
+        engagedRef.current = false
+        onEngagedChange?.(false)
+      }
       moveAside(aside)
       return true
     } catch (error) {
+      onHandoffMeasure?.(null)
       dispatch({ type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids })
       return false
     }
@@ -354,6 +401,8 @@ export default function OwnerRequestsPanel({
     const files = aside.flatMap(reply => reply.files)
     if (text || files.length) onRescue?.({ text, files, focus: false })
   }
+
+  const heldHeight = submittedHeight && (local.submitting || holdFootprint) ? submittedHeight : null
 
   async function pressRestart(entry) {
     dispatch({ type: 'press', entry })
@@ -370,11 +419,15 @@ export default function OwnerRequestsPanel({
     // Keyed like a transcript row so the scroll controller can hold the
     // reader's place on it, by entry (data-anchor-entries): the entry worked
     // in, or the one at the top of the view.
-    <li ref={publishRow} className="chat__msg chat__msg--assistant owner-requests-row" data-key={OWNER_REQUESTS_ROW_KEY} data-anchor-entries=""
+    <li ref={publishRow} className="chat__msg chat__msg--assistant owner-requests-row" data-key={OWNER_REQUESTS_ROW_KEY} data-anchor-entries="" style={heldHeight ? { minHeight: heldHeight.row } : undefined}
       onFocus={onRowFocus} onBlur={onRowBlur} onPointerDown={onRowPointerDown}>
-    <section className="qcard qcard--grouped owner-requests" aria-label="What the agent needs from you">
+    <section className={`qcard qcard--grouped owner-requests${heldHeight ? ' owner-requests--held' : ''}`} aria-label="What the agent needs from you" style={heldHeight ? { minHeight: heldHeight.card } : undefined}>
       <div className="qcard__questions">
-        {entries.map(entry => (
+        {entries.map(entry => reserveOpenSlots && foldsAside(entry) ? (
+          <div key={entry.id} className="qcard__q owner-requests__entry owner-requests__entry--reserved"
+            data-request-slot={entry.id} aria-hidden="true" inert
+            style={{ height: submittedHeight.entries[entry.id] }} />
+        ) : (
           <div key={entry.id} className={`qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}`} data-request-id={entry.id} data-state={entry.state}
             data-scroll-anchor-key={`request:${entry.id}`}>
             {entry.request.kind === 'secret'
@@ -398,12 +451,12 @@ export default function OwnerRequestsPanel({
           </div>
         ))}
       </div>
-      {fileNote && !collapsed && <div className="qcard__submit-error owner-requests__error" role="status">{fileNote}</div>}
-      {submit.visible && !collapsed && (
+      {fileNote && !sentOnly && <div className="qcard__submit-error owner-requests__error" role="status">{fileNote}</div>}
+      {submit.visible && (!sentOnly || entries.some(entry => entry.state === SENT || entry.state === SENDING)) && (
         <>
           <div className="owner-requests__foot">
-            <button type="button" className="qcard__submit" disabled={!submit.ready} onClick={submitAnswers}>
-              {submit.label}
+            <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitAnswers}>
+              {sentOnly ? 'Submitted' : submit.label}
             </button>
           </div>
           {local.error && <div className="qcard__submit-error owner-requests__error" role="status">{SUBMIT_ERRORS[local.error]}</div>}
@@ -426,7 +479,7 @@ const foldsAside = entry => isEditable(entry.state) || entry.state === SECRET_OP
 function entryHead(entry) {
   // Only an approval is labelled: its choice is an authority, not an answer.
   const label = entry.request.kind === 'approval' ? 'Approval' : ''
-  const tag = entry.state === UPDATED ? 'Updated · edit to send' : entry.state === CHANGED ? 'This question changed' : ''
+  const tag = entry.state === UPDATED || entry.state === CHANGED ? 'Updated' : ''
   if (!label && !tag) return null
   return (
     <div className="qcard__header">
@@ -622,12 +675,12 @@ export function SecretEntry({ chatId, entry, onDone }) {
 }
 
 /**
- * The record a request leaves where its block was asked: the block as it was
- * answered, read-only, in the block's own layout (the picks marked, the typed
- * reply in its box, the files under it), and the rest of the block folded
- * into one line that opens to what was asked. With no answers, only that line
- * remains. `answers` and `unanswered` are a hidden request continuation's
- * `owner_answers` and `owner_unanswered`.
+ * The record an answer leaves where its block was answered: the answered
+ * entries as they were sent, read-only, in the block's own layout (the picks
+ * marked, the typed reply in its box, the files under it). The rest of the
+ * block is not drawn here; each unanswered question keeps its one trace at the
+ * reply that first asked it. `answers` and `unanswered` are a hidden request
+ * continuation's `owner_answers` and `owner_unanswered`.
  */
 export function AnsweredBlock({ answers, unanswered = [], attachments = [], chatId, onInternalNav }) {
   const baseId = useId()
@@ -637,15 +690,10 @@ export function AnsweredBlock({ answers, unanswered = [], attachments = [], chat
   // no option rows and was never this block greyed in place: it is drawn
   // compactly, the question and the reply, with no foot to hold a size.
   const bare = !(Array.isArray(answers) ? answers : []).some(item => item && typeof item.asked === 'object' && item.asked)
-  // A closure without an answer leaves a folded trace, not an empty card.
-  if (!view.entries.length) {
-    if (!view.unanswered.length) return null
-    return <UnansweredTrace asked={view.unanswered} onInternalNav={onInternalNav}
-      label={view.unanswered.length === 1 ? 'Asked, not answered here' : `${view.unanswered.length} asked, not answered here`} />
-  }
+  // A closure without an answer leaves only its trace at the asking reply.
+  if (!view.entries.length) return null
   return (
     <section className={`qcard qcard--grouped owner-requests owner-requests--record${bare ? ' owner-requests--record-bare' : ''}`} aria-label="Your answers">
-      {view.byParticipant && <div className="owner-requests__by">An agent or app answered</div>}
       <div className="qcard__questions">
         {view.entries.map(entry => (
           <div key={entry.id} className={`qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}`} data-request-id={entry.id} data-state={SENT}>
@@ -674,7 +722,6 @@ export function AnsweredBlock({ answers, unanswered = [], attachments = [], chat
           </div>
         ))}
       </div>
-      {view.unanswered.length > 0 && <UnansweredTrace asked={view.unanswered} onInternalNav={onInternalNav} />}
       {/* The block's own foot as it was once sent, so the record is the
           block greyed, at the same size. */}
       {!bare && (
@@ -687,55 +734,28 @@ export function AnsweredBlock({ answers, unanswered = [], attachments = [], chat
 }
 
 /**
- * The line a block leaves when it steps aside for the owner's chat message:
- * the requests it held, folded into one line in the tool-call style that opens
- * to what each asked, read-only. `asked` is a list of askedItem values; `rowKey`
- * keys it among the transcript's rows.
+ * The quiet, read-only mark a question leaves at the reply that first asked
+ * it, once its open block is no longer drawn there: one short line per prompt
+ * in the tool-call style. `asked` is a list of askedItem values; `rowKey` keys
+ * it among the transcript's rows; `nativeHeader` drops the header when that
+ * reply already shows its own owner_input activity row.
  */
-export function AsideTrace({ rowKey, asked, onInternalNav }) {
+export function AsideTrace({ rowKey, asked, nativeHeader = false }) {
   if (!asked?.length) return null
   return (
-    <li className="chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside" data-key={rowKey}>
-      <UnansweredTrace asked={asked} label={asked.length === 1 ? 'Asked, not answered here' : `${asked.length} asked, not answered here`}
-        onInternalNav={onInternalNav} />
-    </li>
-  )
-}
-
-// What kind of ask a folded entry was, where its prompt alone would not say.
-const TRACE_LABELS = { approval: 'Approval', restart: 'Restart', secret: 'Secure input' }
-
-/** The requests of a block not answered there, as one line in the tool-call
- * style that opens to what each asked. */
-function UnansweredTrace({ asked, label, onInternalNav }) {
-  const [open, setOpen] = useState(false)
-  const detailId = useId()
-  const iconKind = toolActivityIcon('AskControl')
-  return (
-    <div className="chat__tool chat__tool--done chat__tool--compact owner-requests__unanswered">
-      <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={detailId} onClick={() => setOpen(value => !value)}>
-        <span className="chat__tool-icon" data-tool-kind={iconKind} aria-hidden="true"><ActivityTypeIcon kind={iconKind} /></span>
-        <span className="chat__tool-name">
-          {label || (asked.length === 1 ? 'Asked, not answered here' : `${asked.length} more asked, not answered here`)}
-        </span>
-      </button>
-      <div id={detailId} className="chat__tool-detail chat__asked-detail" role="region" hidden={!open}>
-        {open && asked.map(item => (
-          <div key={item.id} className="chat__tool-section">
-            {TRACE_LABELS[item.kind] && <span className="chat__tool-section-label">{TRACE_LABELS[item.kind]}</span>}
-            <div className="chat__asked-prompt"><StandardMarkdown text={item.prompt} literalTags onInternalNav={onInternalNav} /></div>
-            {item.context && <div className="chat__asked-context">{item.context}</div>}
-            {item.options.length > 0 && (
-              <ul className="chat__asked-options">
-                {item.options.map(option => {
-                  const shown = shownOptionLabel(option.label)
-                  return <li key={option.id}>{shown.label}{shown.recommended && <span className="chat__asked-tag"> · Recommended</span>}</li>
-                })}
-              </ul>
-            )}
-          </div>
-        ))}
+    <li className={`chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside${nativeHeader ? ' owner-requests-row--detail' : ''}`} data-key={rowKey}>
+      <div className="chat__tool chat__tool--done chat__tool--compact owner-requests__unanswered">
+        {!nativeHeader && <div className="chat__tool-header">
+          <span className="chat__tool-icon" data-tool-kind={toolActivityIcon('AskControl')} aria-hidden="true"><ActivityTypeIcon kind={toolActivityIcon('AskControl')} /></span>
+          <span className="chat__tool-name">{asked.length === 1 ? 'Asked a question' : `Asked ${asked.length} questions`}</span>
+        </div>}
+        <ul className="owner-requests__trace-list">
+          {asked.map(item => <li key={item.id} title={item.prompt}>
+            {item.kind === 'approval' && <span className="owner-requests__trace-kind">Approval · </span>}
+            {item.prompt}
+          </li>)}
+        </ul>
       </div>
-    </div>
+    </li>
   )
 }

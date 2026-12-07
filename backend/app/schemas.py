@@ -906,6 +906,7 @@ class OwnerRequestAnswers(BaseModel):
   answers: list[OwnerRequestAnswer] = Field(min_length=1, max_length=20)
   attachments: list[dict] | None = None
   cid: str | None = Field(default=None, max_length=128)
+  answer_site_run_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class RestartRequestPress(BaseModel):
