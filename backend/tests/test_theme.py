@@ -1540,6 +1540,78 @@ def test_space_before_feff_file_backed_chromium_parity(tmp_path):
   assert paint(theme._served_theme(" \ufeff:root {--accent:#ff00aa}")["css"]) == "#8b6cf7"
 
 
+def test_feff_selector_boundary_and_generated_prefix_in_chromium(tmp_path):
+  """The switch and generated-layer cleanup cannot turn selector content
+  into a file signature. Ordinary selectors and a real BOM remain controls."""
+  import json
+  import shutil
+  import subprocess
+
+  from app import theme
+
+  chromium = os.environ.get("CHROMIUM_BIN") or shutil.which("chromium")
+  if not chromium:
+    pytest.skip("Chromium unavailable (set CHROMIUM_BIN)")
+
+  def color(css):
+    page = tmp_path / "badge.html"
+    page.write_text(
+      "<!doctype html><meta charset=utf-8><div class=badge>badge</div><script>"
+      "document.addEventListener('DOMContentLoaded',()=>{"
+      "const style=document.createElement('style');"
+      f"style.textContent={json.dumps(css)};document.head.append(style);"
+      "document.body.textContent=JSON.stringify({color:"
+      "getComputedStyle(document.querySelector('.badge')).color})"
+      "})</script>", encoding="utf-8")
+    result = subprocess.run(
+      [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
+       "--disable-dev-shm-usage", "--dump-dom", page.as_uri()],
+      capture_output=True, text=True, timeout=30, check=True)
+    match = re.search(r"<body[^>]*>(\{.*?\})</body>", result.stdout)
+    assert match, result.stdout
+    return json.loads(match.group(1))["color"]
+
+  path = tmp_path / "shared" / "theme.css"
+  path.parent.mkdir()
+  cases = [
+    (" \ufeff.badge { color: red }\n:root { --accent: #ff00aa }", False),
+    ("\u00a0.badge { color: red }\n:root { --accent: #ff00aa }", False),
+    ("\ufeff\ufeff.badge { color: red }\n:root { --accent: #ff00aa }", False),
+    ("\ufeff.badge { color: red }\n:root { --accent: #ff00aa }", True),
+    (".badge { color: red }\n:root { --accent: #ff00aa }", True),
+  ]
+  for source, active in cases:
+    path.write_bytes(source.encode("utf-8"))
+    theme._EFFECTIVE_THEME_MEMO.clear()
+    expected = "rgb(255, 0, 0)" if active else "rgb(0, 0, 0)"
+    assert color(theme.get_theme_css(str(tmp_path))) == expected
+    preview = theme.theme_with_toggle(str(tmp_path))["toggle"]["css"]
+    assert color(preview) == expected
+    assert theme.set_theme_mode(str(tmp_path), "light")
+    assert color(theme.get_theme_css(str(tmp_path))) == expected
+    theme._EFFECTIVE_THEME_MEMO.clear()
+    assert color(theme.get_theme_css(str(tmp_path))) == expected
+    assert theme.set_theme_mode(str(tmp_path), "dark")
+
+  # This is not a disk signature: dropping an old generated layer statement
+  # from a caller's CSS must leave the following FEFF inside the stylesheet.
+  prefixed = "@layer mobius-defaults;\n\ufeff.badge { color: red }\n:root {}"
+  assert color(theme._ensure_core_vars(prefixed)) == "rgb(0, 0, 0)"
+  toggled = theme.toggled_theme_css(prefixed, "dark", "light")
+  assert not toggled.startswith("\ufeff")
+  assert color(theme._ensure_core_vars(toggled)) == "rgb(0, 0, 0)"
+
+
+def test_theme_source_preserves_line_endings_on_mode_switch(tmp_path):
+  from app import theme
+
+  path = _write_theme(tmp_path, " \ufeff.badge { color: red }\r\n:root { --accent: #ff00aa }\r\n")
+  assert "\r\n" in theme._theme_source(str(tmp_path))
+  assert theme.set_theme_mode(str(tmp_path), "light")
+  assert not path.read_bytes().startswith(b"\xef\xbb\xbf")
+  assert b" \xef\xbb\xbf.badge" in path.read_bytes()
+
+
 @pytest.mark.parametrize("snapshot_seconds", [(1000, 1000), (1000, 1001)])
 def test_combined_startup_migration_accepts_escaped_crlf_string(
     tmp_path, monkeypatch, snapshot_seconds):

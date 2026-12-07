@@ -148,7 +148,9 @@ def _theme_source(data_dir: str) -> str | None:
   """
   theme_path = Path(data_dir) / "shared" / "theme.css"
   if theme_path.exists():
-    source = theme_path.read_text(encoding="utf-8")
+    # A mode switch must not silently normalize CRLF/lone CR in owner CSS.
+    with open(theme_path, encoding="utf-8", newline="") as f:
+      source = f.read()
     if source.removeprefix("\ufeff").strip(_CSS_WS):
       return source
   return None
@@ -1389,6 +1391,10 @@ def _ensure_core_vars(css: str) -> str:
   # before scanning would turn a second (interior) FEFF into a signature too.
   defaults = theme_defaults_for_css(_GENERATED_BLOCK_RE.sub(" ", css))
   owner = _GENERATED_BLOCK_RE.sub("", css.removeprefix("\ufeff"))
+  if owner.startswith("\ufeff"):
+    # Removing a disk signature or a generated prefix must not reinterpret
+    # the next (interior) FEFF as another signature while finding statements.
+    owner = " " + owner
   lines = "\n".join(f"  {name}: {defaults[name]};" for name in sorted(defaults))
   block = (f"/* {INJECTED_DEFAULTS_MARKER} */\n@layer {DEFAULTS_LAYER} {{\n"
            f":where(:root) {{\n{lines}\n}}\n}}\n")
@@ -1476,9 +1482,9 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
   # it an interior FEFF (and leave the new file without a signature).
   signature = "\ufeff" if css.startswith("\ufeff") else ""
   owner = _GENERATED_BLOCK_RE.sub("", css[len(signature):])
-  if signature and owner.startswith("\ufeff"):
-    # The second FEFF is stylesheet content, not another file signature.
-    # Keep it interior when the parser reads this now-unsigned string.
+  if owner.startswith("\ufeff"):
+    # A second FEFF after a disk signature, or one exposed by removing a
+    # generated prefix, is stylesheet content in this now-unsigned string.
     owner = " " + owner
   nodes, exact = _parse_css(owner)
   if not exact:
@@ -1537,7 +1543,12 @@ def toggled_theme_css(css: str, old_mode: str, new_mode: str) -> str:
     lines.append(f"  {source}" + ("" if node.body is not None or source.endswith(";") else ";"))
   rebuilt = f":root {{\n  /* Colors - {new_mode} theme */\n" + "\n".join(lines) + "\n}"
   prelude = owner[:prelude_end].strip(_CSS_WS)
-  return signature + "\n\n".join(part for part in (prelude, before, rebuilt, after) if part) + "\n"
+  rewritten = "\n\n".join(part for part in (prelude, before, rebuilt, after) if part) + "\n"
+  if rewritten.startswith("\ufeff"):
+    # `before.strip(_CSS_WS)` may discard the whitespace that made this FEFF
+    # an interior selector character. Never encode it at byte zero as a BOM.
+    rewritten = " " + rewritten
+  return signature + rewritten
 
 
 def _other_mode(mode: str) -> str:
