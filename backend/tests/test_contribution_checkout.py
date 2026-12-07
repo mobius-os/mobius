@@ -236,3 +236,65 @@ def test_release_keeps_a_clean_checkout_a_running_program_is_using(published):
     busy.wait()
 
   assert checkout.release_checkout(record).released
+
+
+def test_release_removes_ignored_build_output_with_the_files(published):
+  record, source, worktree, _head = published
+  (source / ".git" / "info" / "exclude").write_text("build/\n")
+  (worktree / "build").mkdir()
+  (worktree / "build" / "out.js").write_text("generated")
+
+  assert checkout.release_checkout(record).released
+  assert not worktree.parent.exists()
+
+
+def test_release_keeps_and_relocks_a_checkout_edited_after_its_check(
+  published, monkeypatch,
+):
+  """An edit landing between the status check and removal is never deleted."""
+  record, source, worktree, _head = published
+
+  def edit_then_report_idle(repo):
+    (repo / "late.txt").write_text("written after the status check")
+    return False
+
+  monkeypatch.setattr(checkout, "checkout_in_use", edit_then_report_idle)
+
+  assert checkout.release_checkout(record) == checkout.Release(False, "remove_refused")
+  assert (worktree / "late.txt").read_text() == "written after the status check"
+  assert "locked Contribute review rec-1" in _registered(source)
+
+
+@pytest.mark.parametrize("field, value", [
+  ("branch", "-m"),
+  ("branch", "--force"),
+  ("repo", "--upload-pack=touch /tmp/x"),
+  ("repo", "owner/project.git/../../evil"),
+])
+def test_restore_refuses_unsafe_record_fields_before_any_git_call(
+  published, monkeypatch, tmp_path, field, value,
+):
+  record, source, worktree, head = published
+  upstream = tmp_path / "upstream.git"
+  _git(source, "clone", "-q", "--bare", str(source), str(upstream))
+  _git(upstream, "update-ref", "refs/pull/7/head", head)
+  assert checkout.release_checkout(record).released
+  _git(source, "branch", "-D", "fix/topic")
+  _serve_pr_from(monkeypatch, upstream)
+  branches = _git(source, "for-each-ref", "--format=%(refname) %(objectname)")
+  record["plan"][field] = value
+  git_calls = []
+  real_run = checkout.app_git._run
+  monkeypatch.setattr(
+    checkout.app_git, "_run",
+    lambda *args, **kwargs: git_calls.append(args) or real_run(*args, **kwargs),
+  )
+
+  with pytest.raises(ContributionSubmitError) as raised:
+    checkout.restore_checkout(record, record_id="rec-1")
+
+  assert raised.value.code == "invalid_record"
+  assert git_calls == []
+  assert _git(source, "for-each-ref", "--format=%(refname) %(objectname)") == branches
+  assert _git(source, "symbolic-ref", "--short", "HEAD") == "main"
+  assert not worktree.exists()

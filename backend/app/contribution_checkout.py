@@ -25,6 +25,7 @@ from pathlib import Path
 
 from app import app_git, git_checkout
 from app.contribution_errors import ContributionSubmitError
+from app.github_contribution_git import _validate_branch, _validate_repo_slug
 from app.github_contributions import (
   _safe_equivalence_source_path,
   _staging_checkout,
@@ -91,6 +92,17 @@ def _out(repo: Path, *args: str) -> str:
   return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def _lock_reason(source: Path, repo: Path) -> str | None:
+  """The reason ``repo`` is locked with in ``source``, or None when unlocked."""
+  current = None
+  for line in _out(source, "worktree", "list", "--porcelain").splitlines():
+    if line.startswith("worktree "):
+      current = line.removeprefix("worktree ").strip()
+    elif current == str(repo) and (line == "locked" or line.startswith("locked ")):
+      return line.removeprefix("locked").strip()
+  return None
+
+
 def _clear_stale_registration(source: Path, repo: Path) -> None:
   """Forget a registration whose folder was deleted without Git.
 
@@ -154,8 +166,18 @@ def release_checkout(record: dict, *, kept_for: str | None = None) -> Release:
     return Release(False, "working_changes")
   if checkout_in_use(repo):
     return Release(False, "in_use")
-  _git(source, "worktree", "unlock", str(repo), check=False)
-  _git(source, "worktree", "remove", "--force", str(repo))
+  # No --force: Git itself refuses modified or untracked files (ignored build
+  # output still goes), so an edit landing after the status check survives.
+  lock_reason = _lock_reason(source, repo)
+  _git(source, "worktree", "unlock", "--", str(repo), check=False)
+  removed = _git(source, "worktree", "remove", "--", str(repo), check=False)
+  if removed.returncode != 0:
+    if lock_reason is not None and repo.exists():
+      relock = ["worktree", "lock"]
+      if lock_reason:
+        relock += ["--reason", lock_reason]
+      _git(source, *relock, "--", str(repo), check=False)
+    return Release(False, "remove_refused")
   _remove_empty_record_folder(repo)
   return Release(True)
 
@@ -224,12 +246,21 @@ def restore_checkout(record: dict, *, record_id: str) -> dict:
       "The record has no published head or branch to restore.",
       code="missing_publication",
     )
+  # The ledger is app- and agent-writable: validate every field that reaches
+  # Git in the source repository before running any Git command there.
+  try:
+    branch = _validate_branch(branch)
+    repo_slug = _validate_repo_slug(_plan(record).get("repo") or record.get("repo"))
+  except ContributionSubmitError as exc:
+    raise ContributionSubmitError(
+      exc.message, code="invalid_record",
+    ) from exc
   source = source_repo(record)
   tip = _out(source, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}")
   fetched = False
   if not tip:
-    _fetch_pr_head(source, record, head)
-    _git(source, "branch", branch, head)
+    _fetch_pr_head(source, repo_slug, int(record["number"]), head)
+    _git(source, "branch", "--no-track", "--", branch, head)
     fetched = True
   elif tip != head:
     raise ContributionSubmitError(
@@ -239,10 +270,10 @@ def restore_checkout(record: dict, *, record_id: str) -> dict:
     )
   _clear_stale_registration(source, repo)
   repo.parent.mkdir(parents=True, exist_ok=True)
-  _git(source, "worktree", "add", str(repo), branch)
+  _git(source, "worktree", "add", "--", str(repo), branch)
   _git(
     source, "worktree", "lock",
-    "--reason", f"Contribute review {record_id}", str(repo),
+    "--reason", f"Contribute review {record_id}", "--", str(repo),
   )
   if _out(repo, "rev-parse", "HEAD") != head:
     raise ContributionSubmitError(
@@ -252,13 +283,14 @@ def restore_checkout(record: dict, *, record_id: str) -> dict:
   return {"restored": True, "repo_path": str(repo), "fetched": fetched}
 
 
-def _fetch_pr_head(source: Path, record: dict, head: str) -> None:
-  """Fetch the PR from GitHub and prove it still contains the published head."""
+def _fetch_pr_head(source: Path, repo_slug: str, number: int, head: str) -> None:
+  """Fetch the PR from GitHub and prove it still contains the published head.
+
+  ``repo_slug`` is already validated; ``number`` is a positive integer.
+  """
   # Imported here: the network-git module pulls in the whole publish stack.
   from app.github_contribution_git import _git as network_git
 
-  repo_slug = str(_plan(record).get("repo") or record.get("repo") or "")
-  number = int(record["number"])
   temp_ref = f"refs/mobius-restore/pr-{number}-{secrets.token_hex(6)}"
   try:
     network_git(
