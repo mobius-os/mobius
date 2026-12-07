@@ -53,7 +53,7 @@ export function UpdateAgentPicker({ onChoice, confirmLabel = START_AGENT.confirm
   const notice = failed ? 'Could not load your agents. Close this picker and try again.'
     : loading ? 'Loading your agents…'
       : readyNotice
-  return <ModelSheet open collapsible title="Update agent" groups={groups}
+  return <ModelSheet open collapsible showGroupHeadings={false} title="Update agent" groups={groups}
     provider={selected.provider} model={effectiveModel}
     configuredProviders={availability.configuredProviders}
     onClose={() => onChoice(null)} notice={notice}
