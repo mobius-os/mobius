@@ -257,7 +257,11 @@ test('new provider connections use the curated unattended defaults', () => {
 test('appearance indicator waits for the same seeded theme repaint as the palette', () => {
   assert.doesNotMatch(view, /setThemeMode\(newMode\)/)
   assert.match(view, /themeService\.toggleTheme\(queryClient, currentMode, api\)/)
-  assert.match(view, /setThemeMode\(themeModeQuery\.data === 'light'/)
+  assert.match(view, /setThemeMode\(paintedMode === 'light'/)
+  // The switch shows the mode the server derives from what it paints, never
+  // the raw saved theme-mode, which a reset or unreadable theme.css leaves behind.
+  assert.match(view, /const paintedMode = themeQueries\.useQuery\(\)\.data\?\.mode/)
+  assert.doesNotMatch(view, /themeQueries\.mode\.useQuery/)
 })
 
 
