@@ -122,6 +122,15 @@ def scoped_goal_context(db, goal, task_id=None, *, role="coordinator", brief=Fal
   from app.goal_context import fit_brief, project_goal
   payload = project_goal(goal, task_id, role=role)
   if role == "coordinator":
+    from app.delegations import uncounted_goal_helper_notice
+    notice = uncounted_goal_helper_notice(db, goal.chat_id)
+    if notice["uncounted_helpers"]:
+      payload.update(notice)
+      payload["uncounted_helper_instruction"] = (
+        "Helpers of this chat not owned by any Goal. Adopt a live helper with "
+        "helper on its task in update_goal tasks. For a settled unconsumed result, "
+        "read list_agents(helper=helper_id) and reconcile it manually; it is not Goal work."
+      )
     others = db.query(models.ChatGoal).filter(
       models.ChatGoal.chat_id == goal.chat_id, models.ChatGoal.id != goal.id,
       models.ChatGoal.status == "open",
@@ -548,13 +557,15 @@ def _update_goal_record(db, run, goal, expected_revision, *, checkpoint=None,
   except RequestError as exc:
     raise GoalPlanError(str(exc)) from exc
   if tasks is not None:
-    document = staged_task_edits(goal, tasks)
+    from app.delegations import adopt_goal_helpers, without_helper_adoptions
+    document = staged_task_edits(goal, without_helper_adoptions(tasks))
+    adopt_goal_helpers(db, goal.chat_id, goal.id, tasks)
     if status is None and defer is None and next_action is None and checkpoint is None:
       try:
         saved = normalize_tasks(goal.plan_json["tasks"])
       except (GoalPlanError, KeyError, TypeError):
         saved = None
-      if saved == document["tasks"]:
+      if saved == document["tasks"] and not any("helper" in task for task in tasks):
         unchanged = db.execute(update(models.ChatGoal).where(
           models.ChatGoal.id == goal.id, models.ChatGoal.revision == expected_revision,
           models.ChatGoal.status == "open",

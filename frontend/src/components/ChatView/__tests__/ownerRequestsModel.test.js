@@ -141,8 +141,7 @@ test('a record shows a pressed restart answered, as it stands, and names it amon
       { key: 'restart', kind: 'restart', prompt: restart.prompt, restart: 'activated', asked },
     ],
   }
-  const { entries, unanswered } = answeredBlockView(record.owner_answers, [])
-  assert.deepEqual(unanswered, [])
+  const { entries } = answeredBlockView(record.owner_answers)
   const shown = entries.find(entry => entry.id === restart.id)
   assert.equal(shown.restartStatus, 'activated')
   assert.deepEqual(shown.answer.selected, ['restart'], 'Restart now is the pick')

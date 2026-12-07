@@ -52,6 +52,7 @@ test('the update picker respects MRU, hidden models, availability and model effo
   const choices = []
   const hook = renderHook(() => UpdateAgentPicker({ onChoice: value => choices.push(value) }))
   let props = hook.result.current.props
+  assert.equal(props.showGroupHeadings, false, 'mixed recent models do not repeat provider headings')
   assert.equal(props.collapsible, true, 'the catalogue stays collapsed behind the latest agent')
   assert.equal(props.model, 'codex-test', 'the default is the saved chat agent, not the first catalogue row')
   assert.deepEqual(props.groups.flatMap(group => group.models.map(model => model.id)), ['claude-test', 'codex-test'])
@@ -63,6 +64,29 @@ test('the update picker respects MRU, hidden models, availability and model effo
   props.onConfirm()
   assert.deepEqual(choices, [{ provider: 'claude', model: 'claude-test', effort: 'medium' }])
   hook.unmount()
+})
+
+test('the update picker uses a model default without replacing explicit None or Max', t => {
+  const query = data => ({ data, isPending: false, isError: false })
+  t.mock.method(modelQueries.registry, 'useQuery', () => query({ providers: { mobius: [
+    { id: 'reflect', label: 'Reflect', effort_levels: ['none', 'low', 'high', 'max'], default_effort: 'low' },
+  ] } }))
+  let savedEffort
+  t.mock.method(modelQueries.prefs, 'useQuery', () => query({
+    selected_agent: { provider: 'mobius', model: 'reflect', effort: savedEffort },
+  }))
+  t.mock.method(authQueries.provider.statuses, 'useQuery', () => query({
+    mobius: { configured: true },
+  }))
+  for (const [saved, expected] of [[undefined, 'low'], ['none', 'none'], ['max', 'max']]) {
+    savedEffort = saved
+    const choices = []
+    const hook = renderHook(() => UpdateAgentPicker({ onChoice: choice => choices.push(choice) }))
+    assert.equal(hook.result.current.props.effort, expected)
+    hook.result.current.props.onConfirm()
+    assert.equal(choices[0].effort, expected)
+    hook.unmount()
+  }
 })
 
 test('an unavailable preference read cannot silently launch a different choice', t => {

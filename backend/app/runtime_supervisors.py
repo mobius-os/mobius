@@ -735,6 +735,10 @@ class RuntimeSupervisors:
     if os.environ.get("MOBIUS_TEST_RUNTIME") != "1":
       from app.live_copy_sync import supervise as supervise_live_copies
       self._spawn("live-copy-sync", supervise_live_copies())
+      # The owner's direct writes to a shared project's folder (a terminal,
+      # an editor, a script) are recorded, kept and reach its copies at once.
+      from app.project_direct_edits import supervise_shared_projects
+      self._spawn("shared-project-direct-edits", supervise_shared_projects())
     self._spawn("repair-checkout-gc", self._repair_checkout_gc_loop())
     self._spawn("platform-update-watch", platform_update_watch_loop())
     from app.platform_auto_runner import run_forever as run_automatic_updates

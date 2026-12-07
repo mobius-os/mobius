@@ -57,6 +57,7 @@ export function composerQueuedEntries(items) {
       key: cidOf(item),
       kind: 'queued',
       text: stripAugmentation(item.content || ''),
+      ...(item.attachments?.length ? { hasAttachments: true } : {}),
     }))
 }
 

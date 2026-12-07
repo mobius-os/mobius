@@ -45,6 +45,7 @@ class Quote:
   """What the owner is asked to pay, as the seller priced it."""
   description: str
   price_micro: int
+  currency: str
 
 
 @dataclass
@@ -58,6 +59,7 @@ class Payment:
   action: str
   max_price_micro: int
   description: str
+  currency: str
   price_micro: int = 0
   state: str = WAITING
   at: float = field(default_factory=time.monotonic)
@@ -68,6 +70,7 @@ class Payment:
       "seller": self.seller, "app": self.priced_app, "action": self.action,
       "description": self.description, "max_price_micro": self.max_price_micro,
       "price_micro": self.price_micro,
+      "currency": self.currency,
       "max_price": credits_text(self.max_price_micro),
       "price": credits_text(self.price_micro),
     }
@@ -138,6 +141,7 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
                           seller=seller, priced_app=priced_app, action=action,
                           max_price_micro=max_price_micro,
                           description=quote.description or action,
+                          currency=quote.currency,
                           price_micro=quote.price_micro)
         _payments[payment.id] = payment
     from app.broadcast import get_system_broadcast

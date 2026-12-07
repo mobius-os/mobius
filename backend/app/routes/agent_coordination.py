@@ -307,8 +307,9 @@ async def send_current_message(
     }
     result["next_action"] = (
       "The note is stored, but no turn will read it soon at the unreachable "
-      "recipients. Do not resend, split, or re-interrupt them; pick a live "
-      "recipient or tell the owner."
+      "recipients. Do not resend, split, or re-interrupt them; send to the "
+      "parent a finished helper's reason names, pick a live recipient, or "
+      "tell the owner."
     )
   return result
 

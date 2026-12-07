@@ -4,6 +4,10 @@ import ModelSheet from '../ui/ModelSheet.jsx'
 import ChatModelsList from './ChatModelsList.jsx'
 import { modelEfforts, validEffort } from '../ui/modelEfforts.js'
 
+export function backgroundModelEffort(providerEfforts, model, previousEffort) {
+  return validEffort(modelEfforts(providerEfforts, model), previousEffort, model?.default_effort)
+}
+
 function BackgroundModel({ provider, info, models, enabled, model, effort, onModelChange, onEffortChange }) {
   const [sheetOpen, setSheetOpen] = useState(false)
   const Logo = info?.Logo
@@ -77,8 +81,7 @@ function BackgroundModel({ provider, info, models, enabled, model, effort, onMod
         configuredProviders={new Set([provider])}
         onEffortChange={onEffortChange}
         onPick={(pid, id, pickedModel) => {
-          const nextEfforts = modelEfforts(efforts, pickedModel)
-          onModelChange(id, validEffort(nextEfforts, effort))
+          onModelChange(id, backgroundModelEffort(efforts, pickedModel, effort))
         }}
         allowNone
         noneLabel="None (disable)"
