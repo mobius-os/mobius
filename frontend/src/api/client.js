@@ -1036,6 +1036,17 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/runtime`,
       options,
     ),
+    // Answer some of the chat's open owner requests:
+    // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
+    ownerAnswers: (chatId, body) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/answers`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+    // Restart now on one restart request, at the revision shown.
+    ownerRestart: (chatId, requestId, revision) => apiFetch(
+      `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,
+      { method: 'POST', body: JSON.stringify({ revision }) },
+    ),
     activity: (chatId, { before, limit = 50, ...options } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/activity?${new URLSearchParams({ limit, ...(before ? { before } : {}) })}`,
       options,
@@ -1151,9 +1162,11 @@ export const api = {
       `/secure-inputs/${encodeURIComponent(chatId)}/${encodeURIComponent(requestId)}/submit`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
-    cancel: (chatId, requestId) => apiFetch(
+    // A request names the revision the owner was shown (`{ request_revision }`),
+    // so a stale tab cancels nothing.
+    cancel: (chatId, requestId, shown = {}) => apiFetch(
       `/secure-inputs/${encodeURIComponent(chatId)}/${encodeURIComponent(requestId)}/cancel`,
-      { method: 'POST', body: JSON.stringify({}) },
+      { method: 'POST', body: JSON.stringify(shown) },
     ),
   },
   // Settings › Keys. Only reveal (the owner's Show) ever returns a value.
@@ -1165,6 +1178,8 @@ export const api = {
     }),
     revoke: (name) => apiFetch(`/keys/${encodeURIComponent(name)}`, { method: 'DELETE' }),
     reveal: (name, part) => apiFetch(`/keys/${encodeURIComponent(name)}/value${part && part !== 'value' ? `?part=${encodeURIComponent(part)}` : ''}`),
+    // Sends one request with the key added by the vault (`host/path?query`).
+    use: (name, destination, init = {}) => apiFetch(`/keys/use/${encodeURIComponent(name)}/${destination}`, init),
     approve: (requestId, body = {}) => apiFetch(`/keys/requests/${encodeURIComponent(requestId)}/approve`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -1177,6 +1192,14 @@ export const api = {
       body: JSON.stringify(ticket ? { ticket } : {}),
     }),
     forgetRequest: (requestId) => apiFetch(`/keys/requests/${encodeURIComponent(requestId)}`, { method: 'DELETE' }),
+    // The vault password: typed only here, in the owner's own session.
+    setPassword: (body) => apiFetch('/keys/lock/password', { method: 'PUT', body: JSON.stringify(body) }),
+    checkPassword: (password) => apiFetch('/keys/lock/check', { method: 'POST', body: JSON.stringify({ password }) }),
+    unlock: (name, password, forGood = false) => apiFetch(`/keys/${encodeURIComponent(name)}/unlock`, {
+      method: 'POST',
+      body: JSON.stringify({ password, ...(forGood ? { for_good: true } : {}) }),
+    }),
+    relock: (name) => apiFetch(`/keys/${encodeURIComponent(name)}/relock`, { method: 'POST' }),
     usage: (name, limit = 8) => apiFetch(
       `/keys/usage?${new URLSearchParams({ key: name, limit: String(limit) })}`,
     ),
@@ -1365,6 +1388,19 @@ export const api = {
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),
+    // A member's own assistant chats (routes/project_guest_chats).
+    guestChats: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`),
+    startGuestChat: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/guest-chats`, {
+      method: 'POST',
+    }),
+    updateGuestChat: (projectId, chatId, patch) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    ),
+    deleteGuestChat: (projectId, chatId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}`,
+      { method: 'DELETE' },
+    ),
     trust: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/trust`, { method: 'POST' },
     ),
@@ -1390,6 +1426,20 @@ export const api = {
     ),
     openReceivedProject: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}/open`, { method: 'POST' },
+    ),
+    // A live copy of a project shared with this Möbius by @handle.
+    liveCopy: (projectId) => apiFetch(`/live-copies/${encodeURIComponent(projectId)}`),
+    syncLiveCopy: (projectId) => apiFetch(
+      `/live-copies/${encodeURIComponent(projectId)}/sync`, { method: 'POST' },
+    ),
+    // Notes about this person's edits that a newer clashing edit replaced.
+    clashes: (projectId, { signal } = {}) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/clashes`, { signal },
+    ),
+    answerClash: (projectId, clashId, action) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/clashes/${encodeURIComponent(clashId)}`, {
+        method: 'POST', body: JSON.stringify({ action }),
+      },
     ),
     declineReceivedInvite: (inviteId) => apiFetch(
       `/project-invites/${encodeURIComponent(inviteId)}/decline`, { method: 'POST' },
@@ -1641,6 +1691,24 @@ export const api = {
       ...options, method: 'POST', body: JSON.stringify({ attempt_id: attemptId }),
     }),
     disconnect: (options = {}) => apiFetch('/github/connect', { ...options, method: 'DELETE' }),
+  },
+  // The sign-in behind a connection's permission card (Allow opens it).
+  connectorConfirmations: {
+    signIn: (id, options = {}) => apiFetch(`/connector-confirmations/sign-in/${encodeURIComponent(id)}`, {
+      ...options, method: 'POST',
+    }),
+    // The sign-in window closed: the waiting call stops waiting for it.
+    signInClosed: (id, options = {}) => apiFetch(`/connector-confirmations/sign-in/${encodeURIComponent(id)}/closed`, {
+      ...options, method: 'POST',
+    }),
+  },
+  // Settings › Google: Gmail, Calendar and Drive through the owner's personal-mode client.
+  googleConnection: {
+    status: (options = {}) => apiFetch('/google-connection', options),
+    connect: (choice, options = {}) => apiFetch('/google-connection', {
+      ...options, method: 'POST', body: JSON.stringify(choice),
+    }),
+    disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
   },
   settings: {
     get: () => apiFetch('/settings'),
@@ -1894,6 +1962,12 @@ export const api = {
       ...(body ? { body: JSON.stringify(body) } : {}),
     }),
     restart: () => apiFetch('/platform/restart', { method: 'POST' }),
+    // The owner's automatic update schedule, its next and last run.
+    autoUpdate: () => apiFetch('/platform/auto-update'),
+    saveAutoUpdate: (schedule) => apiFetch('/platform/auto-update', {
+      method: 'PUT',
+      body: JSON.stringify(schedule),
+    }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',

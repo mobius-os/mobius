@@ -37,7 +37,7 @@ test('desktop sidebar storage is versioned, minimal, and failure-safe', () => {
 })
 
 test('desktop sidebar width is clamped, persisted, and failure-safe', () => {
-  assert.equal(DESKTOP_SIDEBAR_DEFAULT_WIDTH, 360)
+  assert.equal(DESKTOP_SIDEBAR_DEFAULT_WIDTH, 324)
   assert.equal(clampDesktopSidebarWidth('412.4'), 412)
   assert.equal(clampDesktopSidebarWidth(100), DESKTOP_SIDEBAR_MIN_WIDTH)
   assert.equal(clampDesktopSidebarWidth(1000), DESKTOP_SIDEBAR_MAX_WIDTH)
@@ -70,4 +70,17 @@ test('desktop content width projects drawer open and close from live geometry', 
     nextReserved: true,
     sidebarWidth: 320,
   }), 1360)
+})
+
+test('a width saved in the old zoomed layout keeps its on-screen size once', () => {
+  const store = new Map([['mobius:desktop-sidebar-width:v1', '400']])
+  const storage = {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, value),
+    removeItem: (key) => store.delete(key),
+  }
+  assert.equal(readDesktopSidebarWidth(storage), 360)
+  assert.equal(store.get(DESKTOP_SIDEBAR_WIDTH_STORAGE_KEY), '360')
+  assert.equal(store.has('mobius:desktop-sidebar-width:v1'), false)
+  assert.equal(readDesktopSidebarWidth(storage), 360)
 })

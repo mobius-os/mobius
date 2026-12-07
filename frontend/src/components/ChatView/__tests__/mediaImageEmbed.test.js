@@ -26,13 +26,14 @@
  *   cd frontend && node --loader=./src/lib/__tests__/vite-env-loader.mjs \
  *     --test src/components/ChatView/__tests__/mediaImageEmbed.test.js
  */
-import { test, describe } from 'node:test'
+import { after, test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { imageDimensionsForHref, imageVarsFromDims } from '../markdown/imageDims.js'
 import {
   getMediaChatId,
   previewSrcForChatMedia,
 } from '../markdown/mediaImageSource.js'
+import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
 // ---------------------------------------------------------------------------
 // Regex contract used by the shared media-image helper
@@ -469,4 +470,135 @@ test('generated-file embeds take the media-scoped auth path and preview disposit
   assert.equal(previewSrcForChatMedia(resolved),
     '/api/chats/generated-chat/generated-files/art.png?token=MEDIA_ONLY&preview=true')
   assert.ok(!resolved.includes('OWNER_SECRET'))
+})
+
+// ---------------------------------------------------------------------------
+// The rendered ExpandableImage keeps its media token usable over time
+// ---------------------------------------------------------------------------
+
+describe('ExpandableImage media token lifetime', async () => {
+  const hooksPath = '/src/components/ChatView/hooks/__tests__/react-hook-shim.mjs'
+  const vite = await createSsrRenderServer({
+    noExternal: ['dompurify'],
+    plugins: [{
+      name: 'expandable-image-hooks', enforce: 'pre',
+      transform(source, id) {
+        if (/\/(InlineContent|ImageGallery|useHistoryDismiss)\.jsx$/.test(id)) {
+          return source.replaceAll("from 'react'", "from 'expandable-image-hooks'")
+        }
+      },
+      resolveId(id) {
+        if (id === 'expandable-image-hooks') return '\0expandable-image-hooks'
+        if (id === 'dompurify') return '\0dompurify-stub'
+      },
+      load(id) {
+        if (id === '\0expandable-image-hooks') {
+          return `export * from '${hooksPath}';
+            export const useContext = () => null;
+            export const createContext = () => ({ Provider: () => null });`
+        }
+        if (id === '\0dompurify-stub') return 'export default { sanitize: value => String(value) }'
+      },
+    }],
+  })
+  after(() => vite.close())
+  const { renderHook } = await vite.ssrLoadModule(hooksPath)
+  const { ExpandableImage } = await vite.ssrLoadModule('/src/components/ChatView/markdown/InlineContent.jsx')
+  const { default: ImageGallery } = await vite.ssrLoadModule('/src/components/ChatView/markdown/ImageGallery.jsx')
+  const { default: ImageLightbox } = await vite.ssrLoadModule('/src/components/ChatView/markdown/ImageLightbox.jsx')
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const nodes = node => !node || typeof node !== 'object' ? []
+    : Array.isArray(node) ? node.flatMap(nodes) : [node, ...nodes(node.props?.children)]
+  const TOKEN_LIFETIME = 16 * 60 * 1000
+
+  // Each media-token request mints T1, T2, ... for the chat under test.
+  function mockMediaTokens(t, chatId) {
+    let minted = 0
+    t.mock.method(globalThis, 'fetch', async url => {
+      assert.match(String(url), new RegExp(`/chats/${chatId}/media-token$`))
+      minted += 1
+      return { ok: true, status: 200, json: async () => ({ token: `T${minted}` }) }
+    })
+    const clock = { now: 5_000_000 }
+    t.mock.method(Date, 'now', () => clock.now)
+    globalThis.location = { origin: 'http://localhost' }
+    return clock
+  }
+
+  function render(component, props) {
+    const hook = renderHook(component, props)
+    const find = type => nodes(hook.result.current).filter(node => node.type === type)
+    return { hook, find }
+  }
+
+  function mount(t, chatId, props = {}) {
+    const clock = mockMediaTokens(t, chatId)
+    const { hook, find } = render(ExpandableImage, {
+      href: `/api/chats/${chatId}/media/shot.png`, alt: 'shot', imageIndex: 0, ...props,
+    })
+    return { hook, clock, find, img: () => find('img')[0], button: () => find('button')[0] }
+  }
+
+  test('opening the original after the token expired shows it under a fresh token', async t => {
+    const { hook, clock, find, img, button } = mount(t, 'lightbox-chat')
+    try {
+      await tick()
+      const preview = '/api/chats/lightbox-chat/media/shot.png?token=T1&preview=true'
+      assert.equal(img().props.src, preview)
+      img().props.onLoad()
+      clock.now += TOKEN_LIFETIME
+      button().props.onClick()
+      await tick()
+      assert.equal(find(ImageLightbox)[0].props.src, '/api/chats/lightbox-chat/media/shot.png?token=T2')
+      // The already-loaded preview keeps its URL: no second download, no placeholder.
+      assert.equal(img().props.src, preview)
+      assert.equal(button().props['data-preview-state'], 'loaded')
+    } finally { hook.unmount() }
+  })
+
+  test('a preview that fails after the token expired retries once with a fresh token', async t => {
+    const { hook, clock, img, button } = mount(t, 'lazy-chat')
+    try {
+      await tick()
+      clock.now += TOKEN_LIFETIME
+      img().props.onError()
+      await tick()
+      assert.equal(img().props.src, '/api/chats/lazy-chat/media/shot.png?token=T2&preview=true')
+      // The fresh URL failing too is final, not another retry.
+      img().props.onError()
+      await tick()
+      assert.equal(img().props.src, '/api/chats/lazy-chat/media/shot.png?token=T2&preview=true')
+      assert.equal(button().props['data-preview-state'], 'failed')
+    } finally { hook.unmount() }
+  })
+
+  test('gallery viewer swipes to another image after expiry under a fresh token', async t => {
+    const clock = mockMediaTokens(t, 'gallery-chat')
+    const media = name => `/api/chats/gallery-chat/media/${name}`
+    const { hook, find } = render(ImageGallery, {
+      images: [{ href: media('a.png'), text: 'a' }, { href: media('b.png'), text: 'b' }],
+    })
+    try {
+      // Both rail images registered the URLs they resolved at mount.
+      const rail = find(ExpandableImage)
+      rail.forEach(({ props }) => props.onResolved(props.imageIndex, {
+        href: props.href, src: `${props.href}?token=T0`, alt: props.alt,
+      }))
+      clock.now += TOKEN_LIFETIME
+      rail[0].props.onOpen(0, { href: media('a.png'), src: `${media('a.png')}?token=T0`, alt: 'a' })
+      await tick()
+      const viewer = () => find(ImageLightbox)[0].props
+      assert.equal(viewer().src, `${media('a.png')}?token=T1`)
+
+      viewer().onNavigate(1)
+      await tick()
+      assert.equal(viewer().index, 1)
+      assert.equal(viewer().src, `${media('b.png')}?token=T1`)
+
+      clock.now += TOKEN_LIFETIME
+      viewer().onNavigate(0)
+      await tick()
+      assert.equal(viewer().src, `${media('a.png')}?token=T2`)
+    } finally { hook.unmount() }
+  })
 })

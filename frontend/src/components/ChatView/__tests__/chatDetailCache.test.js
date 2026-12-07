@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import {
   chatCacheEntryState,
   chatDetailCacheValue,
+  acceptReturnToLatestDetail,
   hasUnloadedNewerMessages,
   chatSnapshotMatchesRuntime,
   shouldRefetchTranscriptForRuntime,
@@ -13,6 +14,42 @@ import {
   optimisticHandoffWindow,
   hasPendingQuestionMessage,
 } from '../../../lib/chatDetailCache.js'
+import { ownerEnvelope } from '../../../lib/ownerProjectionEnvelope.js'
+
+test('return-to-latest accepts transcript pages without regressing the remount owner block', async () => {
+  const key = ['chat', 'asks']
+  let cached = chatDetailCacheValue({ messages: [{ id: 'old' }], offset: 0, total: 2,
+    owner_requests: [{ id: 'r', prompt: 'Current?' }], owner_block_run_id: 'current-anchor',
+    owner_requests_version: 9, pending_question_id: null })
+  const queryClient = {
+    setQueryData(_key, update) { cached = update(cached); return cached },
+    getQueryData() { return cached },
+  }
+  const remount = () => ownerEnvelope(chatDetailCacheValue(queryClient.getQueryData(key)))
+  const response = (version, anchor, prompt) => chatDetailCacheValue({
+    messages: [{ id: `page-${version}` }], offset: 1, total: 2,
+    owner_requests: [{ id: 'r', prompt }], owner_block_run_id: anchor,
+    owner_requests_version: version, pending_question_id: null,
+  })
+
+  let resolveDelayed
+  const delayed = new Promise(resolve => { resolveDelayed = resolve })
+  const acceptedDelayed = delayed.then(latest => acceptReturnToLatestDetail(queryClient, key, latest))
+  resolveDelayed(response(3, 'stale-anchor', 'Old?'))
+  assert.equal(ownerEnvelope(await acceptedDelayed).block_run_id, 'current-anchor')
+  assert.equal(remount().block_run_id, 'current-anchor')
+  assert.equal(remount().version, 9)
+  assert.equal(cached.messages[0].id, 'page-3', 'the returned transcript page still loads')
+
+  const equal = acceptReturnToLatestDetail(queryClient, key, response(9, 'wrong-anchor', 'Contradictory?'))
+  assert.equal(ownerEnvelope(equal).block_run_id, 'current-anchor')
+  assert.equal(remount().requests[0].prompt, 'Current?')
+
+  const newer = acceptReturnToLatestDetail(queryClient, key, response(10, 'new-anchor', 'New?'))
+  assert.equal(ownerEnvelope(newer).block_run_id, 'new-anchor')
+  assert.equal(remount().version, 10)
+  assert.equal(remount().requests[0].prompt, 'New?')
+})
 
 test('bounded historical question window is not the latest tail', () => {
   const historical = chatDetailCacheValue({
@@ -376,4 +413,15 @@ test('helper retry identity survives detail caching and does not leak into an or
   const ordinary = chatDetailCacheValue({ messages: [] })
   assert.equal(ordinary.chatInfo.helper_delegation_id, null)
   assert.equal(ordinary.chatInfo.helper_parent_chat_id, null)
+})
+
+test('canonical cache round-trips the complete shown owner envelope', () => {
+  const data = { messages: [], offset: 0, total: 0,
+    owner_requests: [{ id: 'r' }], pending_question_id: 'card',
+    owner_block_run_id: 'rt-ask', owner_requests_version: 7 }
+  const cached = chatDetailCacheValue(data)
+  assert.deepEqual(cached.owner_requests, data.owner_requests)
+  assert.equal(cached.owner_requests_hidden, true)
+  assert.equal(cached.owner_block_run_id, 'rt-ask')
+  assert.equal(cached.owner_requests_version, 7)
 })

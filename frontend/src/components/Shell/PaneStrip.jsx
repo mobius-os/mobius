@@ -3,7 +3,7 @@ import { CollapseSm, ExpandSm, X } from '@openai/apps-sdk-ui/components/Icon'
 import FolderKanban from 'lucide-react/dist/esm/icons/folder-kanban.mjs'
 import Globe2 from 'lucide-react/dist/esm/icons/globe-2.mjs'
 import * as tabModel from './tabModel.js'
-import { STRIP_H } from './paneModel.js'
+import { stripH } from './paneModel.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 
 // Each direction owns 40% of the one-shot cycle, so 1000/14.4 ms per clipped pixel
@@ -210,7 +210,7 @@ export function PaneStrip({
     left: paneRect.x,
     top: paneRect.y,
     width: paneRect.w,
-    height: STRIP_H,
+    height: stripH(),
     ...(viewTransitionStyle || {}),
   }
   return (

@@ -1879,7 +1879,7 @@ test.describe('Desktop sidebar navigation', () => {
     ])
   })
 
-  test('desktop web keeps 90% density while tablet and phone stay native', async ({ page }) => {
+  test('desktop web, tablet and phone render without a document zoom (desktop density is built in)', async ({ page }) => {
     await setupDesktop(page)
 
     const readDensity = () => page.evaluate(() => {
@@ -1899,7 +1899,7 @@ test.describe('Desktop sidebar navigation', () => {
     })
 
     for (const { label, size, ratio } of [
-      { label: 'desktop boundary', size: { width: 1024, height: 800 }, ratio: 0.9 },
+      { label: 'desktop boundary', size: { width: 1024, height: 800 }, ratio: 1 },
       { label: 'below desktop', size: { width: 1023, height: 800 }, ratio: 1 },
       { label: 'phone', size: { width: 390, height: 844 }, ratio: 1 },
     ]) {
@@ -1913,6 +1913,13 @@ test.describe('Desktop sidebar navigation', () => {
         expect(density.shell.bottom).toBeCloseTo(density.viewport.height, 1)
       })
     }
+
+    // Desktop density is built in: whole-pixel 0.9 sizes inside the shell.
+    await page.setViewportSize({ width: 1024, height: 800 })
+    await expect.poll(() => page.evaluate(() => ({
+      gated: document.documentElement.classList.contains('mobius-desktop-density'),
+      rail: getComputedStyle(document.querySelector('.shell')).getPropertyValue('--desktop-rail-width').trim(),
+    }))).toEqual({ gated: true, rail: '52px' })
   })
 
   test('rename stays focused after the action menu leaves browser history', async ({ page }) => {
@@ -1966,7 +1973,8 @@ test.describe('Desktop sidebar navigation', () => {
     ))).toBe('false')
     await expect.poll(() => page.locator('.shell__content').evaluate(
       element => element.getBoundingClientRect().left,
-    )).toBeCloseTo(58 * paintScale, 1)
+    // The collapsed rail: 58px written, 52px at the shell's desktop density.
+    )).toBeCloseTo(52 * paintScale, 1)
 
     await page.reload({ waitUntil: 'domcontentloaded' })
     await expect(toggle).toHaveAttribute('aria-expanded', 'false')
@@ -3162,7 +3170,7 @@ test.describe('Drawer close paths converge through handleBack', () => {
     await expect(drawer).not.toHaveClass(/drawer--resizing/)
     const settledWidth = await drawer.evaluate(element => ({
       client: element.getBoundingClientRect().width,
-      stored: Number(localStorage.getItem('mobius:desktop-sidebar-width:v1')),
+      stored: Number(localStorage.getItem('mobius:desktop-sidebar-width:v2')),
     }))
     const paintScale = startWidth.client / startWidth.layout
     expect(settledWidth.client).toBeCloseTo(startWidth.client + 48, 0)

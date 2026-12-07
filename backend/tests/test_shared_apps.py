@@ -482,6 +482,35 @@ def test_project_removal_recovers_its_shared_app_but_not_old_guest_access(client
   assert client.get(f"/api/shared-apps/{instance['id']}", headers=guest).status_code == 401
 
 
+def test_shared_app_recovers_only_through_its_deleted_project(client, auth, db):
+  from app.project_retention import purge_expired_project_tombstones
+
+  project, _output = _built_project(client, auth, db)
+  project_id = str(project.id)
+  instance = _create_instance(client, auth, project.id)
+  assert client.delete(f"/api/projects/{project_id}", headers=auth).status_code == 204
+
+  refused = client.post(f"/api/shared-apps/{instance['id']}/recover", headers=auth)
+  assert refused.status_code == 409
+  assert refused.json()["detail"]["code"] == "project_deleted"
+  assert refused.json()["detail"]["project_id"] == project_id
+  # The instance stays part of the project's recovery unit.
+  db.expire_all()
+  assert db.get(models.SharedAppInstance, instance["id"]).deleted_at is not None
+  assert client.post(f"/api/projects/{project_id}/recover", headers=auth).status_code == 200
+  assert client.get(f"/api/shared-apps/{instance['id']}", headers=auth).status_code == 200
+
+  assert client.delete(f"/api/projects/{project_id}", headers=auth).status_code == 204
+  db.expire_all()
+  expired_at = now_naive_utc() - (SOFT_DELETE_TTL * 2)
+  db.get(models.Project, project_id).deleted_at = expired_at
+  db.commit()
+  assert client.post(
+    f"/api/shared-apps/{instance['id']}/recover", headers=auth,
+  ).status_code == 409
+  assert purge_expired_project_tombstones(db) == [project_id]
+
+
 def test_expired_project_removal_purges_its_shared_app_snapshot(client, auth, db):
   from app.project_retention import purge_expired_project_tombstones
 

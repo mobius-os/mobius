@@ -51,14 +51,14 @@
   flex: 0 0 auto;
 }
 
-.csp__usage-key-line--provider { background: var(--accent); }
+.csp__usage-key-line--provider { background: var(--brain-provider); }
 /* Outlined: listed in the key but not drawn in the brain. */
 .csp__usage-key-line--provider-reference {
   box-sizing: border-box;
-  border: 1px solid var(--accent);
+  border: 1px solid var(--brain-provider);
   opacity: 0.6;
 }
-.csp__usage-key-line--context { background: #d97757; }
+.csp__usage-key-line--context { background: var(--brain-context); }
 .csp__usage-key-line--extra { background: #2b9e83; }
 
 .csp__automation {
@@ -135,26 +135,32 @@
   height: 30px;
   border-radius: 8px;
   background: var(--surface);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
   display: grid;
   place-items: center;
   color: var(--text);
   flex-shrink: 0;
 }
-[data-theme="light"] .csp-row__icon { border-color: rgba(15, 18, 25, 0.10); }
 
+/* Möbius shows its own colour logo wherever provider marks appear, as Claude
+   shows its brand orange; only OpenAI's mark is monochrome by brand. */
 .csp__mobius-logo {
   display: block;
   width: 23px;
   height: 23px;
-  background: currentColor;
-  -webkit-mask: url('/icons/notification-badge.svg') center / contain no-repeat;
-  mask: url('/icons/notification-badge.svg') center / contain no-repeat;
+  background: url('/moebius.png') center / contain no-repeat;
+}
+/* The model sheet's small icon boxes are sized for 15px glyphs; the logo takes
+   the same size there instead of overflowing them. */
+.model-sheet__group-icon .csp__mobius-logo,
+.model-trigger__icon .csp__mobius-logo {
+  width: 15px;
+  height: 15px;
 }
 
 /* Claude's own mark color (matches the composer's usage-gauge icon, which
-   uses the same orange for Claude's hemisphere) instead of the plain
-   theme-text tint every other provider logo uses. */
+   uses the same orange for Claude's hemisphere) instead of the theme-text
+   tint; OpenAI's mark keeps the text colour and Möbius shows its colour logo. */
 .csp-row__icon--claude { color: #d97757; }
 
 .csp-row--selected .csp-row__icon {
@@ -215,7 +221,7 @@
   top: 2px;
   width: 5px;
   height: 8px;
-  border: 1.5px solid var(--accent-fg, #fff);
+  border: 1.5px solid var(--accent-fg);
   border-top: 0;
   border-left: 0;
   transform: rotate(45deg);
@@ -283,20 +289,6 @@
   border-radius: 2px;
 }
 
-.csp__loading-spinner {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 2px solid var(--border);
-  border-top-color: var(--accent);
-  flex-shrink: 0;
-  animation: csp-loading-spin 0.8s linear infinite;
-}
-
-@keyframes csp-loading-spin {
-  to { transform: rotate(360deg); }
-}
-
 /* Skeleton placeholder rendered while the registry + prefs queries
    resolve. Two rows mirror the typical visible count. Pulsing
    opacity rather than a flashy shimmer — the popover is already
@@ -322,7 +314,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .csp__loading-spinner,
   .csp__skeleton-row {
     animation: none;
   }
@@ -415,7 +406,7 @@
 }
 
 .csp__confirm-btn--primary {
-  color: var(--accent-fg, #ffffff);
+  color: var(--accent-fg);
   border-color: var(--accent-fill, var(--accent));
   background: var(--accent-fill, var(--accent));
 }

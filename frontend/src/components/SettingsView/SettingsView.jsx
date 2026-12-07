@@ -7,7 +7,7 @@ import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
 import { catalogDefault, catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.js'
 import { settleBackgroundAgentSave } from '../../lib/backgroundAgentSave.js'
-import { connectedProvidersFirst, disablesLastConnectedProvider, moveConnectedProvider } from '../../lib/backgroundProviderOrder.js'
+import { connectedProvidersFirst, disablesLastConnectedProvider, moveConnectedProvider, rowsAfterConnect } from '../../lib/backgroundProviderOrder.js'
 import { clearExplicitOwnerSession } from '../../lib/explicitLogout.js'
 import { forgetNativePush } from '../../lib/nativePush.js'
 import { stopLocationForSignOut } from '../../lib/nativeLocation.js'
@@ -21,13 +21,15 @@ import {
 import * as themeService from '../../lib/themeService.js'
 import ProviderAuth from '../ProviderAuth/ProviderAuth.jsx'
 import CodexAuth from '../ProviderAuth/CodexAuth.jsx'
+import GeminiConnection, { geminiConnectionDetails } from '../ProviderAuth/GeminiConnection.jsx'
 import ProviderConnection from '../ProviderAuth/ProviderConnection.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import PlatformUpdates from './PlatformUpdates.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
 import ProviderPage from './ProviderPage.jsx'
 import GithubConnection from './GithubConnection.jsx'
-import KeysSummary, { KeyPage, KeyPageSubtitle, KeysPage } from './KeysSection.jsx'
+import GoogleConnection from './GoogleConnection.jsx'
+import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
@@ -57,6 +59,7 @@ const PROVIDER_CHOICES = [
   { id: 'mobius', label: 'Möbius' },
   { id: 'claude', label: 'Claude Code' },
   { id: 'codex', label: 'OpenAI Codex' },
+  { id: 'gemini', label: 'Google Gemini' },
 ]
 const DEFAULT_BACKGROUND_MODELS = {
   claude: 'claude-opus-4-8',
@@ -272,6 +275,7 @@ export default function SettingsView({
   const [signOutConfirm, setSignOutConfirm] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
   const [githubAccountOpen, setGithubAccountOpen] = useState(false)
+  const [googleAccountOpen, setGoogleAccountOpen] = useState(false)
   // null shows the overview; a provider id shows that provider's page, and
   // `key:<name>` a vault key's page (`key:` alone adds a key). A page is one
   // Back-stack entry, so the phone's back gesture returns to Settings.
@@ -300,6 +304,7 @@ export default function SettingsView({
   const providerAvailability = resolveProviderAvailability(providerStatusQuery)
   const configuredProviders = providerAvailability.configuredProviders
   const codexAuthenticated = configuredProviders.has('codex')
+  const geminiAuthenticated = configuredProviders.has('gemini')
   // Live-probed CLI versions (null when the CLI isn't installed or
   // didn't respond). Read-only — updates happen via the agent, not here.
   const claudeVersion = settingsQuery.data?.claude_version
@@ -754,6 +759,8 @@ export default function SettingsView({
     setGithubAccountOpen(value => !value)
   }, [])
   const expandGithub = useCallback(() => setGithubAccountOpen(true), [])
+  const toggleGoogle = useCallback(() => setGoogleAccountOpen(value => !value), [])
+  const expandGoogle = useCallback(() => setGoogleAccountOpen(true), [])
   const onProviderConnected = useCallback(async (provider) => {
     const providersBefore = authProvidersAtStartRef.current || configuredProviders
     const newlyConnected = !providersBefore.has(provider)
@@ -776,16 +783,11 @@ export default function SettingsView({
         providerFromSettings(settingsQuery.data),
         connectedCatalog,
       )
-      const connectedRow = {
+      const next = rowsAfterConnect(current, {
         ...(current.find(row => row.provider === provider) || { provider }),
-        enabled: true,
         model: defaultBackgroundModel(provider, connectedCatalog),
         effort: defaultEffort(provider),
-      }
-      const rest = current.filter(row => row.provider !== provider)
-      const next = providersBefore.size === 0
-        ? [connectedRow, ...rest.map(row => ({ ...row, enabled: false }))]
-        : current.map(row => row.provider === provider ? connectedRow : row)
+      }, { first: providersBefore.size === 0 })
       backgroundDraftRef.current = next
       setBackgroundDraft(next)
       const saved = await persistBackgroundAgents(
@@ -813,6 +815,9 @@ export default function SettingsView({
   }, [onProviderConnected])
   const onCodexAuthDone = useCallback(() => {
     onProviderConnected('codex')
+  }, [onProviderConnected])
+  const onGeminiAuthDone = useCallback(() => {
+    onProviderConnected('gemini')
   }, [onProviderConnected])
 
   async function toggleTheme() {
@@ -999,20 +1004,24 @@ export default function SettingsView({
   } else if (keysOpen) {
     subhead = <SettingsSubhead title="Keys" mark={<Key width={20} height={20} />} onBack={closeDetailPage} />
     detailBody = (
-      <KeysPage
-        onOpenKey={(name) => openDetailPage(`key:${name}`)}
-        onAddKey={() => openDetailPage('key:')}
-        onOpenChat={onOpenChat}
-      />
+      <KeysGate>
+        <KeysPage
+          onOpenKey={(name) => openDetailPage(`key:${name}`)}
+          onAddKey={() => openDetailPage('key:')}
+          onOpenChat={onOpenChat}
+        />
+      </KeysGate>
     )
   } else if (keyPage !== null) {
     subhead = <SettingsSubhead title={keyPage || 'New key'} mark={<Key width={20} height={20} />} subtitle={<KeyPageSubtitle name={keyPage} />} backLabel="Back to Keys" onBack={() => openDetailPage(KEYS_PAGE)} />
     detailBody = (
-      <KeyPage
-        name={keyPage}
-        onOpenKey={(name) => openDetailPage(`key:${name}`)}
-        onClose={() => openDetailPage(KEYS_PAGE)}
-      />
+      <KeysGate>
+        <KeyPage
+          name={keyPage}
+          onOpenKey={(name) => openDetailPage(`key:${name}`)}
+          onClose={() => openDetailPage(KEYS_PAGE)}
+        />
+      </KeysGate>
     )
   } else if (sharedFoldersOpen) {
     subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
@@ -1054,6 +1063,13 @@ export default function SettingsView({
       <ProviderConnection key={connectionEpoch} provider="claude" name="Claude Code" connected={claudeAuthenticated} onDisconnected={() => onProviderDisconnected('claude')}>
         <ProviderAuth authenticated={claudeAuthenticated} compact onDone={onClaudeAuthDone} />
       </ProviderConnection>
+    ) : selectedProvider === 'gemini' ? (
+      <GeminiConnection
+        key={connectionEpoch}
+        connected={geminiAuthenticated}
+        onConnected={onGeminiAuthDone}
+        onDisconnected={() => onProviderDisconnected('gemini')}
+      />
     ) : null
     const version = selectedProvider === 'codex' ? codexVersion : selectedProvider === 'claude' ? claudeVersion : null
     // The Möbius account and its credit are the owner's: a guest sees neither.
@@ -1094,7 +1110,9 @@ export default function SettingsView({
           ) : null}
           connection={connection}
           signInNotice={signInNoticeFor(selectedProvider)}
-          connectionDetails={configured && version ? [{ label: 'Version', value: version }] : []}
+          connectionDetails={selectedProvider === 'gemini'
+            ? geminiConnectionDetails(providerStatusQuery.data?.gemini)
+            : configured && version ? [{ label: 'Version', value: version }] : []}
           chatModelsRef={(node) => setSetupFocusRef('chat-models', node)}
           chatModelsAttention={attentionSection === 'chat-models'}
         />
@@ -1156,6 +1174,15 @@ export default function SettingsView({
               onExpand={expandGithub}
               focusRef={(node) => setSetupFocusRef('github', node)}
               attention={attentionSection === 'github'}
+            />
+            <GoogleConnection
+              active={active}
+              expanded={googleAccountOpen}
+              onToggle={toggleGoogle}
+              onExpand={expandGoogle}
+              onOpenKey={name => openDetailPage(`key:${name}`)}
+              focusRef={(node) => setSetupFocusRef('google', node)}
+              attention={attentionSection === 'google'}
             />
           </div>
         </section>}

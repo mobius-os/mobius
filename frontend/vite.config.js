@@ -1,4 +1,5 @@
 import { defineConfig } from 'vite'
+import desktopDensity from './scripts/postcss-desktop-density.mjs'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
@@ -76,6 +77,10 @@ function stampFrameRev() {
 // on activate by `cleanupOutdatedCaches`, no manual bumps.
 export default defineConfig({
   cacheDir,
+  // Desktop density at whole pixels (scripts/postcss-desktop-density.mjs):
+  // every px length gets a 0.9-scaled, rounded copy from 1024px, in place of
+  // the old document zoom that put the desktop shell on fractional pixels.
+  css: { postcss: { plugins: [desktopDensity()] } },
   plugins: [
     // Stamp the app-frame content rev into dist/index.html so the
     // SW-precached shell can rotate the app-frame cache key (see the
