@@ -1,5 +1,6 @@
 """Pairing, daemon shutdown, and capability boundaries for Möbius Connect."""
 
+import base64
 import asyncio
 import json
 import stat
@@ -156,8 +157,14 @@ def test_windows_machine_gets_a_powershell_install_and_update(client, auth):
   assert client.get("/api/connect/w/nope").status_code == 404
 
   update = connect_routes._update_command("https://railway.example", "Windows 11")
+  # The app runs it through cmd.exe and the owner may paste it into
+  # PowerShell: one encoded command, with nothing either shell would reparse.
+  prefix = "powershell -NoProfile -NonInteractive -EncodedCommand "
+  assert update.startswith(prefix)
+  assert " " not in update[len(prefix):]
+  update = base64.b64decode(update[len(prefix):]).decode("utf-16-le")
   assert "| python3" not in update
-  assert '--url "https://railway.example" --install' in update
+  assert "--url 'https://railway.example' --install" in update
   # A failed or partial download must stop the update, never run a truncated
   # or stale runner left in a shared temporary path.
   assert "$ErrorActionPreference = 'Stop'" in update
@@ -2705,6 +2712,35 @@ def test_runner_executes_literal_posix_script_through_stdin():
   assert stdout == b"<$literal>\n<two>\n"
   assert stderr == b""
   assert proc.returncode == 0
+
+
+def test_windows_children_get_no_console_window(monkeypatch):
+  # The background runner has no console, so Windows would open a visible
+  # window for every child unless it is told not to.
+  calls = []
+
+  class FakeProc:
+    pid = 4321
+
+  def fake_popen(command, **kwargs):
+    calls.append(("popen", kwargs.get("creationflags")))
+    return FakeProc()
+
+  def fake_run(command, **kwargs):
+    calls.append(("run", kwargs.get("creationflags")))
+
+  monkeypatch.setattr(connect_runner.os, "name", "nt")
+  monkeypatch.setattr(connect_runner, "_NO_WINDOW", 0x08000000)
+  monkeypatch.setattr(
+    connect_runner.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False,
+  )
+  monkeypatch.setattr(connect_runner.subprocess, "Popen", fake_popen)
+  monkeypatch.setattr(connect_runner.subprocess, "run", fake_run)
+
+  connect_runner._spawn_command("echo hi", None)
+  connect_runner._run(["taskkill", "/PID", "4321", "/T", "/F"])
+
+  assert calls == [("popen", 0x200 | 0x08000000), ("run", 0x08000000)]
 
 
 def test_windows_literal_script_uses_a_fixed_powershell_argv():

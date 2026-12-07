@@ -343,7 +343,17 @@ def _pair(base, code):
     return conn
 
 
+# A background runner has no console (it is detached, or runs under
+# pythonw.exe), so Windows would give every child a new visible console
+# window, and closing it would kill the command. Children need none: their
+# output is captured.
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
 def _run(cmd):
+    if os.name == "nt":
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              creationflags=_NO_WINDOW)
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
@@ -698,7 +708,9 @@ def _spawn_command(cmd, cwd, *, script=None, shell=None, before_spawn=None):
             popen_args["shell"] = True
             command = cmd
     if os.name == "nt":
-        popen_args["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        popen_args["creationflags"] = (
+            subprocess.CREATE_NEW_PROCESS_GROUP | _NO_WINDOW
+        )
     else:
         popen_args["start_new_session"] = True
     try:

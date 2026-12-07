@@ -52,6 +52,7 @@ in a hidden queue. Capabilities, not release numbers, decide this.
 
 from __future__ import annotations
 
+import base64
 import asyncio
 import io
 import logging
@@ -850,17 +851,22 @@ def _update_command(base: str, platform: str | None = None) -> str:
   # shell, so a Windows machine gets the PowerShell form.
   if _is_windows_platform(platform):
     # Same shape as the pairing bootstrap: a failed or partial download stops
-    # the command instead of running a truncated or stale runner.
-    return (
+    # the command instead of running a truncated or stale runner. The Connect
+    # app runs this through the runner's plain command path, which is cmd.exe
+    # on Windows, while the owner may paste it into PowerShell. An encoded
+    # PowerShell command runs identically from both, with no quoting to differ.
+    script = (
       "& { $ErrorActionPreference = 'Stop'; "
       "$r = Join-Path ([IO.Path]::GetTempPath()) "
       "('mobius-connect-' + [guid]::NewGuid().ToString('N') + '.py'); "
-      f"try {{ Invoke-WebRequest -UseBasicParsing -Uri \"{base}/api/connect/runner\" -OutFile $r; "
+      f"try {{ Invoke-WebRequest -UseBasicParsing -Uri '{_powershell_literal(base)}/api/connect/runner' -OutFile $r; "
       "if (Get-Command py -ErrorAction SilentlyContinue) "
-      f"{{ & py -3 $r --url \"{base}\" --install }} "
-      f"else {{ & python $r --url \"{base}\" --install }} }} "
+      f"{{ & py -3 $r --url '{_powershell_literal(base)}' --install }} "
+      f"else {{ & python $r --url '{_powershell_literal(base)}' --install }} }} "
       "finally { Remove-Item -Force -ErrorAction SilentlyContinue $r } }"
     )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
   return (
     f'curl -fsSL "{base}/api/connect/runner" '
     f'| python3 - --url "{base}" --install'
