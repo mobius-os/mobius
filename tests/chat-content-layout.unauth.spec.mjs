@@ -9,6 +9,7 @@ import { createSsrRenderServer } from '../frontend/src/lib/__tests__/ssrRenderSe
 const chatView = new URL('../frontend/src/components/ChatView/', import.meta.url)
 let vite
 let StandardMarkdown
+let BlockItems
 let previousNodeEnv
 
 test.beforeAll(async () => {
@@ -16,6 +17,8 @@ test.beforeAll(async () => {
   vite = await createSsrRenderServer({ configFile: false, plugins: [react()] })
   const markdown = await vite.ssrLoadModule(fileURLToPath(new URL('markdown/BlockRenderer.jsx', chatView)))
   StandardMarkdown = markdown.StandardMarkdown
+  const appBlock = await vite.ssrLoadModule(fileURLToPath(new URL('markdown/AppBlockParts.jsx', chatView)))
+  BlockItems = appBlock.BlockItems
 })
 test.afterAll(async () => {
   try {
@@ -63,4 +66,27 @@ test('chat tables wrap prose, retain alignment and widen for unbroken code', asy
   expect(wrapped.secondRightGap).toBeLessThan(wrapped.secondWidth / 3)
   expect(wide.lines).toBe(1)
   expect(wide.width).toBeGreaterThan(wide.available)
+})
+
+test('line counts stay aligned across saved, live and confirmation rows', async ({ page }) => {
+  const project = 'owner/repo'
+  const lines = { added: 321, removed: 204 }
+  const item = { title: 'Review contribution', badges: [], href: '/shell/?app=contribute' }
+  const facts = [{ label: 'Project', value: project }, { label: 'Change', value: '+321 −204', lines }]
+  const rows = [
+    { ...item, facts },
+    { ...item, facts: [], meta: project, lines, appRow: true },
+    { ...item, facts, confirmation: true },
+  ].map(item => renderToStaticMarkup(createElement(BlockItems, { items: [item], actionFor: () => null })))
+
+  await page.setContent(`<style>body { margin: 0; font: 14px Arial; }</style>
+    <div class="md-app-block--value-facts md-app-block--confirm-values">${rows.join('')}</div>`)
+  await page.addStyleTag({ path: fileURLToPath(new URL('markdown/AppBlock.css', chatView)) })
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 })
+    const [saved, live, confirming] = await page.locator('.md-app-block__lines .is-added').evaluateAll(nodes =>
+      nodes.map(node => node.getBoundingClientRect().left))
+    expect(live, `live x=${live}; saved x=${saved} at ${width}px`).toBeCloseTo(saved, 0)
+    expect(confirming).toBeCloseTo(saved, 0)
+  }
 })

@@ -30,20 +30,31 @@ def recent_chat_summary_order(db: Session) -> list[str]:
   """Chat ids whose summaries new sessions may see, most recent activity first.
 
   Deleted chats are gone and archived chats are filed away; neither belongs in
-  another session's picture of current work. An archived chat's note stays
-  readable by its Location for anyone who needs it.
+  another session's picture of current work. Two more kinds are left out: a
+  chat its creator opted out with ``recent_context: false`` (an integration's
+  per-thread or scheduled chats, which would otherwise crowd the owner's work
+  out of the few summaries a session receives), and a project guest's chat,
+  which is a member's work, not the owner's. Drawer visibility does not
+  decide: an app chat that opens inside its app is still the owner's work.
+  Any left-out chat's note stays readable by its Location.
   """
   from sqlalchemy import func
 
+  from app.chat_visibility import coerce_agent_settings
+
+  # Only the columns the rule reads: never load transcripts here.
+  rows = db.query(models.Chat.id, models.Chat.agent_settings_json).filter(
+    models.Chat.deleted_at.is_(None),
+    models.Chat.archived_at.is_(None),
+    models.Chat.id.notin_(db.query(models.ProjectGuestChat.chat_id)),
+  ).order_by(
+    func.coalesce(models.Chat.activity_at, models.Chat.updated_at).desc(),
+    models.Chat.id.desc(),
+  ).all()
   return [
-    row[0]
-    for row in db.query(models.Chat.id).filter(
-      models.Chat.deleted_at.is_(None),
-      models.Chat.archived_at.is_(None),
-    ).order_by(
-      func.coalesce(models.Chat.activity_at, models.Chat.updated_at).desc(),
-      models.Chat.id.desc(),
-    ).all()
+    row.id for row in rows
+    if coerce_agent_settings(row.agent_settings_json).get("recent_context")
+    is not False
   ]
 
 

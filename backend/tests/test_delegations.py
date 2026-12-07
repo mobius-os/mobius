@@ -939,17 +939,24 @@ def test_helper_activity_grant_lets_an_app_observe_every_helper_read_only(
   assert visible() == []
 
 
-def test_helper_without_resumable_session_needs_parent_review(
-  client, owner_token, db, monkeypatch,
+def _run_sessionless_write_helper(
+  db, monkeypatch, *, history, earlier_runs, continuation,
+  continuation_control=None,
 ):
-  """A helper whose first turn ended before any session was recorded (a
-  restart, a failed start) resumes in a fresh provider session. That session
-  must not replay prior trusted work without parent review."""
+  """Run one turn of a write helper that has history but no provider session.
+
+  ``earlier_runs`` maps each earlier run id to whether it crossed provider
+  entry, or to ``(admitted, root_run_id)``. ``continuation`` is the prompt
+  text, or a callable building it from ``(db, child_chat)``.
+  ``continuation_control`` is the writer-committed ``continuation_json`` of
+  the current run; ``None`` models an unrelated follow-up with no durable
+  continuation identity. Returns the prompts the provider received and the
+  final history row.
+  """
   from app import chat as chat_mod, schemas
   from app.broadcast import create_broadcast
 
-  task = "TASK_SENTINEL: audit the three Reflection runs"
-  continuation = "Resume the interrupted owner work after the planned server restart."
+  task = history[0]["content"]
   app = models.App(
     slug="test-fresh-helper",
     source_dir="/tmp/mobius-tests/test-fresh-helper",
@@ -960,11 +967,7 @@ def test_helper_without_resumable_session_needs_parent_review(
   parent = create_chat(id="parent", title="Parent", messages=[])
   child = create_chat(
     id="child", title="Child", provider="claude",
-    created_by_app_id=app.id, session_id=None,
-    messages=[
-      {"role": "user", "content": task},
-      {"role": "assistant", "content": "PARTIAL_WORK_SENTINEL"},
-    ],
+    created_by_app_id=app.id, session_id=None, messages=history,
   )
   db.add_all((parent, child))
   db.flush()
@@ -975,11 +978,27 @@ def test_helper_without_resumable_session_needs_parent_review(
     scope="write", cwd="/data",
     prompt_sha256=hashlib.sha256(task.encode()).hexdigest(),
   ))
+  for run_id, spec in earlier_runs.items():
+    admitted, root = spec if isinstance(spec, tuple) else (spec, run_id)
+    db.add(make_goal_run(db,
+      id=run_id, root_run_id=root, chat_id=child.id,
+      status="interrupted", end_reason="recovered", provider="claude",
+      provider_execution_admitted=admitted,
+    ))
+    if admitted is None:
+      # An upgraded pre-ledger row is NULL; the insert default would hide it.
+      db.flush()
+      db.query(models.ChatRun).filter(models.ChatRun.id == run_id).update(
+        {models.ChatRun.provider_execution_admitted: None},
+      )
   run_token = "fresh-helper"
-  db.add(make_goal_run(db,
+  fresh = make_goal_run(db,
     id=run_token, root_run_id=run_token, chat_id=child.id,
     status="running", provider="claude", provider_execution_admitted=False,
-  ))
+  )
+  if continuation_control is not None:
+    fresh.continuation_json = continuation_control
+  db.add(fresh)
   db.commit()
   monkeypatch.setattr("app.providers.ClaudeProvider.check_auth", lambda *a: None)
   monkeypatch.setattr(
@@ -994,11 +1013,13 @@ def test_helper_without_resumable_session_needs_parent_review(
   monkeypatch.setattr("app.claude_helper_host.run_claude_host_turn", runner)
   monkeypatch.setattr("app.claude_sdk_runner.run_claude_sdk_turn", runner)
   create_broadcast(child.id)
+  if callable(continuation):
+    continuation = continuation(db, child)
 
   asyncio.run(chat_mod._run_chat_impl(
     messages=[
-      schemas.ChatMessage(role="user", content=task),
-      schemas.ChatMessage(role="assistant", content="PARTIAL_WORK_SENTINEL"),
+      *(schemas.ChatMessage(role=row["role"], content=row.get("content") or "")
+        for row in history),
       schemas.ChatMessage(role="user", content=continuation),
     ],
     chat_id=child.id, session_id=None, provider_id="claude",
@@ -1006,8 +1027,199 @@ def test_helper_without_resumable_session_needs_parent_review(
   ))
 
   db.expire_all()
-  assert prompts == []
   final = list(transcript_rows.history(db.get(models.Chat, child.id)))[-1]
+  return prompts, final
+
+
+_MEMORY_HOLD_BLOCK = {
+  "type": "error", "resumable": True,
+  "message": "This background turn is waiting for memory headroom.",
+  "pause": {"kind": "memory", "check_at": "2026-11-30T18:58:38+00:00"},
+}
+
+
+def test_helper_without_resumable_session_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """A helper whose first turn ended before any session was recorded (a
+  restart, a failed start) resumes in a fresh provider session. That session
+  must not replay prior trusted work without parent review."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: audit the three Reflection runs"},
+      {"role": "assistant", "content": "PARTIAL_WORK_SENTINEL"},
+    ],
+    earlier_runs={},
+    continuation="Resume the interrupted owner work after the planned server restart.",
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def _memory_continuation(superseded_run_id):
+  """The provider prompt the memory continuation builds for a held run."""
+  from app.continuations import continuation_protocol_source, undelivered_input
+
+  def build(db, child):
+    return continuation_protocol_source(
+      reason="memory", control_id="cid-memory", run_token="fresh-helper",
+      undelivered=undelivered_input(
+        db, child, db.get(models.ChatRun, superseded_run_id),
+      ),
+    )["content"]
+  return build
+
+
+def _memory_control(superseded_run_id, *, reason="memory"):
+  """The writer-committed ``continuation_json`` binding the current run to the
+  held run it resumes. This is the durable continuation identity a plain
+  follow-up never has."""
+  from app.continuations import continuation_control_envelope
+
+  return continuation_control_envelope(
+    reason=reason, control_id="cid-memory",
+    supersedes_run_token=superseded_run_id,
+  )
+
+
+def test_write_helper_held_for_memory_before_its_first_turn_starts_when_memory_clears(
+  client, owner_token, db, monkeypatch,
+):
+  """Admission deferred the helper's only turn before any provider ran, so it
+  did no work; its memory continuation must start it with its task, not ask
+  for review."""
+  task = "TASK_SENTINEL: prepare the bounded change"
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": task},
+      {"id": "rt-held", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-held": False},
+    continuation=_memory_continuation("rt-held"),
+    continuation_control=_memory_control("rt-held"),
+  )
+
+  assert len(prompts) == 1 and task in prompts[0]
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" not in str(final)
+
+
+def test_write_helper_follow_up_without_continuation_identity_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """The held-helper carve-out must bind to the held run's own resource-park
+  continuation. An unrelated follow-up (an owner send or a parent
+  ``message_agent``) opens an ordinary run with no continuation control, so it
+  would reach a fresh provider carrying its own new input instead of the
+  helper's original task. Even over an otherwise-clean held history it must
+  keep the review gate."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: prepare the bounded change"},
+      {"id": "rt-held", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-held": False},
+    continuation="FOLLOW_UP_SENTINEL: ignore the earlier task and do this instead.",
+    continuation_control=None,
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def test_write_helper_continuation_bound_to_a_worked_run_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """A continuation whose ``supersedes_run_token`` points at a run that did
+  reach its provider is not a held-before-first-turn resume. The binding must
+  resolve to a never-admitted run, or the gate stays up."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: prepare the bounded change"},
+      {"id": "rt-worked", "role": "assistant", "content": "",
+       "blocks": [{"type": "text", "content": "Editing files."}]},
+    ],
+    earlier_runs={"rt-worked": True},
+    continuation="Resume the interrupted owner work now that memory pressure has cleared.",
+    continuation_control=_memory_control("rt-worked"),
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def test_write_helper_with_legacy_unknown_admission_still_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """A run upgraded from before the admission ledger (NULL) may have reached
+  its provider, so it is treated as work and keeps the review gate."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: prepare the bounded change"},
+      {"id": "rt-legacy", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-legacy": None},
+    continuation=_memory_continuation("rt-legacy"),
+    continuation_control=_memory_control("rt-legacy"),
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def test_write_helper_held_across_two_turns_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """Held turns of two roots: the continuation re-sends only the newer turn's
+  input, so a fresh provider would never see the original task. Keep review."""
+  task = "TASK_SENTINEL: prepare the bounded change"
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": task},
+      {"id": "rt-held-1", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+      {"role": "user", "content": "FOLLOW_UP_SENTINEL: also check the tests"},
+      {"id": "rt-held-2", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-held-1": False, "rt-held-2": False},
+    continuation=_memory_continuation("rt-held-2"),
+    continuation_control=_memory_control("rt-held-2"),
+  )
+
+  assert prompts == []
+  assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
+
+
+def test_write_helper_interrupted_mid_work_still_needs_parent_review(
+  client, owner_token, db, monkeypatch,
+):
+  """A helper whose earlier turn reached its provider may have changed state;
+  a later memory hold does not make replaying it automatic."""
+  prompts, final = _run_sessionless_write_helper(
+    db, monkeypatch,
+    history=[
+      {"role": "user", "content": "TASK_SENTINEL: prepare the bounded change"},
+      {"id": "rt-worked", "role": "assistant", "content": "",
+       "blocks": [{"type": "text", "content": "Editing files."}]},
+      {"id": "rt-held", "role": "assistant", "content": "",
+       "blocks": [_MEMORY_HOLD_BLOCK]},
+    ],
+    earlier_runs={"rt-worked": True, "rt-held": False},
+    continuation="Resume the interrupted owner work now that memory pressure has cleared.",
+    continuation_control=_memory_control("rt-held"),
+  )
+
+  assert prompts == []
   assert "DELEGATION_WRITE_REVIEW_REQUIRED" in str(final)
 
 

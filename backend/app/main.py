@@ -97,6 +97,8 @@ from app.routes import (
   secure_inputs_router,
   model_relay_router,
   connectors_router, connectors_public_router,
+  google_connection_router,
+  connector_confirmations_router,
   community_router,
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
@@ -132,6 +134,7 @@ from app.routes import (
   project_change_stream_router,
   project_guest_chats_router,
   live_copies_router,
+  connect_offers_router,
   shared_apps_router,
   router_import_failures,
 )
@@ -1174,6 +1177,7 @@ app.include_router(live_copy_source_router)
 app.include_router(project_change_stream_router)
 app.include_router(project_guest_chats_router)
 app.include_router(live_copies_router)
+app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
 app.include_router(chat_continuity_router)
@@ -1195,6 +1199,8 @@ app.include_router(owner_input_requests_router)
 app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)
+app.include_router(google_connection_router)
+app.include_router(connector_confirmations_router)
 app.include_router(app_chat_router)
 app.include_router(notify_router)
 app.include_router(screen_control_router)

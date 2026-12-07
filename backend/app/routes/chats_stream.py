@@ -72,6 +72,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.memory_observability import record_memory_checkpoint_once
 from app.goal_commands import goal_clear_requested
+from app import connector_confirmations
 from app.owner_input import publish_owner_input_changed
 from app.upload_lifecycle import attachment_names, is_draft, sweep_expired_uploads, upload_file
 from app.deps import (
@@ -1124,6 +1125,10 @@ async def _send_message_impl(
         status_code=410,
         detail="The question is no longer accepting answers.",
       )
+    if connector_confirmations.owner_only_card(exact_card):
+      # A connected service's held action or permission: only the owner may
+      # answer, so an agent can never approve its own call.
+      raise HTTPException(status_code=403, detail="Only the owner can answer this.")
     exact_retry = "answers" in exact_card or "selected_options" in exact_card
     if not exact_retry and not questions.accepts_saved_answer(
       chat, body.question_id,
