@@ -220,6 +220,60 @@
   pointer-events: none;
 }
 
+/* The shell-owned media.call indicator: above the call tiles and the swap
+   flash, below the shell's own dialogs, and the only part of a call that takes
+   input. It is pane-scoped like every canvas overlay, and its colours are
+   fixed so a theme can never make it faint. */
+.canvas-call-indicator {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 16px);
+  padding: 4px 4px 4px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.8);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+}
+
+.canvas-call-indicator__live {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ff5a4f;
+}
+
+.canvas-call-indicator__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.canvas-call-indicator__end {
+  flex: none;
+  padding: 5px 12px;
+  border: none;
+  border-radius: 999px;
+  background: #d92d20;
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.canvas-call-indicator__end:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
 /* A shell deep link is a destination handoff, not a visit to the app's home
    screen followed by a second navigation. Keep the old/home frame inert under
    the opaque loading cover until the frame confirms its intent handlers have

@@ -463,19 +463,24 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
   },
   # The shell owns the devices, peer connections, playback, and painted video
   # tiles; the app only relays opaque signalling and steers volume and tile
-  # rectangles. `max_peers` bounds the full-mesh fan-out of one participant.
+  # rectangles. A call starts, and a device turns on, only from the owner's
+  # click; the shell shows its own indicator with End while it runs.
+  # `max_peers` bounds the full-mesh fan-out of one participant and
+  # `max_call_minutes` how long one call may run before it ends by itself.
   "media.call": {
     "version": 1,
     "kind": "session",
     "title": "Join live calls",
     "description": (
-      "Use the microphone and camera, and share a screen you pick, for live "
-      "calls with people this app connects you to, while this app is visible."
+      "Use the microphone and camera, and share a screen you pick, in live "
+      "calls with people this app connects you to. A call starts only when "
+      "you click in the app, shows an End button while it runs, and ends when "
+      "you leave the app. The people you call can see your network address."
     ),
     "risk": "device",
     "lifecycle": "active_frame",
-    "default_limits": {"max_peers": 8},
-    "hard_limits": {"max_peers": (1, 32)},
+    "default_limits": {"max_peers": 8, "max_call_minutes": 60},
+    "hard_limits": {"max_peers": (1, 32), "max_call_minutes": (1, 240)},
   },
   "workspace.screen-control": {
     "version": 1,

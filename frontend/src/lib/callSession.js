@@ -12,7 +12,18 @@
  * track being sent, so a connection never renegotiates except to restart ICE.
  * A negotiated data channel carries each side's `{audio, video, screen}` state,
  * so a camera turned off clears its tile instead of painting black frames.
+ *
+ * Consent: the app's reviewed grant only lets it ask. A call opens, and the
+ * microphone, camera or a screen turns on, only while `isUserActivated()`
+ * holds: the shell window has transient user activation (a click or key press
+ * in the app reaches every ancestor window) and, in AppCanvas, focus is in this
+ * app's frame. While a call is live the shell shows its own indicator
+ * with an End control (`onIndicator`), the call ends when the app is hidden,
+ * and it ends by itself after the reviewed `max_call_minutes`. Only a peer the
+ * app connected receives media: an offer from any other peer is dropped.
  */
+
+import { acquireAudioSession } from './audioSession.js'
 
 export const MEDIA_CALL = 'media.call'
 const SELF = 'self'
@@ -21,6 +32,8 @@ const PEER_ID = /^[A-Za-z0-9_.:~@-]{1,80}$/
 const ICE_URL = /^(?:stun|turns?):\S+$/
 const DEFAULT_MAX_PEERS = 8
 const HARD_MAX_PEERS = 32
+const DEFAULT_MAX_MINUTES = 60
+const HARD_MAX_MINUTES = 240
 const MAX_ICE_SERVERS = 4
 const MAX_SDP = 100 * 1024
 const MAX_CANDIDATE = 2048
@@ -28,13 +41,19 @@ const MAX_FIELD = 256
 const MAX_GAINS = 64
 const MAX_PENDING = 256
 const MAX_COORDINATE = 100_000
-const LEVEL_INTERVAL_MS = 200
+const TICK_MS = 200
 const STATE_CHANNEL_ID = 0
 const CONTROLS = new Set(['connect', 'signal', 'disconnect', 'volume', 'tiles', 'local', 'screen'])
 const CONNECTED = new Set(['connected', 'completed'])
 const ENDED = new Set(['disconnected', 'failed', 'closed'])
-// Screens favour legible detail over motion, capped at 1080p for the mesh.
-const DISPLAY = { video: { frameRate: { ideal: 15, max: 30 }, width: { max: 1920 }, height: { max: 1080 } }, audio: false }
+// Screens favour legible detail over motion, capped at 1080p for the mesh. The
+// Möbius tab itself is left out of the picker: sharing it would show peers the
+// owner's chats and other apps.
+const DISPLAY = {
+  video: { frameRate: { ideal: 15, max: 30 }, width: { max: 1920 }, height: { max: 1080 } },
+  audio: false,
+  selfBrowserSurface: 'exclude',
+}
 
 // --- Checking what the app sends ---------------------------------------------------------
 
@@ -43,6 +62,7 @@ function callError(code, message, name = 'CapabilityError') {
 }
 
 const invalid = (message) => callError('invalid_request', message, 'TypeError')
+const needsGesture = (what) => callError('denied', `${what} only from a click or key press in the app.`, 'NotAllowedError')
 const isNumber = (value) => typeof value === 'number' && Number.isFinite(value)
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value))
 const isText = (value, max) => typeof value === 'string' && value.length <= max
@@ -93,13 +113,27 @@ function readRequest(input, declaration) {
   if (!Array.isArray(iceServers) || iceServers.length > MAX_ICE_SERVERS) {
     throw invalid(`Call \`iceServers\` must be an array of at most ${MAX_ICE_SERVERS} servers.`)
   }
-  const reviewed = Math.floor(Number(declaration?.limits?.max_peers))
+  const reviewed = (key, fallback, ceiling) => {
+    const value = Math.floor(Number(declaration?.limits?.[key]))
+    return value >= 1 ? Math.min(ceiling, value) : fallback
+  }
   return {
     audio,
     video,
     iceServers: iceServers.map(readIceServer),
-    maxPeers: reviewed >= 1 ? Math.min(HARD_MAX_PEERS, reviewed) : DEFAULT_MAX_PEERS,
+    maxPeers: reviewed('max_peers', DEFAULT_MAX_PEERS, HARD_MAX_PEERS),
+    maxDurationMs: reviewed('max_call_minutes', DEFAULT_MAX_MINUTES, HARD_MAX_MINUTES) * 60_000,
   }
+}
+
+// Every connection carries exactly one audio and one video section (plus the
+// state channel). A description with more would add receivers the app's
+// per-peer volume cannot reach, so it is refused before the browser sees it.
+function hasOneSectionEach(sdp) {
+  const media = sdp.match(/^m=\S+/gm) || []
+  const count = (kind) => media.filter((line) => line === `m=${kind}`).length
+  return count('audio') === 1 && count('video') === 1 && count('application') <= 1
+    && media.length === 2 + count('application')
 }
 
 function readSignal(data) {
@@ -112,6 +146,7 @@ function readSignal(data) {
     if ((type !== 'offer' && type !== 'answer') || !sdp || !isText(sdp, MAX_SDP)) {
       throw invalid(`A call description needs type \`offer\` or \`answer\` and an sdp of 1-${MAX_SDP} characters.`)
     }
+    if (!hasOneSectionEach(sdp)) throw invalid('A call description must carry exactly one audio and one video section.')
     return { description: { type, sdp } }
   }
   if (data.candidate === null) return { candidate: null }
@@ -234,11 +269,14 @@ function candidateSignal(candidate) {
 // --- The session ----------------------------------------------------------------------------
 
 function startCall(request, channel, env) {
-  const { mediaDevices, RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor, createElement, createSurface, now } = env
+  const { mediaDevices, RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor, createElement, createSurface, now, isUserActivated, onIndicator } = env
   if (![RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor].every((ctor) => typeof ctor === 'function')
     || ((request.audio || request.video) && typeof mediaDevices?.getUserMedia !== 'function')) {
     throw callError('unavailable', 'Live calls are unavailable in this browser.', 'NotSupportedError')
   }
+  // Even listening plays audio and shares network addresses, so every call
+  // starts from the owner's own click or key press.
+  if (!isUserActivated()) throw needsGesture('A call can start')
   let audioContext
   try {
     audioContext = new AudioContextCtor()
@@ -256,10 +294,13 @@ function startCall(request, channel, env) {
   let selfMeter = null
   let phase = 'starting'
   let startedAt = 0
-  let levelTimer = null
+  let tickTimer = null
   let tiles = []
   let surface = null
   let playback = audioContext.state === 'running' ? 'running' : 'suspended'
+  // Safari's page-wide audio session must allow recording before any
+  // microphone opens, including one turned on mid-call.
+  const releaseAudioSession = acquireAudioSession('play-and-record')
 
   const current = (peer) => phase === 'live' && peers.get(peer.id) === peer
 
@@ -301,6 +342,12 @@ function startCall(request, channel, env) {
     try { peer.channel.send(JSON.stringify(localState())) } catch { /* closing */ }
   }
 
+  // The shell's own "in a call" indicator: what is captured, and End.
+  function showIndicator() {
+    const { audio, video, screen } = localState()
+    onIndicator?.(phase === 'live' ? { audio, video, screen, end: () => end('owner') } : null)
+  }
+
   function localChanged() {
     if (phase !== 'live') return
     for (const peer of peers.values()) {
@@ -308,12 +355,28 @@ function startCall(request, channel, env) {
       announce(peer)
     }
     channel.event('local', localState())
+    showIndicator()
     repaint()
+  }
+
+  // A device that is unplugged or whose permission is revoked ends its track.
+  // Forget it, so turning that kind on again asks for the device afresh.
+  function dropTrack(kind, track) {
+    if (local[kind] !== track) return
+    track.onended = null
+    local[kind] = null
+    if (kind === 'audio') {
+      if (selfMeter) disconnect(selfMeter.source, selfMeter.analyser)
+      selfMeter = null
+    } else {
+      selfView.video = null
+    }
+    localChanged()
   }
 
   function adoptTrack(kind, track) {
     local[kind] = track
-    track.onended = localChanged
+    track.onended = () => dropTrack(kind, track)
     if (kind === 'audio') {
       try { selfMeter = createMeter(audioContext, new MediaStreamCtor([track])) } catch { selfMeter = null }
     } else {
@@ -324,8 +387,11 @@ function startCall(request, channel, env) {
   async function acquireMedia() {
     if (!request.audio && !request.video) return {}
     const failures = []
-    const attempt = (audio, video) => mediaDevices.getUserMedia(mediaConstraints(audio, video))
-      .catch((error) => { failures.push(error); return null })
+    const attempt = async (audio, video) => {
+      // A call cancelled while a prompt was open asks for nothing more.
+      if (phase !== 'starting') throw callError('aborted', 'The call ended before its devices arrived.', 'AbortError')
+      return mediaDevices.getUserMedia(mediaConstraints(audio, video)).catch((error) => { failures.push(error); return null })
+    }
     let stream = await attempt(request.audio, request.video)
     if (stream) return { stream }
     if (!request.audio || !request.video) throw mediaFailure(failures)
@@ -349,9 +415,10 @@ function startCall(request, channel, env) {
     if (video) adoptTrack('video', video)
     phase = 'live'
     startedAt = now()
-    levelTimer = env.startInterval(emitLevels, LEVEL_INTERVAL_MS)
+    tickTimer = env.startInterval(tick, TICK_MS)
     channel.ready({ audio: Boolean(audio), video: Boolean(video), playback, ...(audioError && { audioError }), ...(videoError && { videoError }) })
-    for (const [action, value] of pending.splice(0)) apply(action, value)
+    showIndicator()
+    for (const [action, value, gesture] of pending.splice(0)) apply(action, value, gesture)
     resumeAudio()
   }
 
@@ -364,7 +431,7 @@ function startCall(request, channel, env) {
     }
     if (!on) return
     asking.set(kind, true)
-    Promise.resolve().then(() => mediaDevices.getUserMedia(mediaConstraints(kind === 'audio', kind === 'video'))).then((stream) => {
+    new Promise((resolve) => resolve(mediaDevices.getUserMedia(mediaConstraints(kind === 'audio', kind === 'video')))).then((stream) => {
       const wanted = asking.get(kind)
       asking.delete(kind)
       const track = stream?.getTracks().find((t) => t.kind === kind)
@@ -383,13 +450,20 @@ function startCall(request, channel, env) {
     })
   }
 
-  function setLocal(value) {
+  // Turning a device off is always allowed; turning one on (unmuting it, or
+  // asking for it) needs the gesture that sent this control.
+  function setLocal(value, gesture) {
     fields(value, ['audio', 'video'], 'call local control')
     for (const kind of ['audio', 'video']) {
-      if (value[kind] === undefined) continue
-      if (typeof value[kind] !== 'boolean') throw invalid(`Call local \`${kind}\` must be true or false.`)
-      if (local[kind]) local[kind].enabled = value[kind]
-      else askDevice(kind, value[kind])
+      const on = value[kind]
+      if (on === undefined) continue
+      if (typeof on !== 'boolean') throw invalid(`Call local \`${kind}\` must be true or false.`)
+      if (on && !gesture && !local[kind]?.enabled) {
+        report(null, needsGesture(kind === 'audio' ? 'The microphone can turn on' : 'The camera can turn on'))
+        continue
+      }
+      if (local[kind]) local[kind].enabled = on
+      else askDevice(kind, on)
     }
     localChanged()
   }
@@ -404,19 +478,20 @@ function startCall(request, channel, env) {
     localChanged()
   }
 
-  function shareScreen(value) {
+  function shareScreen(value, gesture) {
     fields(value, ['share'], 'call screen control')
     if (typeof value.share !== 'boolean') throw invalid('Call `screen` needs a boolean `share`.')
     if (!value.share) return stopScreen()
     // One screen per call: asking again while sharing or choosing does nothing.
     if (local.screen || screenAsk) return
+    if (!gesture) throw needsGesture('Screen sharing can start')
     if (typeof mediaDevices?.getDisplayMedia !== 'function') {
       throw callError('unavailable', 'Screen sharing is unavailable in this browser.', 'NotSupportedError')
     }
     const ask = {}
     screenAsk = ask
-    // Called at once: the click in the app frame that sent this control also
-    // activated the shell, and the browser opens its picker only for that.
+    // Called at once: the browser opens its picker only while the click that
+    // sent this control still activates the shell.
     new Promise((resolve) => resolve(mediaDevices.getDisplayMedia(DISPLAY))).then((stream) => {
       const track = stream?.getVideoTracks()[0]
       if (screenAsk !== ask || phase !== 'live' || !track) {
@@ -477,7 +552,17 @@ function startCall(request, channel, env) {
     refreshPeer(peer)
   }
 
+  function releaseAudio(audio) {
+    if (!audio) return
+    disconnect(audio.source, audio.analyser, audio.gain)
+    if (audio.sink) audio.sink.srcObject = null
+  }
+
   function playRemoteAudio(peer, track) {
+    // A connection has one audio section, so this replaces only a receiver the
+    // browser swapped; the old graph must never keep playing past `volume`.
+    releaseAudio(peer.audio)
+    peer.audio = null
     const stream = new MediaStreamCtor([track])
     // Chrome feeds a remote stream into Web Audio only while a media element
     // also plays it. The element stays muted; sound comes from the gain node.
@@ -560,10 +645,7 @@ function startCall(request, channel, env) {
       try { peer.channel.close() } catch { /* already closed */ }
     }
     for (const track of [peer.audio?.track, peer.video?.track]) if (track) track.onmute = track.onunmute = track.onended = null
-    if (peer.audio) {
-      disconnect(peer.audio.source, peer.audio.analyser, peer.audio.gain)
-      if (peer.audio.sink) peer.audio.sink.srcObject = null
-    }
+    releaseAudio(peer.audio)
     try { pc.close() } catch { /* already closed */ }
   }
 
@@ -612,11 +694,16 @@ function startCall(request, channel, env) {
     fields(value, ['peer', 'data'], 'call signal control')
     const id = requirePeer(value.peer)
     const data = readSignal(value.data)
-    let peer = peers.get(id)
+    const peer = peers.get(id)
     if (!peer) {
-      // Only an offer opens a connection; anything else for an unknown peer is stale.
-      if (data.description?.type !== 'offer') return
-      peer = createPeer(id, true)
+      // Only `connect` opens a connection, so a signal can never make the shell
+      // send media to someone the app did not choose. Anything else for an
+      // unknown peer is stale; a stray offer is reported so the app can see
+      // it must connect first.
+      if (data.description?.type === 'offer') {
+        report(id, invalid('Connect this peer with `polite: true` before relaying its offer.'))
+      }
+      return
     }
     peer.queue = peer.queue.then(() => receiveSignal(peer, data)).catch((error) => {
       // Our own errors carry a string code; browser errors get a stable message.
@@ -673,6 +760,13 @@ function startCall(request, channel, env) {
     surface?.paint(painted)
   }
 
+  function tick() {
+    // The reviewed ceiling ends a call nobody finished, such as one left
+    // running in a visible app after its owner walked away.
+    if (now() - startedAt >= request.maxDurationMs) end('time_limit')
+    else emitLevels()
+  }
+
   function emitLevels() {
     const peersLevels = {}
     for (const peer of peers.values()) if (peer.audio) peersLevels[peer.id] = measure(peer.audio)
@@ -682,15 +776,15 @@ function startCall(request, channel, env) {
     }
   }
 
-  function apply(action, value) {
+  function apply(action, value, gesture) {
     try {
       if (action === 'connect') connect(value)
       else if (action === 'signal') signal(value)
       else if (action === 'disconnect') disconnectPeer(value)
       else if (action === 'volume') setVolumes(value)
       else if (action === 'tiles') { tiles = readTiles(value, 2 * (request.maxPeers + 1)); repaint() }
-      else if (action === 'local') setLocal(value)
-      else if (action === 'screen') shareScreen(value)
+      else if (action === 'local') setLocal(value, gesture)
+      else if (action === 'screen') shareScreen(value, gesture)
     } catch (error) {
       // Bad payloads and per-peer problems never end the call.
       report(isPlainObject(value) ? readPeer(value.peer) : null, error)
@@ -703,7 +797,7 @@ function startCall(request, channel, env) {
     pending.length = 0
     asking.clear()
     screenAsk = null
-    if (levelTimer != null) env.stopInterval(levelTimer)
+    if (tickTimer != null) env.stopInterval(tickTimer)
     for (const peer of peers.values()) closePeer(peer)
     peers.clear()
     surface?.destroy()
@@ -712,14 +806,25 @@ function startCall(request, channel, env) {
     stopTracks({ getTracks: () => [local.audio, local.video, local.screen].filter(Boolean) })
     audioContext.onstatechange = null
     Promise.resolve(audioContext.close?.()).catch(() => {})
+    releaseAudioSession()
+    showIndicator()
+  }
+
+  // `reason` is `finish` (the app), `owner` (the shell's End) or `time_limit`.
+  function end(reason) {
+    if (phase === 'ended') return
+    const durationMs = phase === 'live' ? Math.max(0, Math.round(now() - startedAt)) : 0
+    teardown()
+    channel.result({ durationMs, reason })
   }
 
   function control(action, value) {
     if (phase === 'ended') return
+    // Read when the control arrives, not when a queued one is applied: the
+    // click that sent it is what may turn a device on.
+    const gesture = isUserActivated()
     if (action === 'finish') {
-      const durationMs = phase === 'live' ? Math.max(0, Math.round(now() - startedAt)) : 0
-      teardown()
-      channel.result({ durationMs })
+      end('finish')
     } else if (action === 'cancel') {
       teardown()
       // Settles after the host's own abort, which reports its own reason.
@@ -731,9 +836,9 @@ function startCall(request, channel, env) {
     } else if (phase === 'starting') {
       // Connections send the local tracks, so they wait for the devices.
       if (pending.length >= MAX_PENDING) report(null, callError('limit_exceeded', 'Too many call controls arrived before the call was ready.'))
-      else pending.push([action, value])
+      else pending.push([action, value, gesture])
     } else {
-      apply(action, value)
+      apply(action, value, gesture)
     }
   }
 
@@ -750,8 +855,23 @@ function startCall(request, channel, env) {
 }
 
 /**
+ * Whether the owner just clicked or typed inside `frame`: the shell window has
+ * transient user activation, which input in any frame grants every ancestor,
+ * and focus is in that frame rather than in another pane or the shell.
+ */
+export function ownerActedIn(frame, { navigator, document } = globalThis) {
+  return navigator?.userActivation?.isActive === true && Boolean(frame) && document?.activeElement === frame
+}
+
+/**
  * `media.call` v1 provider. `mediaDevices` supplies `getUserMedia` and
- * `getDisplayMedia`; `createSurface()` returns the tile painter for the frame.
+ * `getDisplayMedia`; `createSurface()` returns the tile painter for the frame;
+ * `onIndicator(state)` receives `{audio, video, screen, end}` while a call is
+ * live and `null` once it ends, for the shell's own indicator and End button.
+ * `isUserActivated()` reports whether the owner just clicked or typed in this
+ * app: by default the shell window's transient user activation, which
+ * AppCanvas narrows to focus inside the app's own frame. Without the User
+ * Activation API no call can start.
  */
 export function createCallProvider({
   mediaDevices = globalThis.navigator?.mediaDevices,
@@ -760,11 +880,13 @@ export function createCallProvider({
   AudioContextCtor = globalThis.AudioContext || globalThis.webkitAudioContext,
   createElement = (tag) => globalThis.document?.createElement?.(tag) || null,
   createSurface = null,
+  onIndicator = null,
+  isUserActivated = () => globalThis.navigator?.userActivation?.isActive === true,
   now = () => globalThis.performance?.now?.() ?? Date.now(),
   setInterval: startInterval = (callback, ms) => globalThis.setInterval(callback, ms),
   clearInterval: stopInterval = (id) => globalThis.clearInterval(id),
 } = {}) {
-  const env = { mediaDevices, RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor, createElement, createSurface, now, startInterval, stopInterval }
+  const env = { mediaDevices, RTCPeerConnectionCtor, MediaStreamCtor, AudioContextCtor, createElement, createSurface, onIndicator, isUserActivated, now, startInterval, stopInterval }
   return {
     version: 1,
     // One call per app frame; a hidden app leaves the call.

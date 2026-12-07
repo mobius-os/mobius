@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createCallProvider, MEDIA_CALL } from '../callSession.js'
+import { createCallProvider, MEDIA_CALL, ownerActedIn } from '../callSession.js'
 import { createCallTileLayer } from '../callTileLayer.js'
 import { createCapabilityHost } from '../capabilityHost.js'
 import { builtInCapabilityProviders } from '../capabilityProviders.js'
@@ -52,13 +52,15 @@ class FakeStream {
 }
 
 // `plan.audio` / `plan.video` fail that kind with the given DOMException name;
+// `plan.deferMedia` keeps a device prompt open until the test settles `prompts`;
 // `plan.display` fails the screen picker, and `plan.deferDisplay` keeps it open
 // until the test settles `pickers`. The plan stays mutable between requests.
 function fakeDevices(plan = {}) {
   const devices = {
-    plan, requests: [], granted: [], displayRequests: [], displays: [], pickers: [],
+    plan, requests: [], granted: [], displayRequests: [], displays: [], pickers: [], prompts: [],
     async getUserMedia(constraints) {
       devices.requests.push(constraints)
+      if (plan.deferMedia) return new Promise((resolve, reject) => devices.prompts.push({ resolve, reject }))
       const tracks = []
       for (const kind of ['audio', 'video']) {
         if (!constraints[kind]) continue
@@ -156,6 +158,19 @@ function fakeDocument() {
   return document
 }
 
+// A description names its connection and lists one `m=` line per transceiver,
+// plus the state channel's, like a browser's SDP.
+function fakeSdp(pc, media) {
+  return ['v=0', `a=fake-pc:${pc}`, ...media.map((kind) => `m=${kind} 9 UDP/TLS/RTP/SAVPF 96`), 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel'].join('\r\n')
+}
+
+function readFakeSdp(sdp) {
+  return {
+    pc: sdp.match(/^a=fake-pc:(\S+)/m)[1],
+    media: [...sdp.matchAll(/^m=(audio|video) /gm)].map((match) => match[1]),
+  }
+}
+
 // One audio and one video transceiver per side, matched by position. A sender's
 // track reaches the far receiver once both descriptions are applied and that
 // direction sends; a missing or ended track leaves the far receiver muted.
@@ -238,7 +253,7 @@ function fakeRtc() {
       const type = this.signalingState === 'have-remote-offer' ? 'answer' : 'offer'
       if (type === 'offer') this.offers += 1
       const media = this.transceivers.map((t) => t.receiver.track.kind)
-      this.localDescription = { type, sdp: JSON.stringify({ pc: this.id, media }) }
+      this.localDescription = { type, sdp: fakeSdp(this.id, media) }
       this.signalingState = type === 'offer' ? 'have-local-offer' : 'stable'
       const candidate = { candidate: `candidate:${this.id}`, sdpMid: '0', sdpMLineIndex: 0 }
       setImmediate(() => this.onicecandidate?.({ candidate: { ...candidate, toJSON: () => candidate } }))
@@ -248,7 +263,7 @@ function fakeRtc() {
     async setRemoteDescription({ type, sdp }) {
       await tick()
       if (this.signalingState !== (type === 'offer' ? 'stable' : 'have-local-offer')) throw domError('InvalidStateError')
-      const { pc, media } = JSON.parse(sdp)
+      const { pc, media } = readFakeSdp(sdp)
       this.remote = instances.find((candidate) => candidate.id === pc)
       for (const kind of media.slice(this.transceivers.length)) this.transceiver(kind, 'recvonly')
       this.signalingState = type === 'offer' ? 'have-remote-offer' : 'stable'
@@ -305,13 +320,18 @@ function environment({ devices = fakeDevices(), rtc = fakeRtc(), audio = {} } = 
   const contexts = []
   const layer = document.createElement('div')
   const timers = new Map()
+  const indicators = []
   let clock = 1000
   let nextTimer = 0
-  return {
+  const env = {
     devices,
     rtc,
     contexts,
     layer,
+    // Whether the shell window holds transient user activation (a recent click).
+    activated: true,
+    indicators,
+    get indicator() { return indicators.at(-1) ?? null },
     advance(ms) { clock += ms },
     fireTimers() { for (const callback of timers.values()) callback() },
     get timerCount() { return timers.size },
@@ -322,11 +342,14 @@ function environment({ devices = fakeDevices(), rtc = fakeRtc(), audio = {} } = 
       AudioContextCtor: audioContextClass(contexts, audio),
       createElement: (tag) => document.createElement(tag),
       createSurface: () => createCallTileLayer({ getContainer: () => layer }),
+      onIndicator: (state) => indicators.push(state),
+      isUserActivated: () => env.activated,
       now: () => clock,
       setInterval: (callback) => { timers.set(++nextTimer, callback); return nextTimer },
       clearInterval: (id) => timers.delete(id),
     },
   }
+  return env
 }
 
 function recorder() {
@@ -526,7 +549,11 @@ test('a shared screen takes the camera\'s place and is letterboxed', async () =>
 
   alice.control('screen', { share: true })
   await settle(20)
-  assert.deepEqual(aliceEnv.devices.displayRequests, [{ video: { frameRate: { ideal: 15, max: 30 }, width: { max: 1920 }, height: { max: 1080 } }, audio: false }])
+  assert.deepEqual(aliceEnv.devices.displayRequests, [{
+    video: { frameRate: { ideal: 15, max: 30 }, width: { max: 1920 }, height: { max: 1080 } },
+    audio: false,
+    selfBrowserSurface: 'exclude',
+  }], 'the Möbius tab itself is never offered for sharing')
   const [screen] = aliceEnv.devices.displays[0].getVideoTracks()
   assert.equal(alicePc.transceivers[1].sender.track, screen)
   assert.equal(screen.contentHint, 'detail')
@@ -602,7 +629,7 @@ test('finish releases every device, connection, tile and the audio context', asy
   await settle(10)
   aliceEnv.advance(4250)
   alice.control('finish')
-  assert.deepEqual(await alice.result, { durationMs: 4250 })
+  assert.deepEqual(await alice.result, { durationMs: 4250, reason: 'finish' })
   assert.ok(alicePc.closed)
   assert.ok(aliceEnv.devices.granted[0].getTracks().every((track) => track.stops === 1))
   assert.equal(aliceEnv.devices.displays[0].getTracks()[0].stops, 1)
@@ -613,6 +640,204 @@ test('finish releases every device, connection, tile and the audio context', asy
   alice.control('finish')
   alice.control('connect', { peer: 'p3', polite: false })
   assert.equal(alice.log.length, logged, 'idempotent')
+})
+
+test('an offer from a peer the app never connected opens nothing and sends no media', async () => {
+  const rtc = fakeRtc()
+  const env = environment({ rtc })
+  const session = openCall(env, { audio: true, video: true }, { max_peers: 1 })
+  await session.ready
+  // A real offer, from a connection the stranger made on its own.
+  const stranger = new rtc.FakePeerConnection({})
+  stranger.addTransceiver('audio', { direction: 'sendrecv' })
+  stranger.addTransceiver('video', { direction: 'sendrecv' })
+  await stranger.setLocalDescription()
+  const offer = { description: { type: 'offer', sdp: stranger.localDescription.sdp } }
+  for (const peer of ['stranger', 'another']) session.control('signal', { peer, data: offer })
+  session.control('signal', { peer: 'stranger', data: { candidate: { candidate: 'candidate:x' } } })
+  await settle(10)
+
+  assert.equal(rtc.instances.length, 1, 'no connection was created for a stranger')
+  assert.equal(stranger.remote, null, 'nothing answered the stranger')
+  assert.deepEqual(session.events('error').map(({ peer, code }) => [peer, code]),
+    [['stranger', 'invalid_request'], ['another', 'invalid_request']])
+  assert.deepEqual(session.events('signal'), [])
+
+  // Strangers took no slot: the one peer the app chooses still connects.
+  session.control('connect', { peer: 'friend', polite: false })
+  assert.equal(rtc.instances.length, 2)
+  assert.equal(session.events('error').length, 2)
+})
+
+test('a description with extra audio or video sections is refused, and a replaced audio track stops playing', async () => {
+  const { bob, bobEnv, bobPc } = await connectedPair()
+  const gainsBefore = bobEnv.contexts[0].nodes.filter((node) => node.gain).length
+  // A renegotiation offer adding two more audio sections, and one with no video.
+  for (const media of [['audio', 'audio', 'audio', 'video'], ['audio'], ['audio', 'video', 'video']]) {
+    bob.control('signal', { peer: 'alice', data: { description: { type: 'offer', sdp: fakeSdp('pc1', media) } } })
+  }
+  await settle(10)
+  assert.equal(bob.events('error').filter((e) => e.code === 'invalid_request' && e.peer === 'alice').length, 3)
+  assert.equal(bobPc.transceivers.length, 2, 'the browser never saw the extra sections')
+  assert.equal(bobEnv.contexts[0].nodes.filter((node) => node.gain).length, gainsBefore)
+
+  // Should a browser ever swap the audio receiver, the old graph is released, so
+  // one volume still governs everything this person plays.
+  const oldGain = bobEnv.contexts[0].nodes.find((node) => node.gain)
+  bobPc.ontrack({ track: new FakeTrack('audio', { remote: true }) })
+  bob.control('volume', { gains: { alice: 0 } })
+  assert.ok(oldGain.disconnected)
+  const live = bobEnv.contexts[0].nodes.filter((node) => node.gain && !node.disconnected)
+  assert.deepEqual(live.map((node) => node.gain.value), [0])
+})
+
+test('a call cancelled while a device prompt is open asks for nothing more', async () => {
+  const devices = fakeDevices({ deferMedia: true })
+  const session = openCall(environment({ devices }), { audio: true, video: true })
+  await settle(4)
+  assert.equal(devices.requests.length, 1)
+  session.control('cancel')
+  // The camera prompt is refused after cancellation: no audio-only or
+  // video-only fallback prompt follows.
+  devices.prompts[0].reject(domError('NotAllowedError'))
+  await settle(10)
+  assert.equal(devices.requests.length, 1)
+  assert.equal(session.events('error').length, 0)
+  await assert.rejects(session.result, (error) => error.code === 'aborted')
+
+  // A grant that lands after cancellation is released at once.
+  const late = fakeDevices({ deferMedia: true })
+  const other = openCall(environment({ devices: late }), { audio: true })
+  await settle(4)
+  other.control('cancel')
+  const track = new FakeTrack('audio')
+  late.prompts[0].resolve(new FakeStream([track]))
+  await settle(10)
+  assert.equal(track.stops, 1)
+  assert.equal(late.requests.length, 1)
+})
+
+test('a microphone that ended (unplugged or revoked) is asked for again when turned back on', async () => {
+  const { aliceEnv, alice, bob, alicePc } = await connectedPair()
+  const [microphone] = aliceEnv.devices.granted[0].getAudioTracks()
+  microphone.end()
+  await settle(10)
+  assert.deepEqual(alice.events('local').at(-1), { audio: false, video: true, screen: false })
+  assert.equal(lastPeer(bob).audio, false)
+
+  alice.control('local', { audio: true })
+  await settle(20)
+  assert.equal(aliceEnv.devices.requests.length, 2, 'a fresh microphone was requested')
+  const [fresh] = aliceEnv.devices.granted[1].getAudioTracks()
+  assert.equal(alicePc.transceivers[0].sender.track, fresh)
+  assert.deepEqual(alice.events('local').at(-1), { audio: true, video: true, screen: false })
+  assert.equal(lastPeer(bob).audio, true)
+  assert.equal(alicePc.offers, 1, 'no renegotiation')
+})
+
+test('a call, and every device turned on, needs a click or key press in the app', async () => {
+  const idle = environment()
+  idle.activated = false
+  assert.throws(() => createCallProvider(idle.deps).open({ input: { audio: false }, declaration: { version: 1 }, channel: recorder().channel }),
+    (error) => error.code === 'denied')
+  assert.deepEqual(idle.devices.requests, [])
+  assert.equal(idle.contexts.length, 0, 'not even a listen-only call starts by itself')
+
+  const { aliceEnv, alice, bob, alicePc } = await connectedPair({ aliceInput: { audio: true, video: false } })
+  aliceEnv.activated = false
+  // Muting needs no gesture; unmuting, a new device, and a screen do.
+  alice.control('local', { audio: false })
+  alice.control('local', { audio: true, video: true })
+  alice.control('screen', { share: true })
+  await settle(10)
+  assert.deepEqual(alice.events('error').map((e) => e.code), ['denied', 'denied', 'denied'])
+  assert.deepEqual(alice.events('local').at(-1), { audio: false, video: false, screen: false })
+  assert.equal(aliceEnv.devices.requests.length, 1)
+  assert.equal(aliceEnv.devices.displayRequests.length, 0)
+  assert.equal(lastPeer(bob).audio, false)
+
+  aliceEnv.activated = true
+  alice.control('local', { audio: true })
+  await settle(10)
+  assert.equal(lastPeer(bob).audio, true)
+  assert.equal(alicePc.offers, 1)
+
+  // A control queued while the devices arrive keeps the gesture it was sent with.
+  const queued = environment({ devices: fakeDevices({ deferMedia: true }) })
+  const session = openCall(queued, { audio: true })
+  session.control('local', { video: true })
+  queued.activated = false
+  await settle(4)
+  queued.devices.prompts[0].resolve(new FakeStream([new FakeTrack('audio')]))
+  await settle(10)
+  assert.equal(queued.devices.requests.length, 2)
+  assert.ok(queued.devices.requests[1].video && !queued.devices.requests[1].audio, 'the camera queued with a click was asked for')
+})
+
+test('the shell shows its own indicator while a call is live, and its End finishes the call', async () => {
+  const { aliceEnv, alice, alicePc } = await connectedPair()
+  assert.deepEqual({ ...aliceEnv.indicator, end: typeof aliceEnv.indicator.end },
+    { audio: true, video: true, screen: false, end: 'function' })
+  alice.control('local', { audio: false })
+  alice.control('screen', { share: true })
+  await settle(10)
+  assert.deepEqual({ ...aliceEnv.indicator, end: undefined }, { audio: false, video: true, screen: true, end: undefined })
+
+  aliceEnv.advance(1500)
+  aliceEnv.indicator.end()
+  assert.deepEqual(await alice.result, { durationMs: 1500, reason: 'owner' })
+  assert.equal(aliceEnv.indicator, null)
+  assert.ok(alicePc.closed)
+  assert.ok(aliceEnv.devices.granted[0].getTracks().every((track) => track.stops === 1))
+  assert.equal(aliceEnv.devices.displays[0].getTracks()[0].stops, 1)
+
+  // A listener is in a call too.
+  const listener = environment()
+  await openCall(listener, { audio: false }).ready
+  assert.deepEqual({ ...listener.indicator, end: undefined }, { audio: false, video: false, screen: false, end: undefined })
+})
+
+test('a call holds Safari\'s recording audio session from start to end', async () => {
+  const audioSession = { type: 'auto' }
+  Object.defineProperty(globalThis.navigator, 'audioSession', { value: audioSession, configurable: true })
+  try {
+    const session = openCall(environment(), { audio: false })
+    // Held before any microphone opens, even one turned on mid-call.
+    assert.equal(audioSession.type, 'play-and-record')
+    await session.ready
+    session.control('finish')
+    assert.equal(audioSession.type, 'auto')
+  } finally {
+    delete globalThis.navigator.audioSession
+  }
+})
+
+test('a call ends by itself at its reviewed length', async () => {
+  const env = environment()
+  const session = openCall(env, { audio: true }, { max_peers: 2, max_call_minutes: 2 })
+  await session.ready
+  env.advance(119_000)
+  env.fireTimers()
+  assert.equal(session.events('result').length, 0)
+  env.advance(1_000)
+  env.fireTimers()
+  assert.deepEqual(session.events('result'), [{ durationMs: 120_000, reason: 'time_limit' }])
+  assert.equal(env.devices.granted[0].getTracks()[0].stops, 1)
+  assert.equal(env.indicator, null)
+  assert.equal(env.timerCount, 0)
+
+  // An unreviewed or out-of-range length falls back to an hour, at most four.
+  for (const [limit, minutes] of [[undefined, 60], [10_000, 240]]) {
+    const capped = environment()
+    const call = openCall(capped, { audio: false }, { max_call_minutes: limit })
+    await call.ready
+    capped.advance(minutes * 60_000 - 1)
+    capped.fireTimers()
+    assert.equal(call.events('result').length, 0)
+    capped.advance(1)
+    capped.fireTimers()
+    assert.equal(call.events('result')[0]?.reason, 'time_limit')
+  }
 })
 
 test('the host keeps one call per frame and ends it on deactivation and detach', async () => {
@@ -671,4 +896,14 @@ test('the tile layer reuses elements, stacks in list order, and clears on destro
   assert.equal(container.children.length, 1)
   layer.destroy()
   assert.equal(container.children.length, 0)
+})
+
+test('only input inside the app\'s own frame counts as the owner acting in it', () => {
+  const frame = { tagName: 'IFRAME' }
+  const scope = (isActive, activeElement) => ({ navigator: { userActivation: { isActive } }, document: { activeElement } })
+  assert.equal(ownerActedIn(frame, scope(true, frame)), true)
+  assert.equal(ownerActedIn(frame, scope(true, { tagName: 'TEXTAREA' })), false, 'typing in another pane')
+  assert.equal(ownerActedIn(frame, scope(false, frame)), false, 'no recent click or key press')
+  assert.equal(ownerActedIn(null, scope(true, null)), false)
+  assert.equal(ownerActedIn(frame, { navigator: {}, document: { activeElement: frame } }), false, 'no User Activation API')
 })

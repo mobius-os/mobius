@@ -414,10 +414,10 @@ def test_camera_capture_limits_are_validated_and_bound_into_the_digest():
       }))
 
 
-def _media_call(max_peers=None):
+def _media_call(**limits):
   declaration = {"version": 1, "reason": "Talk with nearby players."}
-  if max_peers is not None:
-    declaration["limits"] = {"max_peers": max_peers}
+  if limits:
+    declaration["limits"] = limits
   return {"media.call": declaration}
 
 
@@ -426,20 +426,30 @@ def test_media_call_is_a_reviewed_active_frame_session_bounded_by_peers():
     _manifest(capabilities=_media_call(max_peers=12)),
   )["media.call"]
   assert (call["kind"], call["risk"], call["lifecycle"]) == ("session", "device", "active_frame")
-  assert call["limits"] == {"max_peers": 12}
+  assert call["limits"] == {"max_peers": 12, "max_call_minutes": 60}
   assert call["reason"] == "Talk with nearby players."
-  # The owner reviews screen sharing as part of the capability.
-  assert "share a screen" in call["description"]
   defaulted = normalize_runtime_capabilities(_manifest(capabilities={
     "media.call": {"version": 1},
   }))
-  assert defaulted["media.call"]["limits"] == {"max_peers": 8}
+  assert defaulted["media.call"]["limits"] == {"max_peers": 8, "max_call_minutes": 60}
+
+
+def test_media_call_review_copy_names_screen_sharing_consent_and_network_exposure():
+  description = normalize_runtime_capabilities(
+    _manifest(capabilities=_media_call()),
+  )["media.call"]["description"]
+  # The owner reviews screen sharing, the click-to-start and End control the
+  # shell enforces, and that peers learn the device's network address.
+  for phrase in ("share a screen", "only when you click", "End button", "network address"):
+    assert phrase in description
 
 
 @pytest.mark.parametrize(("limits", "message"), [
   ({"max_peers": 0}, "must be between 1 and 32"),
   ({"max_peers": 33}, "must be between 1 and 32"),
   ({"max_peers": "12"}, "must be a number"),
+  ({"max_call_minutes": 0}, "must be between 1 and 240"),
+  ({"max_call_minutes": 241}, "must be between 1 and 240"),
   ({"screen_share": 1}, "unknown limits: screen_share"),
 ])
 def test_media_call_rejects_out_of_range_and_unknown_limits(limits, message):
@@ -449,7 +459,7 @@ def test_media_call_rejects_out_of_range_and_unknown_limits(limits, message):
     }))
 
 
-def test_media_call_peer_ceiling_is_bound_into_digest_and_update_review():
+def test_media_call_ceilings_are_bound_into_digest_and_update_review():
   contract, digest = contract_and_digest(_manifest(capabilities=_media_call(max_peers=8)))
   raised, raised_digest = contract_and_digest(_manifest(capabilities=_media_call(max_peers=12)))
   lowered, _digest = contract_and_digest(_manifest(capabilities=_media_call(max_peers=4)))
@@ -458,7 +468,11 @@ def test_media_call_peer_ceiling_is_bound_into_digest_and_update_review():
   assert diff_contracts(contract, raised)["widens"] is True
   assert diff_contracts(contract, lowered)["widens"] is False
   assert diff_contracts(without, contract)["widens"] is True
-
+  longer, longer_digest = contract_and_digest(_manifest(capabilities=_media_call(max_call_minutes=120)))
+  shorter, _digest = contract_and_digest(_manifest(capabilities=_media_call(max_call_minutes=30)))
+  assert digest != longer_digest
+  assert diff_contracts(contract, longer)["widens"] is True
+  assert diff_contracts(contract, shorter)["widens"] is False
 
 
 def test_screen_control_is_reviewed_as_an_app_owned_background_session():

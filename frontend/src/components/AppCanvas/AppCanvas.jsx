@@ -30,6 +30,7 @@ import { createCapabilityHost } from '../../lib/capabilityHost.js'
 import { builtInCapabilityProviders } from '../../lib/capabilityProviders.js'
 import { clampCameraPreviewRect } from '../../lib/cameraPreview.js'
 import { createCallTileLayer } from '../../lib/callTileLayer.js'
+import { ownerActedIn } from '../../lib/callSession.js'
 import { requestAppCodeWarm } from '../../lib/appPrecache.js'
 import AppConsentPanel from './AppConsentPanel.jsx'
 import { AppCreditsPaymentDialog } from './AppCreditsDialogs.jsx'
@@ -404,6 +405,24 @@ function CameraPreviewLayer({ preview }) {
   )
 }
 
+// The shell's own sign that a media.call is live, with what it captures and an
+// End control. It sits over the app frame in the shell's DOM, so the app can
+// neither hide nor restyle it; ending here settles the app's session with
+// reason `owner`.
+function CallIndicator({ call }) {
+  if (!call) return null
+  const captured = [call.audio && 'mic', call.video && 'camera', call.screen && 'screen'].filter(Boolean)
+  return (
+    <div className="canvas-call-indicator" role="status">
+      <span className="canvas-call-indicator__live" aria-hidden="true" />
+      <span className="canvas-call-indicator__label">
+        {captured.length ? `In a call: ${captured.join(', ')}` : 'In a call: listening'}
+      </span>
+      <button type="button" className="canvas-call-indicator__end" onClick={call.end}>End</button>
+    </div>
+  )
+}
+
 // `version` changes when Shell's refreshed app row carries a new frame_version:
 // a new compiled bundle, runtime declarations or storage generation, never a
 // mere settings write. Rather than remount the one iframe
@@ -492,6 +511,7 @@ const AppCanvas = forwardRef(function AppCanvas({
   const queryClient = useQueryClient()
   const [serviceSurface, setServiceSurface] = useState(null)
   const [cameraPreview, setCameraPreview] = useState(null)
+  const [callIndicator, setCallIndicator] = useState(null)
   const [pendingFileExport, setPendingFileExport] = useState(null)
   const pendingFileExportRef = useRef(null)
   const [pendingOwnerGrant, setPendingOwnerGrant] = useState(null)
@@ -881,6 +901,12 @@ const AppCanvas = forwardRef(function AppCanvas({
           createSurface: () => createCallTileLayer({
             getContainer: () => callLayerRef.current,
           }),
+          onIndicator: setCallIndicator,
+          // Activation is window-wide, so typing in another pane or pressing
+          // the call's own End would also count. Only input inside this
+          // app's live frame (which then holds focus) may start a call or
+          // turn a device on.
+          isUserActivated: () => ownerActedIn(framesRef.current.get(liveVersionRef.current)),
         },
         screenControl: { appId },
       }),
@@ -2191,6 +2217,7 @@ const AppCanvas = forwardRef(function AppCanvas({
           given in the app's CSS pixels move, resize, and clip with the frame;
           never interactive, and its children are owned by callTileLayer.js. */}
       <div className="canvas-call-layer" ref={callLayerRef} aria-hidden="true" />
+      <CallIndicator call={callIndicator} />
       {/* One-shot "updated" shimmer on a successful swap. Keyed on the SWAP
           COUNT — not the live version and not gated on liveLoaded — so it
           remounts (replays) exactly when a promotion lands, and a live-frame
