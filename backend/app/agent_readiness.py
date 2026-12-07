@@ -151,6 +151,7 @@ def agent_readiness(
       CODE_DATABASE_DEGRADED
       if boot_degraded.get("reason") in {
         "database_initialization_failed", "schema_mismatch",
+        "transcript_conversion_incomplete",
       }
       else CODE_BOOT_DEGRADED
     )
