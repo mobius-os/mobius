@@ -1,5 +1,5 @@
 /** One next action for updating Möbius, with visible versions and a direct restart control. */
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { platformUpdateStatusLabel, platformActivationLevel, platformPackageWarning, platformUpdateStall, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 import { rebuildIsActive, rebuildAwaitingHostHelper, rebuildStatusLine } from '../../lib/containerRebuild.js'
@@ -14,21 +14,26 @@ import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import './PlatformUpdates.css'
 
 const RESTART_CONFIRM_MIN_MS = 500
+const BackgroundChatPreview = lazy(() => import('../ChatView/BackgroundChatPreview.jsx'))
 
-export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
+export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef, previewHostRef }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
-  const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
+  const update = usePlatformUpdates({ active, refreshToken, chooseAgent })
   const automatic = <AutomaticUpdatesRow active={active} chooseAgent={chooseAgent} />
-  return <><PlatformUpdatesView update={update} onOpenChat={onOpenChat} inertBoundaryRef={inertBoundaryRef} automatic={automatic} />{agentPicker}</>
+  return <><PlatformUpdatesView update={update} active={active} onOpenChat={onOpenChat}
+    inertBoundaryRef={inertBoundaryRef} previewHostRef={previewHostRef} automatic={automatic} />{agentPicker}</>
 }
 
 // Rendered with the real controller hook in Settings; an injected snapshot lets
 // isolated tests exercise recovery presentation without mutating owner state.
-export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, automatic = null }) {
+export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef, automatic = null }) {
   const { platform, cachedPlatform, rebuild, version, phase, busy } = update
   const [review, setReview] = useState(null)
+  const [previewChatId, setPreviewChatId] = useState(null)
   const [confirmRestart, setConfirmRestart] = useState(null)
   const actionRef = useRef(null)
+  const activeRef = useRef(active)
+  activeRef.current = active
   const restoreFocus = useRef(false)
   const armedAt = useRef(0)
   const level = platformActivationLevel(platform)
@@ -64,6 +69,11 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
     return () => clearTimeout(timeout)
   }, [confirmRestart, busy])
 
+  const closePreview = useCallback(() => setPreviewChatId(null), [])
+  useEffect(() => {
+    if (!active) closePreview()
+  }, [active, closePreview])
+
   useEffect(() => {
     if (review || busy || !restoreFocus.current) return
     const frame = requestAnimationFrame(() => {
@@ -80,6 +90,17 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
+  function showRepairChat(chatId) {
+    if (!chatId || !activeRef.current) return
+    if (!previewHostRef?.current) {
+      onOpenChat?.(chatId)
+      return
+    }
+    setReview(null)
+    setPreviewChatId(chatId)
+  }
+  async function resolveInPreview(agent) { showRepairChat(await update.resolve(agent)) }
+  async function resumeInPreview() { showRepairChat(await update.resume()) }
   // Drops the in-flight update, then reviews the latest release from scratch.
   async function retry() {
     if (await update.cancel()) openReview()
@@ -104,7 +125,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
   }
 
   const primary = conflict
-    ? { label: platform?.conflict_chat_id ? 'Finish in chat' : 'Finish update', act: update.resolve }
+    ? { label: platform?.conflict_chat_id ? 'Finish in chat' : 'Finish update', act: resolveInPreview }
     : settling
       ? { label: phase === 'checking' ? 'Checking…' : 'Check again', act: check }
     : unfinished?.action === 'restart'
@@ -137,6 +158,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
       <div className="platform-updates__actions">
         {repairReason ? (
           <UpdateRepairAction platform={platform} rebuild={rebuild} error={update.error} errorCode={update.errorCode}
+            onRepairReady={onOpenChat ? showRepairChat : undefined}
             disabled={busy} buttonRef={actionRef} className="settings__btn settings__btn--sm" />
         ) : (
           <button ref={actionRef} className={`settings__btn settings__btn--sm${!conflict && !available && !imageNeeded && !restartNeeded ? ' settings__btn--outline' : ''}`} disabled={busy || recoveryRequired || (conflict && !onOpenChat)} onClick={primary.act}>
@@ -167,7 +189,7 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
         <div className="platform-updates__description">
           <p role="status">{stall.message}</p>
           {stall.canResume && onOpenChat && (
-            <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={update.resume}>Resume</button>
+            <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={resumeInPreview}>Resume</button>
           )}
           {stall.canRetry && (
             <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={retry}>Retry</button>
@@ -236,11 +258,16 @@ export function PlatformUpdatesView({ update, onOpenChat, inertBoundaryRef, auto
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
-          onResolve={update.resolve} onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
+          onResolve={resolveInPreview} onRepairReady={onOpenChat ? showRepairChat : undefined}
+          onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
           resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} applyNotice={update.notice} onRefreshReview={update.clearError} applyProgress={update.progress} />
       )}
       {automatic}
       </div>
+      {active && previewChatId && <Suspense fallback={null}>
+        <BackgroundChatPreview key={previewChatId} chatId={previewChatId} hostRef={previewHostRef}
+          opener={actionRef} fallbackTitle="Finishing the update" onOpenChat={onOpenChat} onClose={closePreview} />
+      </Suspense>}
     </section>
   )
 }
