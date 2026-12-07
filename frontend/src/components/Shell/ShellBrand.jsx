@@ -14,6 +14,7 @@ import {
  */
 const ShellBrand = memo(function ShellBrand({
   brandRef,
+  compactMenu,
   navigationOpen,
   builderModeActive,
   // The live mode descriptor (modeMachine transition) or null. The logo's hold hands
@@ -81,6 +82,7 @@ const ShellBrand = memo(function ShellBrand({
         // Navigation remains the primary, stable accessible name. The builder
         // gesture is supplementary and its state is announced below.
         aria-label="Toggle navigation"
+        title={compactMenu ? 'Navigation menu' : undefined}
         aria-description="Hold or press Shift+Enter for builder mode"
         aria-controls="navigation-drawer"
         aria-expanded={navigationOpen}
@@ -165,11 +167,17 @@ const ShellBrand = memo(function ShellBrand({
             draggable={false}
           />
         </span>
-        <span className="shell__wordmark">Möbius</span>
-        {onStaging && (
-          <span className="shell__launcher-badge" title="Signed in through the staging launcher">
-            Staging
-          </span>
+        {/* A compact app keeps only the mark in its floating slot until
+            navigation opens; then it reads as the ordinary Möbius header. */}
+        {(!compactMenu || navigationOpen) && (
+          <>
+            <span className="shell__wordmark">Möbius</span>
+            {onStaging && (
+              <span className="shell__launcher-badge" title="Signed in through the staging launcher">
+                Staging
+              </span>
+            )}
+          </>
         )}
       </button>
       <span className="shell__sr-only" role="status" aria-live="polite">

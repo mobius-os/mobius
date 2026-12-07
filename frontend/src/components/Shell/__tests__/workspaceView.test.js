@@ -595,6 +595,17 @@ test('side-by-side panes share the screen; a maximized pane, single view, or pho
   assert.equal(panesShareScreen({ viewMode: 'panes', projection: tiled, layoutMode: 'phone' }), false)
 })
 
+test('compact menu does not cover a visible sibling, even in a phone stack', () => {
+  const projection = { visibleLeaves: ['p0', 'p1'] }
+  const menu = { viewMode: 'panes', projection, immersiveMode: 'menu' }
+  assert.equal(panesShareScreen({ ...menu, layoutMode: 'compact' }), true)
+  assert.equal(panesShareScreen({ ...menu, layoutMode: 'phone' }), true)
+  assert.equal(panesShareScreen({ ...menu, layoutMode: 'compact', viewMode: 'single' }), false)
+  assert.equal(panesShareScreen({
+    ...menu, layoutMode: 'compact', projection: { visibleLeaves: ['p1'] },
+  }), false)
+})
+
 // Applying immersive grows the measured content box: below 1024px the 58px top
 // bar hides, and on desktop a docked sidebar gives back its margin. Each pair is
 // [box with the chrome in place, box once immersive is applied] for a geometry

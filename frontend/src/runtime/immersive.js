@@ -22,14 +22,18 @@ const MOVE_TOL_PX = 10
 
 export function makeImmersive({ appId } = {}) {
   let hidden = false
+  let appliedMode = null
   const listeners = new Set()
   const holds = new WeakMap()
   const hasParent = typeof window !== 'undefined'
     && window.parent && window.parent !== window
 
-  function notify() {
+  function update(nextHidden, nextMode) {
+    if (nextHidden === hidden && nextMode === appliedMode) return
+    hidden = nextHidden
+    appliedMode = nextMode
     for (const cb of [...listeners]) {
-      try { cb(hidden) } catch (e) {}
+      try { cb(hidden, appliedMode) } catch (e) {}
     }
   }
 
@@ -40,13 +44,13 @@ export function makeImmersive({ appId } = {}) {
       const msg = e.data
       if (!msg || msg.type !== 'moebius:immersive-state') return
       const next = msg.value === true
-      if (next === hidden) return
-      hidden = next
-      notify()
+      const mode = msg.mode === 'menu' || msg.mode === 'bar' || msg.mode === 'full'
+        ? msg.mode : null
+      update(next, next ? mode : null)
     })
   }
 
-  function post(value) {
+  function post(value, menu) {
     // The documented immersive channel targets '*': the opaque frame cannot
     // name the parent origin reliably (see building-apps.md).
     // mode:'bar' asks the shell for the lighter "look like a standalone app"
@@ -55,28 +59,34 @@ export function makeImmersive({ appId } = {}) {
     // game gets with the default mode:'full' where the OS allows it).
     try {
       window.parent.postMessage(
-        { type: 'moebius:immersive', value: !!value, mode: 'bar', appId }, '*',
+        menu
+          ? { type: 'moebius:immersive-menu', value, appId }
+          : { type: 'moebius:immersive', value, mode: 'bar', appId },
+        '*',
       )
     } catch (e) {}
   }
 
-  // set(true) hides the Möbius top bar; set(false) restores it. Optimistic —
-  // the shell echo confirms or corrects. Returns the resulting hidden state.
-  function set(nextHidden) {
+  // set(true) requests the traditional bar collapse optimistically. The menu
+  // variant waits for the host to confirm it owns the menu before the app
+  // removes its own fallback. set(false) releases either mode.
+  function set(nextHidden, options) {
     const v = !!nextHidden
-    if (v !== hidden) { hidden = v; notify() }
-    if (hasParent) post(v)
+    const menu = v && options?.mode === 'menu'
+    if (!menu && v !== hidden) update(v, null)
+    if (hasParent) post(v, menu)
     return hidden
   }
 
   function toggle() { return set(!hidden) }
 
-  // cb(hidden) fires immediately with the current value and again on change.
+  // cb(hidden, appliedMode) fires immediately and again on change. The mode is
+  // null until confirmed by an equipped shell, or when the bar is visible.
   // Returns an unsubscribe function.
   function subscribe(cb) {
     if (typeof cb !== 'function') return () => {}
     listeners.add(cb)
-    try { cb(hidden) } catch (e) {}
+    try { cb(hidden, appliedMode) } catch (e) {}
     return () => { listeners.delete(cb) }
   }
 
