@@ -37,7 +37,7 @@ def resume_retired(db, session_id: str | None) -> bool:
   model follows its own history. The caller starts a fresh session instead,
   reseeded from the chat's own transcript like a lost session. Session ids are
   provider-unique tokens, so any retired link for the id counts, whichever
-  provider name recorded it (runner or upgrade seeding, migration 0118).
+  provider name recorded it (runner or upgrade seeding, migration 0120).
   """
   if db is None or not session_id:
     return False

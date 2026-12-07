@@ -217,7 +217,7 @@ class Chat(Base):
         "deleted_at IS NULL AND CAST(pending_messages AS TEXT) != '[]'"
       ),
     ).ddl_if(dialect="sqlite"),
-    # Boot's prompt-snapshot backfill reads only these rows (migration 0119
+    # Boot's prompt-snapshot backfill reads only these rows (migration 0121
     # adds it to existing databases, create_all to fresh ones).
     Index(
       "ix_chats_prompt_unsnapshotted", "created_at", "id",
@@ -1875,6 +1875,7 @@ class AgentWorkClaim(Base):
   released_at = Column(DateTime, nullable=True)
   completed_at = Column(DateTime, nullable=True)
   outcome = Column(Text, nullable=True)
+  work_report = Column(JSON, nullable=True)
 
 
 class AgentWorkClaimRevocation(Base):

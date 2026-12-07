@@ -7416,6 +7416,17 @@ def _add_channel_feeds(eng) -> None:
         "BOOLEAN NOT NULL DEFAULT 0"
       ))
 
+def _add_claim_work_report(eng) -> None:
+  """Keep legacy evidence unchanged; only new reports have reader summaries."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "agent_work_claims" not in inspector.get_table_names():
+    return
+  if "work_report" not in {c["name"] for c in inspector.get_columns("agent_work_claims")}:
+    with eng.begin() as conn:
+      conn.execute(text("ALTER TABLE agent_work_claims ADD COLUMN work_report JSON"))
+
 
 def _add_project_trust_and_repository(eng) -> None:
   """Keep a project that has been shared confined until the owner trusts it
@@ -7793,8 +7804,9 @@ _SCHEMA_MIGRATIONS = (
   ("0115_owner_block_projection", _add_owner_block_projection),
   ("0116_chat_embed_member_grants", _let_project_members_embed_chats),
   ("0117_chat_agent_access", _add_chat_agent_access),
-  ("0118_seed_historical_session_links", _seed_historical_session_links),
-  ("0119_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
+  ("0118_claim_work_report", _add_claim_work_report),
+  ("0120_seed_historical_session_links", _seed_historical_session_links),
+  ("0121_chat_unsnapshotted_prompt_index", _add_chat_unsnapshotted_prompt_index),
 )
 
 

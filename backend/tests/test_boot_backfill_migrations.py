@@ -3,8 +3,8 @@
 Comparing ``chats.provider``/``session_id`` in SQLite walks each row's inline
 transcript first, so the per-boot session-link scan read the whole transcript
 mirror from disk on every restart. Historical session-link seeding is now
-ledger migration 0118. The prompt-snapshot sweep stays per boot (it composes
-live prompts) but reads only the partial index from migration 0119 instead of
+ledger migration 0120. The prompt-snapshot sweep stays per boot (it composes
+live prompts) but reads only the partial index from migration 0121 instead of
 every chat row.
 """
 import sqlite3
@@ -22,8 +22,8 @@ from app.schema_migrations import run_migrations, schema_migration_history
 
 
 PREVIOUS_RELEASE_SCHEMA = Path(__file__).parent / "fixtures" / "schema_0013.sql"
-SEED = "0118_seed_historical_session_links"
-PROMPT_INDEX = "0119_chat_unsnapshotted_prompt_index"
+SEED = "0120_seed_historical_session_links"
+PROMPT_INDEX = "0121_chat_unsnapshotted_prompt_index"
 
 
 def _versions_before(target: str) -> tuple:
@@ -61,7 +61,7 @@ def _links(eng) -> dict:
 
 
 def _release_before_seed(tmp_path, monkeypatch, start):
-  """A database exactly as the release before 0118 left it, with its chats."""
+  """A database exactly as the release before 0120 left it, with its chats."""
   db_path = tmp_path / "upgrade.db"
   if start == "schema_0013":
     with sqlite3.connect(db_path) as connection:
