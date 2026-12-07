@@ -27,7 +27,7 @@ so a future bundle (or a general app replacing one) plugs in the same way:
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -95,6 +95,12 @@ def service_named(name: str) -> Service | None:
     (s for m in managers() if m.key == manager_key for s in m.services if s.key == service_key),
     None,
   )
+
+
+def services_named(names: Iterable[str]) -> list[Service]:
+  """The registered services these declared names stand for, in order. A name
+  no longer registered is skipped: it grants nothing and has no label."""
+  return [service for service in map(service_named, names) if service is not None]
 
 
 def public(url: str | None) -> dict | None:

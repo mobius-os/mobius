@@ -57,11 +57,18 @@ def test_declaring_no_connections_leaves_the_contract_unchanged():
 
 
 @pytest.mark.parametrize("connections", [
-  ["google/contacts"], ["calendar"], ["google/calendar", "google/calendar"], "google/calendar",
+  ["google/contacts"], ["calendar"], "google/calendar",
 ])
 def test_an_unknown_connection_is_a_manifest_error_naming_the_known_ones(connections):
   with pytest.raises(ManifestContractError, match="google/calendar, google/drive"):
     validate_manifest_contract(_manifest({**_admin(), "connections": connections}))
+
+
+def test_a_connection_named_twice_is_a_manifest_error_saying_so():
+  with pytest.raises(ManifestContractError, match="lists a connection twice"):
+    validate_manifest_contract(
+      _manifest(_admin("google/calendar", "google/calendar"))
+    )
 
 
 @pytest.mark.parametrize("scope", ["tools", "read", "edit"])

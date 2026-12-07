@@ -282,5 +282,8 @@ def test_app_chat_context_names_the_connections_it_may_use(db):
   block, _env = _build_app_context(
     db, "grant-policy-context-granted", "/tmp/mobius-tests",
   )
-  assert "Owner-managed MCP connections this chat may use: Google Calendar." in block
+  assert (
+    "Owner-managed MCP connections this chat may use: Google Calendar, once the "
+    "owner has connected them in Settings › Google." in block
+  )
   assert "not available in this chat" not in block

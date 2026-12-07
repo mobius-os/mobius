@@ -282,11 +282,12 @@ def _checked_connections(connections: Any, scope: str) -> list[str]:
   if (
     not isinstance(connections, list)
     or not all(isinstance(name, str) and name in known for name in connections)
-    or len(set(connections)) != len(connections)
   ):
     raise ValueError(
       "mobius.json `agent.connections` may list " + ", ".join(known) + "."
     )
+  if len(set(connections)) != len(connections):
+    raise ValueError("mobius.json `agent.connections` lists a connection twice.")
   if connections and ROLES[scope].confined:
     raise ValueError(
       "mobius.json `agent.connections` needs the admin scope: confined agents "
@@ -450,8 +451,7 @@ def owner_connection_urls(db: Any, chat: Any, run_policy: Any) -> frozenset[str]
   app = db.get(models.App, origin.created_by_app_id)
   return frozenset(
     service.url
-    for service in map(connection_managers.service_named, connections_for_chat(app, origin))
-    if service is not None
+    for service in connection_managers.services_named(connections_for_chat(app, origin))
   )
 
 
