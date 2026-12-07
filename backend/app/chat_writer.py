@@ -6894,18 +6894,22 @@ class ChatWriterActor:
         else:
           transcript_rows.append(db, chat, live)
 
-      recovery_identity = (
-        live
-        if isinstance(live, dict) and live.get("id") is not None
-        else {"id": cmd.run_token}
-      )
-      # assistant_index also adopts a trailing id-less assistant row (the
-      # rolling-upgrade rule); a different explicit id is never patched.
-      recovery_index = transcript_rows.assistant_index(db, chat, recovery_identity)
-      # An exact-id assistant before a later steer/user message is not this
-      # run's terminal reply. Never patch (or credit) that earlier segment.
-      if recovery_index >= 0 and transcript_rows.at(db, chat, recovery_index + 1) is not None:
-        recovery_index = -1
+      # Only the transcript tail can be this run's terminal segment. A steer
+      # gives the later reply a suffixed ID; looking up the bare run ID would
+      # instead find and patch its pre-steer reply. reverse_iter reads one row
+      # here, not the potentially multi-megabyte transcript.
+      tail = next(transcript_rows.reverse_iter(db, chat), None)
+      recovery_index = -1
+      if tail is not None:
+        tail_index, tail_message = tail
+        if (
+          tail_message.get("role") == "assistant"
+          and (tail_message.get("id") is None or
+               assistant_message_run_id(tail_message.get("id")) == cmd.run_token)
+        ):
+          # A trailing id-less assistant retains rolling-upgrade adoption,
+          # but never proves the current run's reply was saved.
+          recovery_index = tail_index
       previous = (
         transcript_rows.at(db, chat, recovery_index)
         if recovery_index >= 0 else None
@@ -6927,6 +6931,19 @@ class ChatWriterActor:
         raise _PersistFailed("RecoverWedgedRun requires an error block")
 
       pending = list(chat.pending_messages or [])
+      def fresh_recovery_id() -> str:
+        candidate = cmd.run_token or f"assistant-{uuid.uuid4().hex}"
+        segment = 0
+        while True:
+          index = transcript_rows.assistant_index(db, chat, {"id": candidate})
+          row = transcript_rows.at(db, chat, index) if index >= 0 else None
+          # assistant_index may adopt a trailing id-less row; that is not an
+          # exact collision with this candidate.
+          if row is None or row.get("id") != candidate:
+            return candidate
+          segment += 1
+          candidate = f"{cmd.run_token}:assistant:{segment}"
+
       if previous is not None:
         blocks = copy.deepcopy(previous.get("blocks") or [])
         finalize_blocks(blocks)
@@ -6947,8 +6964,7 @@ class ChatWriterActor:
         recovered = build_assistant_message(blocks)
         recovered["id"] = (
           previous.get("id")
-          or cmd.run_token
-          or f"assistant-{uuid.uuid4().hex}"
+          or fresh_recovery_id()
         )
         recovered["ts"] = (
           previous.get("ts")
@@ -6958,7 +6974,10 @@ class ChatWriterActor:
         transcript_rows.update_at(db, chat, recovery_index, recovered)
       else:
         recovered = build_assistant_message([note])
-        recovered["id"] = cmd.run_token or f"assistant-{uuid.uuid4().hex}"
+        # A pre-steer root or earlier segment may already exist. Give this
+        # missing terminal segment a fresh run-scoped identity, never a
+        # duplicate of an earlier row that future snapshots could mis-target.
+        recovered["id"] = fresh_recovery_id()
         recovered["ts"] = _next_row_ts(db, chat, pending)
         transcript_rows.append(db, chat, recovered)
 

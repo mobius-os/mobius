@@ -213,10 +213,11 @@ def test_sweep_credits_exact_reply_in_terminal_segment():
     "wedged-terminal-positive",
     messages=[
       {"role": "user", "content": "first", "ts": 1},
-      {"role": "assistant", "id": "earlier", "content": "Old", "ts": 2,
+      {"role": "assistant", "id": "rt-wedged-terminal-positive",
+       "content": "Old", "ts": 2,
        "blocks": [{"type": "text", "content": "Old"}]},
       {"role": "user", "content": "steer", "ts": 3},
-      {"role": "assistant", "id": "rt-wedged-terminal-positive",
+      {"role": "assistant", "id": "rt-wedged-terminal-positive:assistant:1",
        "content": "New", "ts": 4,
        "blocks": [{"type": "text", "content": "New"}]},
     ],
@@ -225,6 +226,8 @@ def test_sweep_credits_exact_reply_in_terminal_segment():
   _drain_writer()
   _status, _pending, messages, _live = _state("wedged-terminal-positive")
   assert messages[1]["blocks"] == [{"type": "text", "content": "Old"}]
+  assert len(messages) == 4
+  assert messages[-1]["id"] == "rt-wedged-terminal-positive:assistant:1"
   assert messages[-1]["blocks"][-1]["message"] == (
     chat_mod.WEDGED_SAVED_REPLY_MESSAGE
   )
@@ -246,6 +249,9 @@ def test_sweep_does_not_patch_pre_steer_reply_after_later_user_input():
   _status, _pending, messages, _live = _state("wedged-terminal-negative")
   assert messages[1]["blocks"] == [{"type": "text", "content": "Before steer"}]
   assert messages[-2]["content"] == "steer"
+  assert len(messages) == 4
+  assert messages[-1]["id"] == "rt-wedged-terminal-negative:assistant:1"
+  assert len({message.get("id") for message in messages if message.get("id")}) == 2
   assert messages[-1]["blocks"][-1]["message"] == (
     "This response could not be saved. You can resume the turn."
   )
