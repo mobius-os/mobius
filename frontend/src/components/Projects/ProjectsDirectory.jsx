@@ -53,21 +53,14 @@ function directorySections(projects, sort) {
   ].filter(Boolean)
 }
 
-// What a project is doing right now, from its chats: an assistant working in
-// one of them, or one waiting for the owner.
-function projectLiveState(project, streamingChatIds, ownerInputChatIds) {
-  const ids = (project.chats || []).map(chat => String(chat?.id ?? chat))
-  if (ownerInputChatIds && ids.some(id => ownerInputChatIds.has(id))) return 'needs'
-  if (streamingChatIds && ids.some(id => streamingChatIds.has(id))) return 'working'
-  return null
-}
-
 // The Projects launcher: Pinned and Recent, two columns of rows, with search,
-// sort and creation controls.
+// sort and creation controls. `liveStates` maps a project id to 'needs' or
+// 'working', built in the shell from the drawer's own chat rows so the live
+// line reads one fresh source rather than the projects list's chats, which is
+// not refetched when a chat is created in another tab.
 export default function ProjectsDirectory({
   projects,
-  streamingChatIds = null,
-  ownerInputChatIds = null,
+  liveStates = null,
   templates,
   status,
   onRetry,
@@ -153,7 +146,7 @@ export default function ProjectsDirectory({
                       key={project.id}
                       project={project}
                       sort={sort}
-                      live={projectLiveState(project, streamingChatIds, ownerInputChatIds)}
+                      live={liveStates?.get(String(project.id)) ?? null}
                       onOpen={onOpen}
                       onRename={onRename}
                       onColor={onColor}

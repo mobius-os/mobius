@@ -276,7 +276,9 @@
 .projects-collection { width: 100%; }
 .projects-collection__live { display: flex; align-items: center; gap: 6px; }
 .projects-collection__copy .projects-collection__live--working { color: var(--accent-text); }
-.projects-collection__dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; background: var(--warning); }
+/* A few pixels of inset so the dot's ring and pulse clear the left edge of the
+   overflow-clipped live label. */
+.projects-collection__dot { width: 7px; height: 7px; margin-left: 3px; border-radius: 50%; flex: 0 0 auto; background: var(--warning); }
 .projects-collection__live--working .projects-collection__dot {
   background: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
@@ -1463,11 +1465,21 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .projects-collection--rows .projects-collection__pin:focus-visible { opacity: 1; }
 @media (hover: none) {
   .projects-collection--rows .projects-collection__pin { opacity: .72; }
+  /* Without hover, and with a row tap opening the project, focus-within never
+     fires — so the options trigger (Pin, Rename, Colour, Delete) stays shown,
+     faint, rather than hidden behind a blind tap. */
+  .projects-collection__row .project-actions > .project-icon-button { visibility: inherit; opacity: .72; }
 }
 @container projects-directory (max-width: 640px) {
   .projects-directory__header { flex-wrap: wrap; align-items: flex-start; gap: 12px; }
   .projects-directory__heading { flex: 1 1 100%; }
   .projects-directory__actions { margin-left: auto; }
+  /* Once the header wraps, the sort button can sit far from the right edge, so
+     anchoring the 200px menu to it can push it off the left of the screen.
+     Anchor to the (relative) header instead and clamp the width so the menu
+     always stays within the viewport. */
+  .projects-sort { position: static; }
+  .projects-sort__menu { right: 0; left: auto; width: min(200px, calc(100cqw - 24px)); }
 }
 
 .project-overview__prompts { display:flex;flex-wrap:wrap;gap:6px;padding:6px; }

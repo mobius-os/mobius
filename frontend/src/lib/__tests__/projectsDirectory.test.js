@@ -45,8 +45,7 @@ test('a saved Name sort orders the unpinned projects alphabetically under Other 
 
 test('a project shows Needs you when one of its chats waits for the owner, else Working while one runs', () => {
   const markup = render({
-    streamingChatIds: new Set(['a1', 'b2']),
-    ownerInputChatIds: new Set(['b1']),
+    liveStates: new Map([['b', 'needs'], ['a', 'working']]),
   })
   assert.match(markup, /Bravo<\/strong><\/span><small class="projects-collection__live projects-collection__live--needs">[^]*?Needs you</)
   assert.match(markup, /alpha<\/strong><\/span><small class="projects-collection__live projects-collection__live--working">[^]*?Working</)
