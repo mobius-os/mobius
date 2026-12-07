@@ -53,10 +53,19 @@ test('touchTabMoveIntent reserves every pre-hold tab move for scrolling', () => 
 
 test('an Apps-row icon pans its row on a sideways mouse drag and lifts when moved off it', () => {
   const strip = { strip: true }
+  assert.equal(drawerRowMoveIntent(0, 0, strip), 'pending', 'a click has no drag owner')
+  assert.equal(drawerRowMoveIntent(POINTER_SLOP, 0, strip), 'pending', 'exact slop is pending')
+  assert.equal(drawerRowMoveIntent(0, POINTER_SLOP, strip), 'pending', 'vertical boundary is the same')
+  assert.equal(drawerRowMoveIntent(0, POINTER_SLOP + 0.1, strip), 'workspace')
+  assert.equal(drawerRowMoveIntent(POINTER_SLOP + 0.1, 0, strip), 'yield')
   assert.equal(drawerRowMoveIntent(3, 0, strip), 'pending')
   assert.equal(drawerRowMoveIntent(9, 2, strip), 'yield', 'sideways right pans the row')
   assert.equal(drawerRowMoveIntent(-9, 2, strip), 'yield', 'sideways left pans the row')
   assert.equal(drawerRowMoveIntent(2, 9, strip), 'workspace', 'moving off the row lifts the icon')
+  assert.equal(drawerRowMoveIntent(0, 8, strip), 'workspace', 'the first vertical lift owns later turns')
+  assert.equal(drawerRowMoveIntent(22, 8, strip), 'yield',
+    'a later direction is different, so both handlers must latch their first decision')
+  assert.equal(drawerRowMoveIntent(8, 0, strip), 'yield', 'a first horizontal move owns later turns')
   assert.equal(drawerRowMoveIntent(9, 2, { ...strip, isTouch: true, held: true }), 'workspace',
     'a held touch still lifts the icon')
 })

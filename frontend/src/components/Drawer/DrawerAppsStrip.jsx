@@ -6,7 +6,7 @@ import InlineRenameInput from './InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from './useItemMenuGestures.js'
 import { drawerNameMaxLength } from './drawerRename.js'
 import { appTileLabel, appTileMarker, mouseDragWentStale, reconcileStripOrder, visibleStripCount, wheelRowScrollDelta } from './drawerInformationArchitecture.js'
-import { PRESS_DRAG_HOLD_MS } from '../Shell/dragController.js'
+import { PRESS_DRAG_HOLD_MS, drawerRowMoveIntent } from '../Shell/dragController.js'
 import { dpx } from '../../lib/desktopDensity.js'
 
 const STORAGE_KEY = 'mobius.drawer.appsExpanded'
@@ -52,6 +52,16 @@ export function endRowDragSession(dragRef, detachRelease, pointerId) {
   dragRef.current = null
   detachRelease()
   return drag
+}
+
+// Read the shell's mouse decision only until this row has won a pan. Direction
+// changes after that point cannot transfer the gesture to workspace dragging.
+export function mouseRowMoveIntent(drag, dx, dy) {
+  return drag.moving ? 'yield' : drawerRowMoveIntent(dx, dy, { strip: true })
+}
+
+export function workspaceOwnsMouseRowGesture(drag, pointerId) {
+  return !drag.moving && !!drag.source?.hasPointerCapture?.(pointerId)
 }
 
 // One app icon. Touch press-and-hold, mouse drag into the workspace, and the
@@ -268,6 +278,7 @@ export default function DrawerAppsStrip({
       id: event.pointerId,
       x: event.clientX,
       y: event.clientY,
+      source: event.target.closest?.('[data-drag-key]'),
       downAt: performance.now(),
       left: row.scrollLeft,
       moving: false,
@@ -288,10 +299,27 @@ export default function DrawerAppsStrip({
       endRowDragSession(dragRef, detachRelease, event.pointerId)
       return
     }
+    // The first lift may have left the row before its bubble handler saw that
+    // move. The shell still captures the tile, so a later sideways move is
+    // retargeted here; that existing capture is the workspace's ownership
+    // signal, not an invitation for the row to take capture back.
+    if (event.pointerType === 'mouse' && workspaceOwnsMouseRowGesture(drag, event.pointerId)) {
+      endRowDragSession(dragRef, detachRelease, event.pointerId)
+      return
+    }
     const dx = event.clientX - drag.x
     const dy = event.clientY - drag.y
+    // The shell's capture-phase move and this row must agree on the first
+    // owner. A row pan remains row-owned even if the pointer later turns.
+    const mouseIntent = event.pointerType === 'mouse' ? mouseRowMoveIntent(drag, dx, dy) : null
+    if (mouseIntent === 'workspace') {
+      endRowDragSession(dragRef, detachRelease, event.pointerId)
+      return
+    }
     if (!drag.moving) {
-      if (Math.abs(dx) < 6 || Math.abs(dx) < Math.abs(dy)) {
+      if (event.pointerType === 'mouse') {
+        if (mouseIntent === 'pending') return
+      } else if (Math.abs(dx) < 6 || Math.abs(dx) < Math.abs(dy)) {
         if (Math.abs(dy) > 10) endRowDragSession(dragRef, detachRelease, event.pointerId)
         return
       }

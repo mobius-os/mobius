@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { endRowDragSession } from '../../Drawer/DrawerAppsStrip.jsx'
+import { endRowDragSession, mouseRowMoveIntent, workspaceOwnsMouseRowGesture } from '../../Drawer/DrawerAppsStrip.jsx'
 
 import {
   appTileLabel,
@@ -195,6 +195,37 @@ test('abandoning a vertical mouse gesture retires its outside-release watch', ()
   assert.equal(endRowDragSession(dragRef, detachRelease, 7), null,
     'a later outside pointerup cannot leave or reattach a listener')
   assert.equal(detached, 1)
+})
+
+test('Apps-row mouse pan and workspace lift keep their first owner through a turn', () => {
+  const pending = { id: 7, moving: false }
+  assert.equal(mouseRowMoveIntent(pending, 0, 5), 'pending')
+  assert.equal(mouseRowMoveIntent(pending, 0, 8), 'workspace')
+  const dragRef = { current: pending }
+  let detached = 0
+  endRowDragSession(dragRef, () => { detached += 1 }, 7)
+  assert.equal(dragRef.current, null)
+  assert.equal(detached, 1, 'a later sideways move cannot capture the row')
+
+  const pan = { id: 8, moving: false }
+  assert.equal(mouseRowMoveIntent(pan, 8, 0), 'yield')
+  pan.moving = true
+  assert.equal(mouseRowMoveIntent(pan, 8, 22), 'yield',
+    'a later vertical turn cannot lift a row-owned pan')
+})
+
+test('a tile captured by the shell outside the row cannot be recaptured on its return', () => {
+  const source = { hasPointerCapture: id => id === 4 }
+  const pending = { id: 4, moving: false, source }
+  assert.equal(workspaceOwnsMouseRowGesture(pending, 4), true)
+  assert.equal(workspaceOwnsMouseRowGesture(pending, 5), false)
+  assert.equal(workspaceOwnsMouseRowGesture({ ...pending, moving: true }, 4), false)
+  assert.equal(workspaceOwnsMouseRowGesture({ id: 4, moving: false }, 4), false)
+  // The retargeted move could be sideways, but the capture owner's decision
+  // precedes the fresh direction check and retires this still-pending row.
+  const dragRef = { current: pending }
+  endRowDragSession(dragRef, () => {}, 4)
+  assert.equal(dragRef.current, null)
 })
 
 test('an outside mouse release ends only its own pending gesture without turning a click into a pan', () => {
