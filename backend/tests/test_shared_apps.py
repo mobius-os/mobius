@@ -440,12 +440,12 @@ def test_shared_app_snapshot_is_assembled_in_a_marked_folder_the_sweep_finishes(
   project, _output = _built_project(client, auth, db)
   staged = []
 
-  def interrupted_copy(_source, target):
+  def interrupted_copy(_root, _artifact_id, _entry_rel, target):
     staged.append(Path(target))
     Path(target).mkdir(parents=True)
     raise OSError("disk full")
 
-  monkeypatch.setattr(shared_apps.shutil, "copytree", interrupted_copy)
+  monkeypatch.setattr(shared_apps, "_copy_built_output", interrupted_copy)
   with pytest.raises(OSError, match="disk full"):
     client.post(
       "/api/shared-apps", headers=auth,
@@ -499,3 +499,86 @@ def test_expired_project_removal_purges_its_shared_app_snapshot(client, auth, db
   assert purge_expired_project_tombstones(db) == [project_id]
   assert db.get(models.SharedAppInstance, instance["id"]) is None
   assert not snapshot_root.parent.exists()
+
+
+def _share(client, auth, project_id):
+  return client.post(
+    "/api/shared-apps", headers=auth,
+    json={"project_id": project_id, "artifact_id": "website"},
+  )
+
+
+def test_sharing_refuses_a_linked_output_or_a_link_inside_it(client, auth, db, tmp_path):
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (outside / "index.html").write_text("owner secret")
+
+  project, output = _built_project(client, auth, db)
+  (output / "notes").symlink_to(outside)
+  refused = _share(client, auth, project.id)
+  assert refused.status_code == 422, refused.text
+  (output / "notes").unlink()
+
+  real = output.with_name("output-real")
+  output.rename(real)
+  output.symlink_to(outside)
+  refused = _share(client, auth, project.id)
+  assert refused.status_code == 422, refused.text
+  assert not db.query(models.SharedAppInstance).count()
+
+
+def test_sharing_refuses_a_folder_swapped_for_a_link_while_copying(
+  client, auth, db, tmp_path, monkeypatch,
+):
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (outside / "secret.txt").write_text("owner secret")
+  project, output = _built_project(client, auth, db)
+  (output / "assets").mkdir()
+  (output / "assets" / "app.js").write_text("ok")
+
+  real_listdir = shared_apps.os.listdir
+
+  def listdir_then_swap(fd):
+    names = real_listdir(fd)
+    if "assets" in names and (output / "assets").is_dir() and not (output / "assets").is_symlink():
+      (output / "assets").rename(output / "assets-real")
+      (output / "assets").symlink_to(outside)
+    return names
+
+  monkeypatch.setattr(shared_apps.os, "listdir", listdir_then_swap)
+  refused = _share(client, auth, project.id)
+  assert refused.status_code == 422, refused.text
+  snapshots = Path(get_settings().data_dir) / "shared" / "app-instances"
+  assert not list(snapshots.rglob("secret.txt")) if snapshots.exists() else True
+
+
+def test_republish_refuses_a_linked_output_and_keeps_the_release(client, auth, db, tmp_path):
+  outside = tmp_path / "outside"
+  outside.mkdir()
+  (outside / "index.html").write_text("owner secret")
+  project, output = _built_project(client, auth, db)
+  instance = _create_instance(client, auth, project.id)
+
+  output.rename(output.with_name("output-real"))
+  output.symlink_to(outside)
+  refused = client.put(f"/api/shared-apps/{instance['id']}/release", headers=auth)
+  assert refused.status_code == 422, refused.text
+  assert client.get(
+    f"/api/shared-apps/{instance['id']}/output/index.html", headers=auth,
+  ).text == "<h1>Pinned board</h1>"
+
+
+def test_sharing_counts_the_size_limit_on_copied_bytes(client, auth, db, monkeypatch):
+  project, output = _built_project(client, auth, db)
+  (output / "big.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(shared_apps, "_SNAPSHOT_MAX", 32)
+  refused = _share(client, auth, project.id)
+  assert refused.status_code == 413, refused.text
+
+
+def test_sharing_without_a_built_entry_asks_for_a_build(client, auth, db):
+  project, output = _built_project(client, auth, db)
+  (output / "index.html").unlink()
+  refused = _share(client, auth, project.id)
+  assert refused.status_code == 409, refused.text
