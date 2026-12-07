@@ -112,7 +112,6 @@ _MAX_EXEC_TIMEOUT = 365 * 24 * 60 * 60
 # caller's context. Preserve both ends because diagnostics commonly put the
 # error at the tail after a large body.
 _MAX_EXEC_STREAM = 60_000
-_DISCONNECT_COMMAND = "python3 ~/.mobius-connect/runner.py --uninstall"
 _DISCONNECT_ACK_TIMEOUT = 4
 _RUNNER_PROTOCOL_VERSION = connect_runner.RUNNER_PROTOCOL_VERSION
 _RUNNER_RELEASE = connect_runner.RUNNER_RELEASE
@@ -819,11 +818,43 @@ def _install_command(base: str, code: str) -> str:
   return f"curl -fsSL {base}/api/connect/i/{code} | sh"
 
 
-def _update_command(base: str) -> str:
+def _windows_install_command(base: str, code: str) -> str:
+  # PowerShell has no `sh`, and on Windows PowerShell 5.1 `curl` is an alias
+  # for Invoke-WebRequest. `irm | iex` works in every supported PowerShell and,
+  # like the POSIX form, carries no quotes or arguments of its own.
+  return f"irm {base}/api/connect/w/{code} | iex"
+
+
+def _is_windows_platform(platform: str | None) -> bool:
+  # The runner reports `platform.system() platform.release()`, e.g. "Windows 11".
+  return bool(platform) and platform.split(" ", 1)[0].casefold() == "windows"
+
+
+def _disconnect_command(platform: str | None = None) -> str:
+  # Like the update command, this runs in the machine's own shell, and
+  # PowerShell has neither `python3` nor `~` expansion inside arguments.
+  if _is_windows_platform(platform):
+    return (
+      "& { $r = Join-Path $HOME '.mobius-connect\\runner.py'; "
+      "if (Get-Command py -ErrorAction SilentlyContinue) { & py -3 $r --uninstall } "
+      "else { & python $r --uninstall } }"
+    )
+  return "python3 ~/.mobius-connect/runner.py --uninstall"
+
+
+def _update_command(base: str, platform: str | None = None) -> str:
   # The target can be paired with several Möbius instances. Pin both the
   # download and the install source to the instance whose Connect UI generated
   # this command; otherwise the runner's saved first connection may silently
-  # supply a different (older) release.
+  # supply a different (older) release. The command runs in the machine's own
+  # shell, so a Windows machine gets the PowerShell form.
+  if _is_windows_platform(platform):
+    # The Connect app runs this through the runner's plain command path,
+    # which is cmd.exe on Windows, while the owner may paste it into
+    # PowerShell. This one form reads the same in both: nothing in the
+    # double-quoted argument is special to either shell.
+    url = _powershell_literal(f"{base}/api/connect/windows-update")
+    return f"powershell -NoProfile -NonInteractive -Command \"irm '{url}' | iex\""
   return (
     f'curl -fsSL "{base}/api/connect/runner" '
     f'| python3 - --url "{base}" --install'
@@ -869,14 +900,14 @@ def _public_host(host: dict) -> dict:
     "runner_release": runner_release,
     "runner_update_available": runner_update_available,
     "update_command": (
-      _update_command(_base_url())
+      _update_command(_base_url(), host.get("platform"))
       if runner_update_available and not managed_by_mobius else None
     ),
     "runner_managed": host.get("runner_managed"),
     "last_seen": host.get("last_seen"),
     "created_at": host.get("created_at"),
     "platform": host.get("platform"),
-    "disconnect_command": _DISCONNECT_COMMAND,
+    "disconnect_command": _disconnect_command(host.get("platform")),
   }
 
 
@@ -973,6 +1004,7 @@ def _issue_pairing(host: dict, *, replace: bool = False) -> dict:
     "name": host["name"],
     "pairing_code": code,
     "install_command": _install_command(_base_url(), code),
+    "windows_install_command": _windows_install_command(_base_url(), code),
   }
 
 
@@ -1083,7 +1115,8 @@ async def delete_host(
           status_code=409,
           detail=(
             "This machine is offline, so Möbius cannot stop its daemon. "
-            f"Run `{_DISCONNECT_COMMAND}` on it, then remove the connection."
+            f"Run `{_disconnect_command(host.get('platform'))}` on it, then "
+            "remove the connection."
           ),
         )
       daemon = "offline-manual"
@@ -1611,6 +1644,76 @@ trap 'rm -f "$runner"' EXIT INT TERM
 curl -fsSL "$base/api/connect/runner" -o "$runner"
 python3 "$runner" --pair "$code" --url "$base" --install
 """
+
+
+# The Windows twin of the POSIX bootstrap. Pairing (`irm .../w/<code> | iex`)
+# runs inside the owner's own PowerShell session, so that script never calls
+# `exit`, which would close their window; it keeps its variables in a script
+# block. The update script runs in its own `powershell -Command` process and
+# exits with the installer's status, so a failed update is reported as one.
+def _windows_runner_script(*, purpose: str, setup: str, args: str, finish: str) -> str:
+  """One PowerShell script that downloads the runner and runs it with `args`.
+
+  `setup` and `finish` are whole lines (or empty). Values interpolated into
+  them must already be PowerShell-safe; see `_powershell_literal`.
+  """
+  return f"""\
+# Mobius Connect for Windows: {purpose}.
+# It only makes outbound HTTPS requests and runs commands as you.
+& {{
+  $ErrorActionPreference = 'Stop'
+  $base = '{_powershell_literal(_base_url())}'
+{setup}  $status = 1
+  $runner = Join-Path ([IO.Path]::GetTempPath()) ('mobius-connect-' + [guid]::NewGuid().ToString('N') + '.py')
+  try {{
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/api/connect/runner" -OutFile $runner
+    if (Get-Command py -ErrorAction SilentlyContinue) {{
+      & py -3 $runner {args}
+      $status = $LASTEXITCODE
+    }} elseif (Get-Command python -ErrorAction SilentlyContinue) {{
+      & python $runner {args}
+      $status = $LASTEXITCODE
+    }} else {{
+      Write-Host 'Connect needs Python 3. Install it from https://www.python.org/downloads/ and run this command again.'
+    }}
+  }} finally {{
+    Remove-Item -Force -ErrorAction SilentlyContinue $runner
+  }}
+{finish}}}
+"""
+
+
+def _powershell_literal(value: str) -> str:
+  # Inside a single-quoted PowerShell string only `'` is special.
+  return value.replace("'", "''")
+
+
+@router.get("/w/{code}")
+async def windows_install_script(code: str) -> PlainTextResponse:
+  """Serve the PowerShell install bootstrap: `irm .../w/<code> | iex`."""
+  normalized = _normalize_code(code)
+  if normalized is None:
+    raise HTTPException(status_code=404, detail="Unknown pairing code.")
+  # The normalized code holds only letters, digits and one hyphen.
+  script = _windows_runner_script(
+    purpose="pairs this machine and installs the background runner",
+    setup=f"  $code = '{normalized}'\n",
+    args="--pair $code --url $base --install",
+    finish="",
+  )
+  return PlainTextResponse(script, media_type="text/plain")
+
+
+@router.get("/windows-update")
+async def windows_update_script() -> PlainTextResponse:
+  """Serve the PowerShell runner update run by a Windows `update_command`."""
+  script = _windows_runner_script(
+    purpose="updates the background runner",
+    setup="",
+    args="--url $base --install",
+    finish="  exit $status\n",
+  )
+  return PlainTextResponse(script, media_type="text/plain")
 
 
 @router.get("/i/{code}")
