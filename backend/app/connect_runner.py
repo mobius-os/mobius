@@ -29,6 +29,7 @@ import json
 import locale
 import os
 import platform
+import re
 import shlex
 import signal
 import socket
@@ -351,10 +352,8 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 
 
 
 def _run(cmd):
-    if os.name == "nt":
-        return subprocess.run(cmd, capture_output=True, text=True,
-                              creationflags=_NO_WINDOW)
-    return subprocess.run(cmd, capture_output=True, text=True)
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          creationflags=_NO_WINDOW)
 
 
 def _run_required(cmd, action):
@@ -456,10 +455,14 @@ def _install_systemd(py):
 def _start_detached(py):
     """Start the runner as a background process that outlives this terminal.
 
-    Its PID file entry is also the handoff: a previous background runner sees
-    that it no longer owns the file and exits (see `_serve_all`), so reinstalling
-    or updating never leaves two runners, and nothing signals a PID that may
-    have been reused by an unrelated process since it was written."""
+    The new runner writes its own PID file entry as it starts (see `main`).
+    That entry is also the handoff: a previous background runner sees that it
+    no longer owns the file and exits (see `_serve_all`), so reinstalling or
+    updating never leaves two runners, and nothing signals a PID that may have
+    been reused by an unrelated process since it was written. The installer
+    does not write the entry itself: a launcher (a virtual environment's
+    python) can report a different PID than the runner's, and that entry
+    would make the new runner believe it had been replaced."""
     kwargs = {"start_new_session": True}
     if os.name == "nt":
         # start_new_session means nothing on Windows; without leaving the
@@ -468,12 +471,10 @@ def _start_detached(py):
             subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         )}
     with open(LOG_PATH, "ab") as log:
-        proc = subprocess.Popen(
+        subprocess.Popen(
             [py, RUNNER_PATH, "--background-service"], stdout=log, stderr=log,
             stdin=subprocess.DEVNULL, **kwargs
         )
-    with open(PID_PATH, "w", encoding="utf-8") as fh:
-        fh.write(str(proc.pid))
 
 
 def _install_background(py):
@@ -488,9 +489,11 @@ def _install_background(py):
 
 def _windowless_python(py):
     # pythonw.exe runs the same interpreter without opening a console window.
+    # The same holds for versioned names: python3.exe, python3.12.exe.
     folder, name = os.path.split(py)
-    if name.lower() == "python.exe":
-        candidate = os.path.join(folder, "pythonw.exe")
+    match = re.fullmatch(r"python([0-9.]*)\.exe", name, re.IGNORECASE)
+    if match:
+        candidate = os.path.join(folder, "pythonw%s.exe" % match.group(1))
         if os.path.exists(candidate):
             return candidate
     return py
@@ -525,6 +528,10 @@ def _remove_windows_startup():
         ) as key:
             winreg.DeleteValue(key, WINDOWS_RUN_VALUE)
     except FileNotFoundError:
+        return False
+    except OSError as exc:
+        # Uninstall must still go on to remove the saved connections.
+        print("Could not remove the start-at-sign-in registration: %s" % exc)
         return False
     return True
 

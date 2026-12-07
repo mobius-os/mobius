@@ -1,7 +1,7 @@
 """Pairing, daemon shutdown, and capability boundaries for Möbius Connect."""
 
-import base64
 import asyncio
+import base64
 import json
 import stat
 import shlex
@@ -197,11 +197,6 @@ def test_windows_install_registers_sign_in_start_and_uninstall_removes_it(
     def __exit__(self, *exc):
       return False
 
-  def query(key, name):
-    if name not in registry:
-      raise FileNotFoundError(name)
-    return registry[name], 1
-
   def delete(key, name):
     registry.pop(name)
 
@@ -210,7 +205,6 @@ def test_windows_install_registers_sign_in_start_and_uninstall_removes_it(
     CreateKey=lambda root, path: FakeKey(),
     OpenKey=lambda root, path, *args: FakeKey(),
     SetValueEx=lambda key, name, reserved, kind, value: registry.__setitem__(name, value),
-    QueryValueEx=query,
     DeleteValue=delete,
   )
   started = []
@@ -231,6 +225,70 @@ def test_windows_install_registers_sign_in_start_and_uninstall_removes_it(
 
   connect_runner._uninstall_service(stop_running=False)
   assert connect_runner.WINDOWS_RUN_VALUE not in registry
+
+
+def test_windowless_python_covers_versioned_interpreter_names(tmp_path):
+  for console, windowless in [
+    ("python.exe", "pythonw.exe"),
+    ("python3.exe", "pythonw3.exe"),
+    ("Python3.12.exe", "pythonw3.12.exe"),
+  ]:
+    (tmp_path / windowless).write_text("")
+    assert connect_runner._windowless_python(str(tmp_path / console)) == (
+      str(tmp_path / windowless)
+    )
+  # No windowless twin next to it: keep the interpreter that was used.
+  assert connect_runner._windowless_python(str(tmp_path / "python3.13.exe")) == (
+    str(tmp_path / "python3.13.exe")
+  )
+
+
+def test_windows_uninstall_continues_when_sign_in_entry_cannot_be_removed(
+  monkeypatch, tmp_path,
+):
+  class FakeKey:
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *exc):
+      return False
+
+  def refuse(key, name):
+    raise PermissionError("access denied")
+
+  monkeypatch.setattr(connect_runner, "winreg", SimpleNamespace(
+    HKEY_CURRENT_USER=object(), KEY_SET_VALUE=2,
+    OpenKey=lambda root, path, *args: FakeKey(), DeleteValue=refuse,
+  ))
+  config = tmp_path / "config.json"
+  config.write_text("{}", encoding="utf-8")
+  monkeypatch.setattr(connect_runner, "CONFIG_PATH", str(config))
+  monkeypatch.setattr(connect_runner, "RUNNER_PATH", str(tmp_path / "runner.py"))
+  monkeypatch.setattr(connect_runner, "PID_PATH", str(tmp_path / "runner.pid"))
+  monkeypatch.setattr(connect_runner.platform, "system", lambda: "Windows")
+
+  connect_runner._uninstall_service(stop_running=False)
+
+  # The saved connections are still removed.
+  assert not config.exists()
+
+
+def test_installer_leaves_the_pid_entry_to_the_runner_it_starts(
+  monkeypatch, tmp_path,
+):
+  # A launcher can report a different PID than the runner it starts; an
+  # installer-written entry would make the new runner think it was replaced.
+  pid_path = tmp_path / "runner.pid"
+  monkeypatch.setattr(connect_runner, "PID_PATH", str(pid_path))
+  monkeypatch.setattr(connect_runner, "LOG_PATH", str(tmp_path / "service.log"))
+  monkeypatch.setattr(
+    connect_runner.subprocess, "Popen",
+    lambda *args, **kwargs: SimpleNamespace(pid=999_999),
+  )
+
+  connect_runner._start_detached("/usr/bin/python3")
+
+  assert not pid_path.exists()
 
 
 def test_runner_install_honors_explicit_instance_when_multiple_are_saved(
