@@ -2291,6 +2291,8 @@ def _live_model_entries(
       entry["effort_levels"] = efforts
     elif model_id in MODEL_EFFORT_LEVELS:
       entry["effort_levels"] = MODEL_EFFORT_LEVELS[model_id]
+    if isinstance(metadata.get("default_effort"), str):
+      entry["default_effort"] = metadata["default_effort"]
     if (
       isinstance(context_window, (int, float))
       and not isinstance(context_window, bool)

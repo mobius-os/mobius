@@ -685,15 +685,20 @@ def test_a_press_whose_restart_was_not_confirmed_never_reads_as_restarted(chat, 
 # ---- Secret -----------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("promote_before_read", [False, True])
 async def test_a_secret_is_asked_by_its_labels_and_its_receipt_names_the_consumer(
-  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer,
+  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer, no_wake,
+  promote_before_read,
 ):
   """What the agent and the owner see of a secret; how its value stays out of
   every record is in test_owner_input_states.py."""
-  from app import saved_secure_inputs
+  from app import chat_queue, saved_secure_inputs
+  from app.routes import chats_stream
 
-  monkeypatch.setattr("app.routes.chats_stream._schedule_continuation",
-                      lambda **kw: None)
+  async def keep_queued(*_args, **_kwargs):
+    return None
+  # Control the wake so each ordering is observed after a settled handoff.
+  monkeypatch.setattr(saved_secure_inputs, "_publish_and_start", keep_queued)
   added = inputs.edit(client, chat.id, run_auth, op="add", key="mail-key",
                       **inputs.secret_body(tmp_path))
   assert added.status_code == 200, added.text
@@ -727,9 +732,19 @@ async def test_a_secret_is_asked_by_its_labels_and_its_receipt_names_the_consume
   assert row.answer_json == {
     "text": saved_secure_inputs.SAFE_OUTCOMES["success"], "status": "completed"}
   # Its outcome reaches the agent as one continuation and the owner's history.
+  if promote_before_read:
+    async with chat_queue.get_transition_lock(chat.id), chat_queue.get_lock(chat.id):
+      with SessionLocal() as session:
+        await chats_stream.start_queued_owner_continuation(chat.id, session)
   with SessionLocal() as session:
-    pending = session.get(models.Chat, chat.id).pending_messages or []
-  [carried] = [m for m in pending if m.get("cid") == f"secure-input:{entry['id']}"]
+    chat_row = session.get(models.Chat, chat.id)
+    pending = chat_row.pending_messages or []
+    history = list(transcript_rows.history(chat_row))
+    cid = f"secure-input:{entry['id']}"
+    queued = [m for m in pending if m.get("cid") == cid]
+    promoted = [m for m in history if m.get("cid") == cid]
+  assert (len(queued), len(promoted)) == ((0, 1) if promote_before_read else (1, 0))
+  [carried] = queued + promoted
   assert carried["owner_answers"] == [{"key": "mail-key", "kind": "secret",
                                        "prompt": entry["prompt"], "text": row.answer_json["text"],
                                        "asked": requests.asked_entry(entry)}]

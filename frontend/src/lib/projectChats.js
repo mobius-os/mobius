@@ -28,3 +28,11 @@ export function projectChatTabLabel({ title, projectName } = {}) {
   if (title) return title
   return projectName ? `${projectName} · New chat` : 'New chat'
 }
+
+// A shared (confined) project keeps its chats in its agent room: their history
+// holds what members wrote. Remove from project is offered only once the
+// owner's collaboration view says the project is not confined.
+export function projectChatActionsFor(chatActions, collaboration) {
+  if (!chatActions || collaboration?.confined === false) return chatActions
+  return { ...chatActions, onRemoveFromProject: undefined }
+}
