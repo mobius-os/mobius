@@ -1197,6 +1197,74 @@ def test_combined_startup_migration_preserves_crlf_through_both_steps(tmp_path):
   assert raw.count(b"\n") == raw.count(b"\r\n")
 
 
+def test_combined_startup_migration_accepts_escaped_crlf_string(tmp_path):
+  """A string continuation consumes CRLF as one CSS newline, without changing
+  either byte or losing the old dark page/text migration after the rename."""
+  import logging
+  import types
+
+  from app.startup import _migrate_saved_theme
+  from app.theme import _lex_theme_css, _parse_css, migrate_retired_default_palette
+
+  shared = tmp_path / "shared"
+  shared.mkdir()
+  path = shared / "theme.css"
+  css = (":root {\r\n  --bg: #0d0d0d;\r\n  --surface: #171717;\r\n"
+         "  --surface2: #212121;\r\n  --text: #ececec;\r\n"
+         "  --note: \"before\\\r\nafter;{still text}\";\r\n}\r\n")
+  path.write_bytes(css.encode())
+  text, mask, exact = _lex_theme_css(css)
+  assert exact and len(text) == len(mask) == len(css)
+  assert _parse_css(css.replace("--surface2", "--surface-2"))[1]
+  context = types.SimpleNamespace(
+    settings=types.SimpleNamespace(data_dir=str(tmp_path)),
+    logger=logging.getLogger("test_escaped_crlf_startup_migration"),
+  )
+  _migrate_saved_theme(context)
+  expected = (css.replace("--surface2", "--surface-2")
+              .replace("--bg: #0d0d0d", "--bg: #000000")
+              .replace("--text: #ececec", "--text: #f5f5f5"))
+  assert path.read_bytes() == expected.encode()
+  assert path.read_bytes().count(b"\n") == path.read_bytes().count(b"\r\n")
+  backups = list(shared.glob("theme.css.bak-*"))
+  assert len(backups) == 1
+  assert backups[0].read_bytes() == css.replace("--surface2", "--surface-2").encode()
+  assert migrate_retired_default_palette(str(tmp_path)) is False
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\f", "\r\n"])
+def test_escaped_css_newline_in_string_is_valid_and_offset_preserving(newline):
+  from app.theme import _lex_theme_css, _parse_css
+
+  css = ':root { --note: "before\\' + newline + 'after;{text}"; --bg: #000000; }'
+  text, mask, exact = _lex_theme_css(css)
+  assert text == css and exact and len(mask) == len(css)
+  assert _parse_css(css)[1]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\f", "\r\n"])
+def test_bare_css_newline_in_string_still_refuses_migration(tmp_path, newline):
+  from app.theme import _parse_css, migrate_retired_default_palette
+
+  css = (':root { --bg: #0d0d0d; --surface: #171717; '
+         '--surface-2: #212121; --note: "before' + newline + 'after"; }')
+  path = _write_theme(tmp_path, css)
+  assert not _parse_css(css)[1]
+  assert migrate_retired_default_palette(str(tmp_path)) is False
+  assert path.read_bytes() == css.encode()
+  assert list(path.parent.glob("theme.css.bak-*")) == []
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\f", "\r\n"])
+def test_newline_after_backslash_is_not_an_identifier_or_url_escape(newline):
+  from app.theme import _consume_escape, _scan_unquoted_url
+
+  escaped = "\\" + newline + "x"
+  assert _consume_escape(escaped, 0, len(escaped)) is None
+  url = "a" + escaped + ")"
+  assert not _scan_unquoted_url(url, 0, len(url))[1]
+
+
 # =============================================================
 # url() TOKEN BOUNDARY (core #2386)
 # =============================================================

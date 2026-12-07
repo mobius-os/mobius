@@ -872,12 +872,12 @@ def _is_ident_byte(c: str) -> bool:
 def _consume_escape(css: str, i: int, n: int) -> tuple[int, str] | None:
   """`css[i]` is a backslash. Returns (end, decoded char) of the CSS escape it
   begins, or None when it is not a valid escape (a trailing backslash, or a
-  backslash before a newline). A hex escape is 1-6 hex digits with ONE optional
+  backslash before LF, CR or form feed). A hex escape is 1-6 hex digits with ONE optional
   trailing whitespace consumed (a CRLF counts as that one); any other
   non-newline character is an identity escape of itself. The decoded character
   is only ever compared case-insensitively to `url`, so an out-of-range or
   surrogate code point collapses to U+FFFD rather than raising."""
-  if i + 1 >= n or css[i + 1] == "\n":
+  if i + 1 >= n or css[i + 1] in "\n\r\f":
     return None
   nxt = css[i + 1]
   if nxt in _HEX_DIGITS:
@@ -1011,17 +1011,22 @@ def _lex_theme_css(css: str) -> tuple[str, str, bool]:
       while i < n:
         c = css[i]
         if c == "\\":
-          pair = css[i:i + 2]
-          text.append(pair)
-          mask.append("x" * len(pair))
-          i += len(pair)
+          # A string's escaped newline is a continuation. CSS treats CRLF as
+          # one newline, so consume both bytes; leaving its LF behind would
+          # incorrectly mark this otherwise valid string as unterminated.
+          end = i + 2
+          if css[i + 1:i + 2] == "\r" and css[i + 2:i + 3] == "\n":
+            end += 1
+          text.append(css[i:end])
+          mask.append("x" * (end - i))
+          i = end
         elif c == ch:
           text.append(c)
           mask.append(c)
           i += 1
           closed = True
           break
-        elif c == "\n":
+        elif c in "\n\r\f":
           break
         else:
           text.append(c)
