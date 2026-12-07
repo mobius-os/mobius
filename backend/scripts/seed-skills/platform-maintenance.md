@@ -152,9 +152,10 @@ that grows while the block count stays flat is the allocator's, not a cache's.
 Each boot appends one line to `/data/logs/boot-timings.jsonl` (every startup
 task and lifespan phase in order, with seconds), and every periodic cache pass
 logs a `periodic cache pass:` line to the chat log with the cgroup
-anon/file/kernel split before and after. Pages of the image's own files cannot
-be released from inside the container, so only the instance's own files count
-there.
+anon/file/kernel split before and after. Pages of the image's own files mostly
+cannot be released from inside the container (they share the host's cache), so
+the instance's own files, its database when a scan left more than a budget of it
+cached, and the Python install it runs from are what a pass can give back.
 
 `logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
 the platform's own warnings, such as slow database checkouts. The container's

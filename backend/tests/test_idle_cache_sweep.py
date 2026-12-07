@@ -1,13 +1,17 @@
 import logging
+import sysconfig
 from itertools import count
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from app import file_cache, idle_cache_sweep
 from app.idle_cache_sweep import (
+  BUSY_BULGE_BYTES,
   CANDIDATE_REFRESH_SECONDS,
   DATABASE_IDLE_SECONDS,
+  DATABASE_RESIDENT_BUDGET_BYTES,
   SWEEP_MIN_FILE_BYTES,
   IdleCacheSweeper,
   pass_summary,
@@ -18,18 +22,25 @@ def _split(file_bytes: int) -> dict:
   return {"available": True, "file_bytes": file_bytes, "anon_bytes": 10, "kernel_bytes": 20}
 
 
+def _big_file(directory, name, extra=0):
+  directory.mkdir(parents=True, exist_ok=True)
+  (directory / name).write_bytes(b"x" * (SWEEP_MIN_FILE_BYTES + extra))
+
+
 @pytest.fixture
 def pass_environment(tmp_path, monkeypatch):
   """Everything a pass touches outside its own logic, replaced by recorders."""
-  tree = tmp_path / "tree"
-  tree.mkdir()
-  (tree / "big-tool").write_bytes(b"x" * SWEEP_MIN_FILE_BYTES)
-  (tree / "nested").mkdir()
-  (tree / "nested" / "big-library").write_bytes(b"y" * (SWEEP_MIN_FILE_BYTES + 1))
-  (tree / "small-config").write_bytes(b"z" * 100)
+  trees = {name: tmp_path / name for name in ("cold", "programs", "working")}
+  _big_file(trees["cold"], "session-transcript")
+  _big_file(trees["programs"], "native-library")
+  _big_file(trees["working"], "big-tool")
+  _big_file(trees["working"] / "nested", "big-library", extra=1)
+  (trees["working"] / "small-config").write_bytes(b"z" * 100)
   clock = {"now": 1000.0}
-  advised: list[list] = []
+  advised: list[tuple[list[str], bool]] = []
   database: list[int] = []
+  database_cached = {"bytes": 0}
+  file_cache_size = {"bytes": BUSY_BULGE_BYTES // 2}
   listings: list[int] = []
   real_listing = file_cache.files_at_least
 
@@ -37,46 +48,78 @@ def pass_environment(tmp_path, monkeypatch):
     listings.append(1)
     return real_listing(paths, min_bytes)
 
-  def advise(paths, **_kwargs):
-    advised.append(sorted(path.name for path in paths))
-    return {"files": len(advised[-1]), "advised_file_bytes": 4096 * len(advised[-1]),
+  def advise(paths, *, skip_mapped=True):
+    advised.append((sorted(path.name for path in paths), skip_mapped))
+    return {"files": len(advised[-1][0]), "advised_file_bytes": 4096 * len(advised[-1][0]),
             "skipped_mapped": 0, "errors": 0}
 
   readings = count(1_000_000, -1000)
   monkeypatch.setattr(idle_cache_sweep, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
-  monkeypatch.setattr(idle_cache_sweep, "sweep_roots", lambda _data_dir: (tree,))
+  monkeypatch.setattr(idle_cache_sweep, "sweep_roots",
+                      lambda _data_dir: {name: (tree,) for name, tree in trees.items()})
   monkeypatch.setattr(idle_cache_sweep, "cgroup_memory_snapshot", lambda: _split(next(readings)))
   monkeypatch.setattr(idle_cache_sweep, "reclaim_database_file_cache",
                       lambda: database.append(1) or {"advised_file_bytes": 777})
+  monkeypatch.setattr(idle_cache_sweep, "database_file_cache_bytes",
+                      lambda: database_cached["bytes"])
   monkeypatch.setattr(idle_cache_sweep, "record_memory_checkpoint_once", lambda *_a, **_k: None)
   monkeypatch.setattr(file_cache, "files_at_least", listing)
   monkeypatch.setattr(file_cache, "reclaim_file_cache", advise)
   monkeypatch.setattr(file_cache, "reclaim_accumulated_cache",
-                      lambda _data_dir: {"observed_drop_bytes": 5})
+                      lambda _data_dir: {"observed_drop_bytes": 5,
+                                         "file_cache_before_bytes": file_cache_size["bytes"]})
   return SimpleNamespace(
     sweeper=IdleCacheSweeper(tmp_path), clock=clock, advised=advised,
-    database=database, listings=listings,
+    database=database, database_cached=database_cached, listings=listings,
+    file_cache_size=file_cache_size,
   )
 
 
-def test_an_idle_pass_advises_large_program_files_only(pass_environment):
+def test_an_idle_pass_advises_cold_data_programs_and_working_files(pass_environment):
   report = pass_environment.sweeper.run(live_chat_ids=())
 
-  assert pass_environment.advised == [["big-library", "big-tool"]]
-  assert report["idle"] is True and report["files"] == 2
-  assert report["advised_bytes"] == 8192
+  assert pass_environment.advised == [
+    (["session-transcript"], True),
+    (["native-library"], False),
+    (["big-library", "big-tool"], True),
+  ]
+  assert report["idle"] is True and report["files"] == 4
+  assert report["advised_bytes"] == 4 * 4096
 
 
-def test_a_busy_pass_keeps_the_tool_pass_but_leaves_the_instances_files_alone(
+def test_a_busy_pass_releases_cold_data_and_programs_but_leaves_working_files_alone(
   pass_environment, caplog,
 ):
   with caplog.at_level(logging.INFO, logger="app.idle_cache_sweep"):
     report = pass_environment.sweeper.run(live_chat_ids={"chat-1"})
 
-  assert pass_environment.advised == []
+  assert pass_environment.advised == [
+    (["session-transcript"], True),
+    (["native-library"], False),
+  ]
   assert report["idle"] is False and report["busy"] == ["agent turn"]
-  assert report["tool_pack_drop_bytes"] == 5
+  assert report["tool_pack_drop_bytes"] == 5 and report["files"] == 2
   assert "idle=False busy=agent turn" in caplog.text
+
+
+def test_a_busy_pass_also_releases_working_files_once_the_cache_has_bulged(pass_environment):
+  size = pass_environment.file_cache_size
+
+  size["bytes"] = BUSY_BULGE_BYTES
+  assert pass_environment.sweeper.run(live_chat_ids={"chat-1"})["working_swept"] is False
+
+  size["bytes"] = BUSY_BULGE_BYTES + 1
+  report = pass_environment.sweeper.run(live_chat_ids={"chat-1"})
+
+  assert report["idle"] is False and report["working_swept"] is True
+  assert pass_environment.advised[-1] == (["big-library", "big-tool"], True)
+
+
+def test_the_python_install_is_advised_even_when_a_live_process_maps_it(pass_environment):
+  pass_environment.sweeper.run(live_chat_ids={"chat-1"})
+
+  skip_mapped = {names[0]: flag for names, flag in pass_environment.advised}
+  assert skip_mapped == {"session-transcript": True, "native-library": False}
 
 
 def test_every_pass_is_logged_with_the_cgroup_split_before_and_after(
@@ -88,7 +131,8 @@ def test_every_pass_is_logged_with_the_cgroup_split_before_and_after(
   (line,) = [record.getMessage() for record in caplog.records]
   assert "idle=True" in line
   assert "file=1000000->999000 anon=10->10 kernel=20->20" in line
-  assert "files=2 advised_bytes=8192" in line and "duration_ms=" in line
+  assert "working_swept=True files=4 advised_bytes=16384 skipped_mapped=0 errors=0 candidates=4" in line
+  assert "database_cached_bytes=0 database_advised_bytes=None duration_ms=" in line
 
 
 def test_a_pass_under_the_file_cache_floor_does_nothing_and_says_nothing(
@@ -107,12 +151,35 @@ def test_the_file_list_is_walked_once_an_hour_not_every_pass(pass_environment):
   for _ in range(3):
     pass_environment.sweeper.run(live_chat_ids=())
     clock["now"] += 300
-  assert pass_environment.listings == [1]
+  assert len(pass_environment.listings) == 3  # cold, programs and working, once
 
   clock["now"] += CANDIDATE_REFRESH_SECONDS
   pass_environment.sweeper.run(live_chat_ids=())
 
-  assert pass_environment.listings == [1, 1]
+  assert len(pass_environment.listings) == 6
+
+
+def test_the_file_list_is_rebuilt_early_when_new_files_may_be_holding_the_cache(
+  pass_environment,
+):
+  sweeper, size = pass_environment.sweeper, pass_environment.file_cache_size
+  walks = lambda: len(pass_environment.listings) // 3  # noqa: E731 - three groups per walk
+
+  sweeper.run(live_chat_ids=())
+  sweeper.run(live_chat_ids=())
+  assert walks() == 1
+
+  sweeper.run(live_chat_ids={"chat-1"})   # busy, cache ordinary: nothing new to find yet
+  assert walks() == 1
+  sweeper.run(live_chat_ids=())           # first idle pass after busy: files made meanwhile
+  assert walks() == 2
+  sweeper.run(live_chat_ids=())
+  assert walks() == 2
+
+  size["bytes"] = BUSY_BULGE_BYTES + 1    # a bulge is rebuilt every pass, busy or not
+  sweeper.run(live_chat_ids={"chat-1"})
+  sweeper.run(live_chat_ids={"chat-1"})
+  assert walks() == 4
 
 
 def test_the_database_waits_for_a_long_idle_stretch_that_any_busy_pass_restarts(
@@ -134,16 +201,77 @@ def test_the_database_waits_for_a_long_idle_stretch_that_any_busy_pass_restarts(
   assert len(pass_environment.database) == 2
 
 
-def test_sweep_roots_cover_the_instances_own_files_but_no_credentials_database_or_image(
-  tmp_path,
+def test_a_scan_that_leaves_the_database_over_budget_is_released_even_while_busy(
+  pass_environment,
 ):
-  roots = {str(root) for root in sweep_roots(tmp_path)}
+  sweeper, cached = pass_environment.sweeper, pass_environment.database_cached
 
-  assert {str(tmp_path / name) for name in ("contrib", "apps", "agent-scratch")} <= roots
-  assert {"/tmp", "/var"} <= roots
-  untouchable = ("cli-auth", "app-secrets", "db", "run", ".vault", ".secret-key")
+  cached["bytes"] = DATABASE_RESIDENT_BUDGET_BYTES
+  assert sweeper.run(live_chat_ids={"chat-1"})["database_advised_bytes"] is None
+
+  cached["bytes"] = DATABASE_RESIDENT_BUDGET_BYTES + 1
+  report = sweeper.run(live_chat_ids={"chat-1"})
+
+  assert report["database_cached_bytes"] == DATABASE_RESIDENT_BUDGET_BYTES + 1
+  assert report["database_advised_bytes"] == 777
+  assert len(pass_environment.database) == 1
+
+
+def test_an_unreadable_database_residency_leaves_it_to_the_idle_rule(pass_environment):
+  pass_environment.database_cached["bytes"] = None
+
+  report = pass_environment.sweeper.run(live_chat_ids={"chat-1"})
+
+  assert report["database_cached_bytes"] is None
+  assert report["database_advised_bytes"] is None
+
+
+def _tree(tmp_path, *names):
+  for name in names:
+    (tmp_path / name).mkdir(parents=True, exist_ok=True)
+  return tmp_path
+
+
+def test_cold_data_is_the_volumes_media_transcripts_and_logs(tmp_path):
+  roots = sweep_roots(_tree(tmp_path, "chats", "cli-auth", "logs", "contrib"))
+
+  assert roots["cold"] == tuple(tmp_path / name for name in ("chats", "cli-auth", "logs"))
+
+
+def test_every_other_data_folder_is_idle_only_work_including_one_added_later(tmp_path):
+  data = _tree(tmp_path, "contrib", "apps", "agent-scratch", "hetzner-work", "chats")
+
+  working = {str(root) for root in sweep_roots(data)["working"]}
+
+  assert {str(tmp_path / name) for name in ("contrib", "apps", "agent-scratch", "hetzner-work")} <= working
+  assert {"/tmp", "/var"} <= working
+  assert str(tmp_path / "chats") not in working
+
+
+def test_sweep_roots_leave_the_database_secrets_and_lock_files_alone(tmp_path):
+  untouchable = ("db", "run", "app-secrets", ".vault", "identity-broker")
+  data = _tree(tmp_path, "contrib", *untouchable)
+
+  roots = {str(root) for group in sweep_roots(data).values() for root in group}
+
   assert not roots & {str(tmp_path / name) for name in untouchable}
-  assert not any(root.startswith(("/usr", "/opt", "/app")) for root in roots)
+
+
+def test_the_image_is_swept_only_for_the_programs_this_containers_tools_fault_in(tmp_path):
+  groups = sweep_roots(_tree(tmp_path, "contrib"))
+
+  assert groups["programs"] == (
+    Path(sysconfig.get_path("stdlib")), Path("/usr/lib"), Path("/usr/local/bin"),
+  )
+  everything = [str(root) for group in groups.values() for root in group]
+  assert not any(root.startswith(("/opt", "/app", "/usr/bin", "/usr/share")) for root in everything)
+
+
+def test_a_missing_data_folder_leaves_only_the_fixed_roots(tmp_path):
+  roots = sweep_roots(tmp_path / "missing")
+
+  assert {"/tmp", "/var"} <= {str(root) for root in roots["working"]}
+  assert len(roots["working"]) == 4  # /tmp, /var, ~/.cache, ~/.npm
 
 
 def test_summary_line_reads_in_one_glance():
