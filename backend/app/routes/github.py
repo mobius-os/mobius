@@ -5432,20 +5432,25 @@ async def _release_published_checkout(app_id: int, record_id: str) -> dict:
   Never raises: releasing is housekeeping after a public action that already
   succeeded, and a kept checkout only costs disk. The branch stays in the
   source repository, so ``restore-checkout`` rebuilds the files on demand.
+
+  Decides and removes under both locks staging holds, in staging's order
+  (storage, then source), so a stage cannot land between the read and the
+  removal and leave a ``prepared`` record without its checkout. Every release
+  path goes through here; callers must hold neither lock.
   """
   try:
     async with fs_locks.app_storage_lock(app_id):
       record = _read_record(_record_paths(app_id, record_id)[0])
-    repo = contribution_checkout.checkout_path(record)
-    source = contribution_checkout.source_repo(record)
-    async with fs_locks.source_dir_lock(str(source)):
-      kept_for = (
-        await asyncio.to_thread(checkout_kept_for, app_id, record_id, repo)  # unsettled: read-only (other records' checkout paths)
-        if repo is not None else None
-      )
-      outcome = await settled.run_settled(
-        contribution_checkout.release_checkout, record, kept_for=kept_for,
-      )
+      repo = contribution_checkout.checkout_path(record)
+      source = contribution_checkout.source_repo(record)
+      async with fs_locks.source_dir_lock(str(source)):
+        kept_for = (
+          await asyncio.to_thread(checkout_kept_for, app_id, record_id, repo)  # unsettled: read-only (other records' checkout paths)
+          if repo is not None else None
+        )
+        outcome = await settled.run_settled(
+          contribution_checkout.release_checkout, record, kept_for=kept_for,
+        )
   except Exception as exc:
     log.warning(
       "could not release review checkout %s/%s", app_id, record_id, exc_info=True,

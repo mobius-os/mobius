@@ -265,6 +265,118 @@ def test_release_keeps_and_relocks_a_checkout_edited_after_its_check(
   assert "locked Contribute review rec-1" in _registered(source)
 
 
+def _race_release_with_a_text_only_stage(published, monkeypatch, *, stage_first):
+  """Run route release and a staging-shaped text-only update against one record.
+
+  The stand-in stage takes staging's locks in staging's order (storage, then
+  the checkout and source locks sorted) and refuses a missing checkout as
+  staging does, then marks the record ``prepared`` at the same head. With
+  ``stage_first`` it holds its locks when release starts; otherwise it starts
+  exactly when release reaches its source lock, the gap a stale read opened.
+  """
+  import asyncio
+  import json
+  from contextlib import asynccontextmanager
+
+  from app import fs_locks
+  from app.routes import github as routes
+  from app.storage_io import atomic_write
+
+  record, source, worktree, _head = published
+  app_id = 2413
+  record_path = routes._record_paths(app_id, "rec-1")[0]
+  record_path.parent.mkdir(parents=True, exist_ok=True)
+  atomic_write(record_path, json.dumps(record))
+  source_lock = fs_locks.source_dir_lock
+
+  first, second = sorted([str(worktree), str(source)])
+
+  async def text_only_stage(locked=None, go=None):
+    async with fs_locks.app_storage_lock(app_id):
+      async with source_lock(first):
+        async with source_lock(second):
+          if locked is not None:
+            locked.set()
+            await go.wait()
+          if not (worktree / ".git").exists():
+            return "missing_checkout"
+          atomic_write(record_path, json.dumps({**record, "status": "prepared"}))
+          return "prepared"
+
+  async def race():
+    if stage_first:
+      locked, go = asyncio.Event(), asyncio.Event()
+      stage = asyncio.create_task(text_only_stage(locked, go))
+      await locked.wait()
+      release = asyncio.create_task(routes._release_published_checkout(app_id, "rec-1"))
+      await asyncio.sleep(0)
+      go.set()
+      return await release, await stage
+
+    stage = None
+
+    @asynccontextmanager
+    async def stage_then_source_lock(path):
+      nonlocal stage
+      if stage is None:
+        stage = asyncio.create_task(text_only_stage())
+        for _ in range(50):  # as far as the locks let it, without wall-clock waits
+          if stage.done():
+            break
+          await asyncio.sleep(0)
+      async with source_lock(path):
+        yield
+
+    monkeypatch.setattr(fs_locks, "source_dir_lock", stage_then_source_lock)
+    outcome = await routes._release_published_checkout(app_id, "rec-1")
+    return outcome, await stage
+
+  try:
+    outcome, staged = asyncio.run(race())
+    return outcome, staged, json.loads(record_path.read_text())
+  finally:
+    shutil.rmtree(record_path.parent, ignore_errors=True)
+
+
+def test_release_never_strands_a_text_only_stage_landing_mid_release(
+  published, monkeypatch,
+):
+  """A stage arriving after release read the record waits for it to finish.
+
+  Release used to drop the storage lock between its read and its removal, so
+  the stage marked the record ``prepared`` and release then removed the
+  checkout from its stale ``open`` copy: Send, restore and re-stage all
+  refused. Now the stage finds the checkout gone and refuses, and the still
+  ``open`` record can be restored.
+  """
+  record, _source, worktree, head = published
+
+  outcome, staged, saved = _race_release_with_a_text_only_stage(
+    published, monkeypatch, stage_first=False,
+  )
+
+  assert outcome == {"released": True}
+  assert staged == "missing_checkout"
+  assert saved["status"] == "open"
+  assert not worktree.exists()
+  assert checkout.restore_checkout(saved, record_id="rec-1")["restored"] is True
+  assert _git(worktree, "rev-parse", "HEAD") == head
+
+
+def test_release_keeps_the_checkout_of_a_stage_it_waited_for(published, monkeypatch):
+  """A stage holding the locks first leaves ``prepared``, and release keeps its files."""
+  _record, _source, worktree, _head = published
+
+  outcome, staged, saved = _race_release_with_a_text_only_stage(
+    published, monkeypatch, stage_first=True,
+  )
+
+  assert staged == "prepared"
+  assert saved["status"] == "prepared"
+  assert outcome == {"released": False, "kept": "not_published"}
+  assert (worktree / ".git").exists()
+
+
 @pytest.mark.parametrize("field, value", [
   ("branch", "-m"),
   ("branch", "--force"),
