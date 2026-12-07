@@ -141,6 +141,49 @@ test('dictation holds the recording audio session only while listening', () => {
   }
 })
 
+for (const phase of ['initial start', 'restart']) {
+  test(`a failed dictation ${phase} releases the microphone and leaves the draft alone`, (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const instances = installSpeechRecognition()
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const audioSession = { type: 'auto' }
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { audioSession } })
+    t.after(() => {
+      Object.defineProperty(globalThis, 'navigator', previousNavigator)
+      delete globalThis.window
+    })
+    const rejectedAttempt = phase === 'restart' ? 2 : 1
+    t.mock.method(window.SpeechRecognition.prototype, 'start', function () {
+      if (instances.length === rejectedAttempt) throw new DOMException('Start rejected', 'InvalidStateError')
+      this.started = true
+    })
+    const transcripts = []
+    const { result, unmount } = renderHook(() => useVoiceInput({
+      onTranscript: text => transcripts.push(text),
+      inputRef: { current: { value: 'draft' } },
+    }))
+    result.current.startVoice()
+    if (phase === 'restart') {
+      instances[0].onend()
+      t.mock.timers.runAll()
+    }
+    assert.equal(result.current.listening, false)
+    assert.equal(result.current.listeningRef.current, false)
+    assert.equal(audioSession.type, 'auto')
+
+    instances.at(-1).onresult(speechResult(' stale words'))
+    instances.at(-1).onend()
+    t.mock.timers.runAll()
+    assert.deepEqual(transcripts, [])
+    assert.equal(instances.length, rejectedAttempt, 'a failed start must not retry itself')
+
+    result.current.toggleVoice()
+    assert.equal(instances.at(-1).started, true)
+    assert.equal(result.current.listening, true)
+    unmount()
+  })
+}
+
 test('a speech service that refuses this browser stops dictation with a note instead of spinning', () => {
   const instances = installSpeechRecognition()
   const transcripts = []
