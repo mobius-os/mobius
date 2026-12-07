@@ -103,7 +103,7 @@ from app.routes import (
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router,
   chat_waits_router,
-  debug_router, delegations_router, fs_router, goal_plans_router, github_router,
+  debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
   reviewer_router,
   identity_router,
@@ -134,6 +134,7 @@ from app.routes import (
   project_change_stream_router,
   project_guest_chats_router,
   live_copies_router,
+  connect_offers_router,
   shared_apps_router,
   router_import_failures,
 )
@@ -1176,6 +1177,7 @@ app.include_router(live_copy_source_router)
 app.include_router(project_change_stream_router)
 app.include_router(project_guest_chats_router)
 app.include_router(live_copies_router)
+app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
 app.include_router(chat_continuity_router)
@@ -1234,6 +1236,7 @@ app.include_router(push_router)
 app.include_router(channels_router)
 app.include_router(notifications_router)
 app.include_router(debug_router)
+app.include_router(memory_router)
 app.include_router(theme_router)
 app.include_router(admin_router)
 app.include_router(self_reminders_router)

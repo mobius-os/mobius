@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { getDeliveryReadySnapshot } from '../../lib/connectivityStore.js'
-import { getAuthHeaders, BASE, chatPath } from '../../api/client.js'
+import { getAuthHeaders, getAuthSessionCacheKey, BASE, chatPath } from '../../api/client.js'
 
 /**
  * Hook encapsulating file upload state and API calls for chat attachments.
@@ -37,18 +37,112 @@ function restoredFile(file, index) {
   }
 }
 
-export default function useFileUpload({ chatId, initialFiles = [], onFilesChange, deferUnavailable = false }) {
-  const [files, setFiles] = useState(() => initialFiles.map(restoredFile))
-  // Keep a ref in sync so the unmount cleanup can revoke object URLs
-  // without closing over a stale `files` state value.
-  const filesRef = useRef(files)
-  filesRef.current = files
-  // In-flight uploads the caller already gave up on (removed, discarded or
-  // unmounted): their late success is discarded instead of shown.
-  const discardedIds = useRef(new Set())
-  const uploadLimitRef = useRef(null)
+// An upload list several mounts can share by key. A question card is kept
+// mounted in both worlds (Standard and Builder); passing one `shareKey` gives
+// both copies the same chips, in-flight state and limit, so the per-card file
+// cap and the submit guard count the whole card across the two worlds, not one
+// copy. Without a key the list is private to the one hook, as before.
+const sharedStores = new Map()
+
+function makeStore(initialFiles) {
+  return {
+    files: initialFiles.map(restoredFile),
+    // In-flight uploads explicitly removed or discarded are deleted on late
+    // success. Shared question uploads survive the last unmount instead.
+    discardedIds: new Set(),
+    uploadLimit: null,
+    // One setter per mounted copy; also the live count of copies, so the final
+    // unmount can retire an idle list and revoke its object URLs.
+    subscribers: new Set(),
+  }
+}
+
+function releaseIdleStore(store, shareKey) {
+  // This also runs during effect cleanup, after an owner may have retired its
+  // draft. `retainWhile` must only observe that draft, never resolve/create it.
+  if (store.subscribers.size || store.files.some(file => file.status === 'uploading') || store.retainWhile?.()) return
+  for (const file of store.files) {
+    if (file.objectUrl) URL.revokeObjectURL(file.objectUrl)
+  }
+  if (shareKey != null && sharedStores.get(shareKey) === store) sharedStores.delete(shareKey)
+}
+
+export default function useFileUpload({ chatId, initialFiles = [], onFilesChange, onUploadSettled, shareKey = null, maxFiles = null, onCapExceeded, isLocked, isPendingSubmit, deferUnavailable = false }) {
+  const authority = getAuthSessionCacheKey()
+  const authorityIsCurrent = useCallback(() => getAuthSessionCacheKey() === authority, [authority])
+  // The latest durable seed, used only when a store is (re)created.
+  const initialRef = useRef(initialFiles)
+  initialRef.current = initialFiles
+  const privateRef = useRef(null)
+  // Always resolve the backing store from its key, never a once-captured
+  // object: a shared key maps to the one registry store (created on first use,
+  // dropped when unmounted and idle), so a StrictMode remount or a changed key
+  // converges every copy on the same store rather than splitting or crossing.
+  const resolveStore = useCallback(() => {
+    if (shareKey == null) {
+      if (!privateRef.current) privateRef.current = makeStore(initialRef.current)
+      return privateRef.current
+    }
+    // Leaving a keyless identity retires its private store; a later keyless
+    // identity gets a fresh one rather than resurrecting the old chips.
+    privateRef.current = null
+    let store = sharedStores.get(shareKey)
+    if (!store) {
+      store = makeStore(initialRef.current)
+      sharedStores.set(shareKey, store)
+    }
+    return store
+  }, [shareKey])
+  const store = resolveStore()
+  const getFiles = useCallback(() => store.files, [store])
+  store.retainWhile = isPendingSubmit
+  const releaseIdleFiles = useCallback(() => releaseIdleStore(store, shareKey), [store, shareKey])
+  const [files, setFiles] = useState(store.files)
+  // When the key changes the backing store changes with it: adopt the new
+  // store's list in the same render, before any effect or save reads a stale
+  // one from the previous identity.
+  const trackedStoreRef = useRef(store)
+  if (trackedStoreRef.current !== store) {
+    trackedStoreRef.current = store
+    setFiles(store.files)
+  }
   const onFilesChangeRef = useRef(onFilesChange)
   onFilesChangeRef.current = onFilesChange
+  const onUploadSettledRef = useRef(onUploadSettled)
+  onUploadSettledRef.current = onUploadSettled
+  const onCapExceededRef = useRef(onCapExceeded)
+  onCapExceededRef.current = onCapExceeded
+  const isLockedRef = useRef(isLocked)
+  isLockedRef.current = isLocked
+
+  // Subscribe this copy to the live store for its key and keep it alive while
+  // mounted. The final unmount keeps an in-flight shared upload until it
+  // settles, then drops the idle store; a later mount restores from the
+  // durable draft. Resolving inside the effect keeps a StrictMode mount→cleanup→mount
+  // cycle on the same store as a sibling copy.
+  useEffect(() => {
+    const live = resolveStore()
+    live.subscribers.add(setFiles)
+    setFiles(live.files)
+    return () => {
+      live.subscribers.delete(setFiles)
+      // Private lists have no durable question-draft owner to receive a late
+      // result, so keep their original orphan-discard behavior.
+      if (!live.subscribers.size && shareKey == null) {
+        for (const file of live.files) {
+          if (file.status !== 'uploading') continue
+          live.discardedIds.add(file.id)
+          if (file.objectUrl) URL.revokeObjectURL(file.objectUrl)
+        }
+        // No copy can show these pending chips now. Removing them makes the
+        // private list idle and prevents a late settlement revoking twice.
+        live.files = live.files.filter(file => file.status !== 'uploading')
+      }
+      // An in-flight upload still belongs to this draft after navigation.
+      // Keep its store until settlement so a reopening copy can rejoin it.
+      releaseIdleStore(live, shareKey)
+    }
+  }, [resolveStore, shareKey])
 
   // Every action below is wrapped in useCallback and reads its inputs through
   // refs, so the returned identities only change when `chatId` does. Callers
@@ -57,40 +151,52 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   // MsgContent's memo and re-renders the whole transcript on each keystroke.
   const commitFiles = useCallback((nextOrUpdater) => {
     const next = typeof nextOrUpdater === 'function'
-      ? nextOrUpdater(filesRef.current)
+      ? nextOrUpdater(store.files)
       : nextOrUpdater
-    filesRef.current = next
-    setFiles(next)
+    store.files = next
+    // Every mounted copy renders the one shared list.
+    for (const subscriber of store.subscribers) subscriber(next)
     onFilesChangeRef.current?.(next)
     return next
-  }, [])
-
-  // Revoke any surviving object URLs when the component unmounts —
-  // e.g. the user navigated away while files were still staged.
-  useEffect(() => () => {
-    for (const f of filesRef.current) {
-      if (f.objectUrl) URL.revokeObjectURL(f.objectUrl)
-      // Completed uploads are durable drafts. In-flight uploads have no saved
-      // server name yet, and cannot be restored after this hook unmounts.
-      if (f.status === 'uploading') discardedIds.current.add(f.id)
-    }
-  }, [])
+  }, [store])
 
   const discardUpload = useCallback((file) => {
     // The server deletes only drafts no sent message or answer has claimed,
     // so a stale chip or late cleanup can never delete a file in use.
-    if (!file?.name) return
+    if (!file?.name || !authorityIsCurrent()) return
     fetch(`${BASE}/api${chatPath(chatId)}/uploads/${encodeURIComponent(file.name)}`, {
       method: 'DELETE', headers: getAuthHeaders(),
     }).catch(() => {})
-  }, [chatId])
+  }, [chatId, authorityIsCurrent])
 
   // `group` is an opaque caller label kept on each chip, so one upload list
   // can serve several targets (a Question Box keeps each answer's files).
   const addFiles = useCallback(async (fileList, group) => {
-    if (!fileList.length) return
+    if (!authorityIsCurrent() || isLockedRef.current?.()) return
+    if (!fileList.length) {
+      releaseIdleStore(store, shareKey)
+      return
+    }
+    // The card may be reused for another question before this request lands.
+    // Bind persistence to the draft that admitted the file, not its later ref.
+    const persistSettled = onUploadSettledRef.current
 
-    const newChips = fileList.map(f => ({
+    // Admit against the live shared list, synchronously and before any chip or
+    // network work, so two callbacks from one render cannot both take the last
+    // slot: the first commit has already raised the count the second one reads.
+    // A caller with no cap (maxFiles null) is never limited here.
+    let admitted = Array.from(fileList)
+    if (maxFiles != null) {
+      const room = Math.max(0, maxFiles - store.files.length)
+      if (admitted.length > room) onCapExceededRef.current?.()
+      if (room <= 0) {
+        releaseIdleStore(store, shareKey)
+        return
+      }
+      admitted = admitted.slice(0, room)
+    }
+
+    const newChips = admitted.map(f => ({
       id: crypto.randomUUID(),
       group,
       name: f.name,
@@ -102,6 +208,18 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
       error: null,
     }))
     commitFiles(prev => [...prev, ...newChips])
+    const retireStaleChips = () => {
+      if (authorityIsCurrent()) return false
+      const ids = new Set(newChips.map(chip => chip.id))
+      for (const chip of newChips) {
+        if (chip.objectUrl) URL.revokeObjectURL(chip.objectUrl)
+        store.discardedIds.delete(chip.id)
+      }
+      store.files = store.files.filter(chip => !ids.has(chip.id))
+      for (const subscriber of store.subscribers) subscriber(store.files)
+      releaseIdleStore(store, shareKey)
+      return true
+    }
 
     if (newChips[0].status === 'deferred') return
     const deferChips = (ids) => commitFiles(prev => prev.map(c => ids.has(c.id)
@@ -109,9 +227,10 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
 
     // Ask the owning upload route for its effective limit. A server override
     // may lower it, so a client-side literal would mislead the picker.
-    if (uploadLimitRef.current?.chatId !== chatId) {
-      uploadLimitRef.current = {
+    if (store.uploadLimit?.chatId !== chatId || store.uploadLimit?.authority !== authority) {
+      store.uploadLimit = {
         chatId,
+        authority,
         promise: fetch(`${BASE}/api${chatPath(chatId)}/upload-limits`, {
           headers: getAuthHeaders(),
           ...(deferUnavailable ? { signal: AbortSignal.timeout(15_000) } : {}),
@@ -129,51 +248,66 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     }
     let maxBytes
     try {
-      maxBytes = await uploadLimitRef.current.promise
+      maxBytes = await store.uploadLimit.promise
     } catch (error) {
-      uploadLimitRef.current = null
-      for (const chip of newChips) discardedIds.current.delete(chip.id)
+      if (retireStaleChips()) return
+      store.uploadLimit = null
+      for (const chip of newChips) store.discardedIds.delete(chip.id)
       if (deferUnavailable && isUploadInterruption(error)) {
         deferChips(new Set(newChips.map(chip => chip.id)))
+        releaseIdleStore(store, shareKey)
         return
       }
       commitFiles(prev => prev.map(c => newChips.some(chip => chip.id === c.id)
         ? { ...c, status: 'error', error: error.message } : c))
+      releaseIdleStore(store, shareKey)
       return
     }
+
+    // Limit discovery can outlive the workspace. Never start an upload using
+    // whatever credentials happen to be current after its authority retires.
+    if (retireStaleChips()) return
 
     for (let i = 0; i < newChips.length; i++) {
       const chip = newChips[i]
       // Removal during limit discovery happens before any upload has started.
-      if (discardedIds.current.delete(chip.id)) continue
-      if (deferUnavailable && !getDeliveryReadySnapshot()) {
-        deferChips(new Set([chip.id]))
+      if (store.discardedIds.delete(chip.id)) {
+        releaseIdleStore(store, shareKey)
         continue
       }
-      if (fileList[i].size > maxBytes) {
+      if (deferUnavailable && !getDeliveryReadySnapshot()) {
+        deferChips(new Set([chip.id]))
+        releaseIdleStore(store, shareKey)
+        continue
+      }
+      if (admitted[i].size > maxBytes) {
         commitFiles(prev => prev.map(c => c.id === chip.id ? {
           ...c, status: 'error',
           error: `${chip.name} exceeds the ${Math.floor(maxBytes / (1024 * 1024))} MiB upload limit.`,
         } : c))
+        releaseIdleStore(store, shareKey)
         continue
       }
       try {
+        if (retireStaleChips()) return
         // Multipart: the browser sets Content-Type with the boundary, so no
         // Content-Type header is sent here (apiFetch also leaves FormData alone).
         const fd = new FormData()
-        fd.append('files', fileList[i])
+        fd.append('files', admitted[i])
         const res = await fetch(`${BASE}/api${chatPath(chatId)}/uploads`, {
           method: 'POST',
           headers: getAuthHeaders(),
           body: fd,
           ...(deferUnavailable ? { signal: AbortSignal.timeout(120_000) } : {}),
         })
+        if (retireStaleChips()) return
         if (!res.ok) {
           if (deferUnavailable && isUploadInterruption({ status: res.status })) {
             deferChips(new Set([chip.id]))
             continue
           }
           const body = await res.text().catch(() => '')
+          if (retireStaleChips()) return
           let msg = body || 'Upload failed'
           try { msg = JSON.parse(body).detail || msg } catch { /* plain response */ }
           commitFiles(prev => prev.map(c =>
@@ -182,9 +316,10 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
         } else {
           // Update name from server response (sanitized filename).
           const data = await res.json().catch(() => [])
+          if (retireStaleChips()) return
           const uploaded = data?.[0]
           if (!uploaded?.name) throw new Error('Upload response is missing file metadata')
-          if (discardedIds.current.has(chip.id)) {
+          if (store.discardedIds.has(chip.id)) {
             discardUpload(uploaded)
             continue
           }
@@ -193,8 +328,12 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
               ? { ...c, name: uploaded.name, size: uploaded.size, mime_type: uploaded.mime_type, status: 'done', sourceFile: undefined }
               : c
           ))
+          // A hidden or unmounted card has no visible-copy draft effect. Let
+          // its owner persist this settled file against the original key.
+          persistSettled?.(store.files)
         }
       } catch (err) {
+        if (retireStaleChips()) return
         if (deferUnavailable && isUploadInterruption(err)) {
           deferChips(new Set([chip.id]))
           continue
@@ -203,22 +342,24 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
           c.id === chip.id ? { ...c, status: 'error', error: err.message } : c
         ))
       } finally {
-        discardedIds.current.delete(chip.id)
+        store.discardedIds.delete(chip.id)
+        releaseIdleStore(store, shareKey)
       }
     }
-  }, [chatId, commitFiles, discardUpload, deferUnavailable])
+  }, [chatId, commitFiles, discardUpload, store, maxFiles, shareKey, authority, authorityIsCurrent, deferUnavailable])
 
   const removeFile = useCallback((id) => {
+    if (isLockedRef.current?.()) return
     // Extract the side effects (URL revoke + network DELETE) from the
     // setFiles updater. React may double-invoke state updaters in
     // Strict Mode, which would fire two DELETE requests for the same
     // file. Compute the next state first, then apply side effects once.
-    const removing = filesRef.current.find(c => c.id === id)
+    const removing = store.files.find(c => c.id === id)
     if (removing?.objectUrl) URL.revokeObjectURL(removing.objectUrl)
     commitFiles(prev => prev.filter(c => c.id !== id))
-    if (removing?.status === 'uploading') discardedIds.current.add(id)
+    if (removing?.status === 'uploading') store.discardedIds.add(id)
     if (removing?.status === 'done') discardUpload(removing)
-  }, [commitFiles, discardUpload])
+  }, [commitFiles, discardUpload, store])
 
   const releaseFiles = useCallback((fileList) => {
     for (const f of fileList || []) {
@@ -227,35 +368,56 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
   }, [])
 
   const clearFiles = useCallback(({ revoke = true } = {}) => {
-    const current = filesRef.current
+    const current = store.files
+    for (const file of current) {
+      if (file.status === 'uploading') store.discardedIds.add(file.id)
+    }
     if (revoke) releaseFiles(current)
     commitFiles([])
-  }, [releaseFiles, commitFiles])
+  }, [releaseFiles, commitFiles, store])
+
+  // A submitted answer claims only the files present when it began. An older
+  // upload can finish while the answer is pending; it is not part of that
+  // answer and must remain in the draft rather than being deleted or cleared.
+  const releaseSubmittedFiles = useCallback((ids) => {
+    const claimed = new Set(ids)
+    const released = store.files.filter(file => claimed.has(file.id))
+    releaseFiles(released)
+    return commitFiles(prev => prev.filter(file => !claimed.has(file.id)))
+  }, [commitFiles, releaseFiles, store])
 
   // Drop every held file. The server keeps any a sent message or answer has
   // already claimed, so callers need not work out which ones were sent.
   const discardFiles = useCallback(() => {
-    for (const file of filesRef.current) {
+    for (const file of store.files) {
       // A failed chip never got a server name; its local name could belong
       // to someone else's draft, so only finished uploads are discarded.
-      if (file.status === 'uploading') discardedIds.current.add(file.id)
+      if (file.status === 'uploading') store.discardedIds.add(file.id)
       else if (file.status === 'done') discardUpload(file)
     }
     clearFiles()
-  }, [clearFiles, discardUpload])
+  }, [clearFiles, discardUpload, store])
 
   const restoreFiles = useCallback((fileList) => {
     const restored = Array.isArray(fileList) ? fileList.map(restoredFile) : []
+    // Chips the restored list drops are let go like removed ones: their
+    // previews are freed and an upload still in flight is discarded on arrival.
+    const kept = new Set(restored.map(file => file.id))
+    for (const file of store.files) {
+      if (kept.has(file.id)) continue
+      if (file.objectUrl) URL.revokeObjectURL(file.objectUrl)
+      if (file.status === 'uploading') store.discardedIds.add(file.id)
+    }
     commitFiles(restored)
-  }, [commitFiles])
+  }, [commitFiles, store])
 
   // A committed send/edit takes ownership of these particular chips without
   // deleting a server upload or affecting files added while saving.
   const forgetFiles = useCallback((ids) => {
-    const current = filesRef.current
+    const current = store.files
     releaseFiles(current.filter(file => ids.has(file.id)))
     return commitFiles(current.filter(file => !ids.has(file.id)))
-  }, [commitFiles, releaseFiles])
+  }, [commitFiles, releaseFiles, store])
 
   const markUploaded = useCallback((uploaded) => {
     commitFiles(prev => prev.map(chip => {
@@ -264,5 +426,5 @@ export default function useFileUpload({ chatId, initialFiles = [], onFilesChange
     }))
   }, [commitFiles])
 
-  return { files, addFiles, removeFile, clearFiles, restoreFiles, releaseFiles, discardFiles, forgetFiles, markUploaded }
+  return { files, getFiles, addFiles, removeFile, clearFiles, restoreFiles, releaseFiles, releaseSubmittedFiles, releaseIdleFiles, discardFiles, forgetFiles, markUploaded }
 }

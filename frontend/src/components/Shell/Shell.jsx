@@ -518,7 +518,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // id and requested mode; it's APPLIED — bar hidden, canvas
   // full-viewport — only while that app is the active canvas of the FOCUSED
   // pane, so switching to chat/settings/another app restores chrome
-  // automatically and switching back re-enters without a re-post. The request
+  // automatically. A cached frame can make a new request on return. The request
   // reaches us through AppCanvas, which verifies the message's event.source
   // against its own iframe before forwarding — the ACTIVE-iframe-only guarantee
   // lives there. Declared here (before the content-visibility derivation) so
@@ -557,27 +557,31 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const immersiveActive = isImmersiveActive(
     immersiveRequest, activeView, activeAppId,
     {
+      compactMenuViewportWidth: desktopSidebarMode || isSharedBrowserAccess ? 0 : contentRect.w,
       sharesScreen: panesShareScreen({
         viewMode: effectiveViewMode, projection,
         layoutMode: paneModel.modeForRect(shareRect),
+        immersiveMode,
       }),
     },
   )
+  const immersiveMenuActive = immersiveActive && immersiveMode === 'menu'
+  const immersiveHidesDrawer = immersiveActive && !immersiveMenuActive
   useLayoutEffect(() => {
     immersiveShareLatchRef.current = { applied: immersiveActive, rect: shareRect }
   }, [immersiveActive, shareRect])
   useLayoutEffect(() => {
-    if (!immersiveActive) return
+    if (!immersiveHidesDrawer) return
     const drawer = document.getElementById('navigation-drawer')
     if (drawer?.contains(document.activeElement)) immersiveExitRef.current?.focus()
-  }, [immersiveActive])
+  }, [immersiveHidesDrawer])
   // Immersive hides the drawer panel (Shell.css), so a modal drawer cannot stay
   // logically open underneath it: its dimming, tap-blocking scrim would cover
   // the app with nothing visible to dismiss. This happens when an app claims
   // immersive while the owner has the drawer open (e.g. during a game's load).
   useLayoutEffect(() => {
-    if (immersiveActive && modalDrawerOpen) closeDrawerRef.current()
-  }, [immersiveActive, modalDrawerOpen])
+    if (immersiveHidesDrawer && modalDrawerOpen) closeDrawerRef.current()
+  }, [immersiveHidesDrawer, modalDrawerOpen])
   // The single derivation of what content the render paints and where (design
   // §2/§4/§5). Pure + memoized so the immersive-solo and Settings-overlay
   // branches are unit-tested in workspaceView.test.js, and so one commit flips
@@ -4726,6 +4730,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       onPin: thenRefreshProjectChats((chatId, pinned) => pins.pin('chat', chatId, pinned)),
       onSetArchived: thenRefreshProjectChats(setChatArchived),
       onRename: thenRefreshProjectChats(renameChat),
+      // Back to the owner's ordinary chats; the sidebar lists it again.
+      onRemoveFromProject: thenRefreshProjectChats(async chatId => {
+        const response = await api.projects.unlinkChat(project.id, chatId)
+        if (!response.ok) await jsonOrThrow(response, 'Could not remove that chat from the project:')
+        await chatQueries.list.invalidate(queryClient)
+      }),
       onDelete: thenRefreshProjectChats(deleteChat),
     }
   }
@@ -4991,7 +5001,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       data-mode-phase={modeView.active?.phase || modeState.transition?.phase || 'idle'}
       data-mode-epoch={modeView.active?.id || modeState.transition?.id || undefined}
       data-workspace-visual-state={workspaceVisualState}
-      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'bar' ? 'shell--barcollapsed' : 'shell--immersive'}` : ''}${desktopSidebarReserved ? ' shell--drawer-docked' : ''}`}>
+      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${desktopSidebarReserved ? ' shell--drawer-docked' : ''}`}>
       <a
         className="shell__skip-link"
         href="#main-content"
@@ -5038,7 +5048,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           releaseTouchComposerFocusLease({ activeElement: null })
         }}
       />
-      {/* The existing brand toggle remains the visible close affordance while the
+      {/* The brand/menu toggle remains the visible close affordance while the
           mobile drawer is modal. Keep the workspace inert below, but do not inert
           the header: doing so lets the scrim intercept the toggle and strands the
           drawer without the close path its label and aria-expanded state promise. */}
@@ -5049,6 +5059,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       >
         <ShellBrand
           brandRef={brandButtonRef}
+          compactMenu={immersiveMenuActive}
           navigationOpen={navigationOpen}
           builderModeActive={builderModeActive}
           // The live descriptor drives the logo's hold→completion spring (round 4
@@ -5370,6 +5381,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 immersiveMode={immersiveActive && String(immersiveAppId) === String(id)
                   ? immersiveMode
                   : null}
+                supportsImmersiveMenu
                 onNavPush={appNavPush}
                 onNavPop={appNavPop}
                 onNavReset={appNavReset}
@@ -5867,7 +5879,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       </main>
       {/* Full-bleed apps need the shell exit. Bar-collapse apps retain their own
           header/logo, whose hold gesture is the way back. */}
-      {immersiveActive && immersiveMode !== 'bar' && (
+      {immersiveActive && immersiveMode === 'full' && (
         <button
           ref={immersiveExitRef}
           type="button"

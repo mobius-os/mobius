@@ -1,5 +1,6 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
+import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { ownerEnvelope, chooseOwnerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
@@ -55,7 +56,9 @@ import {
   olderHistoryShouldLoad,
 } from './scroll/policy.js'
 import {
+  activationKeepsOfflineFrame,
   activationRetryDelay,
+  opensOfflineLatestFrame,
   chatEntryFrame,
   liveControlsReady,
   answerBeforeActivationError,
@@ -547,7 +550,6 @@ export default function ChatView({
   // the first authoritative detail read.
   const cached = queryClient.getQueryData(chatMessagesQueryKey(chatId))
   const [recoveryRunId, setRecoveryRunId] = useState(cached?.recoveryRunId || null)
-  const [continuationWait, setContinuationWait] = useState(cached?.continuationWait || null)
   const transcriptCacheKey = useMemo(() => chatMessagesQueryKey(chatId), [chatId])
   const {
     messages,
@@ -655,6 +657,9 @@ export default function ChatView({
   // back-stack — and contradicts the project's no-hard-reload principle).
   const [loadNonce, setLoadNonce] = useState(0)
   const activationRecoveryRef = useRef({ chatId: null, attempts: 0, timer: null })
+  // The chat whose failed activation opened its cached latest messages in
+  // place of a saved reading position the server could not be asked for.
+  const offlineLatestFallbackRef = useRef(null)
   const retryActivation = useCallback(() => {
     // Retry at the activation owner: preserve the complete cached transcript,
     // draft/files, scroll/cache, and the same ChatView while re-running only
@@ -1332,6 +1337,7 @@ export default function ChatView({
     revealConversationTail,
     revealPendingQuestion,
     revealAnchor,
+    reenterSavedLocation,
     reapplyActiveMode,
     settleSendIntent,
     settleStreamingPin,
@@ -1613,7 +1619,6 @@ export default function ChatView({
       const refreshedChatInfo = chatDetailCacheValue(data).chatInfo
       setGoalPresentationLocalState(runtimeGoal)
       setRecoveryRunId(data.recovery_run_id || null)
-      setContinuationWait(data.continuation_wait || null)
       if (embedded) setEmbeddedRunActive(!!data.running)
       const adoptAssistantOwner = shouldAdoptRuntimeAssistantOwner({
         runtimeRunning: !!data.running,
@@ -1634,7 +1639,6 @@ export default function ChatView({
         runStatus: data.run_status || null,
         runtimeRevision: data.runtime_revision,
         recoveryRunId: data.recovery_run_id || null,
-        continuationWait: data.continuation_wait || null,
         handoff: data.handoff || null,
         goal: runtimeGoal,
         pending_messages: data.pending_messages || [],
@@ -1808,7 +1812,6 @@ export default function ChatView({
       }
       commitRuntimeSnapshot(runtimeTransition)
       setRecoveryRunId(data.recovery_run_id || null)
-      setContinuationWait(data.continuation_wait || null)
       // A finalized reply can advance while this client holds an idle warm
       // cache with no stream left to reconcile it. Foreground runtime reads
       // already carry the durable version; when it disproves the cache, use
@@ -1852,7 +1855,6 @@ export default function ChatView({
         runStatus: data.run_status || null,
         runtimeRevision: data.runtime_revision,
         recoveryRunId: data.recovery_run_id || null,
-        continuationWait: data.continuation_wait || null,
         handoff: data.handoff || null,
         goal: runtimeGoal,
         pending_messages: serverPending,
@@ -2666,6 +2668,7 @@ export default function ChatView({
       activationRecoveryRef.current = {
         chatId: String(activationIdentity), attempts: 0, timer: null,
       }
+      offlineLatestFallbackRef.current = null
     }
     setActivationPhase('pending')
     let cancelled = false
@@ -2676,7 +2679,6 @@ export default function ChatView({
     // this chat's cache (or ordinary absence) before any early surface can
     // paint, so a failed cold read cannot expose the previous chat's provider.
     setChatInfo(activationCache?.chatInfo ?? null)
-    setContinuationWait(activationCache?.continuationWait || null)
     const savedAnchorKey = savedReadingAnchorKey(chatId)
     const searchAnchorKey = decisionAnchorKey || searchReveal?.anchorKey || null
     // A search selection is a deliberate one-shot navigation, so it wins over
@@ -2716,10 +2718,24 @@ export default function ChatView({
       activationCacheEntryState === 'paintable'
       || activationCacheEntryState === 'stream-catchup'
     )
+    const activationLatestCacheState = chatCacheEntryState(activationCache)
+    // A retry after an unreachable server keeps the readable offline frame
+    // the failed activation opened; its settled entry phase stays as it is.
+    const keepsOfflineFrame = activationKeepsOfflineFrame({
+      offlineFrameShown: offlineLatestFallbackRef.current === String(activationIdentity),
+      searchActivation,
+      cacheState: activationCacheEntryState,
+      latestCacheState: activationLatestCacheState,
+    })
+    // What this activation shows while it reads. Runtime reuse and the
+    // fallback below keep the stricter classifier state.
+    const activationShownCacheState = keepsOfflineFrame
+      ? activationLatestCacheState
+      : activationCacheEntryState
     remapAnchorMatch(activationAnchorMatch)
     chatIdStaleRef.current = false
     setLoadError(false)
-    setLoading(activationCacheEntryState === 'missing')
+    setLoading(activationShownCacheState === 'missing')
     const activationEntryPhase = activationCacheEntryState === 'paintable'
       ? 'cached'
       : activationCacheEntryState === 'validating'
@@ -2728,7 +2744,7 @@ export default function ChatView({
     setInitialEntryPhase(current => (
       // Mount-time layout validation can finish before this passive activation
       // effect runs. Do not re-close a cache gate the scroll owner just proved.
-      activationEntryPhase === 'cache-validating' && current === 'cached'
+      keepsOfflineFrame || (activationEntryPhase === 'cache-validating' && current === 'cached')
         ? current
         : activationEntryPhase
     ))
@@ -2761,10 +2777,17 @@ export default function ChatView({
         throw new Error('CHAT_RUNTIME_OUT_OF_ORDER')
       }
       commitRuntimeSnapshot(transition)
+      if (offlineLatestFallbackRef.current === String(activationIdentity)) {
+        // The server answered: restore the saved position the offline frame
+        // could not show, as an ordinary entry would. A search or decision
+        // reveal owns this navigation to its own row, so it clears the offline
+        // episode without yanking the reader back to the saved position.
+        offlineLatestFallbackRef.current = null
+        if (!searchActivation) reenterSavedLocation()
+      }
       activationRecoveryRef.current.attempts = 0
       const running = !!runtime.running
       setRecoveryRunId(runtime.recovery_run_id || null)
-      setContinuationWait(runtime.continuation_wait || null)
       const attachesToStream = shouldAttachRunningStream({
         running,
         pendingQuestionId: runtime.pending_question_id,
@@ -2924,7 +2947,6 @@ export default function ChatView({
           runStatus: runtime.run_status || null,
           runtimeRevision: runtime.runtime_revision,
           recoveryRunId: runtime.recovery_run_id || null,
-          continuationWait: runtime.continuation_wait || null,
           handoff: runtime.handoff || null,
           activeAssistantMessageId:
             runtime.active_assistant_message_id || null,
@@ -3029,7 +3051,7 @@ export default function ChatView({
       // cold. Slicing its replacement would destroy retained expanded details
       // and clamp the reader through each prefix. Runtime reuse/fallback still
       // requires the stronger activationCacheReusable proof above.
-      if (activationCacheEntryState !== 'missing' && !anchorRetired) {
+      if (activationShownCacheState !== 'missing' && !anchorRetired) {
         startTransition(() => {
           applyMessagesToView(refreshed.messages, refreshed.offset)
           settleRuntime(runtime, refreshed.messages, msgs)
@@ -3088,12 +3110,23 @@ export default function ChatView({
           return
         }
         // Offline degradation may use a complete cached restoration window,
-        // but never a truncated one that cannot resolve the saved address.
-        const cacheIsSafeFallback = activationCacheReusable
-          && cacheCoversSavedAnchor
+        // but never a truncated one that cannot resolve the saved address
+        // while the server could answer. When it cannot be reached at all (a
+        // restart), the cached latest messages open read-only instead; the
+        // saved reading position is kept, unresolved, and restored after the
+        // next successful read. A search or decision reveal still waits.
+        const latestCacheReadableOffline = opensOfflineLatestFrame({
+          error: err, searchActivation, latestCacheState: activationLatestCacheState,
+        })
+        const cacheIsSafeFallback = (
+          (activationCacheReusable && cacheCoversSavedAnchor) || latestCacheReadableOffline
+        )
           && err?.message !== 'CHAT_READING_ANCHOR_NOT_FOUND'
           && err?.message !== 'CHAT_NOT_FOUND'
         if (cacheIsSafeFallback) {
+          if (!(activationCacheReusable && cacheCoversSavedAnchor)) {
+            offlineLatestFallbackRef.current = String(activationIdentity)
+          }
           applyMessagesToView(activationCache.messages, activationCache.offset)
         } else {
           // The mounted state was seeded from cache before validation. Clear an
@@ -3171,6 +3204,7 @@ export default function ChatView({
     pendingQueue.hydrateFromTranscript,
     reconcileFailedSendOutbox,
     retireUnownedRuntimeStream,
+    reenterSavedLocation,
     retryActivation,
     setActiveAssistantMessageId,
     setGoalPresentationLocalState,
@@ -5554,13 +5588,20 @@ export default function ChatView({
   // streamItems, BOTH the persisted message row AND the streaming <li>
   // render the card — the duplicate is impossible by construction when
   // MsgContent skips blocks whose key is already in streamItems.
-  const streamItemQuestionKeys = (turnActive && streamItems.length > 0)
-    ? new Set(
+  // The Set keeps one identity while its keys are unchanged: every memoised
+  // reply in the transcript receives it, so a fresh Set on each streamed frame
+  // would re-render all of them.
+  const streamItemQuestionKeyList = (turnActive && streamItems.length > 0)
+    ? JSON.stringify(
         streamItems
           .filter(it => it.type === 'question')
           .map(it => questionKey(it))
       )
     : null
+  const streamItemQuestionKeys = useMemo(
+    () => (streamItemQuestionKeyList == null ? null : new Set(JSON.parse(streamItemQuestionKeyList))),
+    [streamItemQuestionKeyList],
+  )
   // A safe cached window can prepare while its freshness check runs. History
   // and progressive preparation remain hidden; `cached` is granted only after
   // the saved-coordinate coverage check above. A coordinate-validated cached
@@ -6394,7 +6435,6 @@ export default function ChatView({
       onAutoResumeChange={last ? handleAutoResumeChange : undefined}
       limitResetElapsed={last && limitResetElapsed}
       recoveryCredit={last ? pendingLimitRecoveryCredit : null}
-      continuationWait={last ? continuationWait : null}
       handoff={last ? serverHandoff : null}
       submissionBlocked={providerSwitching}
       liveQuestionId={answerableQuestionId}
@@ -6674,6 +6714,7 @@ export default function ChatView({
             elastic min-height out of the spacer formula at all times. */}
         <AppBlockChatContext.Provider value={appBlockChat}>
         <LocalAnswersContext.Provider value={localAnswerIntents}>
+        <ChatSurfaceHiddenContext.Provider value={hidden}>
         <PeerTimelineContext.Provider value={peerTimeline}>
         <ul className="chat__list" style={{ minHeight: 0 }}>
           {/* One keyed list, so the block of open requests keeps its state
@@ -6743,7 +6784,7 @@ export default function ChatView({
               />
               <MessageMetaRow
                 timestamp={ownerUserMessage ? renderedMsg.ts : null}
-                copy={copyText ? () => ({ plainText: copyText }) : null}
+                copyText={copyText}
                 visible={visibleMessageMetaKey === dataKey}
               />
             </li>
@@ -6806,7 +6847,7 @@ export default function ChatView({
                 />
                 <MessageMetaRow
                   timestamp={reservedSteerMessage.ts || null}
-                  copy={copyText ? () => ({ plainText: copyText }) : null}
+                  copyText={copyText}
                   visible={visibleMessageMetaKey === dataKey}
                 />
               </li>
@@ -6817,6 +6858,7 @@ export default function ChatView({
           ]}
         </ul>
         </PeerTimelineContext.Provider>
+        </ChatSurfaceHiddenContext.Provider>
         </LocalAnswersContext.Provider>
         </AppBlockChatContext.Provider>
 

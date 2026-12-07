@@ -99,6 +99,7 @@ push_router = _load("push")
 channels_router = _load("channels")
 notifications_router = _load("notifications")
 debug_router = _load("debug")
+memory_router = _load("memory")
 delegations_router = _load("delegations")
 chat_waits_router = _load("chat_waits")
 goal_plans_router = _load("goal_plans")
@@ -116,6 +117,7 @@ contribution_relay_router = _load("contribution_relay")
 platform_router = _load("platform")
 published_router = _load("published")
 connect_router = _load("connect")
+connect_offers_router = _load("connect_offers")
 keys_router = _load("keys")
 app_secrets_compat_router = _load("app_secrets_compat")
 browser_access_router = _load("browser_access")
@@ -177,6 +179,7 @@ __all__ = [
   "channels_router",
   "notifications_router",
   "debug_router",
+  "memory_router",
   "delegations_router",
   "chat_waits_router",
   "goal_plans_router",
@@ -206,5 +209,6 @@ __all__ = [
   "project_change_stream_router",
   "project_guest_chats_router",
   "live_copies_router",
+  "connect_offers_router",
   "shared_apps_router",
 ]

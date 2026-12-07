@@ -277,9 +277,10 @@ def _migrate_saved_theme(context: StartupContext) -> None:
 
   Two fix-forward steps, each idempotent and missing-file-safe, and each the
   only code that knows its old values: the legacy --surface2 token becomes
-  --surface-2 (no alias, so the owner's value would otherwise be lost), and a
-  retired default page palette saved by a light/dark switch moves to the
-  current one (owner-chosen colours are left alone). Runs before the database
+  --surface-2 (no alias, so the owner's value would otherwise be lost), and
+  retired default colours saved by a light/dark switch (the page palette, the
+  dark text colour) move to the current ones (owner-chosen colours are left
+  alone). Runs before the database
   phase because it only touches shared/theme.css.
   """
   from app.theme import migrate_retired_default_palette, migrate_theme_surface2_token
@@ -288,7 +289,7 @@ def _migrate_saved_theme(context: StartupContext) -> None:
   if migrate_theme_surface2_token(data_dir):
     context.logger.info("migrated saved theme.css --surface2 -> --surface-2")
   if migrate_retired_default_palette(data_dir):
-    context.logger.info("moved saved theme.css from a retired default page palette")
+    context.logger.info("moved saved theme.css from retired default colours")
 
 
 _SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
@@ -458,8 +459,8 @@ async def _complete_platform_swap(context: StartupContext) -> None:
   except platform_update.BootTransactionError:
     raise  # This task's failure reason: never resume on an unplaced checkout.
   except Exception:
-    # Anything else stays best effort, as before: resumes remain held while
-    # the swap's late edits are not loaded (``late_edits_pending``).
+    # Anything else stays best effort, as before: the swap record stays, so
+    # every turn is told its late edits may not be loaded yet.
     context.logger.exception("platform update swap could not be finished")
     return
   if outcome:

@@ -42,6 +42,7 @@ from app.chat_writer import (
   ParkRun,
   PostponeResourcePark,
   PrepareAutoResume,
+  PrepareRestartIntents,
   PromotePending,
   ResolvePark,
   StartTurn,
@@ -1873,11 +1874,10 @@ def test_restart_park_auto_continues_with_product_marker(
     chat_mod.discard_starting(cid)
 
 
-def test_restart_parks_wait_until_late_platform_edits_are_back(
+def test_restart_parks_resume_while_late_platform_edits_are_pending(
   owner_token, monkeypatch,
 ):
-  # After a platform update swap, chats resume only once edits made on the
-  # previous source are merged back; then the next sweep resumes them.
+  # Update merge-back does not bypass the restart nonce, but does not hold it.
   del owner_token
   monkeypatch.setattr(
     "app.push.notify_owner_async", _async_notify(lambda *args, **kwargs: "notif-id"),
@@ -1892,19 +1892,53 @@ def test_restart_parks_wait_until_late_platform_edits_are_back(
   nonce = "restart-nonce-held"
   monkeypatch.setattr("app.restart_ledger.authorized_restart_nonce", lambda: nonce)
   _due_park(cid, token, auto_restart=True, park_reason="restart", restart_nonce=nonce)
-  pending = {"late": True}
-  monkeypatch.setattr(
-    "app.platform_update.late_edits_pending", lambda: pending["late"],
-  )
+  monkeypatch.setattr("app.platform_update.late_edits_pending", lambda: True)
 
   try:
-    assert _run_sweep() == []
-    assert scheduled == []
-    pending["late"] = False
     assert _run_sweep() == [cid]
     assert len(scheduled) == 1
   finally:
     chat_mod.discard_starting(cid)
+
+
+@pytest.mark.parametrize("park_status", ["parked", "resume_pending"])
+def test_second_planned_restart_carries_acknowledged_park_without_live_runner(
+  owner_token, monkeypatch, park_status,
+):
+  del owner_token
+  cid, token = "restart-chain", "rt-restart-chain"
+  _due_park(cid, token, park_reason="restart", restart_nonce="boot-one")
+  with SessionLocal() as db:
+    db.get(models.ChatRun, token).status = park_status
+    db.commit()
+  monkeypatch.setattr("app.restart_ledger.authorized_restart_nonce", lambda: "boot-one")
+  accepted = asyncio.run(chat_mod.prepare_restart_intents("boot-two"))
+  assert accepted == [{"chat_id": cid, "run_token": token}]
+  assert _run_row(token)["restart_nonce"] == "boot-two"
+  assert _run_row(token)["status"] == park_status
+  assert asyncio.run(chat_mod.prepare_restart_intents("boot-two")) == accepted
+
+
+@pytest.mark.parametrize("case", [
+  "missing_ack", "wrong_nonce", "missing_nonce", "limit", "deleted", "superseded", "terminal",
+])
+def test_second_restart_never_adopts_unauthorized_or_superseded_park(case):
+  cid, token = "carry-reject", "rt-carry-reject"
+  old_nonce = None if case == "missing_nonce" else "wrong" if case == "wrong_nonce" else "boot-one"
+  _due_park(cid, token, park_reason="usage_limit" if case == "limit" else "restart",
+            restart_nonce=old_nonce, deleted=case == "deleted")
+  if case == "superseded":
+    _seed_run(cid, "fresh-carry-run", status="completed", started_offset=1)
+  if case == "terminal":
+    with SessionLocal() as db:
+      db.get(models.ChatRun, token).status = "interrupted"
+      db.commit()
+  before = _run_row(token)
+  accepted = get_writer().submit(PrepareRestartIntents(
+    restart_nonce="boot-two", previous_restart_nonce="" if case == "missing_ack" else "boot-one",
+  )).result(timeout=5)
+  assert accepted == []
+  assert _run_row(token) == before
 
 
 def test_restart_preserves_a_hidden_owner_group_without_queueing_continue(
@@ -3594,16 +3628,10 @@ def test_model_capacity_sweep_continues_and_preserves_retry_lineage(
   _due_park(
     cid, root_token, auto_resume=False, park_reason="model_capacity",
   )
-  held = {"value": True}
-  monkeypatch.setattr("app.platform_update.late_edits_pending", lambda: held["value"])
+  monkeypatch.setattr("app.platform_update.late_edits_pending", lambda: True)
 
   try:
-    # The saved retry deadline does not bypass update recovery. Waiting must
-    # neither launch nor spend an attempt; loading the restored work releases it.
-    assert _run_sweep() == []
-    assert scheduled == []
-    assert _run_row(root_token)["status"] == "parked"
-    held["value"] = False
+    # Late edits do not spend an attempt or hold the saved retry deadline.
     assert _run_sweep() == [cid]
     assert len(scheduled) == 1
     resumed_token = scheduled[0]["run_token"]
@@ -3869,7 +3897,7 @@ def test_still_short_resource_park_waits_without_a_new_turn_or_card(
   hold = [chat_mod.AgentTurnDeferred("still short", resource=park_reason)]
   checks = []
 
-  async def deferral(data_dir):
+  async def deferral(data_dir, **_kwargs):
     checks.append(data_dir)
     return hold[0]
 
@@ -3899,6 +3927,77 @@ def test_still_short_resource_park_waits_without_a_new_turn_or_card(
     assert scheduled[0]["next_user"]["continuation_reason"] == park_reason
   finally:
     chat_mod.discard_starting(cid)
+
+
+def _owner_typed(token):
+  with SessionLocal() as db:
+    db.get(models.ChatRun, token).owner_input_at = datetime.now(UTC).replace(tzinfo=None)
+    db.commit()
+
+
+def _resume_without_starting(monkeypatch):
+  scheduled = []
+  monkeypatch.setattr(
+    chat_mod, "_schedule_continuation", lambda **kw: scheduled.append(kw),
+  )
+  monkeypatch.setattr(chat_mod, "_limit_auto_resume_now", lambda: 10**9)
+  return scheduled
+
+
+def test_owner_message_parked_for_memory_resumes_as_an_owner_turn(
+  owner_token, monkeypatch,
+):
+  """The continuation the sweep starts for the owner's memory-parked message
+  is still the owner's turn, so it keeps the owner's memory line and OOM
+  preference instead of turning into background work."""
+  del owner_token
+  scheduled = _resume_without_starting(monkeypatch)
+  cid = "sweep-owner-memory"
+  token = f"rt-{cid}"
+  _due_park(cid, token, park_reason="memory")
+  _owner_typed(token)
+  try:
+    assert _run_sweep() == [cid]
+    resumed = scheduled[0]["run_token"]
+    assert resumed != token
+    assert _run_row(resumed)["continuation"]["reason"] == "memory"
+    assert chat_mod._run_is_owner_started(cid, resumed)
+  finally:
+    chat_mod.discard_starting(cid)
+
+
+def test_sweep_resumes_an_owner_memory_park_where_a_background_park_still_waits(
+  owner_token, monkeypatch,
+):
+  """At 85% of a 10 GiB limit the owner's line (90%) has room and the
+  background line (80%) does not: one sweep measures each line once and
+  resumes only the owner's park."""
+  from app import agent_admission
+  from app.resource_pressure import GIB, assess_memory_pressure
+  del owner_token
+  reads = []
+
+  def at_85_percent(_data_dir):
+    reads.append(_data_dir)
+    return {"pressure": {"memory": assess_memory_pressure({
+      "available": True, "working_set_bytes": int(8.5 * GIB), "limit_bytes": 10 * GIB,
+    })}}
+
+  monkeypatch.setattr(agent_admission, "resource_status", at_85_percent)
+  scheduled = _resume_without_starting(monkeypatch)
+  owner_cid, background_cid = "sweep-memo-owner", "sweep-memo-background"
+  _due_park(owner_cid, f"rt-{owner_cid}", park_reason="memory")
+  _owner_typed(f"rt-{owner_cid}")
+  _due_park(background_cid, f"rt-{background_cid}", park_reason="memory")
+  _due_park(f"{background_cid}-2", f"rt-{background_cid}-2", park_reason="memory")
+  try:
+    assert _run_sweep() == [owner_cid]
+    assert [kw["chat_id"] for kw in scheduled] == [owner_cid]
+    assert _run_row(f"rt-{background_cid}")["status"] == "parked"
+    assert _run_row(f"rt-{background_cid}-2")["status"] == "parked"
+    assert len(reads) == 2  # one measurement per line, not one per park
+  finally:
+    chat_mod.discard_starting(owner_cid)
 
 
 def test_postpone_resource_park_leaves_other_parks_alone(owner_token):

@@ -574,11 +574,11 @@ class ChatFailureActivity(Base):
 
 
 class Delegation(Base):
-  """Immutable control plane for one durable delegated task.
+  """Durable control plane for one delegated task.
 
   The child conversation is an ordinary hidden ``Chat`` and its
   physical execution state remains authoritative in ``ChatRun``. This row
-  stores the immutable intent/policy needed to attach retries, constrain the
+  stores the persisted intent/policy needed to attach retries, constrain the
   SDK runner, and relate the child back to its parent logical run. Ordinary
   status is derived from the child run; retired source-attached work rows
   keep only their stored pre-run outcome.
@@ -605,7 +605,7 @@ class Delegation(Base):
   # audit history can outlive an unusual run-row repair without orphaning the
   # child chat or weakening the idempotency key.
   parent_root_run_id = Column(String(64), nullable=False, index=True)
-  # Immutable ownership snapshot at spawn; nested helpers inherit this ID.
+  # Ownership at spawn, or an explicit same-chat Goal/task adoption while live.
   # NULL legacy ambiguity must never attach to a later Goal.
   goal_id = Column(String(64), nullable=True, index=True)
   # Snapshot the spawning physical run's browser initiator. A logical Goal can
@@ -1869,6 +1869,7 @@ class AgentWorkClaim(Base):
   released_at = Column(DateTime, nullable=True)
   completed_at = Column(DateTime, nullable=True)
   outcome = Column(Text, nullable=True)
+  work_report = Column(JSON, nullable=True)
 
 
 class AgentWorkClaimRevocation(Base):
