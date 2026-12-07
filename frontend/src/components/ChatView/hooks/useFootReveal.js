@@ -28,8 +28,10 @@
      click or Enter that activates a control in the transcript (opening a
      command group) is not scrolling: it opens no window, so the position
      repair that keeps the tapped header still never moves the rows.
-     Anything else (scroll to bottom, anchor repairs, restores, the
-     controller's follow writes) is programmatic and ignored. The controller
+     Activating a control closes any prior gesture window, even if a wheel or
+     drag happened just before the tap. Anything else (scroll to bottom,
+     anchor repairs, restores, the controller's follow writes) is programmatic
+     and ignored. The controller
      does not expose its own gesture window, so this keeps its own read-only,
      with the same 250ms quiet edge (GESTURE_SETTLE_MS) rather than sharing
      state.
@@ -167,12 +169,16 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
       if (!frame) frame = window.requestAnimationFrame(update)
     }
     const noteInput = () => { readerUntil = now() + READER_SCROLL_WINDOW_MS }
-    // Contact counts while a finger is down; after the lift only a touch that
-    // moved (momentum) keeps counting. A tap that ends without moving opens
-    // no window: what it activates may repair the scroll position next.
+    const cancelInput = () => { readerUntil = 0; readerScrolled = false }
+    // Contact counts only after the finger moves; after the lift, its
+    // momentum keeps counting. A tap closes even an earlier scroll window:
+    // what it activates may repair the scroll position next.
     const noteTouch = (event) => {
       touches = event.touches ? event.touches.length : 0
-      if (event.type === 'touchstart') dragged = false
+      if (event.type === 'touchstart') {
+        dragged = false
+        cancelInput()
+      }
       else if (event.type === 'touchmove') dragged = true
       if (dragged) noteInput()
     }
@@ -180,12 +186,17 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
     // control activates it instead.
     const noteKey = (event) => {
       if (SCROLL_KEYS.has(event.key) || (event.key === ' ' && event.target === scroller)) noteInput()
+      else if (event.key === 'Enter' || event.key === ' ') cancelInput()
     }
     // A mouse drag on the scrollbar, which targets the scroller itself; a
     // click on content inside it is not scrolling. Touch contact is tracked
     // by touch events.
     const notePress = (event) => {
-      if (event.pointerType !== 'mouse' || event.target !== scroller) return
+      if (event.target !== scroller) {
+        cancelInput()
+        return
+      }
+      if (event.pointerType !== 'mouse') return
       pressing = true
       noteInput()
     }
@@ -196,7 +207,7 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
     }
     const onScroll = () => {
       const t = now()
-      if (touches > 0 || pressing || t < readerUntil) {
+      if ((touches > 0 && dragged) || pressing || t < readerUntil) {
         readerScrolled = true
         readerUntil = t + READER_SCROLL_WINDOW_MS
       }

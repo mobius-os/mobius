@@ -201,13 +201,14 @@ test('the hook moves the rows per frame from reader scrolls only, and restores t
     assert.equal(foot.v('--foot-hide'), '110px')
 
     // A finger on the glass makes it the reader's again; down raises them.
-    scroller.emit('touchstart', { touches: [{}] })
+    scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
+    scroller.emit('touchmove', { type: 'touchmove', touches: [{}] })
     advance(5000)
     scroller.move(1230)
     flush()
     assert.equal(foot.v('--foot-hide'), '80px')
     assert.equal(layer.inert, false)
-    scroller.emit('touchend', { touches: [] })
+    scroller.emit('touchend', { type: 'touchend', touches: [] })
 
     // The controller re-engaging follow (the jump to latest) shows them.
     advance(5000)
@@ -276,6 +277,64 @@ test('opening a command group by tap, click or Enter never moves hidden rows', (
     flush()
     assert.equal(foot.v('--foot-hide'), '42px')
   })
+})
+
+test('a disclosure tap cancels a recent scroll window without cancelling a later drag', () => {
+  withWindow(({ flush, advance }) => {
+    const foot = fakeEl()
+    const layer = fakeEl()
+    const scroller = fakeScroller({ scrollTop: BOTTOM })
+    renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+
+    scroller.emit('wheel')
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px')
+
+    // The correction lands within the old wheel window, not after its expiry.
+    advance(100)
+    scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
+    scroller.move(BOTTOM - 80)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'stationary contact is not a drag')
+    scroller.emit('touchend', { type: 'touchend', touches: [] })
+    scroller.move(BOTTOM - 60)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '100px', 'tap correction is not wheel momentum')
+
+    // A real drag still opens a fresh window and keeps momentum after lift.
+    scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
+    scroller.emit('touchmove', { type: 'touchmove', touches: [{}] })
+    scroller.move(BOTTOM - 80)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '120px')
+    scroller.emit('touchend', { type: 'touchend', touches: [] })
+    advance(100)
+    scroller.move(BOTTOM - 100)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '140px', 'drag momentum still counts')
+  })
+})
+
+test('a disclosure click or Enter cancels a recent scroll window', () => {
+  for (const activate of ['click', 'Enter']) {
+    withWindow(({ flush, advance }) => {
+      const foot = fakeEl()
+      const layer = fakeEl()
+      const scroller = fakeScroller({ scrollTop: BOTTOM })
+      const header = {}
+      renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+      scroller.emit('wheel')
+      scroller.move(BOTTOM - 100)
+      flush()
+      advance(100)
+      if (activate === 'click') scroller.emit('pointerdown', { pointerType: 'mouse', target: header })
+      else scroller.emit('keydown', { key: 'Enter', target: header })
+      scroller.move(BOTTOM - 60)
+      flush()
+      assert.equal(foot.v('--foot-hide'), '100px', `${activate} correction is not reader movement`)
+    })
+  }
 })
 
 test('with no transcript the rows show and nothing listens', () => {
