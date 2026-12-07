@@ -208,6 +208,49 @@ def test_sweep_does_not_credit_an_earlier_id_less_reply_to_this_run():
   )
 
 
+def test_sweep_credits_exact_reply_in_terminal_segment():
+  _seed(
+    "wedged-terminal-positive",
+    messages=[
+      {"role": "user", "content": "first", "ts": 1},
+      {"role": "assistant", "id": "earlier", "content": "Old", "ts": 2,
+       "blocks": [{"type": "text", "content": "Old"}]},
+      {"role": "user", "content": "steer", "ts": 3},
+      {"role": "assistant", "id": "rt-wedged-terminal-positive",
+       "content": "New", "ts": 4,
+       "blocks": [{"type": "text", "content": "New"}]},
+    ],
+  )
+  assert "wedged-terminal-positive" in _sweep()
+  _drain_writer()
+  _status, _pending, messages, _live = _state("wedged-terminal-positive")
+  assert messages[1]["blocks"] == [{"type": "text", "content": "Old"}]
+  assert messages[-1]["blocks"][-1]["message"] == (
+    chat_mod.WEDGED_SAVED_REPLY_MESSAGE
+  )
+
+
+def test_sweep_does_not_patch_pre_steer_reply_after_later_user_input():
+  _seed(
+    "wedged-terminal-negative",
+    messages=[
+      {"role": "user", "content": "first", "ts": 1},
+      {"role": "assistant", "id": "rt-wedged-terminal-negative",
+       "content": "Before steer", "ts": 2,
+       "blocks": [{"type": "text", "content": "Before steer"}]},
+      {"role": "user", "content": "steer", "ts": 3},
+    ],
+  )
+  assert "wedged-terminal-negative" in _sweep()
+  _drain_writer()
+  _status, _pending, messages, _live = _state("wedged-terminal-negative")
+  assert messages[1]["blocks"] == [{"type": "text", "content": "Before steer"}]
+  assert messages[-2]["content"] == "steer"
+  assert messages[-1]["blocks"][-1]["message"] == (
+    "This response could not be saved. You can resume the turn."
+  )
+
+
 def test_sweep_keeps_unanswered_question_terminal_without_second_resume():
   _seed(
     "wedged-question",

@@ -6141,10 +6141,12 @@ class ChatWriterActor:
         settings["model"] = effective["model"]
         chat.agent_settings_json = settings
       self._remember_admitted_owner_model_use(db, effective.get("model"))
-    self._commit_admitted_run_start(
+    notification_failed = self._commit_admitted_run_start(
       db, chat, new_run, assistant_ts,
       failure_message="PromotePending did not persist",
     )
+    if notification_failed:
+      returned_promoted["_post_commit_notification_failed"] = True
     return {
       "history": history,
       "promoted": returned_promoted,
@@ -6268,19 +6270,20 @@ class ChatWriterActor:
     session_id = chat.session_id
     goal_id = goal.id if goal else None
     goal_objective = goal.objective if goal else None
-    self._commit_admitted_run_start(
+    notification_failed = self._commit_admitted_run_start(
       db, chat, new_run, source["ts"],
       failure_message="Clean recovery attempt did not persist",
     )
     return {"history": history, "session_id": session_id,
             "promoted": {**source, "_messages": [], "_consumed_cids": [],
                          "_goal_id": goal_id,
-                         "_goal_objective": goal_objective}}
+                         "_goal_objective": goal_objective,
+                         "_post_commit_notification_failed": notification_failed}}
 
   def _commit_admitted_run_start(
     self, db, chat, run: models.ChatRun, assistant_ts: float,
     *, failure_message: str,
-  ) -> None:
+  ) -> bool:
     """Persist an already-authorized run and fence its token only after commit.
 
     Callers own queue/history, root/Goal attribution, and admission policy.
@@ -6303,7 +6306,18 @@ class ChatWriterActor:
     # self-heals on its next fetch.
     self._run_token_owner[chat_id] = run_id
     if run_goal_id is not None:
-      self._publish_goal_runtime_after_commit(db, chat_id)
+      try:
+        self._publish_goal_runtime_after_commit(db, chat_id)
+      except Exception as exc:
+        # The handoff is already committed. Return its success to the caller
+        # so it can schedule the runner, while reporting this separate
+        # notification failure. Never retry the promotion or log SQL params.
+        log.error(
+          "goal-runtime notification failed after committed run start "
+          "chat_id=%s error_type=%s", chat_id, type(exc).__name__,
+        )
+        return True
+    return False
 
   def _publish_goal_runtime_after_commit(self, db, chat_id: str) -> None:
     """Best-effort post-commit Goal-runtime publish; a lock here is swallowed.
@@ -6888,6 +6902,10 @@ class ChatWriterActor:
       # assistant_index also adopts a trailing id-less assistant row (the
       # rolling-upgrade rule); a different explicit id is never patched.
       recovery_index = transcript_rows.assistant_index(db, chat, recovery_identity)
+      # An exact-id assistant before a later steer/user message is not this
+      # run's terminal reply. Never patch (or credit) that earlier segment.
+      if recovery_index >= 0 and transcript_rows.at(db, chat, recovery_index + 1) is not None:
+        recovery_index = -1
       previous = (
         transcript_rows.at(db, chat, recovery_index)
         if recovery_index >= 0 else None

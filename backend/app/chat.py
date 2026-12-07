@@ -5246,6 +5246,13 @@ async def _complete_turn(
       "type": "error", "code": "goal_settlement_unfinished", "resumable": True,
       "message": GOAL_SETTLEMENT_UNFINISHED_MESSAGE,
     })
+  if next_user and next_user.pop("_post_commit_notification_failed", False):
+    # Promotion is durable and must still be scheduled. Report the unrelated
+    # Goal-runtime notification failure without claiming persistence failed.
+    bc.publish({
+      "type": "error", "code": "goal_runtime_notification_failed",
+      "message": "The queued turn started, but its Goal update could not be announced.",
+    })
   if next_user:
     get_system_broadcast().publish({
       "type": "chat_run_started",

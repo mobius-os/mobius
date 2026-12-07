@@ -368,6 +368,66 @@ def test_post_commit_publish_propagates_a_non_lock_error(db, monkeypatch):
     writer._publish_goal_runtime_after_commit(db, "any-chat")
 
 
+def test_non_lock_notification_error_still_schedules_committed_promotion_once(
+  db, monkeypatch, caplog,
+):
+  """The guard still raises directly, but the committed caller schedules.
+
+  A notification failure is reported separately from the durable handoff.
+  """
+  from app import chat as chat_mod, chat_writer
+  from app.broadcast import create_broadcast, remove_broadcast
+  from app.chat_event_sink import ChatEventSink
+
+  db.add(create_chat(id="cq-notify-error", title="t", messages=[]))
+  db.commit()
+  chat_writer.get_writer().submit(chat_writer.StartTurn(
+    chat_id="cq-notify-error", run_token="rt-notify-first",
+    user_msg={"role": "user", "content": "start", "ts": 1},
+    title_source="start", default_provider="codex",
+  )).result(timeout=5)
+  db.expire_all()
+  chat = db.get(models.Chat, "cq-notify-error")
+  chat.pending_messages = [{
+    "role": "user", "content": "/goal ship it", "ts": 2,
+  }]
+  db.commit()
+
+  def boom(_db, _chat_id):
+    raise RuntimeError("publish is broken")
+
+  monkeypatch.setattr(chat_writer, "_publish_goal_runtime_changed", boom)
+  scheduled = []
+  monkeypatch.setattr(
+    chat_mod, "_schedule_continuation", lambda **kw: scheduled.append(kw),
+  )
+  monkeypatch.setattr(chat_mod, "_publish_chat_run_finished", lambda *_: None)
+  bc = create_broadcast("cq-notify-error")
+  published = []
+  original_publish = bc.publish
+  bc.publish = lambda event: (published.append(event), original_publish(event))[1]
+  sink = ChatEventSink(bc, "cq-notify-error", run_token="rt-notify-first")
+  sink.publish({"type": "text", "content": "done"})
+  try:
+    disposition = asyncio.run(chat_mod._complete_turn(
+      bc=bc, sink=sink, db=db, chat_id="cq-notify-error", run_gen=None,
+      provider_id="codex", cost_usd=0, close_browser=False,
+    ))
+  finally:
+    remove_broadcast("cq-notify-error")
+
+  assert disposition is chat_queue.TerminalDisposition.CONTINUATION_PROMOTED
+  assert len(scheduled) == 1
+  assert scheduled[0]["next_user"]["content"] == "/goal ship it"
+  assert any(event.get("code") == "goal_runtime_notification_failed"
+             for event in published)
+  assert any("goal-runtime notification failed" in record.message
+             for record in caplog.records)
+  db.expire_all()
+  assert db.get(models.ChatRun, scheduled[0]["run_token"]).status == "running"
+  assert db.get(models.Chat, "cq-notify-error").pending_messages == []
+
+
 def test_promote_pending_messages_locked_returns_none_on_empty_queue(db):
   chat = create_chat(
     id="cq-empty",
